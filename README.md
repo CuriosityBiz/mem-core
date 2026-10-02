@@ -112,9 +112,11 @@ Linux, macOS (Intel and Apple Silicon) and Windows, shipped as a single binary p
 
 ## Prior art and credits
 
+Research notes with sources live in [docs/prior-art.md](docs/prior-art.md).
+
 - MemPalace popularized the palace metaphor, verbatim storage and tiered loading for AI memory.
 
-- ENGRAM and Cognee are useful references for typed memory and graph-based memory respectively.
+- ENGRAM and Cognee are useful references for typed memory and graph-based memory respectively. (Not related to DeepSeek's "Engram" conditional-memory module — see the prior-art notes.)
 
 - The method of loci itself is a classical Greek and Roman mnemonic technique.
 
