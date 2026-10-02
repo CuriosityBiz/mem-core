@@ -1,2 +1,123 @@
-# tantu
-The web of memories for AI
+# Tantu
+
+**A memory web for your AI tools. Local, open source, cross-platform.**
+
+*Tantu* (तन्तु) is Sanskrit for thread or fibre. Tantu stores what you and your AI assistants discuss, weaves it into a web of rooms and strands, and retrieves it by walking that web rather than running a flat vector search.
+
+> **Status: design stage / experimental.** Nothing here is built yet. See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
+
+---
+
+## Why
+
+AI assistants forget everything between sessions. Existing memory tools tend to fall into two camps:
+
+- **Summarizing systems** let an LLM decide what to remember. The reasoning behind decisions gets thrown away.
+
+- **Flat vector stores** put everything in one index. There is no sense of time, no structure, and no way to tell a current fact from a stale one.
+
+Tantu keeps raw conversation text, organizes it spatially (inspired by the method of loci), and treats *navigation* as a first-class part of retrieval.
+
+## Core ideas
+
+| Concept | Meaning |
+
+|---|---|
+
+| **Room** | A cluster of related memories with a centroid embedding, an entry point and visit statistics. Rooms are living structures, not tags. |
+
+| **Memory** | A verbatim chunk of conversation, stored with its embedding, position in its room and validity window. |
+
+| **Strand** | A link between two memories inside a room (`near`, `caused`, `supersedes`). |
+
+| **Tunnel** | A link between memories in different rooms, possibly in different projects. |
+
+| **Walk** | The state of a session: current room, current position, and the trail of rooms visited. |
+
+| **Scribe** | The write path. Routes new chunks to a room, links them to neighbours, and updates the room. |
+
+### Retrieval is a walk, not a query
+
+1. **Route.** Compare the query embedding against room centroids and pick the top few rooms (cheap: one dot product per room).
+
+2. **Search locally.** Run hybrid search (vector + full-text) inside those rooms only.
+
+3. **Bias by position.** Boost memories near where the session currently is, favour recent ones, and let unused memories decay.
+
+4. **Spread along strands.** Pull in adjacent memories so related context arrives together.
+
+5. **Rerank** the final candidates with a cross-encoder, then load them in tiers to keep token cost low.
+
+### Principles
+
+- **Verbatim first.** No LLM is involved when a memory is written. Nothing is summarized away.
+
+- **Local by default.** No cloud calls are required. Your data stays on your machine.
+
+- **One binary.** The CLI, the MCP server and the desktop app share the same core library.
+
+- **Inspectable.** If the spatial features help, you should be able to see why. If they don't, you should be able to see that too.
+
+## Honest caveat
+
+Published analyses of similar systems suggest that most of their measured recall comes from storing text verbatim and using a good embedding model, not from the spatial structure. Tantu's navigation, trajectory and reinstatement ideas are **unproven**. The project's first milestone is a benchmark on real conversation history that decides which of them earn a place. Features that don't beat plain hybrid search will be cut.
+
+## Planned architecture
+
+```
+
+tantu/
+
+crates/
+
+tantu-core/   Scribe, Walk, router, scoring, storage (no UI dependencies)
+
+tantu-cli/    tantu save | recall | status | mcp  (used by hooks and MCP clients)
+
+tantu-app/    Tauri desktop app (palace map, retrieval inspector)
+
+ui/             frontend for the Tauri app
+
+```
+
+**Storage:** one SQLite file (WAL mode) holding memories, rooms, strands, tunnels, trajectories and room-transition statistics. Full-text search uses FTS5. Vector search uses either an SQLite vector extension or an exact scan, which is sufficient at personal-memory scale. A LanceDB backend is an alternative to evaluate.
+
+**Embeddings:** an ONNX model run in-process, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
+
+**Interfaces:** CLI commands (for Claude Code hooks), an MCP server (stdio for local clients, Streamable HTTP for remote ones), and the Tauri app.
+
+## Planned usage
+
+```sh
+
+tantu save  --project orion "Decided to move session auth to short-lived tokens because ..."
+
+tantu recall "why did we change session auth?"
+
+tantu status            # palace map and current walk
+
+tantu mcp               # start the MCP server
+
+```
+
+MCP tools (planned): `tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`.
+
+## Phone access
+
+Phone apps cannot reach `localhost`. Connecting Tantu to Claude or ChatGPT on a phone requires a remote MCP endpoint over HTTPS with OAuth, exposed through a tunnel from an always-on machine. Anything returned by a recall leaves your machine and enters that conversation, so the remote endpoint is designed as a separate security zone: read-mostly tools, a project allowlist, and its own credentials. See [PLAN.md](PLAN.md), Phase 5.
+
+## Supported platforms (target)
+
+Linux, macOS (Intel and Apple Silicon) and Windows, shipped as a single binary per platform plus the Tauri app.
+
+## Prior art and credits
+
+- MemPalace popularized the palace metaphor, verbatim storage and tiered loading for AI memory.
+
+- ENGRAM and Cognee are useful references for typed memory and graph-based memory respectively.
+
+- The method of loci itself is a classical Greek and Roman mnemonic technique.
+
+## License
+
+MIT (proposed).
