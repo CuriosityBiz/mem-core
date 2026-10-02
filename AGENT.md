@@ -50,6 +50,8 @@ eval/                Python evaluation harness and benchmark data tooling
 
 - Schema changes go through numbered migrations. Never edit an applied migration.
 
+- Dependencies land behind a port (docs/rust-stack.md lists them): every new crate needs a row there — version, maintenance status, licence, and why. Re-verify status and licence at adoption time; embedded-database projects die young (kuzu, cozo are the cautionary tales).
+
 - Tunable numbers (similarity thresholds, boost weights, decay rates) live in one config struct with documented defaults. The values in the design notes (e.g. 0.75 and 0.5 routing thresholds) are **starting guesses to be calibrated**, not facts.
 
 - Every retrieval returns an explanation record (routing scores, boosts applied, final rank) so the inspector UI can display it. Do not add retrieval logic that cannot explain itself.

@@ -66,6 +66,8 @@ A local-first, cross-platform memory system for AI assistants that:
 
 - SQLite schema and migrations: memories, rooms, strands, tunnels, trajectories, transitions.
 
+- Every engine behind a port (see docs/rust-stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `GraphStore`, `ScoringPolicy`, `Miner`, `Transport`. Graph stays in SQL tables + petgraph in-process — embedded graph DBs are dead ends (kuzu archived, cozo dormant, verified 2026-10-02).
+
 - Embedding provider trait with an in-process ONNX implementation and an Ollama implementation.
 
 - Vector search via SQLite extension or exact scan; FTS5 for keyword search; rank fusion.
