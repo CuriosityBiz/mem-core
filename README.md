@@ -21,19 +21,12 @@ Tantu keeps raw conversation text, organizes it spatially (inspired by the metho
 ## Core ideas
 
 | Concept | Meaning |
-
 |---|---|
-
 | **Room** | A cluster of related memories with a centroid embedding, an entry point and visit statistics. Rooms are living structures, not tags. |
-
 | **Memory** | A verbatim chunk of conversation, stored with its embedding, position in its room and validity window. |
-
 | **Strand** | A link between two memories inside a room (`near`, `caused`, `supersedes`). |
-
 | **Tunnel** | A link between memories in different rooms, possibly in different projects. |
-
 | **Walk** | The state of a session: current room, current position, and the trail of rooms visited. |
-
 | **Scribe** | The write path. Routes new chunks to a room, links them to neighbours, and updates the room. |
 
 ### Retrieval is a walk, not a query
