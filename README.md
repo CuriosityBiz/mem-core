@@ -112,7 +112,7 @@ Linux, macOS (Intel and Apple Silicon) and Windows, shipped as a single binary p
 
 ## Prior art and credits
 
-Research notes with sources live in [docs/prior-art.md](docs/prior-art.md).
+Research notes with sources live in [docs/prior-art.md](docs/prior-art.md). A scan of the wider memory-systems landscape (papers and projects, October 2026) is in [docs/research-scan.md](docs/research-scan.md).
 
 - MemPalace popularized the palace metaphor, verbatim storage and tiered loading for AI memory.
 

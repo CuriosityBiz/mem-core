@@ -63,9 +63,11 @@ Parametric memory inside model weights (Engram) and non-parametric external memo
 4. **Predictable addressing enables prefetch.** Engram prefetches because hash IDs are known before execution. `room_transitions` is the same idea: a learned route makes the next room predictable and cheap to pre-load. A concrete argument for keeping the trajectory prior (Phase 0 layer 7) even if raw routing gains (layer 4) turn out small.
 5. **Zipfian locality justifies tiered loading.** A small hot set carries most accesses. Engram tiers HBM → DRAM → SSD; Tantu's tiered loading (tiny palace map at startup, deep recall on demand) is the same shape.
 
-## Not yet looked up
+## Now verified
 
-- **MemPalace** — palace metaphor, verbatim storage, tiered loading for AI memory (per README). Details unverified.
-- **ENGRAM (typed memory)** — the README's typed-memory reference. Details unverified.
-- **Cognee** — graph-based memory reference. Details unverified.
+MemPalace, ENGRAM (the typed-memory system) and Cognee have since been looked up in detail, along with the wider landscape of memory papers and projects — see [research-scan.md](research-scan.md). The MemPalace critique there (arXiv 2604.21284) matters most: an independent audit attributes its benchmark results to verbatim storage + embedding quality rather than the spatial metaphor, confirming the pattern our README's honest caveat anticipates.
+
+Still unread:
+
 - Adjacent lines from the Engram paper's related work, should they ever matter: OverEncoding, SCONE, N-Grammer, PKM/PEER/UltraMem (parametric memory), REALM/RETRO (non-parametric).
+- Deeper reads of the MemOS/EverMemOS family (title-level only in the scan so far).

@@ -52,6 +52,12 @@ A local-first, cross-platform memory system for AI assistants that:
 
 - Compare 2 or 3 embedding models.
 
+- Evaluation protocol controls (per MemDelta, arXiv 2606.29914): fix the embedding model across layer comparisons, stratify results by answer-model family, and report write-path cost per variant.
+
+- External validation: run the leading variants on LongMemEval-S and/or LoCoMo alongside our own dataset, so results are comparable to published systems (see docs/research-scan.md).
+
+- Question taxonomy should cover LongMemEval's five abilities (information extraction, multi-session reasoning, temporal reasoning, knowledge updates, abstention) — the latter two are exactly what validity windows and supersession exist for.
+
 **Decision gate:** keep a layer only if it improves results over the previous layer on held-out questions. Record outcomes in `eval/RESULTS.md`.
 
 ## Phase 1: `tantu-core` MVP (Rust)
