@@ -2,7 +2,7 @@
 
 Tantu is designed to be rebuilt continuously: the vector index, the graph store, the embedding model, the walk rules, the miners and the deployment shape must all be replaceable without touching `tantu-core`'s domain logic. This doc maps each "battery slot" to its default (embedded, single-file, no infra) and its swap-in adapters (server-grade, HA), with crates verified against the crates.io / GitHub APIs on **2026-10-02**. Versions and maintenance status are point-in-time — re-verify before adopting anything (see adoption rules at the end).
 
-Design rule (extends AGENT.md invariant 4): **every subsystem is a trait (a *port*) defined in `tantu-core`; concrete engines live in adapter crates/modules behind Cargo feature flags; runtime selection comes from the one config struct.** `tantu-core` never names an engine outside its adapter registry. The default build must remain offline, single-binary (invariant 3); every HA/server option is an opt-in *profile*.
+Design rule (extends AGENT.md invariant 4): **every subsystem is a trait (a *port*) defined in `tantu-core`; concrete engines live in adapter crates/modules behind Cargo feature flags; runtime selection comes from the one config struct.** `tantu-core` never names an engine outside its adapter registry. The default build must remain offline, single-binary (invariant 3); every HA/server option is an opt-in *profile*. The class diagrams and profile architectures that go with this table are in [design.md](design.md).
 
 ## 0. The port list — the battery slots
 

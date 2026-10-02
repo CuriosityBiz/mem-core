@@ -84,6 +84,8 @@ ui/             frontend for the Tauri app
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, graph store, the rules that govern the walk, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a single binary to a HA server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/rust-stack.md](docs/rust-stack.md).
 
+**Design:** component, interface and profile diagrams (embedded and distributed) are in [docs/design.md](docs/design.md).
+
 **Embeddings:** an ONNX model run in-process, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
 
 **Interfaces:** CLI commands (for Claude Code hooks), an MCP server (stdio for local clients, Streamable HTTP for remote ones), and the Tauri app.

@@ -22,6 +22,8 @@ ui/                  frontend for the Tauri app
 
 eval/                Python evaluation harness and benchmark data tooling
 
+docs/                design diagrams, prior-art and research notes, rust stack catalogue
+
 ```
 
 ## Invariants (do not break these)
