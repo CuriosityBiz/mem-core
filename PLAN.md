@@ -178,7 +178,7 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 
 - Names: `tantu-mem` is free on PyPI and crates.io (checked 2026-10-03); `tantu` is taken on PyPI by an unrelated language project and the GitHub repo exists (private, ours). Domain still unchecked.
 
-- Vector backend: SQLite extension, exact scan, or LanceDB? Decide with Phase 0 and Phase 1 benchmarks.
+- Vector backend: SQLite extension, exact scan, or LanceDB? Decide with Phase 0 and Phase 1 benchmarks. Candidate comparison and the decision gates live in [docs/vector-backend-comparison.md](docs/vector-backend-comparison.md).
 
 - Which embedding model gives the best room separation at acceptable size? Compare 2 or 3.
 

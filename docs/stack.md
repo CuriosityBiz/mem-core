@@ -10,7 +10,7 @@ The active dependency catalogue for the Python reference implementation, mirrori
 |---|---|---|---|
 | `EmbeddingProvider` | fastembed (ONNX in-process) | Ollama, TEI/other servers, sentence-transformers | fastembed 0.8.1 (2026-09-22) |
 | `Reranker` | fastembed cross-encoder | TEI server; Phase-4 local classifier | fastembed 0.8.1 |
-| `VectorIndex` | sqlite-vec, with exact-scan fallback | usearch, LanceDB (embedded), Qdrant (server), pgvector (Postgres) | sqlite-vec 0.1.9 stable (0.1.10a4 alpha), lancedb 0.39.0 |
+| `VectorIndex` | sqlite-vec, with exact-scan fallback | FAISS/hnswlib/usearch (libraries), LanceDB (embedded), Qdrant/Milvus/Weaviate (server), pgvector (Postgres) | sqlite-vec 0.1.9 stable (0.1.10a4 alpha), lancedb 0.39.0 |
 | `LexicalIndex` | SQLite FTS5 | tantivy (Lucene-grade) | tantivy 0.26.2 (official Python bindings) |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
 | `RelationalStore` | stdlib `sqlite3` (WAL, busy-timeout) | asyncpg / psycopg server tier | — (stdlib) |
@@ -27,6 +27,7 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 - **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the default `VectorIndex`. Caveat: 0.1.10 is still **alpha** (0.1.10a4). Keep the exact-scan fallback permanently tested; it is sufficient at personal scale and is the safe failure mode. This is PLAN.md's open question, to be settled by Phase 0/1 benchmarks.
 - **lancedb 0.39.0** — embedded, disk-resident columnar vector store on the Lance format. The natural upgrade when the store outgrows SQLite: still zero infrastructure, scales past RAM. Already on PLAN.md's shortlist.
 - **Qdrant / pgvector** (server tier, via their official Python clients) — the HA vector tier.
+- **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](vector-backend-comparison.md).
 - **tantivy 0.26.2** — official Python bindings (the engine under Meilisearch/Quickwit); the LexicalIndex swap-in when BM25 quality demands it.
 
 ## 2. Graph algorithms
