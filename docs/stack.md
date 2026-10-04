@@ -9,7 +9,7 @@ The active dependency catalogue for the Python reference implementation, mirrori
 | Port (Protocol in tantu_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
 |---|---|---|---|
 | `EmbeddingProvider` | fastembed (ONNX in-process) | Ollama, TEI/other servers, sentence-transformers | fastembed 0.8.1 (2026-09-22) |
-| `Reranker` | fastembed cross-encoder | TEI server; Phase-4 local classifier | fastembed 0.8.1 |
+| `Reranker` | fastembed cross-encoder | TEI server; sentence-transformers CrossEncoder; Phase-4 local classifier | fastembed 0.8.1 |
 | `VectorIndex` | sqlite-vec, with exact-scan fallback | FAISS/hnswlib/usearch (libraries), LanceDB (embedded), Qdrant/Milvus/Weaviate (server), pgvector (Postgres) | sqlite-vec 0.1.9 stable (0.1.10a4 alpha), lancedb 0.39.0 |
 | `LexicalIndex` | SQLite FTS5 | tantivy (Lucene-grade) | tantivy 0.26.2 (official Python bindings) |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
@@ -38,7 +38,7 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 ## 3. Embeddings and rerankers (the ML runtimes)
 
 - **fastembed 0.8.1** — default `EmbeddingProvider` + `Reranker`: in-process ONNX, downloads and caches models on first run, supports local cross-encoder reranking. Matches AGENT.md's ONNX plan and the first-run-download exception (invariant 3).
-- **sentence-transformers 6.1.0** — the heavier full-featured alternative embedding provider (torch-based); opt-in extra, not default — it drags in PyTorch.
+- **sentence-transformers 6.1.0** — the heavier full-featured alternative embedding provider (torch-based); opt-in extra, not default — it drags in PyTorch. Beyond alternative embeddings it is the fine-tuning, SetFit and CrossEncoder escape hatch (a `Reranker` swap-in and the Phase 4 classifier-experiment path), always behind the port, never a hard dependency.
 - **Ollama (via its HTTP API)** — the supported server-side provider per PLAN.md.
 - Token math for tiered loading and chunk sizing: **tiktoken 0.14.0**.
 

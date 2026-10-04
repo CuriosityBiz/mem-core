@@ -301,8 +301,13 @@ classDiagram
         shared embedding service
         distributed profile
     }
+    class SentenceTransformersProvider {
+        torch opt-in extra —
+        fine-tuning, SetFit, more models
+    }
     class FastEmbedReranker
     class TeiReranker
+    class SentenceTransformersReranker
     class ClassifierReranker {
         Phase 4 decision layer
         supersedes detection
@@ -310,8 +315,10 @@ classDiagram
     FastEmbedProvider ..|> EmbeddingProvider
     OllamaProvider ..|> EmbeddingProvider
     TeiProvider ..|> EmbeddingProvider
+    SentenceTransformersProvider ..|> EmbeddingProvider
     FastEmbedReranker ..|> Reranker
     TeiReranker ..|> Reranker
+    SentenceTransformersReranker ..|> Reranker
     ClassifierReranker ..|> Reranker
 ```
 

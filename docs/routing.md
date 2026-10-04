@@ -77,6 +77,8 @@ classDiagram
     DecisionModel <|.. HostedJevModel
 ```
 
+**Upstream substrate.** `Router` consumes an `EmbeddedQuery`: the centroid strategies and the composite's always-on gate sit on the `EmbeddingProvider` port (design.md §4.5 — fastembed default; sentence-transformers/Ollama/TEI swap-ins). Strategies add judgment on top of the similarity substrate; they never replace it. The families overlap rather than compete — Laya is ModernBERT-large plus a decision head, GLiNER-Decide is DeBERTa-v3 plus a head, so decision-model encoders are sentence-transformer-class models with typed heads; classification uses (NLI, SetFit) go through the `Reranker`/`DecisionModel` ports.
+
 Why two ports (principle 1 discipline):
 
 - **`Router` is a strategy** — our code, numbers from the one config object. Adapters differ in *mechanism*, and any adapter may read config values (`top_k`, λ, floors), the way every engine adapter does.
