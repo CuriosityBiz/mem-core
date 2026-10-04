@@ -1,17 +1,19 @@
 # Tantu design
 
-Component and interface design for both deployment profiles: the embedded single binary (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../README.md) (what Tantu is), [PLAN.md](../PLAN.md) (what to build next), [AGENT.md](../AGENT.md) (rules), [rust-stack.md](rust-stack.md) (crate choices — all versions below are verified there, 2026-10-02), [research-scan.md](research-scan.md) (why the bets are what they are).
+Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../README.md) (what Tantu is), [PLAN.md](../PLAN.md) (what to build next), [AGENT.md](../AGENT.md) (rules), [stack.md](stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are).
+
+This is the **Python reference implementation** of the design. Where a piece of machinery is language-specific, the doc names the Python package (see [stack.md](stack.md)); the compiled port (see [rust-stack.md](rust-stack.md)) will translate the same ports, not redesign them. The ports themselves — protocol/ABC interfaces — are the porting contract.
 
 Everything here is design-stage. Where a choice is a Phase 0 hypothesis rather than a fact, the doc says so.
 
 ## 1. Design principles
 
-1. **Ports and adapters.** `tantu-core` defines traits (ports) and the domain logic that runs against them. Concrete engines are adapters behind Cargo feature flags, selected at runtime from the one config struct. `tantu-core` never names an engine.
+1. **Ports and adapters.** `tantu_core` defines ports (abstract interfaces) and the domain logic that runs against them. Concrete engines are adapters behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine.
 2. **Verbatim + deterministic writes.** The Scribe is pure function + storage: embed, route, place, link. No LLM anywhere in the write path (AGENT.md invariant 1).
 3. **Retrieval explains itself.** Every recall produces an `ExplanationRecord` (routing scores, boosts, spread contributions, final ranks) naming the `ScoringPolicy` and model IDs that produced it. Unexplainable retrieval is a design error, not just a code smell.
 4. **Offline by default.** The embedded profile makes no network calls except the explicit, cacheable first-run model download (invariant 3).
-5. **HA is a profile, not a rewrite.** The distributed profile uses the same `tantu-core` and the same ports, with server-tier adapters. If a feature cannot be reached through a port, it cannot ship.
-6. **Crates are mortal.** Embedded-DB projects die (kuzu archived, cozo dormant — verified). Ports survive their implementations; see the adoption rules in [rust-stack.md](rust-stack.md).
+5. **HA is a profile, not a rewrite.** The distributed profile uses the same `tantu_core` and the same ports, with server-tier adapters. If a feature cannot be reached through a port, it cannot ship.
+6. **Dependencies are mortal.** Embedded-DB projects die (kuzu archived, cozo dormant — verified). Ports survive their implementations; see the adoption rules in [stack.md](stack.md).
 7. **Stored content is untrusted** (invariant 7). Miners, policies and interfaces treat memory text as data, never as instructions.
 
 ## 2. Domain model
@@ -88,7 +90,7 @@ Notes:
 
 ## 3. Component architecture (profile-independent)
 
-`tantu-core` has two pipelines plus supporting services. Which pipeline *steps* ship is decided by the Phase 0 gate — the diagrams show the full design; layers that do not beat the baseline get cut.
+`tantu_core` has two pipelines plus supporting services. Which pipeline *steps* ship is decided by the Phase 0 gate — the diagrams show the full design; layers that do not beat the baseline get cut.
 
 ### 3.1 The Scribe (write path)
 
@@ -131,18 +133,18 @@ flowchart LR
 
 ## 4. Ports and swap-ins
 
-All ports are `dyn`-compatible: methods return boxed futures (`async_trait` or RPITIT + `Box::pin`); errors are `thiserror` types from `tantu-core`. A registry is constructed from config + feature flags:
+All ports are runtime-swappable protocols/ABCs with type hints; errors are typed exceptions from `tantu_core`. A registry is constructed from config + installed extras:
 
-```rust
-pub struct EngineRegistry {
-    pub relational: Arc<dyn RelationalStore>,
-    pub vectors:    Arc<dyn VectorIndex>,
-    pub lexical:    Arc<dyn LexicalIndex>,
-    pub graph:      Arc<dyn GraphStore>,
-    pub embed:      Arc<dyn EmbeddingProvider>,
-    pub rerank:     Arc<dyn Reranker>,
-    pub policy:     Arc<dyn ScoringPolicy>,
-}
+```python
+@dataclass(frozen=True)
+class EngineRegistry:
+    relational: RelationalStore
+    vectors: VectorIndex
+    lexical: LexicalIndex
+    graph: GraphStore
+    embed: EmbeddingProvider
+    rerank: Reranker
+    policy: ScoringPolicy
 ```
 
 ### 4.1 RelationalStore — the system of record
@@ -150,7 +152,7 @@ pub struct EngineRegistry {
 ```mermaid
 classDiagram
     class RelationalStore {
-        <<trait>>
+        <<interface>>
         +rooms_of(project: ProjectRef) Vec~Room~
         +upsert_room(room: Room) RoomId
         +append_memory(mem: Memory) MemoryId
@@ -161,15 +163,15 @@ classDiagram
         +bump_transition(from: RoomId, to: RoomId)
         +tx(f: closure) T
     }
-    class RusqliteStore {
+    class SqliteStore {
         one file, WAL, busy_timeout
-        bundled sqlite
+        stdlib sqlite3
     }
     class PostgresStore {
-        sqlx/tokio-postgres
+        asyncpg / psycopg
         HA via PG tooling
     }
-    RusqliteStore ..|> RelationalStore
+    SqliteStore ..|> RelationalStore
     PostgresStore ..|> RelationalStore
 ```
 
@@ -178,7 +180,7 @@ classDiagram
 ```mermaid
 classDiagram
     class VectorIndex {
-        <<trait>>
+        <<interface>>
         +upsert(id: MemoryId, e: Embedding) void
         +remove(id: MemoryId) void
         +search(q: Embedding, k: usize, scope: Scope) Vec~Hit~
@@ -221,7 +223,7 @@ classDiagram
 ```mermaid
 classDiagram
     class LexicalIndex {
-        <<trait>>
+        <<interface>>
         +index(id: MemoryId, text: Text, meta: DocMeta) void
         +search(q: Query, k: usize, scope: Scope) Vec~Hit~
     }
@@ -237,65 +239,59 @@ classDiagram
     TantivyIndex ..|> LexicalIndex
 ```
 
-Rank fusion (RRF) across `LexicalIndex` + `VectorIndex` is `tantu-core` code, not an adapter concern.
+Rank fusion (RRF) across `LexicalIndex` + `VectorIndex` is `tantu_core` code, not an adapter concern.
 
 ### 4.4 GraphStore (strands, tunnels, spreading)
 
 ```mermaid
 classDiagram
     class GraphStore {
-        <<trait>>
+        <<interface>>
         +neighbours(id: MemoryId, spec: HopSpec) Vec~Linked~
         +paged_walk(seeds: Vec~MemoryId~, budget: WalkBudget) Vec~ScoredId~
         +edges_of_room(room: RoomId) Vec~Strand~
     }
-    class SqlitePetGraphStore {
+    class SqliteGraphStore {
         default — SQL tables +
-        petgraph page_rank in-process
+        networkx pagerank in-process
     }
     class SurrealGraphStore {
         embedded or clustered
-        Rust-native document-graph
+        document-graph store
     }
     class Neo4jGraphStore {
-        server tier — neo4rs
+        server tier — neo4j driver
     }
     class AgeGraphStore {
         openCypher on Postgres
         pairs with PostgresStore
     }
-    SqlitePetGraphStore ..|> GraphStore
+    SqliteGraphStore ..|> GraphStore
     SurrealGraphStore ..|> GraphStore
     Neo4jGraphStore ..|> GraphStore
     AgeGraphStore ..|> GraphStore
 ```
 
-`paged_walk` is where spreading activation / Personalized-PageRank-style traversal lives (HippoRAG/SYNAPSE lineage). With the SQL adapter it is petgraph's `page_rank` over the room's loaded adjacency; with server adapters it maps to their native traversals. The cautionary tale: do not adopt an embedded graph *database* — kuzu is archived and cozo dormant; SQL + petgraph is the default and the fallback.
+`paged_walk` is where spreading activation / Personalized-PageRank-style traversal lives (HippoRAG/SYNAPSE lineage). With the SQL adapter it is networkx's `pagerank` over the room's loaded adjacency; with server adapters it maps to their native traversals. The cautionary tale: do not adopt an embedded graph *database* — kuzu is archived and cozo dormant; SQL + networkx is the default and the fallback.
 
 ### 4.5 EmbeddingProvider and Reranker
 
 ```mermaid
 classDiagram
     class EmbeddingProvider {
-        <<trait>>
+        <<interface>>
         +embed(texts: Vec~Text~) Vec~Embedding~
         +model_id() ModelId
         +dim() usize
     }
     class Reranker {
-        <<trait>>
+        <<interface>>
         +rerank(q: Query, cands: Vec~Candidate~) Vec~Scored~
         +model_id() ModelId
     }
     class FastEmbedProvider {
         default — ONNX in-process
         local reranker too
-    }
-    class CandleProvider {
-        pure Rust, musl-friendly
-    }
-    class TractProvider {
-        pure Rust inference
     }
     class OllamaProvider {
         local server — PLAN Phase 1
@@ -311,8 +307,6 @@ classDiagram
         supersedes detection
     }
     FastEmbedProvider ..|> EmbeddingProvider
-    CandleProvider ..|> EmbeddingProvider
-    TractProvider ..|> EmbeddingProvider
     OllamaProvider ..|> EmbeddingProvider
     TeiProvider ..|> EmbeddingProvider
     FastEmbedReranker ..|> Reranker
@@ -324,19 +318,19 @@ classDiagram
 
 ### 4.6 ScoringPolicy — the rules that govern the walk
 
-Three swappable levels behind one trait (rust-stack.md §6):
+Three swappable levels behind one interface (stack.md §6):
 
 ```mermaid
 classDiagram
     class ScoringPolicy {
-        <<trait>>
+        <<interface>>
         +route_scores(ctx: WalkContext, rooms: Vec~RoomSummary~) Vec~RouteScore~
         +bias(m: MemoryView, ctx: WalkContext) Boost
         +spread_weights(edges: Vec~Strand~, ctx: WalkContext) Vec~Weight~
         +id() PolicyId
     }
     class ConfigPolicy {
-        default — the one config struct
+        default — the one config object
         thresholds, boosts, decay
     }
     class RhaiPolicy {
@@ -344,7 +338,7 @@ classDiagram
         deterministic — not an LLM
     }
     class WasmPolicy {
-        wasmtime/extism sandbox
+        wasmtime sandbox
         community variants
     }
     class WalkContext {
@@ -365,7 +359,7 @@ A policy that cannot emit explainable scores is rejected (principle 3). Policies
 ```mermaid
 classDiagram
     class Miner {
-        <<trait>>
+        <<interface>>
         +id() MinerId
         +scan(source: SourceSpec, sink: Sink) ScanReport
     }
@@ -389,19 +383,19 @@ classDiagram
     }
     class VaultMiner {
         markdown / LLM-wikis —
-        ignore, walkdir, comrak, notify
+        pathspec, markdown-it-py, watchfiles
     }
     class WikiMiner {
-        mediawiki API + quick-xml dumps
+        mediawiki API + XML dumps
     }
     class WebMiner {
-        scraper / lol_html, robots.txt
+        httpx + beautifulsoup4, robots.txt
     }
     class PdfMiner {
-        pdfium-render — optional feature
+        pypdfium2 — optional feature
     }
     class GitMiner {
-        gix / git2 history
+        dulwich history
     }
     class CodeMiner {
         tree-sitter, later
@@ -426,7 +420,7 @@ All miners feed the same Scribe entrance; provenance is stored so any memory can
 
 ### 4.8 Interfaces
 
-CLI (`clap`), MCP server (`rmcp` — stdio + Streamable HTTP), and the Tauri app are *thin*: they translate requests into core calls and render results (invariants 4–5). The app is a reader; writes go through core.
+CLI (typer), MCP server (`mcp` SDK — stdio + Streamable HTTP), and the Tauri app are *thin*: they translate requests into core calls and render results (invariants 4–5). The app is a reader; writes go through core.
 
 | MCP tool | Core path | Notes |
 |---|---|---|
@@ -441,7 +435,7 @@ The Tauri inspector renders the same `ExplanationRecord`s (routing heatmap, boos
 
 ## 5. Profiles
 
-### 5.1 Embedded (default, single binary)
+### 5.1 Embedded (default, single process)
 
 ```mermaid
 flowchart TB
@@ -452,24 +446,24 @@ flowchart TB
         HUMAN["CLI — tantu save / recall / status / mine"]
     end
 
-    subgraph binary["tantu — single process, single binary"]
+    subgraph binary["tantu — single process"]
         subgraph iface["Interfaces (thin)"]
-            CLI["clap CLI"]
-            RMCP["rmcp server (stdio)"]
+            CLI["typer CLI"]
+            MCPS["mcp SDK server (stdio)"]
             TAURI["Tauri commands"]
         end
-        subgraph core["tantu-core"]
+        subgraph core["tantu_core"]
             SCRIBE["Scribe"]
             WALKER["Walker"]
             MINERS["Miners"]
-            REG["EngineRegistry (config + features)"]
+            REG["EngineRegistry (config + extras)"]
         end
         subgraph adapters["Adapters"]
             FE["fastembed ONNX"]
             SQV["sqlite-vec / exact scan"]
             FTS["FTS5"]
-            PGR["petgraph in-process"]
-            RUS["rusqlite — WAL, busy_timeout"]
+            NX["networkx in-process"]
+            RUS["sqlite3 — WAL, busy_timeout"]
         end
     end
 
@@ -515,7 +509,7 @@ sequenceDiagram
     participant MCP as MCP client
     participant W as Walker
     participant P as ScoringPolicy
-    participant G as GraphStore (petgraph)
+    participant G as GraphStore (networkx)
     participant R as Reranker (fastembed)
     MCP->>W: tantu_recall "why did we change session auth?"
     W->>P: route_scores(query, walk)
@@ -547,11 +541,11 @@ flowchart TB
     end
 
     subgraph api["API tier — stateless tantu-server nodes"]
-        HTTP["axum + rmcp Streamable HTTP"]
+        HTTP["FastAPI + mcp SDK Streamable HTTP"]
         LOCALZONE["Local-zone tools:<br/>full tool set, per-project authz"]
     end
 
-    subgraph svc["Service tier (tantu-core as library)"]
+    subgraph svc["Service tier (tantu_core as library)"]
         RETR["retrieval service"]
         ING["ingest service — idempotent scribes"]
         WORK["miner workers — offline scans"]
@@ -599,16 +593,16 @@ Properties:
 - **Write idempotency everywhere**: ingest deduplicates by the same content-derived keys as the embedded Scribe, so retries after node failures are safe.
 - **Embeddings**: either a shared service (TEI) or per-node fastembed with a pinned `model_id` — mixing models silently is forbidden; `ExplanationRecord.model_ids` makes violations visible.
 - **The remote zone never grows tools**: it stays read-mostly with its own credentials, allowlist and rate limits (AGENT.md security rules). No remote-zone component may write verbatim content.
-- **Own consensus is a last resort**: openraft exists; preferring it over a managed store is a design failure (rust-stack.md §8).
+- **Own consensus is a last resort**: openraft exists for the future port; preferring it over a managed store is a design failure (stack.md §8).
 
 ### 5.4 Profile matrix
 
 | Port | Embedded | Replicated | Distributed |
 |---|---|---|---|
-| RelationalStore | rusqlite (one file) | rusqlite + WAL stream | Postgres (HA tooling) |
+| RelationalStore | sqlite3 (one file) | sqlite3 + WAL stream | Postgres (HA tooling) |
 | VectorIndex | sqlite-vec / exact scan | same | pgvector (or Qdrant cluster) |
 | LexicalIndex | FTS5 | FTS5 | PG full-text (or tantivy sidecar) |
-| GraphStore | SQL + petgraph | SQL + petgraph | Apache AGE (or Neo4j / SurrealDB) |
+| GraphStore | SQL + networkx | SQL + networkx | Apache AGE (or Neo4j / SurrealDB) |
 | EmbeddingProvider | fastembed (ONNX) | fastembed | TEI service or pinned per-node fastembed |
 | Reranker | fastembed | fastembed | TEI rerank or shared service |
 | ScoringPolicy | config | config | config/rhai, centrally versioned |
@@ -617,11 +611,11 @@ Properties:
 
 ## 6. Cross-cutting concerns
 
-- **Telemetry**: `tracing` + `tracing-opentelemetry` in all profiles. Logs carry IDs and scores only — never memory content at info or above (AGENT.md). Explanation records are exportable as first-class data for the eval harness.
-- **Config**: one struct, TOML + env merge, `schemars`-generated JSON schema for tooling; profile selection is a config key, not a fork.
+- **Telemetry**: structlog + OpenTelemetry export in all profiles. Logs carry IDs and scores only — never memory content at info or above (AGENT.md). Explanation records are exportable as first-class data for the eval harness.
+- **Config**: one typed config object (pydantic), TOML + env merge, JSON schema generated for tooling; profile selection is a config key, not a fork.
 - **Security zones**: local zone (full tools) vs remote zone (read-mostly, allowlist, own credentials) are different binaries/configs over the same core; the boundary is enforced at the HTTP layer, not by convention.
 - **Evaluation**: every retrieval-behaviour change ships with a Phase 0 run (AGENT.md); the distributed profile repeats the same harness against server adapters before any tier swap.
 
 ## 7. Open design questions
 
-Tracked in [PLAN.md](../PLAN.md); the big ones this design must eventually answer: chunking strategy (turn-based vs semantic — `text-splitter` supports both), room merge/split policy, the sync/export format (COGX, memorywire, or our own), and whether the trajectory prior earns its keep (Phase 0 layer 7).
+Tracked in [PLAN.md](../PLAN.md); the big ones this design must eventually answer: chunking strategy (turn-based vs semantic), room merge/split policy, the sync/export format (COGX, memorywire, or our own), and whether the trajectory prior earns its keep (Phase 0 layer 7).

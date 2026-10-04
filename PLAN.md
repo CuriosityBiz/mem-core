@@ -12,7 +12,7 @@ A local-first, cross-platform memory system for AI assistants that:
 
 - works with Claude Code via hooks and MCP, and optionally with phone apps via a remote endpoint,
 
-- ships as a single binary plus a Tauri app that makes retrieval inspectable.
+- ships as a Python package (pip/uv) plus a Tauri app that makes retrieval inspectable; a compiled single-binary distribution is a later, separate phase.
 
 ## Success criteria
 
@@ -23,6 +23,12 @@ A local-first, cross-platform memory system for AI assistants that:
 - Several tool instances can write concurrently without data loss.
 
 - Installs and runs on Linux, macOS and Windows without a database server.
+
+## Language plan
+
+**Python reference implementation first; compiled-language port later.** The Phase 0 harness is Python regardless, and the ports-and-adapters design makes the eventual port a mechanical translation of interfaces, not a redesign. The core package is `tantu_core`, distributed as `tantu-mem` on PyPI (the `tantu` name on PyPI is an unrelated language project, verified 2026-10-03; `tantu-mem` is free on both PyPI and crates.io), and the console command stays `tantu`.
+
+The port happens only when a real constraint forces it, in this order: (1) hook latency budgets a Python daemon cannot meet; (2) distribution friction pip cannot solve; (3) a dependency we need has no Python binding.
 
 ## Phase 0: Evaluation harness and prototype (Python)
 
@@ -53,9 +59,13 @@ A local-first, cross-platform memory system for AI assistants that:
 - Compare 2 or 3 embedding models.
 
 - Evaluation protocol controls (per MemDelta, arXiv 2606.29914): fix the embedding model across layer comparisons, stratify results by answer-model family, and report write-path cost per variant.
+
 - Benchmark hygiene (from the LoCoMo audit, research-scan.md §7): frozen judge prompt, verified gold answers, multi-run variance, and a full-context-with-same-CoT-prompt baseline. LoCoMo scores swing 30+ points across protocols; single-run, self-judged numbers are not evidence.
+
 - Stretch benchmarks: LoCoMo-Plus (latent-constraint application) once the core set works; LongMemEval-V2's gotchas and premise-awareness categories as a secondary slice (research-scan.md §7).
+
 - Failure attribution: report EvalMem's examiner split (encoding / retrieval / generation) and MemTrace's error taxonomy instead of end-to-end accuracy alone — retrieval is the dominant failure layer at 22.1% in published diagnostics (research-scan.md §6).
+
 - Named comparison targets (both ship today): mempal (Rust rooms/tunnels, one-shot RRF — the scoping-only baseline to beat) and M-flow (path-walk retrieval, LLM-heavy document RAG) — research-scan.md §2–3.
 
 - External validation: run the leading variants on LongMemEval-S and/or LoCoMo alongside our own dataset, so results are comparable to published systems (see docs/research-scan.md).
@@ -64,19 +74,19 @@ A local-first, cross-platform memory system for AI assistants that:
 
 **Decision gate:** keep a layer only if it improves results over the previous layer on held-out questions. Record outcomes in `eval/RESULTS.md`.
 
-## Phase 1: `tantu-core` MVP (Rust)
+## Phase 1: `tantu_core` MVP (Python)
 
-- Workspace, CI on three platforms, `cargo-dist` skeleton.
+- Package skeleton: `src/tantu_core/`, `src/tantu_cli/`, `pyproject.toml` with a `tantu` console script (typer app), distributed as `tantu-mem` on PyPI. CI on three platforms from day one.
 
 - SQLite schema and migrations: memories, rooms, strands, tunnels, trajectories, transitions.
 
-- Every engine behind a port (see docs/rust-stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `GraphStore`, `ScoringPolicy`, `Miner`, `Transport`. Graph stays in SQL tables + petgraph in-process — embedded graph DBs are dead ends (kuzu archived, cozo dormant, verified 2026-10-02).
+- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `GraphStore`, `ScoringPolicy`, `Miner`, `Transport`. Graph stays in SQL tables + in-process graph algorithms — embedded graph DBs are dead ends (kuzu archived, cozo dormant, verified 2026-10-02).
 
 - Build against docs/design.md: domain model, EngineRegistry, the Scribe/Walker pipelines, and the profile matrix (embedded → replicated → distributed).
 
-- Embedding provider trait with an in-process ONNX implementation and an Ollama implementation.
+- Embedding provider port with an in-process ONNX implementation (fastembed) and an Ollama implementation.
 
-- Vector search via SQLite extension or exact scan; FTS5 for keyword search; rank fusion.
+- Vector search via the sqlite-vec extension or exact scan; FTS5 for keyword search; rank fusion.
 
 - Scribe: route, place, link, update centroid (only the pieces that survived Phase 0).
 
@@ -90,7 +100,7 @@ A local-first, cross-platform memory system for AI assistants that:
 
 - MCP server over stdio: `tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`.
 
-- Claude Code integration: periodic save, pre-compaction save, session-end update, all calling the single binary (no shell scripts).
+- Claude Code integration: periodic save, pre-compaction save, session-end update, all calling the `tantu` CLI (no shell scripts). Measure hook latency in practice; if per-invocation interpreter startup is noticeable, the fallback is a small local daemon (long-lived MCP process holding warm embeddings), not a rewrite.
 
 - Tiered loading: a tiny palace map and entry points at startup, deeper recall on demand.
 
@@ -134,18 +144,19 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 
 ## Phase 6: Packaging and release
 
-- Release binaries per platform with `cargo-dist`; static musl build on Linux; universal or per-arch macOS builds; MSVC on Windows.
+- Python packaging: publish `tantu-mem` to PyPI with `uv`/pip installable wheels; console script `tantu`; Python-version floor documented and tested.
 
-- Early test of the ONNX runtime packaging on all platforms.
+- Early test of the ONNX runtime packaging on all platforms (fastembed's model download must be explicit and cacheable, per the offline invariant).
 
 - First-run model download with progress and cache.
+
+- The compiled single-binary distribution is **not** in this phase: it is the future port, triggered by the criteria in the language plan above. When triggered, the crate catalogue in docs/rust-stack.md is the starting point.
 
 - Documentation, example hook configs, README screenshots.
 
 ## Data model sketch
 
 ```
-
 rooms(room_id, project, name, centroid, entry_memory_id, created_at, last_visited, visit_count)
 
 memories(memory_id, project, room_id, content, embedding, temporal_rank,
@@ -159,14 +170,13 @@ tunnels(tunnel_id, memory_a, memory_b, strength, discovered_at)
 trajectory_log(session_id, step, room_id, memory_id, timestamp)
 
 room_transitions(from_room, to_room, count, probability)
-
 ```
 
 All tables live in one SQLite file. Rooms and memories carry a `project` column so one store can serve several related projects with scoped or cross-project retrieval.
 
 ## Open questions
 
-- Is `tantu` available on crates.io, GitHub and as a domain? Fallback names: `tantu-mem`, `tantu-rs`. **Checked 2026-10-03:** `tantu` and `tantu-mem` are free on crates.io; the GitHub repo exists (private). Domain still unchecked.
+- Names: `tantu-mem` is free on PyPI and crates.io (checked 2026-10-03); `tantu` is taken on PyPI by an unrelated language project and the GitHub repo exists (private, ours). Domain still unchecked.
 
 - Vector backend: SQLite extension, exact scan, or LanceDB? Decide with Phase 0 and Phase 1 benchmarks.
 
@@ -185,19 +195,13 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 ## Risks
 
 | Risk | Mitigation |
-
 |---|---|
-
 | Spatial features give no measurable gain | Phase 0 gate; cut them and ship the strong baseline |
-
 | Embedding runtime packaging breaks on one OS | Test ONNX packaging early on all three platforms |
-
+| Python per-hook startup latency is noticeable | Measure in Phase 2; fallback is a small local daemon (long-lived MCP process), and the compiled port remains the last resort |
 | Concurrent writers cause lock contention | WAL, short transactions, busy timeout; fallback to a small local daemon |
-
 | Poisoned stored content steers decisions | Treat memory text as untrusted; audit logs; keep LLM-driven passes opt-in |
-
 | Remote endpoint leaks sensitive memories | Separate zone, allowlist, read-mostly tools |
-
 | Scope creep into a full knowledge graph | Explicit non-goal in AGENT.md |
 
 ## Non-goals

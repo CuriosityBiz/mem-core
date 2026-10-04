@@ -47,56 +47,63 @@ Tantu keeps raw conversation text, organizes it spatially (inspired by the metho
 
 - **Local by default.** No cloud calls are required. Your data stays on your machine.
 
-- **One binary.** The CLI, the MCP server and the desktop app share the same core library.
+- **One install.** The CLI, the MCP server and the desktop app share the same core library.
 
 - **Inspectable.** If the spatial features help, you should be able to see why. If they don't, you should be able to see that too.
+
+## Language plan
+
+Tantu starts as a **Python reference implementation**. The core logic — routing, placement, linking, the walk, the explanation records — is designed in [docs/design.md](docs/design.md) as ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
+
+When the port happens, the Rust crate catalogue lives in [docs/rust-stack.md](docs/rust-stack.md); until then the active catalogue of Python dependencies and their adoption rules is [docs/stack.md](docs/stack.md).
+
+Why Python first:
+
+- The Phase 0 evaluation harness was already going to be Python (embedding model comparison, benchmark runners, answer-model stratification all live in that ecosystem).
+
+- The ports-and-adapters design means `tantu-core` is interface-shaped, not language-shaped. A later port writes adapters against the same traits.
+
+- Python's startup cost per hook call (tens of ms vs a native binary's ~1ms) is a real cost that Phase 2 must measure; the daemon fallback in the design (long-lived MCP process holding warm embeddings) already answers it for the interactive paths.
 
 ## Honest caveat
 
 Published analyses of similar systems suggest that most of their measured recall comes from storing text verbatim and using a good embedding model, not from the spatial structure. Tantu's navigation, trajectory and reinstatement ideas are **unproven**. The project's first milestone is a benchmark on real conversation history that decides which of them earn a place. Features that don't beat plain hybrid search will be cut.
 
-An October 2026 ecosystem sweep (docs/research-scan.md, §10) sharpens the caveat: the spatial *vocabulary* — rooms, tunnels, single binary, Rust + SQLite — is already shipped by others (mempal, MemPalace's Rust engine), and "retrieval as a walk" exists as a concept (M-flow). What remains unoccupied at personal scale is the *dynamics* — navigation priors, positional bias, spreading activation, decay, trajectory — and walk-step inspection of them. That is the bet Phase 0 must test.
+An October 2026 ecosystem sweep (docs/research-scan.md, §10) sharpens the caveat: the spatial *vocabulary* — rooms, tunnels, single store, Rust + SQLite — is already shipped by others (mempal, MemPalace's Rust engine), and "retrieval as a walk" exists as a concept (M-flow). What remains unoccupied at personal scale is the *dynamics* — navigation priors, positional bias, spreading activation, decay, trajectory — and walk-step inspection of them. That is the bet Phase 0 must test.
 
 ## Planned architecture
 
 ```
-
 tantu/
-
-crates/
-
-tantu-core/   Scribe, Walk, router, scoring, storage (no UI dependencies)
-
-tantu-cli/    tantu save | recall | status | mcp  (used by hooks and MCP clients)
-
-tantu-app/    Tauri desktop app (palace map, retrieval inspector)
-
-ui/             frontend for the Tauri app
-
+src/tantu_core/   Scribe, Walker, router, scoring, storage (no UI dependencies)
+src/tantu_cli/    tantu save | recall | status | mcp  (used by hooks and MCP clients)
+app/              Tauri desktop app (palace map, retrieval inspector)
+ui/               frontend for the Tauri app
+eval/             evaluation harness (imports tantu_core directly)
 ```
+
+- **`src/tantu_core/`** — the domain logic. Everything downstream calls it; it calls nothing downstream (no UI, no transport deps).
+- **`src/tantu_cli/`** — the `tantu` command plus the MCP server, thin wrappers over the core.
+- **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
+- **`eval/`** — Phase 0 harness, now importing the real core instead of a parallel implementation.
 
 **Storage:** one SQLite file (WAL mode) holding memories, rooms, strands, tunnels, trajectories and room-transition statistics. Full-text search uses FTS5. Vector search uses either an SQLite vector extension or an exact scan, which is sufficient at personal-memory scale. A LanceDB backend is an alternative to evaluate.
 
-**Swappable parts:** every engine — embeddings, vector index, full-text search, graph store, the rules that govern the walk, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a single binary to a HA server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/rust-stack.md](docs/rust-stack.md).
+**Swappable parts:** every engine — embeddings, vector index, full-text search, graph store, the rules that govern the walk, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
 **Design:** component, interface and profile diagrams (embedded and distributed) are in [docs/design.md](docs/design.md).
 
-**Embeddings:** an ONNX model run in-process, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
+**Embeddings:** an ONNX model run in-process via fastembed, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
 
 **Interfaces:** CLI commands (for Claude Code hooks), an MCP server (stdio for local clients, Streamable HTTP for remote ones), and the Tauri app.
 
 ## Planned usage
 
 ```sh
-
 tantu save  --project orion "Decided to move session auth to short-lived tokens because ..."
-
 tantu recall "why did we change session auth?"
-
 tantu status            # palace map and current walk
-
 tantu mcp               # start the MCP server
-
 ```
 
 MCP tools (planned): `tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`.
@@ -107,7 +114,7 @@ Phone apps cannot reach `localhost`. Connecting Tantu to Claude or ChatGPT on a 
 
 ## Supported platforms (target)
 
-Linux, macOS (Intel and Apple Silicon) and Windows, shipped as a single binary per platform plus the Tauri app.
+Linux, macOS (Intel and Apple Silicon) and Windows. The Python reference implementation ships on all three via pip/uv; a compiled single-binary distribution is a later phase.
 
 ## Prior art and credits
 
