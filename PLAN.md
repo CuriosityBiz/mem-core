@@ -53,6 +53,10 @@ A local-first, cross-platform memory system for AI assistants that:
 - Compare 2 or 3 embedding models.
 
 - Evaluation protocol controls (per MemDelta, arXiv 2606.29914): fix the embedding model across layer comparisons, stratify results by answer-model family, and report write-path cost per variant.
+- Benchmark hygiene (from the LoCoMo audit, research-scan.md §7): frozen judge prompt, verified gold answers, multi-run variance, and a full-context-with-same-CoT-prompt baseline. LoCoMo scores swing 30+ points across protocols; single-run, self-judged numbers are not evidence.
+- Stretch benchmarks: LoCoMo-Plus (latent-constraint application) once the core set works; LongMemEval-V2's gotchas and premise-awareness categories as a secondary slice (research-scan.md §7).
+- Failure attribution: report EvalMem's examiner split (encoding / retrieval / generation) and MemTrace's error taxonomy instead of end-to-end accuracy alone — retrieval is the dominant failure layer at 22.1% in published diagnostics (research-scan.md §6).
+- Named comparison targets (both ship today): mempal (Rust rooms/tunnels, one-shot RRF — the scoping-only baseline to beat) and M-flow (path-walk retrieval, LLM-heavy document RAG) — research-scan.md §2–3.
 
 - External validation: run the leading variants on LongMemEval-S and/or LoCoMo alongside our own dataset, so results are comparable to published systems (see docs/research-scan.md).
 
@@ -162,7 +166,7 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 
 ## Open questions
 
-- Is `tantu` available on crates.io, GitHub and as a domain? Fallback names: `tantu-mem`, `tantu-rs`.
+- Is `tantu` available on crates.io, GitHub and as a domain? Fallback names: `tantu-mem`, `tantu-rs`. **Checked 2026-10-03:** `tantu` and `tantu-mem` are free on crates.io; the GitHub repo exists (private). Domain still unchecked.
 
 - Vector backend: SQLite extension, exact scan, or LanceDB? Decide with Phase 0 and Phase 1 benchmarks.
 
@@ -172,11 +176,11 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 
 - Room creation policy: how far from existing centroids must a new room be, and when should rooms merge or split?
 
-- Cross-machine sync: export/import, git-based, or out of scope for v1?
+- Cross-machine sync: export/import based (never a live DB file). Format decision (research-scan.md §8): own verbatim-first export primary; optional COGX interop for importing memories from other systems (COGX is a data-archive format with shipped importers); monitor memorywire (an operations protocol, single-author, zero adoption, unstable through v0.5) rather than adopting it.
 
 - Which phone-app flows actually work from mobile once a connector is configured? Test before investing in Phase 5.
 
-- Licence: MIT proposed; confirm.
+- Licence: README/PLAN say "MIT proposed", but the LICENSE file on disk is Apache-2.0 — reconcile before publishing.
 
 ## Risks
 

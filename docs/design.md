@@ -533,7 +533,7 @@ Concurrency: several processes writing one file is supported — WAL mode, short
 
 ### 5.2 Replicated (embedded + standby)
 
-Same binary; a Litestream-style WAL stream ships the SQLite file to object storage for point-in-time recovery. Not live HA — cheap insurance. Cross-machine memory movement stays export/import based (non-goal: never sync a live SQLite file through file-sync services). The export format should be COGX- or memorywire-compatible (research-scan.md implication 7) — decision parked in PLAN open questions.
+Same binary; a Litestream-style WAL stream ships the SQLite file to object storage for point-in-time recovery. Not live HA — cheap insurance. Cross-machine memory movement stays export/import based (non-goal: never sync a live SQLite file through file-sync services). Export format decided (research-scan.md §8): own verbatim-first format primary, optional COGX interop for importing from other systems, monitor memorywire — the PLAN open question is closed.
 
 ### 5.3 Distributed (opt-in HA)
 

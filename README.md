@@ -55,6 +55,8 @@ Tantu keeps raw conversation text, organizes it spatially (inspired by the metho
 
 Published analyses of similar systems suggest that most of their measured recall comes from storing text verbatim and using a good embedding model, not from the spatial structure. Tantu's navigation, trajectory and reinstatement ideas are **unproven**. The project's first milestone is a benchmark on real conversation history that decides which of them earn a place. Features that don't beat plain hybrid search will be cut.
 
+An October 2026 ecosystem sweep (docs/research-scan.md, §10) sharpens the caveat: the spatial *vocabulary* — rooms, tunnels, single binary, Rust + SQLite — is already shipped by others (mempal, MemPalace's Rust engine), and "retrieval as a walk" exists as a concept (M-flow). What remains unoccupied at personal scale is the *dynamics* — navigation priors, positional bias, spreading activation, decay, trajectory — and walk-step inspection of them. That is the bet Phase 0 must test.
+
 ## Planned architecture
 
 ```
@@ -109,11 +111,11 @@ Linux, macOS (Intel and Apple Silicon) and Windows, shipped as a single binary p
 
 ## Prior art and credits
 
-Research notes with sources live in [docs/prior-art.md](docs/prior-art.md). A scan of the wider memory-systems landscape (papers and projects, October 2026) is in [docs/research-scan.md](docs/research-scan.md).
+Research notes with sources live in [docs/prior-art.md](docs/prior-art.md). A scan of the wider memory-systems landscape (papers and projects; two passes, October 2026) is in [docs/research-scan.md](docs/research-scan.md) — including surveys of shipping open-source systems (§10) and commercial platform memory (§11).
 
 - MemPalace popularized the palace metaphor, verbatim storage and tiered loading for AI memory.
 
-- ENGRAM and Cognee are useful references for typed memory and graph-based memory respectively. (Not related to DeepSeek's "Engram" conditional-memory module — see the prior-art notes.)
+- ENGRAM and Cognee are useful references for typed memory and graph-based memory respectively. (Three unrelated "engrams" now exist: the DeepSeek "Engram" conditional-memory module, and the single-author EngramaBench benchmark — see the prior-art notes.)
 
 - The method of loci itself is a classical Greek and Roman mnemonic technique.
 
