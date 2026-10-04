@@ -30,22 +30,21 @@ classDiagram
         config: top_k, min_score
     }
     class LociRouter {
-        centroid × transition prior
-        config: prior_weight λ
+        centroid + transition prior
+        config: prior_weight lambda
     }
     class DecisionModelRouter {
-        one choice question over
-        room summaries; wraps
-        a DecisionModel
+        one choice question over room summaries
+        wraps a DecisionModel
     }
     class CompositeRouter {
-        blend or cascade; weights
+        blend or cascade — weights
         from the one config object
     }
-    Router <|.. CentroidRouter
-    Router <|.. LociRouter
-    Router <|.. DecisionModelRouter
-    Router <|.. CompositeRouter
+    CentroidRouter ..|> Router
+    LociRouter ..|> Router
+    DecisionModelRouter ..|> Router
+    CompositeRouter ..|> Router
 ```
 
 ```mermaid
@@ -56,7 +55,7 @@ classDiagram
         +model_id() ModelId
     }
     class LayaModel {
-        ONNX in-process; also CPU
+        ONNX in-process — also CPU
     }
     class GlinerDecideModel {
         340M encoder
@@ -70,11 +69,11 @@ classDiagram
     class HostedJevModel {
         distributed profile only
     }
-    DecisionModel <|.. LayaModel
-    DecisionModel <|.. GlinerDecideModel
-    DecisionModel <|.. JevosModel
-    DecisionModel <|.. OllamaDecisionModel
-    DecisionModel <|.. HostedJevModel
+    LayaModel ..|> DecisionModel
+    GlinerDecideModel ..|> DecisionModel
+    JevosModel ..|> DecisionModel
+    OllamaDecisionModel ..|> DecisionModel
+    HostedJevModel ..|> DecisionModel
 ```
 
 **Upstream substrate.** `Router` consumes an `EmbeddedQuery`: the centroid strategies and the composite's always-on gate sit on the `EmbeddingProvider` port (design.md §4.5 — fastembed default; sentence-transformers/Ollama/TEI swap-ins). Strategies add judgment on top of the similarity substrate; they never replace it. The families overlap rather than compete — Laya is ModernBERT-large plus a decision head, GLiNER-Decide is DeBERTa-v3 plus a head, so decision-model encoders are sentence-transformer-class models with typed heads; classification uses (NLI, SetFit) go through the `Reranker`/`DecisionModel` ports.
