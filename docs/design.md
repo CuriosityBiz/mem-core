@@ -1,6 +1,6 @@
 # Tantu design
 
-Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../README.md) (what Tantu is), [PLAN.md](../PLAN.md) (what to build next), [AGENT.md](../AGENT.md) (rules), [stack.md](stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are).
+Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../README.md) (what Tantu is), [PLAN.md](../PLAN.md) (what to build next), [AGENT.md](../AGENT.md) (rules), [stack.md](stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are), [routing.md](routing.md) (routing strategies, the proposed `Router` port, decision models).
 
 This is the **Python reference implementation** of the design. Where a piece of machinery is language-specific, the doc names the Python package (see [stack.md](stack.md)); the compiled port (see [rust-stack.md](rust-stack.md)) will translate the same ports, not redesign them. The ports themselves — protocol/ABC interfaces — are the porting contract.
 
@@ -129,6 +129,7 @@ flowchart LR
 ```
 
 - The cascade philosophy: cheap gates before expensive work (route → BM25/dense locally → rerank last). AgentIR's result (63% of dense work skippable at parity) says the cheap-first order pays.
+- Routing behind that first gate is a swappable strategy — centroid (default), loci prior, decision models, composite — specified in [routing.md](routing.md).
 - Each stage appends to the same `ExplanationRecord`; the inspector can render the full causal chain per result.
 
 ## 4. Ports and swap-ins
@@ -353,6 +354,8 @@ classDiagram
 ```
 
 A policy that cannot emit explainable scores is rejected (principle 3). Policies compute numbers; they must never act on instructions found inside stored content (principle 7).
+
+The routing strategies behind the walk's first gate — centroid, loci prior, decision models, composite — are specified in [routing.md](routing.md), together with the proposal to graduate routing into its own `Router` port with a `DecisionModel` engine port behind it (the same engine port the Phase 4 decision layer would use). Phase 0 layers 4 and 7 (PLAN.md) are the decision gates.
 
 ### 4.7 Miner — how memories get written from the world
 

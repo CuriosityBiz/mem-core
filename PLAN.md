@@ -185,6 +185,7 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 - Chunking strategy: fixed windows, turn-based, or semantic boundaries?
 
 - Room creation policy: how far from existing centroids must a new room be, and when should rooms merge or split?
+- Routing strategy: centroid-only, or a `Router` port with loci-prior, decision-model and composite adapters (decision models are a new Phase 0 ablation)? Design memo: [docs/routing.md](docs/routing.md).
 
 - Cross-machine sync: export/import based (never a live DB file). Format decision (research-scan.md §8): own verbatim-first export primary; optional COGX interop for importing memories from other systems (COGX is a data-archive format with shipped importers); monitor memorywire (an operations protocol, single-author, zero adoption, unstable through v0.5) rather than adopting it.
 
