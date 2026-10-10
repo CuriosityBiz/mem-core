@@ -12,17 +12,17 @@ Three agents live in `.pi/agents/` — invoke with subagent tool, **single mode,
 
 ## Execute these steps in order. Do not skip, do not improvise scope.
 
-1. **Load segment spec.** Specs live in **`plan/ACTIVE.md`** (symlink to current dated plan file under `plan/`). Find segment with ID `$1`; extract file list, **Verify** gate, constraints. Grounding when spec reference it: [docs/design.md](docs/design.md) (domain model, ports, profiles), [docs/stack.md](docs/stack.md) (package catalogue). Read `## Work status` section of `AGENT.md`. `plan/ACTIVE.md` not exist? STOP and report — no execution plan yet. These reads = all repo browsing you do.
+1. **Load segment spec.** Specs live in **`docs/plan/ACTIVE.md`** (symlink to current dated plan file under `docs/plan/`). Find segment with ID `$1`; extract file list, **Verify** gate, constraints. Grounding when spec reference it: [docs/design.md](docs/design.md) (domain model, ports, profiles), [docs/stack.md](docs/stack.md) (package catalogue). Read `## Work status` section of `AGENT.md`. `docs/plan/ACTIVE.md` not exist? STOP and report — no execution plan yet. These reads = all repo browsing you do.
 
 2. **Branch off `main`.** `git checkout -b feat/$1-<slug>`, `<slug>` = segment plan heading lowercased and dashed (e.g. `/seg 1.2` → `feat/1.2-package-skeleton`).
 
-3. **Recon — delegate to `segment-scout`.** Task: "Recon for segment $1. Segment spec: <paste the segment block from plan/ACTIVE.md verbatim>. Additional notes: ${2:-none}." Scout return compressed context (spec, grounding sections, repo state, gotchas) — worker implement from that.
+3. **Recon — delegate to `segment-scout`.** Task: "Recon for segment $1. Segment spec: <paste the segment block from docs/plan/ACTIVE.md verbatim>. Additional notes: ${2:-none}." Scout return compressed context (spec, grounding sections, repo state, gotchas) — worker implement from that.
 
 4. **Re-confirm scope — orchestrator judgment, before any code written.** From scout findings: ≤2 substantive files, one layer, one concern (≤4 hard ceiling, contract-wide changes only). Mis-scoped? STOP and report — no silent expand.
 
 5. **Implement — delegate to `segment-worker`.** Task: "Implement segment $1." then scout output **verbatim** — that is worker's spec. Worker implement, run gate commands self, report files changed + real command outputs.
 
-6. **Gate — delegate to `verify-reviewer`.** Independent verification, never self-assess. Task: "Verify segment $1 on branch <branch>: run the segment's Verify gate from plan/ACTIVE.md exactly, plus your conventions and scope checks."
+6. **Gate — delegate to `verify-reviewer`.** Independent verification, never self-assess. Task: "Verify segment $1 on branch <branch>: run the segment's Verify gate from docs/plan/ACTIVE.md exactly, plus your conventions and scope checks."
    - **If FAIL:** re-invoke `segment-worker` with reviewer findings appended to task, then re-invoke `verify-reviewer`. **Maximum 2 fix rounds.** Still fail? STOP and report honest — never land red code, never weaken gate.
 
 7. **Land it — only after reviewer return PASS:**

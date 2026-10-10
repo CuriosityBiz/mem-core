@@ -128,4 +128,4 @@ Research notes with sources live in [docs/prior-art.md](docs/prior-art.md). A sc
 
 ## License
 
-MIT (proposed).
+Apache-2.0 — see [LICENSE](LICENSE).

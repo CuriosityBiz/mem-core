@@ -17,13 +17,13 @@ app/              Tauri shell (later); commands are thin wrappers over tantu_cor
 ui/               frontend for the Tauri app
 eval/             evaluation harness and benchmark data tooling
 docs/             design diagrams, prior-art and research notes, stack catalogue
-plan/             dated execution plans + ACTIVE.md symlink (created with the first implementation plan)
+docs/plan/       dated execution plans + ACTIVE.md symlink (created with the first implementation plan)
 .pi/              project-local agents and prompts (segment scout/worker/reviewer, /seg)
 ```
 
 ## Plan folder
 
-Implementation plans live in `plan/` — one dated file per plan, named `plan/YYYY-MM-DD-<unique-name>.md`; the ACTIVE plan is always `plan/ACTIVE.md` (a symlink to the current dated plan file — re-point it when a new plan takes over). `PLAN.md` at the repo root stays the stable roadmap (phases, gates, open questions) — it is not a segment plan; segment specs (file lists, Verify gates) live only in the dated plan files. Until the first implementation plan is written, `plan/` does not exist and `/seg` has nothing to execute.
+Implementation plans live in `docs/plan/` — one dated file per plan, named `docs/plan/YYYY-MM-DD-<unique-name>.md`; the ACTIVE plan is always `docs/plan/ACTIVE.md` (a symlink to the current dated plan file — re-point it when a new plan takes over). `PLAN.md` at the repo root stays the stable roadmap (phases, gates, open questions) — it is not a segment plan; segment specs (file lists, Verify gates) live only in the dated plan files. Until the first implementation plan is written, `docs/plan/` does not exist and `/seg` has nothing to execute.
 
 ## Work status
 

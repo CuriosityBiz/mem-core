@@ -133,7 +133,9 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 
 - Never modify verbatim text; only set validity windows and links.
 
-## Phase 5: Remote access (phone apps)
+## Phase 5: Remote access (phone apps) — aspirational
+
+**Not scheduled.** Kept as a design reference (the remote zone in design.md §5.3); revisit only if there is real demand. No gate is defined.
 
 - Streamable HTTP MCP transport.
 
@@ -192,9 +194,7 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 
 - Cross-machine sync: export/import based (never a live DB file). Format decision (research-scan.md §8): own verbatim-first export primary; optional COGX interop for importing memories from other systems (COGX is a data-archive format with shipped importers); monitor memorywire (an operations protocol, single-author, zero adoption, unstable through v0.5) rather than adopting it.
 
-- Which phone-app flows actually work from mobile once a connector is configured? Test before investing in Phase 5.
-
-- Licence: README/PLAN say "MIT proposed", but the LICENSE file on disk is Apache-2.0 — reconcile before publishing.
+- Licence: **decided** — Apache-2.0 (the LICENSE file is the reference); README updated to match.
 
 ## Risks
 
