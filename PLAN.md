@@ -181,11 +181,11 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 
 ## Open questions
 
-- Names: `tantu-mem` is free on PyPI and crates.io (checked 2026-10-03); `tantu` is taken on PyPI by an unrelated language project and the GitHub repo exists (private, ours). Domain still unchecked.
+- Names: `tantu-mem` is free on PyPI and crates.io (checked 2026-10-03); `tantu` is taken on PyPI by an unrelated language project and the GitHub repo exists (private, ours). Domains checked 2026-10-10 via RDAP: tantu.io/dev/ai/app/software are taken; **tantu-mem.io, tantumem.io and tantu.sh are available**.
 
 - Vector backend: SQLite extension, exact scan, or LanceDB? Decide with Phase 0 and Phase 1 benchmarks. Candidate comparison and the decision gates live in [docs/vector-backend-comparison.md](docs/vector-backend-comparison.md).
 
-- Which embedding model gives the best room separation at acceptable size? Compare 2 or 3.
+- Which embedding model gives the best room separation at acceptable size? Compare 2 or 3. Shortlist decided 2026-10-10 (registry-verified, details in stack.md §3): `all-MiniLM-L6-v2` (384d floor/control), `snowflake-arctic-embed-m` (768d), `mxbai-embed-large-v1` (1024d); reserves `bge-small-en-v1.5`, `arctic-embed-l`. Phase 0 layer-4 gate (room separation) is the decider — leaderboard MTEB is context, not verdict.
 
 - Chunking strategy: fixed windows, turn-based, or semantic boundaries?
 

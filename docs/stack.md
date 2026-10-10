@@ -43,6 +43,13 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 - **sentence-transformers 6.1.0** — the heavier full-featured alternative embedding provider (torch-based); opt-in extra, not default — it drags in PyTorch. Beyond alternative embeddings it is the fine-tuning, SetFit and CrossEncoder escape hatch (a `Reranker` swap-in and the Phase 4 classifier-experiment path), always behind the port, never a hard dependency.
 - **Ollama (via its HTTP API)** — the supported server-side provider per PLAN.md.
 - Token math for tiered loading and chunk sizing: **tiktoken 0.14.0**.
+- **Embedding shortlist** (Phase 0 compares 2–3; all in fastembed's registry, all Apache-2.0, ONNX; registry verified 2026-10-10 — re-check before adoption per §8 rule 2):
+  1. `sentence-transformers/all-MiniLM-L6-v2` — 384d, 0.09 GB, ~42 NDCG@10 (BEIR). The floor and the control: it is the model behind MemPalace's audited results, so it anchors the room-separation comparison.
+  2. `snowflake/snowflake-arctic-embed-m` — 768d, 0.43 GB, ~58 NDCG@10. SOTA-for-size at release (arXiv 2405.05374). Note: arctic v2.0 models are **not** in fastembed's registry — v1 family only.
+  3. `mixedbread-ai/mxbai-embed-large-v1` — 1024d, ~0.7 GB, MTEB 64.68 (matches OpenAI `text-embedding-3-large` at 64.58).
+  - Reserves: `BAAI/bge-small-en-v1.5` (384d, 0.067 GB, ~52 — stronger cheap floor if MiniLM separates rooms too weakly), `snowflake-arctic-embed-l` (1024d, ~1.3 GB, ~62) if mxbai disappoints.
+  - The decider is **room separation** (Phase 0 layer-4 gate), not leaderboard MTEB. MemDelta protocol: model comparison is its own experiment; one model pinned per layer run.
+  - Reranker coupling: registry cross-encoders are `BAAI/bge-reranker-base`, jina-reranker-v1-tiny/turbo, jina-reranker-v2-multilingual — no mxbai-family reranker exists; pick per quality, tokenizer family is secondary.
 
 ## 4. Configuration and validation
 
