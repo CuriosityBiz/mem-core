@@ -34,7 +34,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 ## Segment execution
 
 - Invoke `/seg <SEG-ID>` (e.g. `/seg 1.1`) to run one segment of the ACTIVE plan. The session **orchestrates**: loads the spec, branches, drives `segment-scout` (recon) → `segment-worker` (implementation) → `verify-reviewer` (independent gate) via the subagent tool (`agentScope: "project"`), and lands the result. One segment per session. Do not expand scope. **The reviewer's PASS on the segment's Verify gate — not anyone's self-assessment — defines "done."**
-- Segments are worker-sized: **≤5 substantive files, one layer, one concern** (the ≤8 ceiling is reserved for contract-wide changes). If a segment looks mis-scoped, STOP and report — never silently expand.
+- Segments are worker-sized: **≤2 substantive files, one layer, one concern** (the ≤4 ceiling is reserved for contract-wide changes). If a segment looks mis-scoped, STOP and report — never silently expand.
 - **No external tracker — status lives in the Work status section above.** One `--no-ff` merge per segment, `<SEG>: <summary>` titles. Parked discoveries go to `docs/PARKED.md`, never into the current segment.
 
 ## Invariants (do not break these)
