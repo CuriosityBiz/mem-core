@@ -17,7 +17,25 @@ app/              Tauri shell (later); commands are thin wrappers over tantu_cor
 ui/               frontend for the Tauri app
 eval/             evaluation harness and benchmark data tooling
 docs/             design diagrams, prior-art and research notes, stack catalogue
+plan/             dated execution plans + ACTIVE.md symlink (created with the first implementation plan)
+.pi/              project-local agents and prompts (segment scout/worker/reviewer, /seg)
 ```
+
+## Plan folder
+
+Implementation plans live in `plan/` — one dated file per plan, named `plan/YYYY-MM-DD-<unique-name>.md`; the ACTIVE plan is always `plan/ACTIVE.md` (a symlink to the current dated plan file — re-point it when a new plan takes over). `PLAN.md` at the repo root stays the stable roadmap (phases, gates, open questions) — it is not a segment plan; segment specs (file lists, Verify gates) live only in the dated plan files. Until the first implementation plan is written, `plan/` does not exist and `/seg` has nothing to execute.
+
+## Work status
+
+Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume.
+
+- Design stage — no segments yet. The first dated plan file (Phase 0/1 kickoff) seeds this list and the `← NEXT` marker.
+
+## Segment execution
+
+- Invoke `/seg <SEG-ID>` (e.g. `/seg 1.1`) to run one segment of the ACTIVE plan. The session **orchestrates**: loads the spec, branches, drives `segment-scout` (recon) → `segment-worker` (implementation) → `verify-reviewer` (independent gate) via the subagent tool (`agentScope: "project"`), and lands the result. One segment per session. Do not expand scope. **The reviewer's PASS on the segment's Verify gate — not anyone's self-assessment — defines "done."**
+- Segments are worker-sized: **≤5 substantive files, one layer, one concern** (the ≤8 ceiling is reserved for contract-wide changes). If a segment looks mis-scoped, STOP and report — never silently expand.
+- **No external tracker — status lives in the Work status section above.** One `--no-ff` merge per segment, `<SEG>: <summary>` titles. Parked discoveries go to `docs/PARKED.md`, never into the current segment.
 
 ## Invariants (do not break these)
 
