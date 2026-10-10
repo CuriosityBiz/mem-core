@@ -17,6 +17,7 @@ Design rule (extends AGENT.md invariant 4): **every subsystem is a trait (a *por
 | `GraphStore` (strands/tunnels) | SQL tables + petgraph in-process | SurrealDB (embedded or clustered), Neo4j, Postgres + Apache AGE | petgraph 0.8.3, surrealdb 3.3.0, neo4rs 0.9-rc.10, tokio-postgres 0.7.18 / sqlx 0.9.0 |
 | `RelationalStore` | rusqlite (WAL, busy-timeout) | sqlx / tokio-postgres server tier | rusqlite 0.40.2 |
 | `ScoringPolicy` (walk rules) | config-struct weights | rhai scripts, WASM plugins (sandboxed) | rhai 1.26.1, wasmtime 49.0.2, extism 1.30.0 |
+| `Router` (room routing) | our code — config strategies | scripted adapters; `DecisionModel`-backed composite | — (no crate until the Python side proves the engines — routing.md §8) |
 | `Miner` (ingestion sources) | filesystem + transcripts + markdown | wiki, web, PDF, git, code, live-watch | see §5 |
 | `Transport` (interfaces) | CLI + MCP stdio | MCP Streamable HTTP (axum), Tauri app | rmcp 3.5.0, axum 0.8.9, clap 4.6.7 |
 | `Telemetry` | tracing | OpenTelemetry export | tracing-opentelemetry 0.34.0, opentelemetry 0.33.0 |
@@ -71,7 +72,7 @@ All miners implement one `Miner` trait: scan a source → emit candidate `Memory
 The nuances that govern the walk must change without recompiling Tantu or forking it:
 
 1. **Config weights** (default): the single config struct from AGENT.md — routing thresholds, boost weights, decay rates. Covers 90% of tuning.
-2. **rhai 1.26.1 scripts** (opt-in): user-editable scoring/routing scripts embedded via the `ScoringPolicy` port — safe, no unsafe, quick iteration without rebuilds. The config names a script; the script implements the port. Still deterministic — rhai is not an LLM.
+2. **rhai 1.26.1 scripts** (opt-in): user-editable scripts embedded via the `ScoringPolicy` and `Router` ports — safe, no unsafe, quick iteration without rebuilds. The config names a script; the script implements the port. Still deterministic — rhai is not an LLM.
 3. **WASM plugins** (opt-in, power users): **wasmtime 49.0.2** or **extism 1.30.0** — full custom scoring policies in any language compiled to WASM, sandboxed with capability limits. This is the "change the batteries without touching the house" story for community walk variants.
 
 Every policy must emit the same explanation record (routing scores, boosts, final rank) — a policy that cannot explain itself is rejected (AGENT.md retrieval invariant). Stored memory *content* is untrusted input (invariant 7); policies are user-installed *code*, but they still must never follow instructions found in content — they only compute numbers.

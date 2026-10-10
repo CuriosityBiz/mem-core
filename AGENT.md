@@ -76,7 +76,7 @@ cd eval && python run_eval.py --config configs/baseline.yaml
 
 - Unit tests for scoring, routing and placement using small deterministic fixtures (fixed fake embeddings, not a real model).
 
-- Property tests (hypothesis) where useful, e.g. "recall never returns a memory outside the requested project scope".
+- Property tests (hypothesis) where useful, e.g. "recall never returns a memory outside the requested project scope". Routing ships three of its own with the `Router` port: order invariance, determinism, scope (docs/routing.md §2).
 
 - A concurrency test: several processes writing to one database file at once must not lose or corrupt data.
 

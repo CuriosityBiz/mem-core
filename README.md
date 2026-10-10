@@ -31,7 +31,7 @@ Tantu keeps raw conversation text, organizes it spatially (inspired by the metho
 
 ### Retrieval is a walk, not a query
 
-1. **Route.** Compare the query embedding against room centroids and pick the top few rooms (cheap: one dot product per room).
+1. **Route.** Compare the query embedding against room centroids and pick the top few rooms (cheap: one dot product per room). Routing is a swappable strategy behind a `Router` port — centroid by default, with loci-prior, decision-model and composite variants ([docs/routing.md](docs/routing.md)).
 
 2. **Search locally.** Run hybrid search (vector + full-text) inside those rooms only.
 
@@ -89,7 +89,7 @@ eval/             evaluation harness (imports tantu_core directly)
 
 **Storage:** one SQLite file (WAL mode) holding memories, rooms, strands, tunnels, trajectories and room-transition statistics. Full-text search uses FTS5. Vector search uses either an SQLite vector extension or an exact scan, which is sufficient at personal-memory scale. A LanceDB backend is an alternative to evaluate.
 
-**Swappable parts:** every engine — embeddings, vector index, full-text search, graph store, the rules that govern the walk, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
+**Swappable parts:** every engine — embeddings, vector index, full-text search, graph store, routing, the rules that govern the walk, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
 **Design:** component, interface and profile diagrams (embedded and distributed) are in [docs/design.md](docs/design.md).
 

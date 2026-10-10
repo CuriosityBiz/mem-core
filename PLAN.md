@@ -54,7 +54,9 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 7. + trajectory prior (room transition model)
 
-- Metrics: Recall@k (use a stricter measure than "any in top 5"), MRR, tokens loaded, latency.
+8. + decision-model routing (`decision`/`composite` `Router` strategies, opt-in extra) — run atop the best of layers 4/7; report recall lift and cost (routing latency, tokens loaded, escalation rate); cut if the composite never escalates at personal scale ([docs/routing.md](docs/routing.md) §6)
+
+- Metrics: Recall@k (use a stricter measure than "any in top 5"), MRR, tokens loaded, latency, routing-stage latency split out.
 
 - Compare 2 or 3 embedding models.
 
@@ -80,7 +82,7 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - SQLite schema and migrations: memories, rooms, strands, tunnels, trajectories, transitions.
 
-- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `GraphStore`, `ScoringPolicy`, `Miner`, `Transport`. Graph stays in SQL tables + in-process graph algorithms — embedded graph DBs are dead ends (kuzu archived, cozo dormant, verified 2026-10-02).
+- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `GraphStore`, `ScoringPolicy`, `Router`, `Miner`, `Transport`; `DecisionModel` lands behind the opt-in decision extra (routing.md). Graph stays in SQL tables + in-process graph algorithms — embedded graph DBs are dead ends (kuzu archived, cozo dormant, verified 2026-10-02).
 
 - Build against docs/design.md: domain model, EngineRegistry, the Scribe/Walker pipelines, and the profile matrix (embedded → replicated → distributed).
 
@@ -123,6 +125,7 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 ## Phase 4: Decision layer (optional)
 
 - Detect supersession and contradiction between memories with a small local classifier (candidates: a ModernBERT-based relation classifier or a small Qwen-based decision model; verify licences and accuracy first).
+- The classifier runs through the `DecisionModel` port — same port as routing, separate adapter and `model_id` (routing.md §9.7).
 
 - Calibrate thresholds on held-out data from our own conversations; do not trust raw probabilities.
 
@@ -185,7 +188,7 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 - Chunking strategy: fixed windows, turn-based, or semantic boundaries?
 
 - Room creation policy: how far from existing centroids must a new room be, and when should rooms merge or split?
-- Routing strategy: centroid-only, or a `Router` port with loci-prior, decision-model and composite adapters (decision models are a new Phase 0 ablation)? Design memo: [docs/routing.md](docs/routing.md).
+- Routing strategy: **decided (2026-10-10)** — the `Router` port is adopted; `route_scores` moved out of `ScoringPolicy`, scripted routing is a `Router` adapter, and the `DecisionModel` engine port backs the opt-in `decision`/`composite` strategies. Remaining sub-questions tracked in routing.md §9. Design memo: [docs/routing.md](docs/routing.md).
 
 - Cross-machine sync: export/import based (never a live DB file). Format decision (research-scan.md §8): own verbatim-first export primary; optional COGX interop for importing memories from other systems (COGX is a data-archive format with shipped importers); monitor memorywire (an operations protocol, single-author, zero adoption, unstable through v0.5) rather than adopting it.
 

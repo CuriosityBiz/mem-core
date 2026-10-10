@@ -16,7 +16,7 @@ The Scribe's room-fit decision keeps its centroid mechanism; this memo does not 
 
 ## 2. The contract: two ports, not one
 
-Today routing lives as `ScoringPolicy.route_scores` (design.md §4.6) with the mechanism fixed (centroid dot products). Proposal: graduate routing into its own strategy port, and put decision-model engines behind their own engine port — mirroring how `EmbeddingProvider` separates rule from machinery.
+Before adoption, routing lived as `ScoringPolicy.route_scores` with the mechanism fixed (centroid dot products). Adopted 2026-10-10: routing graduated into its own strategy port, with decision-model engines behind their own engine port — mirroring how `EmbeddingProvider` separates rule from machinery.
 
 ```mermaid
 classDiagram
@@ -82,7 +82,7 @@ Why two ports (principle 1 discipline):
 
 - **`Router` is a strategy** — our code, numbers from the one config object. Adapters differ in *mechanism*, and any adapter may read config values (`top_k`, λ, floors), the way every engine adapter does.
 - **`DecisionModel` is an engine** — weights, versioned, mortal (principle 6). It has a *second consumer*: the Phase 4 decision layer (supersession/contradiction detection — PLAN.md Phase 4 already names "a small Qwen-based decision model" as a candidate; this memo's §4 table is that candidate list). That reuse is why it is not folded into `Router`.
-- **`ScoringPolicy` boundary shifts**: `route_scores` moves out; the policy keeps `bias` and `spread_weights`. Rhai/Wasm scripting remains the escape hatch for user-authored routing logic if the config knobs are not enough (open question 9.1).
+- **`ScoringPolicy` boundary shifts**: `route_scores` moves out; the policy keeps `bias` and `spread_weights`. Rhai/Wasm scripting remains the escape hatch for user-authored routing logic if the config knobs are not enough (resolved: §9.1 — scripted routing is a `Router` adapter).
 - **`EngineRegistry`** gains a `router: Router` slot (and, when adopted, `decision: DecisionModel`).
 - **`ExplanationRecord`** gains `router_id` beside `policy_id` and `model_ids` (principle 3 — reproducibility is data). Every `RouteScore` carries per-strategy contributions so the inspector can answer "why this room" per recall.
 - **`tantu_enter`** (explicit room hint) enters `WalkContext`; every strategy must respect it — an external hint outranks every score.
@@ -193,16 +193,20 @@ new_room_min_distance = 0.5   # starting guess (AGENT.md); calibrate
 - **Invariant 3:** the embedded profile ships no hosted adapters; `http://` decision endpoints are opt-in extras for the distributed profile, where they sit inside the remote-zone rules (read-mostly, allowlist, own credentials).
 - **Logging:** IDs and scores only, never query text or content at info or above (AGENT.md).
 
-## 8. Consequences for the companion docs (if adopted)
+## 8. Consequences for the companion docs (adopted 2026-10-10, applied)
 
-- design.md §4.6: `route_scores` leaves `ScoringPolicy` (policy keeps `bias`, `spread_weights`); §4 gains the `Router` and `DecisionModel` ports; §5.4 profile matrix gains a Router row; `ExplanationRecord` gains `router_id`.
-- stack.md §0: gains a `Router` row (default: our code, no package) and a `DecisionModel` row (no default adapter until Phase 0 picks one; candidates and licences in §4 above — the cc-by-nc entry stays excluded).
-- PLAN.md Phase 1: port list gains `Router` (+ `DecisionModel` when the extra ships).
+Adopted with open question 9.1 resolved as the full move. Applied changes:
+
+- design.md: `Router` and `DecisionModel` ports added as §4.6 (`route_scores` left `ScoringPolicy`, which keeps `bias` and `spread_weights` and is now §4.7); §5.4 profile matrix gained a Router row; `ExplanationRecord` gained `router_id`; §3.2 and both §5.1 sequences now go through the port.
+- stack.md §0: gained a `Router` row (default: our code, no package) and a `DecisionModel` row (no default adapter until Phase 0 picks one; candidates and licences in §4 above — the cc-by-nc entry stays excluded).
+- PLAN.md: Phase 0 gained the decision-router ablation (layer 8) and routing-stage latency; Phase 1 port list gained `Router` (+ `DecisionModel` when the extra ships); Phase 4 names the `DecisionModel` port; the routing-strategy open question closed.
 - rust-stack.md: the ports are the porting contract — no new engines there until the Python side proves them.
+- AGENT.md: the §2 property tests (order invariance, determinism, scope) joined the testing expectations.
+- README.md: routing named among the swappable parts; walk step 1 references the port.
 
 ## 9. Open questions
 
-1. **`route_scores` ownership**: move fully to the `Router` port (this memo's proposal), or keep a scripted `ScoringPolicy.route_scores` escape hatch alongside? PLAN.md tracks the decision.
+1. **`route_scores` ownership** — *resolved 2026-10-10*: full move to the `Router` port. A scripted escape hatch, if ever needed, is a scripted `Router` adapter (same rhai/WASM machinery as `ScoringPolicy`), not a `ScoringPolicy` method. One decision type per interface.
 2. **Room criteria format** for decision models: name-only vs. name + auto-derived top-terms; any derived summary must be regenerable from stored memories (invariant 2).
 3. **Routing cache**: deterministic scores make (query hash, walk position, router_id) cacheable within a session; worth it only if measured.
 4. **Options ceiling**: choice handles ≤255 options — fine at palace scale; define the batching rule beyond `max_options` anyway.

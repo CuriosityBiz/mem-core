@@ -14,7 +14,9 @@ The active dependency catalogue for the Python reference implementation, mirrori
 | `LexicalIndex` | SQLite FTS5 | tantivy (Lucene-grade) | tantivy 0.26.2 (official Python bindings) |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
 | `RelationalStore` | stdlib `sqlite3` (WAL, busy-timeout) | asyncpg / psycopg server tier | — (stdlib) |
-| `ScoringPolicy` (walk rules) | config-struct weights | embedded rhai-like scripting, WASM plugins (sandboxed) | wasmtime 49.0.0 |
+| `ScoringPolicy` (walk rules — bias/spread) | config-struct weights | embedded rhai-like scripting, WASM plugins (sandboxed) | wasmtime 49.0.0 |
+| `Router` (room routing) | our code — config strategies (centroid default) | loci prior, composite cascade, scripted adapters | — (no package; see routing.md) |
+| `DecisionModel` (typed decisions) | none until Phase 0 picks one — opt-in extra `tantu[jev]` | laya, jevos, gliner-decide, Ollama tev1/kev; hosted Jev (distributed profile only) | candidates + licences: routing.md §4 (cc-by-nc entry excluded) |
 | `Miner` (ingestion sources) | filesystem + transcripts + markdown | wiki, web, PDF, git, code, live-watch | see §5 |
 | `Transport` (interfaces) | CLI + MCP stdio | MCP Streamable HTTP (FastAPI), Tauri app | mcp 2.3.0 (official SDK), typer 0.27.2, fastapi 0.142.2 |
 | `Telemetry` | structlog | OpenTelemetry export | structlog 26.1.0, opentelemetry-api 1.45.0 |
@@ -65,7 +67,7 @@ All miners implement one `Miner` port: scan a source → emit candidate `Memory`
 The nuances that govern the walk must change without forking Tantu:
 
 1. **Config weights** (default): the single config object from AGENT.md — routing thresholds, boost weights, decay rates. Covers 90% of tuning.
-2. **Embedded scripting** (opt-in): user-editable scoring/routing scripts implementing the `ScoringPolicy` port. Candidate: a restricted Python sandbox or a small expression evaluator; deterministic — not an LLM. The config names a policy; the policy implements the port. *(Exact mechanism undecided — open question; wasmtime below is the heavyweight alternative.)*
+2. **Embedded scripting** (opt-in): user-editable scripts implementing the `ScoringPolicy` port (bias/spread) and — since the routing adoption — the `Router` port. Candidate: a restricted Python sandbox or a small expression evaluator; deterministic — not an LLM. The config names a policy or router; the script implements the port. *(Exact mechanism undecided — open question; wasmtime below is the heavyweight alternative.)*
 3. **WASM plugins** (opt-in, power users): **wasmtime 49.0.0** — full custom scoring policies in any WASM-compilable language, sandboxed with capability limits. The "change the batteries without touching the house" story for community walk variants.
 
 Every policy must emit the same explanation record (routing scores, boosts, final rank) — a policy that cannot explain itself is rejected (AGENT.md retrieval invariant). Stored memory *content* is untrusted input (invariant 7); policies are user-installed *code*, but they still must never follow instructions found in content — they only compute numbers.

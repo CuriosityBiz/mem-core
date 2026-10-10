@@ -1,6 +1,6 @@
 # Tantu design
 
-Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../README.md) (what Tantu is), [PLAN.md](../PLAN.md) (what to build next), [AGENT.md](../AGENT.md) (rules), [stack.md](stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are), [routing.md](routing.md) (routing strategies, the proposed `Router` port, decision models).
+Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../README.md) (what Tantu is), [PLAN.md](../PLAN.md) (what to build next), [AGENT.md](../AGENT.md) (rules), [stack.md](stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are), [routing.md](routing.md) (routing strategies — the adopted `Router` and `DecisionModel` ports).
 
 This is the **Python reference implementation** of the design. Where a piece of machinery is language-specific, the doc names the Python package (see [stack.md](stack.md)); the compiled port (see [rust-stack.md](rust-stack.md)) will translate the same ports, not redesign them. The ports themselves — protocol/ABC interfaces — are the porting contract.
 
@@ -10,7 +10,7 @@ Everything here is design-stage. Where a choice is a Phase 0 hypothesis rather t
 
 1. **Ports and adapters.** `tantu_core` defines ports (abstract interfaces) and the domain logic that runs against them. Concrete engines are adapters behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine.
 2. **Verbatim + deterministic writes.** The Scribe is pure function + storage: embed, route, place, link. No LLM anywhere in the write path (AGENT.md invariant 1).
-3. **Retrieval explains itself.** Every recall produces an `ExplanationRecord` (routing scores, boosts, spread contributions, final ranks) naming the `ScoringPolicy` and model IDs that produced it. Unexplainable retrieval is a design error, not just a code smell.
+3. **Retrieval explains itself.** Every recall produces an `ExplanationRecord` (routing scores, boosts, spread contributions, final ranks) naming the `Router`, the `ScoringPolicy` and model IDs that produced it. Unexplainable retrieval is a design error, not just a code smell.
 4. **Offline by default.** The embedded profile makes no network calls except the explicit, cacheable first-run model download (invariant 3).
 5. **HA is a profile, not a rewrite.** The distributed profile uses the same `tantu_core` and the same ports, with server-tier adapters. If a feature cannot be reached through a port, it cannot ship.
 6. **Dependencies are mortal.** Embedded-DB projects die (kuzu archived, cozo dormant — verified). Ports survive their implementations; see the adoption rules in [stack.md](stack.md).
@@ -66,6 +66,7 @@ classDiagram
         +spread_contributions: Vec~Spread~
         +final_rank: Vec~ScoredMemory~
         +policy_id: PolicyId
+        +router_id: RouterId
         +model_ids: Vec~ModelId~
     }
 
@@ -86,7 +87,7 @@ Notes:
 - `Strand.link_type ∈ {near, caused, supersedes}` — intra-room links. `supersedes` + `valid_to` implement staleness without deleting verbatim text.
 - `Tunnel` connects memories across rooms (and projects); the Scribe and Phase-4 passes create them.
 - `Walk` is session state; `room_transitions` is the learned route prior (the statistical version of the method-of-loci fixed route — see [prior-art.md](prior-art.md)).
-- `ExplanationRecord` is first-class data: the inspector UI, MCP responses, and evaluation harness all read the same records.
+- `ExplanationRecord` is first-class data: the inspector UI, MCP responses, and evaluation harness all read the same records. `router_id` names the routing strategy that picked the rooms, and every `RouteScore` carries per-strategy contributions (routing.md §2).
 
 ## 3. Component architecture (profile-independent)
 
@@ -118,7 +119,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     subgraph walker["Walker — every step feeds the ExplanationRecord"]
-        Q["Query + Walk context"] --> ROUTE["Router<br/>top rooms by centroid dot product<br/>(cheap: k dot products)"]
+        Q["Query + Walk context"] --> ROUTE["Router port (routing.md)<br/>strategy from config — default: centroid,<br/>k dot products; loci / decision / composite"]
         ROUTE --> LOCAL["LocalSearch<br/>LexicalIndex + VectorIndex,<br/>rank fusion, room-scoped"]
         LOCAL --> BIAS["BiasEngine<br/>recency, proximity to position,<br/>decay, validity windows"]
         BIAS --> SPREAD["SpreadEngine<br/>strand spreading via GraphStore<br/>(page_rank from seed memories)"]
@@ -129,7 +130,7 @@ flowchart LR
 ```
 
 - The cascade philosophy: cheap gates before expensive work (route → BM25/dense locally → rerank last). AgentIR's result (63% of dense work skippable at parity) says the cheap-first order pays.
-- Routing behind that first gate is a swappable strategy — centroid (default), loci prior, decision models, composite — specified in [routing.md](routing.md).
+- Routing behind that first gate sits on the `Router` port (§4.6): centroid (default), loci prior, decision model, composite — the strategies and the `DecisionModel` engine port are specified in [routing.md](routing.md).
 - Each stage appends to the same `ExplanationRecord`; the inspector can render the full causal chain per result.
 
 ## 4. Ports and swap-ins
@@ -146,6 +147,8 @@ class EngineRegistry:
     embed: EmbeddingProvider
     rerank: Reranker
     policy: ScoringPolicy
+    router: Router
+    decision: DecisionModel | None  # set when the opt-in decision extra ships (routing.md)
 ```
 
 ### 4.1 RelationalStore — the system of record
@@ -322,9 +325,85 @@ classDiagram
     ClassifierReranker ..|> Reranker
 ```
 
-`model_id()` in every ML port feeds the `ExplanationRecord` — reproducibility is data, not documentation. The Phase-4 classifier is opt-in and never modifies verbatim text (invariant 1); it only sets validity windows and links.
+`model_id()` in every ML port feeds the `ExplanationRecord` — reproducibility is data, not documentation. The Phase-4 classifier is opt-in and never modifies verbatim text (invariant 1); it only sets validity windows and links. It runs through the `DecisionModel` port (§4.6) with its own adapter and `model_id` (routing.md §9.7).
 
-### 4.6 ScoringPolicy — the rules that govern the walk
+### 4.6 Router and DecisionModel — which rooms the walk visits
+
+Routing is the Walker's first gate and the cheapest one by design (§3.2): decide which rooms to visit before any search runs. Adopted from [routing.md](routing.md) (2026-10-10). Two ports, not one — mirroring how `EmbeddingProvider` separates rule from machinery:
+
+- **`Router` is a strategy** — our code; adapters differ in mechanism and read config values (`top_k`, λ, floors) the way every engine adapter does.
+- **`DecisionModel` is an engine** — weights, versioned, mortal (principle 6). It has a second consumer: the Phase 4 decision layer uses the same port with a separate adapter and `model_id` (routing.md §9.7).
+
+```mermaid
+classDiagram
+    class Router {
+        <<interface>>
+        +route(query: EmbeddedQuery, ctx: WalkContext, rooms: Vec~RoomSummary~) Vec~RouteScore~
+        +id() RouterId
+    }
+    class CentroidRouter {
+        default — k dot products
+        config: top_k, min_score
+    }
+    class LociRouter {
+        centroid + transition prior
+        config: prior_weight lambda
+    }
+    class DecisionModelRouter {
+        one choice question over room summaries
+        wraps a DecisionModel
+    }
+    class CompositeRouter {
+        blend or cascade — weights
+        from the one config object
+    }
+    CentroidRouter ..|> Router
+    LociRouter ..|> Router
+    DecisionModelRouter ..|> Router
+    CompositeRouter ..|> Router
+```
+
+```mermaid
+classDiagram
+    class DecisionModel {
+        <<interface>>
+        +decide(request: DecisionRequest) Vec~DecisionAnswer~
+        +model_id() ModelId
+    }
+    class LayaModel {
+        ONNX in-process — also CPU
+    }
+    class GlinerDecideModel {
+        340M encoder
+    }
+    class JevosModel {
+        OpenVINO, CPU-first
+    }
+    class OllamaDecisionModel {
+        local server — tev1, kev
+    }
+    class HostedJevModel {
+        distributed profile only
+    }
+    LayaModel ..|> DecisionModel
+    GlinerDecideModel ..|> DecisionModel
+    JevosModel ..|> DecisionModel
+    OllamaDecisionModel ..|> DecisionModel
+    HostedJevModel ..|> DecisionModel
+```
+
+Notes:
+
+- **Placement is not routing.** The Scribe's room-fit decision keeps its fixed centroid mechanism (`[placement]` config): rooms must not migrate because the recall router changed — the walk's spatial statistics (`room_transitions`) assume placement is stationary (routing.md §1).
+- **The cascade shape.** A 13–40 ms decision model is ~1000× a dot product, so the `decision` strategy ships only inside `composite`: centroid gate always, escalation to the decision model only on thin margins — the AgentIR confidence-triggered shape (routing.md §3).
+- **External hints win.** `tantu_enter` sets a room hint in `WalkContext`; every strategy must respect it — an explicit hint outranks every score.
+- **Explanation.** `ExplanationRecord.router_id` (§2) plus per-strategy contributions in every `RouteScore`: the inspector can answer "why this room" per recall (principle 3).
+- **Property tests** (AGENT.md): order invariance (scores independent of room enumeration order), determinism (same query, store snapshot, `model_id` → same scores), scope (routing never proposes rooms outside the requested project scope).
+- **Config.** `[routing]` (strategy, `top_k`, `min_score`, `[routing.loci]`, `[routing.decision]` as the opt-in decision extra) is walled off from `[placement]` — routing.md §5 has the sketch.
+- **Gates.** Phase 0 (PLAN.md): layer 4 (centroid) must beat baseline C or rooms are cut entirely; layer 7 (loci) must add over layer 4; the decision-router ablation runs atop the best of them — if the composite never escalates at personal scale, the decision router is cut (routing.md §6).
+- **Candidates and caveats.** The decision-model class is weeks old; candidates, licences and the honest paragraph are in routing.md §4 (the cc-by-nc entry is excluded; hosted adapters are distributed-profile only — invariant 3).
+
+### 4.7 ScoringPolicy — bias and spread on the walk
 
 Three swappable levels behind one interface (stack.md §6):
 
@@ -332,7 +411,6 @@ Three swappable levels behind one interface (stack.md §6):
 classDiagram
     class ScoringPolicy {
         <<interface>>
-        +route_scores(ctx: WalkContext, rooms: Vec~RoomSummary~) Vec~RouteScore~
         +bias(m: MemoryView, ctx: WalkContext) Boost
         +spread_weights(edges: Vec~Strand~, ctx: WalkContext) Vec~Weight~
         +id() PolicyId
@@ -360,11 +438,9 @@ classDiagram
     ScoringPolicy ..> WalkContext : reads
 ```
 
-A policy that cannot emit explainable scores is rejected (principle 3). Policies compute numbers; they must never act on instructions found inside stored content (principle 7).
+A policy that cannot emit explainable scores is rejected (principle 3). Policies compute numbers; they must never act on instructions found inside stored content (principle 7). Routing no longer lives here: `route_scores` moved to the `Router` port (§4.6) when the routing memo was adopted (2026-10-10), and a scripted routing escape hatch, if ever needed, is a scripted `Router` adapter — not a `ScoringPolicy` method. Phase 0 layers 5–6 (positional bias, strand spreading) are this policy's decision gates.
 
-The routing strategies behind the walk's first gate — centroid, loci prior, decision models, composite — are specified in [routing.md](routing.md), together with the proposal to graduate routing into its own `Router` port with a `DecisionModel` engine port behind it (the same engine port the Phase 4 decision layer would use). Phase 0 layers 4 and 7 (PLAN.md) are the decision gates.
-
-### 4.7 Miner — how memories get written from the world
+### 4.8 Miner — how memories get written from the world
 
 ```mermaid
 classDiagram
@@ -428,14 +504,14 @@ classDiagram
 
 All miners feed the same Scribe entrance; provenance is stored so any memory can be traced to its source. The Scribe never trusts content (principle 7), and no miner calls an LLM.
 
-### 4.8 Interfaces
+### 4.9 Interfaces
 
 CLI (typer), MCP server (`mcp` SDK — stdio + Streamable HTTP), and the Tauri app are *thin*: they translate requests into core calls and render results (invariants 4–5). The app is a reader; writes go through core.
 
 | MCP tool | Core path | Notes |
 |---|---|---|
 | `tantu_status` | palace map (rooms, entry points, visit stats) | tiny tier — ~palace-map token budget |
-| `tantu_enter` | set Walk current room/position | cheap routing hint |
+| `tantu_enter` | set Walk current room/position | explicit hint; outranks every `Router` score (§4.6) |
 | `tantu_recall` | Walker full pipeline | returns tiered payload + explanation summary |
 | `tantu_save` | Scribe | idempotent; returns memory id |
 | `tantu_walk_history` | trajectory log | session trail |
@@ -505,7 +581,7 @@ sequenceDiagram
     CLI->>S: MemoryCandidate (idempotency key)
     S->>E: embed(text)
     E-->>S: embedding
-    S->>S: route (centroid dot products) → place → link
+    S->>S: placement route (fixed centroid, not the Router port) → place → link
     S->>DB: short transaction (memories, strands, walk step)
     S->>DB: vec upsert + FTS insert (same tx)
     S-->>CLI: memory id, room id
@@ -518,12 +594,14 @@ Recall-path sequence:
 sequenceDiagram
     participant MCP as MCP client
     participant W as Walker
+    participant RT as Router (centroid default)
     participant P as ScoringPolicy
     participant G as GraphStore (networkx)
     participant R as Reranker (fastembed)
     MCP->>W: tantu_recall "why did we change session auth?"
-    W->>P: route_scores(query, walk)
-    W->>W: top rooms → LocalSearch (FTS5 + vec, fusion)
+    W->>RT: route(query, ctx, rooms)
+    RT-->>W: RouteScores → top_k rooms
+    W->>W: LocalSearch (FTS5 + vec, fusion)
     W->>P: bias(memory, ctx) — recency/proximity/decay
     W->>G: paged_walk(seed memories, budget)
     G-->>W: spread contributions
@@ -616,16 +694,17 @@ Properties:
 | EmbeddingProvider | fastembed (ONNX) | fastembed | TEI service or pinned per-node fastembed |
 | Reranker | fastembed | fastembed | TEI rerank or shared service |
 | ScoringPolicy | config | config | config/rhai, centrally versioned |
+| Router | our code — config strategies | same | same; warm router service when the tier exists (routing.md §9.5) |
 | Miner | in-process jobs | in-process jobs | worker pool on the bus |
 | Interfaces | CLI + MCP stdio + Tauri | same | MCP Streamable HTTP + OAuth; CLI/Tauri against any node |
 
 ## 6. Cross-cutting concerns
 
 - **Telemetry**: structlog + OpenTelemetry export in all profiles. Logs carry IDs and scores only — never memory content at info or above (AGENT.md). Explanation records are exportable as first-class data for the eval harness.
-- **Config**: one typed config object (pydantic), TOML + env merge, JSON schema generated for tooling; profile selection is a config key, not a fork.
+- **Config**: one typed config object (pydantic), TOML + env merge, JSON schema generated for tooling; profile selection is a config key, not a fork. The `[routing]`/`[placement]` split (routing.md §5) walls the read-path strategy off from the Scribe's placement thresholds.
 - **Security zones**: local zone (full tools) vs remote zone (read-mostly, allowlist, own credentials) are different binaries/configs over the same core; the boundary is enforced at the HTTP layer, not by convention.
 - **Evaluation**: every retrieval-behaviour change ships with a Phase 0 run (AGENT.md); the distributed profile repeats the same harness against server adapters before any tier swap.
 
 ## 7. Open design questions
 
-Tracked in [PLAN.md](../PLAN.md); the big ones this design must eventually answer: chunking strategy (turn-based vs semantic), room merge/split policy, the sync/export format (COGX, memorywire, or our own), and whether the trajectory prior earns its keep (Phase 0 layer 7).
+Tracked in [PLAN.md](../PLAN.md); the big ones this design must eventually answer: chunking strategy (turn-based vs semantic), room merge/split policy, and whether the trajectory prior earns its keep (Phase 0 layer 7). Routing strategy is decided — the `Router` port (§4.6) — its remaining sub-questions live in [routing.md](routing.md) §9.
