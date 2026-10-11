@@ -27,9 +27,27 @@ Implementation plans live in `docs/plan/` — one dated file per plan, named `do
 
 ## Work status
 
-Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume.
+Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-10-10-phase0-1.md](docs/plan/2026-10-10-phase0-1.md) (Phase 0 → Phase 1).
 
-- Design stage — no segments yet. The first dated plan file (Phase 0/1 kickoff) seeds this list and the `← NEXT` marker.
+- [ ] 0.1 — project scaffold (pyproject + package inits)
+- [ ] 0.2 — dataset contract (transcript export + QA-pair schema)
+- [ ] 0.3 — chunking, turn-based default ← NEXT
+- [ ] 0.4 — shared store (SQLite + sqlite-vec + FTS5, fallback)
+- [ ] 0.5 — metrics (recall@k, MRR, tokens, latency, write cost)
+- [ ] 0.6 — embeddings + layer 1 (baseline A)
+- [ ] 0.7 — harness runner + RESULTS.md
+- [ ] 0.8 — layer 2 hybrid + rank fusion (baseline B)
+- [ ] 0.9 — layer 3 cross-encoder rerank (baseline C)
+- [ ] 0.10 — layer 4 room routing
+- [ ] 0.11 — layer 5 positional bias
+- [ ] 0.12 — layer 6 strand spreading
+- [ ] 0.13 — layer 7 trajectory prior
+- [ ] 0.14 — layer 8 decision routing (conditional on 4/7 kept)
+- [ ] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec)
+- [ ] 0.16 — embedding model comparison (needs real dataset)
+- [ ] 0.17 — chunking A/B (needs real dataset)
+- [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch)
+- [ ] 1.1–1.10 — `tantu_core` MVP segments drafted in the plan file; checklist seeds here when Phase 0 gates close
 
 ## Segment execution
 
