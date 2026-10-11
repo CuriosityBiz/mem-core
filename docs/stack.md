@@ -67,14 +67,14 @@ All miners implement one `Miner` port: scan a source → emit candidate `Memory`
 - **PDFs**: **pypdfium2 5.13.0** — PDFium is a native binary, so PDF support stays an *optional feature* with the same packaging exception as the ONNX runtime (explicit download/cache, never in the default build).
 - **Git history**: **dulwich 1.2.17** — pure-Python git; commit-message mining is cheap, meaningful provenance.
 - **Code** (later): tree-sitter Python bindings, for symbol-aware mining.
-- **Chunking**: open question (PLAN.md) — turn-based, fixed windows, or semantic boundaries; any implementation must keep the token-count sizing via tiktoken.
+- **Chunking** — decided (2026-10-10): per-Miner, not a shared port. Turn-based for transcripts (native JSONL turns), semantic boundaries (headings/paragraphs) for document Miners, fixed tiktoken-sized windows as fallback; token-count sizing via tiktoken gates every path. Phase 0 A/B confirms the transcript default on real data. Details: [open-questions.md](open-questions.md) §1.
 
 ## 6. Walk rules: three swappable levels
 
 The nuances that govern the walk must change without forking Tantu:
 
 1. **Config weights** (default): the single config object from AGENT.md — routing thresholds, boost weights, decay rates. Covers 90% of tuning.
-2. **Embedded scripting** (opt-in): user-editable scripts implementing the `ScoringPolicy` port (bias/spread) and — since the routing adoption — the `Router` port. Candidate: a restricted Python sandbox or a small expression evaluator; deterministic — not an LLM. The config names a policy or router; the script implements the port. *(Exact mechanism undecided — open question; wasmtime below is the heavyweight alternative.)*
+2. **Embedded scripting** (opt-in): user-editable scripts implementing the `ScoringPolicy` port (bias/spread) and — since the routing adoption — the `Router` port. **Decided (2026-10-10):** level 2 = `RestrictedPython` (assumption re-validated at the first Phase 1 scripted-adapter segment — fallback is sharing the wasmtime path; expression evaluators are a dead end, they cannot implement multi-method port protocols); level 3 = `wasmtime` in both stacks. Deterministic — not an LLM. The config names a policy or router; the script implements the port. Scripts are user-installed config, a different trust class from stored content (invariant 7 governs the data they receive — typed structs, never raw text). Rust level 2 stays rhai (rust-stack.md §6). Research memo: [open-questions.md](open-questions.md) §8.
 3. **WASM plugins** (opt-in, power users): **wasmtime 49.0.0** — full custom scoring policies in any WASM-compilable language, sandboxed with capability limits. The "change the batteries without touching the house" story for community walk variants.
 
 Every policy must emit the same explanation record (routing scores, boosts, final rank) — a policy that cannot explain itself is rejected (AGENT.md retrieval invariant). Stored memory *content* is untrusted input (invariant 7); policies are user-installed *code*, but they still must never follow instructions found in content — they only compute numbers.

@@ -112,7 +112,7 @@ flowchart LR
 ```
 
 - Idempotency: every candidate carries a content-derived key; replays (hook retries, miner re-runs) return the existing memory id instead of duplicating — the same discipline ENGRAM ships for prompt replay.
-- Room merge/split policy is an open question (PLAN.md); the Linker is where it would execute.
+- Room merge/split is decided (2026-10-10): a deterministic **offline consolidation pass** — size-triggered split, centroid-proximity merge with a size floor, one short transaction; thresholds live in the config object ([open-questions.md](open-questions.md) §2). It runs outside the Scribe/Linker write path, so placement stays fixed-centroid and palace stability holds; implementation waits for a populated store.
 
 ### 3.2 The Walker (recall path)
 
@@ -707,4 +707,4 @@ Properties:
 
 ## 7. Open design questions
 
-Tracked in [PLAN.md](../PLAN.md); the big ones this design must eventually answer: chunking strategy (turn-based vs semantic), room merge/split policy, and whether the trajectory prior earns its keep (Phase 0 layer 7). Routing strategy is decided — the `Router` port (§4.6) — its remaining sub-questions live in [routing.md](routing.md) §9.
+Tracked in [PLAN.md](../PLAN.md); the big one left to Phase 0 is whether the trajectory prior earns its keep (layer 7), plus the benchmark-side decisions (vector backend gate 2, which embedding model, numeric layer-gate thresholds). Routing strategy is decided — the `Router` port (§4.6) — its remaining sub-questions live in [routing.md](routing.md) §9. Chunking strategy and room merge/split are decided (2026-10-10) in [open-questions.md](open-questions.md) §1–2.

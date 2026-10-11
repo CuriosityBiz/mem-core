@@ -118,7 +118,7 @@ Linux, macOS (Intel and Apple Silicon) and Windows. The Python reference impleme
 
 ## Prior art and credits
 
-Research notes with sources live in [docs/prior-art.md](docs/prior-art.md). A scan of the wider memory-systems landscape (papers and projects; two passes, October 2026) is in [docs/research-scan.md](docs/research-scan.md) — including surveys of shipping open-source systems (§10) and commercial platform memory (§11).
+Research notes with sources live in [docs/prior-art.md](docs/prior-art.md). A scan of the wider memory-systems landscape (papers and projects; two passes, October 2026) is in [docs/research-scan.md](docs/research-scan.md) — including surveys of shipping open-source systems (§10) and commercial platform memory (§11). The record of how each open design question was closed is in [docs/open-questions.md](docs/open-questions.md).
 
 - MemPalace popularized the palace metaphor, verbatim storage and tiered loading for AI memory.
 

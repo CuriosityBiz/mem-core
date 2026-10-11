@@ -164,11 +164,9 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 ```
 rooms(room_id, project, name, centroid, entry_memory_id, created_at, last_visited, visit_count)
 
-memories(memory_id, project, room_id, content, embedding, temporal_rank,
+memories(memory_id, project, room_id, content, embedding, idempotency_key, source_uri, span, observed_at, temporal_rank, centroid_distance, importance, created_at, valid_from, valid_to)
 
-centroid_distance, importance, created_at, valid_from, valid_to)
-
-strands(source_id, target_id, room_id, weight, link_type, created_at)
+strands(strand_id, source_id, target_id, room_id, weight, link_type, created_at)
 
 tunnels(tunnel_id, memory_a, memory_b, strength, discovered_at)
 
@@ -187,9 +185,9 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 
 - Which embedding model gives the best room separation at acceptable size? Compare 2 or 3. Shortlist decided 2026-10-10 (registry-verified, details in stack.md §3): `all-MiniLM-L6-v2` (384d floor/control), `snowflake-arctic-embed-m` (768d), `mxbai-embed-large-v1` (1024d); reserves `bge-small-en-v1.5`, `arctic-embed-l`. Phase 0 layer-4 gate (room separation) is the decider — leaderboard MTEB is context, not verdict.
 
-- Chunking strategy: fixed windows, turn-based, or semantic boundaries?
-
-- Room creation policy: how far from existing centroids must a new room be, and when should rooms merge or split?
+- Chunking strategy: **decided (2026-10-10)** — chunking is per-Miner (the `span` in `Provenance` decides), not a shared Chunker port: turn-based for transcripts, semantic boundaries for document Miners, fixed tiktoken windows as fallback; Phase 0 A/B confirms the transcript default. Research memo: [docs/open-questions.md](docs/open-questions.md) §1.
+- Room creation policy: **decided (2026-10-10)** — creation uses the two placement knobs (`room_fit_threshold`, `new_room_min_distance`); merge/split is a deterministic offline consolidation pass (sleep-time pattern): size-triggered split, centroid-proximity merge with a size floor, one short transaction, all thresholds in the config object; implemented Phase 1+, never inline in the Scribe. Research memo: [docs/open-questions.md](docs/open-questions.md) §2.
+- Eval harness QA-pair schema: **decided (2026-10-10)** — `{question, gold_answer, source_chunk_ids, ability_tag, answer_model_family}` (LongMemEval five abilities); numeric layer-gate thresholds, k, judge model and dataset size stay Phase 0 measurements. Research memo: [docs/open-questions.md](docs/open-questions.md) §6.
 - Routing strategy: **decided (2026-10-10)** — the `Router` port is adopted; `route_scores` moved out of `ScoringPolicy`, scripted routing is a `Router` adapter, and the `DecisionModel` engine port backs the opt-in `decision`/`composite` strategies. Remaining sub-questions tracked in routing.md §9. Design memo: [docs/routing.md](docs/routing.md).
 
 - Cross-machine sync: export/import based (never a live DB file). Format decision (research-scan.md §8): own verbatim-first export primary; optional COGX interop for importing memories from other systems (COGX is a data-archive format with shipped importers); monitor memorywire (an operations protocol, single-author, zero adoption, unstable through v0.5) rather than adopting it.

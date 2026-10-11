@@ -65,7 +65,7 @@ All miners implement one `Miner` trait: scan a source → emit candidate `Memory
 - **PDFs**: **pdfium-render 0.9.4** — robust, but PDFium is a native C++ binary: PDF support is an *optional feature* with the same packaging exception as the ONNX runtime (explicit download/cache, never in the default build).
 - **Git history**: **gix 0.88.0** (gitoxide — pure Rust git; commit-message mining is cheap, meaningful provenance) or **git2 0.21.0** as the libgit2 alternative.
 - **Code** (later): **tree-sitter 0.27.0** for symbol-aware mining of source trees.
-- **Chunking**: **text-splitter 0.33.0** — semantic chunking with token-count-based sizing (works with tiktoken-rs/tokenizers), which directly serves PLAN.md's chunking open question.
+- **Chunking**: **text-splitter 0.33.0** — semantic chunking with token-count-based sizing (works with tiktoken-rs/tokenizers), which serves the per-Miner chunking defaults (decided 2026-10-10, docs/open-questions.md §1) for the Rust port's document Miners.
 
 ## 6. Walk rules: three swappable levels
 

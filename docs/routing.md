@@ -207,9 +207,9 @@ Adopted with open question 9.1 resolved as the full move. Applied changes:
 ## 9. Open questions
 
 1. **`route_scores` ownership** — *resolved 2026-10-10*: full move to the `Router` port. A scripted escape hatch, if ever needed, is a scripted `Router` adapter (same rhai/WASM machinery as `ScoringPolicy`), not a `ScoringPolicy` method. One decision type per interface.
-2. **Room criteria format** for decision models: name-only vs. name + auto-derived top-terms; any derived summary must be regenerable from stored memories (invariant 2).
-3. **Routing cache**: deterministic scores make (query hash, walk position, router_id) cacheable within a session; worth it only if measured.
-4. **Options ceiling**: choice handles ≤255 options — fine at palace scale; define the batching rule beyond `max_options` anyway.
+2. **Room criteria format** for decision models — *resolved 2026-10-10*: baseline ships name-only; auto-derived top-terms (FTS5-derived, regenerable per invariant 2) are a Phase 0 eval variant, adopted only on measured recall lift. Below ~50 rooms the question is moot (≤255 option ceiling).
+3. **Routing cache**: deterministic scores make (query hash, walk position, router_id) cacheable within a session; worth it only if measured. Centroid routing is sub-ms — parked until Phase 0 latency data says otherwise (see [open-questions.md](open-questions.md) §7).
+4. **Options ceiling** — *resolved 2026-10-10*: the batching rule is a centroid pre-filter — the DecisionModel never sees more than `max_options` rooms; no batched `choice` calls, one deterministic rule.
 5. **Distributed profile**: warm router service with centroid-cache invalidation over the bus (design.md §5.3 pattern) — design when the tier exists.
 6. **Calibration**: gate thresholds (e.g. the ambiguity `noul` floor) calibrated on our own held-out data before automated escalation; never trust raw probabilities.
 7. **Phase 4 sharing**: does the supersession classifier share the `DecisionModel` port with routing? Proposal: same port, separate adapter and `model_id` — one interface, two consumers, distinct audit trails.
