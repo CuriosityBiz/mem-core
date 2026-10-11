@@ -52,6 +52,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 ## Segment execution
 
 - Invoke `/seg <SEG-ID>` (e.g. `/seg 1.1`) to run one segment of the ACTIVE plan. The session **orchestrates**: loads the spec, branches, drives `segment-scout` (recon) → `segment-worker` (implementation) → `verify-reviewer` (independent gate) via the subagent tool (`agentScope: "project"`), and lands the result. One segment per session. Do not expand scope. **The reviewer's PASS on the segment's Verify gate — not anyone's self-assessment — defines "done."**
+
+- **Model ladder:** run `/seg` sessions with the orchestrator on `glm-5.3-flash:cloud` — start the session with `pi --model glm-5.3-flash:cloud` (or pick it in the session model selector). The orchestrator's job is mechanical delegation; the heavy lifting is already split across the agent files: `segment-scout`/`segment-worker` run Qwen3.6-27B locally (128k window — segment sizing protects this), `verify-reviewer` runs `glm-5.3:cloud` for gate quality. If a run stalls on a complex re-scope judgment, switching the session back to the default model is the escape hatch — never a reason to skip the gate.
 - Segments are worker-sized: **≤2 substantive files, one layer, one concern** (the ≤4 ceiling is reserved for contract-wide changes). If a segment looks mis-scoped, STOP and report — never silently expand.
 - **No external tracker — status lives in the Work status section above.** One `--no-ff` merge per segment, `<SEG>: <summary>` titles. Parked discoveries go to `docs/PARKED.md`, never into the current segment.
 
