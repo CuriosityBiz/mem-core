@@ -469,11 +469,12 @@ class TestRunVariant:
         populated_store: MemoryStore,
         provider: FakeEmbedder,
         results_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """_run_variant returns a MetricReport with expected metrics."""
         import eval.run_eval as runner_mod
 
-        runner_mod.RESULTS_PATH = results_file
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_file)
 
         qa: list[QAPair] = [
             {
@@ -518,10 +519,11 @@ class TestRunVariant:
         populated_store: MemoryStore,
         provider: FakeEmbedder,
         results_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import eval.run_eval as runner_mod
 
-        runner_mod.RESULTS_PATH = results_file
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_file)
 
         qa: list[QAPair] = [
             {
@@ -548,12 +550,13 @@ class TestMainCLI:
         qa_file: Path,
         corpus_file: Path,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Single variant run with corpus returns 0 and writes RESULTS.md."""
         import eval.run_eval as runner_mod
 
         results_path = tmp_path / "RESULTS.md"
-        runner_mod.RESULTS_PATH = results_path
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
 
         exit_code = main(
             [
@@ -575,12 +578,13 @@ class TestMainCLI:
         qa_file: Path,
         corpus_file: Path,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Full CLI with corpus produces recall > 0."""
         import eval.run_eval as runner_mod
 
         results_path = tmp_path / "RESULTS.md"
-        runner_mod.RESULTS_PATH = results_path
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
 
         exit_code = main(
             [
@@ -609,17 +613,61 @@ class TestMainCLI:
         recall_val = float(cells[4])  # recall@k column
         assert recall_val > 0.0, f"recall should be > 0, got {recall_val}"
 
+    def test_e2e_tokens_loaded_nonzero(
+        self,
+        qa_file: Path,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Regression: tokens_loaded > 0 through main() with conv-* ids.
+
+        content_lookup receives post-translation corpus ids; it must
+        forward-map them back to store ids (sqlite rowids) before calling
+        find_memory, otherwise tokens_loaded silently reads 0.
+        """
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "layer1",
+                "--dataset",
+                str(qa_file),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 0
+
+        content = results_path.read_text(encoding="utf-8")
+        data_rows = [
+            line
+            for line in content.strip().splitlines()
+            if line.startswith("|") and "recall" not in line and "----" not in line
+        ]
+        assert len(data_rows) == 1
+        cells = [c.strip() for c in data_rows[0].split("|") if c.strip()]
+        tokens_val = int(cells[6])  # tokens_loaded column
+        assert tokens_val > 0, f"tokens_loaded should be > 0, got {tokens_val}"
+
     def test_two_variants_gate_pass(
         self,
         qa_file: Path,
         corpus_file: Path,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Two identical variants → gate passes (equal recall)."""
         import eval.run_eval as runner_mod
 
         results_path = tmp_path / "RESULTS.md"
-        runner_mod.RESULTS_PATH = results_path
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
 
         exit_code = main(
             [
@@ -642,6 +690,7 @@ class TestMainCLI:
         qa_file: Path,
         corpus_file: Path,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Second variant with lower recall → gate fails, exit code 1.
 
@@ -652,7 +701,7 @@ class TestMainCLI:
         from eval.metrics import MetricReport
 
         results_path = tmp_path / "RESULTS.md"
-        runner_mod.RESULTS_PATH = results_path
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
 
         call_count = 0
         original_run = runner_mod._run_variant
@@ -771,12 +820,13 @@ class TestMainCLI:
         qa_file: Path,
         corpus_file: Path,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Two variants produce exactly 2 data rows in RESULTS.md."""
         import eval.run_eval as runner_mod
 
         results_path = tmp_path / "RESULTS.md"
-        runner_mod.RESULTS_PATH = results_path
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
 
         main(
             [
@@ -806,13 +856,14 @@ class TestMainCLI:
         qa_file: Path,
         corpus_file: Path,
         tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Second variant raises ValueError → exit code 2."""
         import eval.run_eval as runner_mod
         from eval.metrics import MetricReport
 
         results_path = tmp_path / "RESULTS.md"
-        runner_mod.RESULTS_PATH = results_path
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
 
         call_count = 0
         original_run = runner_mod._run_variant
@@ -851,13 +902,19 @@ class TestMainCLI:
         finally:
             runner_mod._run_variant = original_run
 
-    def test_default_k(self, qa_file: Path, corpus_file: Path, tmp_path: Path) -> None:
+    def test_default_k(
+        self,
+        qa_file: Path,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Default k from metrics.DEFAULT_K is used when --k is not specified."""
         import eval.run_eval as runner_mod
         from eval.metrics import DEFAULT_K
 
         results_path = tmp_path / "RESULTS.md"
-        runner_mod.RESULTS_PATH = results_path
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
 
         exit_code = main(
             [

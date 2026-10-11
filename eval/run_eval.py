@@ -146,8 +146,9 @@ def _ingest_corpus(
     ``content`` fields.  Each document is embedded via *provider* and
     stored in a default room (``eval``).  The ``id`` field becomes the
     idempotency key; the store assigns an auto-generated numeric
-    ``memory_id`` (sqlite rowid).  The corpus ``id`` and store ``memory_id
-    `` are **not** the same — ``source_chunk_ids`` in QA pairs must
+    ``memory_id`` (sqlite rowid).  The corpus ``id`` and the store
+    ``memory_id`` are **not** the same — ``source_chunk_ids`` in QA
+    pairs must
     reference the **corpus ids**, and this function returns a mapping
     from corpus ids to store ids so the eval harness can translate
     between them.
@@ -266,9 +267,16 @@ def _run_variant(
     def wrapped_retrieve(pair: QAPair) -> list[Hit]:
         return translate_hits(retriever(pair))
 
-    # content_lookup: memory_id -> content string (for token counting)
+    # content_lookup: memory_id -> content string (for token counting).
+    # batch_eval passes hit ids AFTER translate_hits, so they are corpus
+    # ids; find_memory expects store ids (sqlite rowids).  Forward-map
+    # corpus ids back to store ids.  Without a map (id_map is None) hits
+    # already carry store ids and pass through unchanged.
+    forward_map: dict[str, str] = id_map or {}
+
     def content_lookup(memory_id: str) -> str | None:
-        mem = store.find_memory(memory_id)
+        store_id = forward_map.get(memory_id, memory_id)
+        mem = store.find_memory(store_id)
         return mem["content"] if mem else None
 
     report = batch_eval(qa_pairs, wrapped_retrieve, content_lookup=content_lookup, k=k)
