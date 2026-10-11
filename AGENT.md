@@ -39,8 +39,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.8 — layer 2 hybrid + rank fusion (baseline B) — done 2026-10-11 (221 tests, RRF hand-verified, CLI lift 0.39→0.94 recall@3)
 - [x] 0.9 — layer 3 cross-encoder rerank (baseline C) — done 2026-10-11 (251 tests, no-injection property tested, cross-process determinism)
 - [x] 0.10 — layer 4 room routing — done 2026-10-11 (PlacementConfig knobs, write-order determinism, routing_latency_s column)
-- [ ] 0.11 — layer 5 positional bias ← NEXT
-- [ ] 0.12 — layer 6 strand spreading
+- [x] 0.11 — layer 5 positional bias — done 2026-10-11 (325 tests, sum-checkable boosts, monotonicity properties bind production methods)
+- [ ] 0.12 — layer 6 strand spreading ← NEXT
 - [ ] 0.13 — layer 7 trajectory prior
 - [ ] 0.14 — layer 8 decision routing (conditional on 4/7 kept)
 - [ ] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec)

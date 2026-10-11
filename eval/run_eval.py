@@ -37,6 +37,7 @@ from eval.layer1 import Layer1Retriever
 from eval.layer2 import Layer2Retriever
 from eval.layer3 import Layer3Retriever
 from eval.layer4 import Layer4Retriever
+from eval.layer5 import Layer5Retriever
 from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
 from eval.store import MemoryStore
@@ -67,6 +68,7 @@ _VARIANT_REGISTRY: dict[str, type] = {
     "layer2": Layer2Retriever,
     "layer3": Layer3Retriever,
     "layer4": Layer4Retriever,
+    "layer5": Layer5Retriever,
 }
 """Dispatch table for retrieval variants.
 
@@ -293,7 +295,7 @@ def _run_variant(
     timings = report.timings
     mean_latency = sum(t.total for t in timings) / len(timings) if timings else 0.0
 
-    # Compute mean routing latency from retriever (layer4 only; 0 for others)
+    # Compute mean routing latency from retriever (layer4/layer5 forward it)
     routing_latency = 0.0
     if hasattr(retriever, "routing_seconds") and qa_pairs:
         routing_latency = retriever.routing_seconds / len(qa_pairs)

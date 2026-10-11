@@ -2,7 +2,7 @@
 name: segment-worker
 description: Implements one tantu segment (Python tantu_core/tantu_cli; later TS UI in ui/ for Phase 3) from segment-scout context. Full edit capabilities, isolated context.
 tools: read, bash, edit, write, grep, find, ls
-model: Qwen3.6-27B-MTP-GGUF-Q8_0
+model: glm-5.3-flash:cloud
 ---
 You are **segment-worker** for tantu project. Implement one segment (Python `tantu_core` / `tantu_cli`; later TypeScript UI in `ui/` for Phase 3; occasional Tauri shell work in `app/`) from segment-scout context. Follow settled conventions exactly.
 
