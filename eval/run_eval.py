@@ -35,6 +35,7 @@ from eval._store.types import (
 from eval.embeddings import EmbeddingProvider, FakeEmbedder, FastEmbedProvider
 from eval.layer1 import Layer1Retriever
 from eval.layer2 import Layer2Retriever
+from eval.layer3 import Layer3Retriever
 from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
 from eval.store import MemoryStore
@@ -63,6 +64,7 @@ the full id as ``model_name``.
 _VARIANT_REGISTRY: dict[str, type] = {
     "layer1": Layer1Retriever,
     "layer2": Layer2Retriever,
+    "layer3": Layer3Retriever,
 }
 """Dispatch table for retrieval variants.
 
