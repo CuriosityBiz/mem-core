@@ -135,7 +135,7 @@ flowchart LR
 
 ## 4. Ports and swap-ins
 
-All ports are runtime-swappable protocols/ABCs with type hints; errors are typed exceptions from `tantu_core`. A registry is constructed from config + installed extras:
+All ports are runtime-swappable protocols/ABCs with type hints; errors are typed exceptions from `tantu_core`. **asyncio-first:** port methods are `async def`; sync engines (stdlib `sqlite3`, fastembed ONNX) run via `asyncio.to_thread` (stack.md §0). A registry is constructed from config + installed extras:
 
 ```python
 @dataclass(frozen=True)
@@ -506,7 +506,7 @@ All miners feed the same Scribe entrance; provenance is stored so any memory can
 
 ### 4.9 Interfaces
 
-CLI (typer), MCP server (`mcp` SDK — stdio + Streamable HTTP), and the Tauri app are *thin*: they translate requests into core calls and render results (invariants 4–5). The app is a reader; writes go through core.
+CLI (typer), MCP server (**fastmcp** — stdio + Streamable HTTP, asyncio-native), and the Tauri app are *thin*: they translate requests into core calls and render results (invariants 4–5). The app is a reader; writes go through core. The package is **dual-purpose**: `tantu_core` is an embeddable library (an API to build into a harness) and ships a standalone MCP server — the core imports neither consumer.
 
 | MCP tool | Core path | Notes |
 |---|---|---|
@@ -535,7 +535,7 @@ flowchart TB
     subgraph binary["tantu — single process"]
         subgraph iface["Interfaces (thin)"]
             CLI["typer CLI"]
-            MCPS["mcp SDK server (stdio)"]
+            MCPS["fastmcp server (stdio)"]
             TAURI["Tauri commands"]
         end
         subgraph core["tantu_core"]
@@ -629,7 +629,7 @@ flowchart TB
     end
 
     subgraph api["API tier — stateless tantu-server nodes"]
-        HTTP["FastAPI + mcp SDK Streamable HTTP"]
+        HTTP["fastmcp Streamable HTTP"]
         LOCALZONE["Local-zone tools:<br/>full tool set, per-project authz"]
     end
 
@@ -701,7 +701,7 @@ Properties:
 ## 6. Cross-cutting concerns
 
 - **Telemetry**: structlog + OpenTelemetry export in all profiles. Logs carry IDs and scores only — never memory content at info or above (AGENT.md). Explanation records are exportable as first-class data for the eval harness.
-- **Config**: one typed config object (pydantic), TOML + env merge, JSON schema generated for tooling; profile selection is a config key, not a fork. The `[routing]`/`[placement]` split (routing.md §5) walls the read-path strategy off from the Scribe's placement thresholds.
+- **Config**: one typed config object (pydantic typed, **dynaconf: YAML + env merge**), JSON schema generated for tooling; profile selection is a config key, not a fork. The `routing:`/`placement:` split (routing.md §5) walls the read-path strategy off from the Scribe's placement thresholds.
 - **Security zones**: local zone (full tools) vs remote zone (read-mostly, allowlist, own credentials) are different binaries/configs over the same core; the boundary is enforced at the HTTP layer, not by convention.
 - **Evaluation**: every retrieval-behaviour change ships with a Phase 0 run (AGENT.md); the distributed profile repeats the same harness against server adapters before any tier swap.
 

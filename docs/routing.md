@@ -154,28 +154,26 @@ Benchmarks to watch (all community/vendor-run, protocols differ): JevBench v1.4 
 
 ## 5. Configuration sketch
 
-One config object, TOML + env merge, JSON schema for tooling (design.md §6). Per-project override is a config key, not a fork.
+One config object, YAML + env merge via dynaconf, JSON schema for tooling (design.md §6). Per-project override is a config key, not a fork.
 
-```toml
+```yaml
 # Walker attention (read path)
-[routing]
-strategy = "centroid"        # centroid | loci | decision | composite
-top_k = 3                    # rooms visited per recall
-min_score = 0.5              # score floor — starting guess (AGENT.md); calibrate in Phase 0
+routing:
+  strategy: centroid          # centroid | loci | decision | composite
+  top_k: 3                    # rooms visited per recall
+  min_score: 0.5              # score floor — starting guess (AGENT.md); calibrate in Phase 0
+  loci:                       # used by strategy "loci" and by "composite"
+    prior_weight: 0.3         # λ: blend of the room_transitions prior
+    require_walk_state: false  # fall back to pure centroid when no walk state
+  decision:                   # opt-in extra: tantu[jev]; absent by default
+    model: laya                # laya | jevos | gliner-decide | ollama:tev1 | http://…
+    escalate: on_ambiguity    # always | on_ambiguity | never (composite only)
+    max_options: 64           # rooms per call; more than this → centroid pre-filter (§9.4)
 
-[routing.loci]                # used by strategy = "loci" and by "composite"
-prior_weight = 0.3            # λ: blend of the room_transitions prior
-require_walk_state = false    # fall back to pure centroid when no walk state
-
-[routing.decision]            # opt-in extra: tantu[jev]; absent by default
-model = "laya"                # laya | jevos | gliner-decide | ollama:tev1 | http://…
-escalate = "on_ambiguity"     # always | on_ambiguity | never (composite only)
-max_options = 64              # rooms per call; more than this batches the question
-
-# Scribe placement (write path) — NOT affected by [routing]
-[placement]
-room_fit_threshold = 0.75     # starting guess (AGENT.md); calibrate
-new_room_min_distance = 0.5   # starting guess (AGENT.md); calibrate
+# Scribe placement (write path) — NOT affected by routing
+placement:
+  room_fit_threshold: 0.75    # starting guess (AGENT.md); calibrate
+  new_room_min_distance: 0.5   # starting guess (AGENT.md); calibrate
 ```
 
 ## 6. Phase 0 gates, metrics, property tests

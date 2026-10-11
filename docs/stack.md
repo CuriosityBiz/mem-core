@@ -4,6 +4,8 @@ The active dependency catalogue for the Python reference implementation, mirrori
 
 **Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `tantu_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end).
 
+**Code platform (AGENT.md conventions):** Python **3.15+** floor; **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines; one class per file, ports module holds the interfaces, adapters live per-implementation.
+
 ## 0. The port list — the battery slots
 
 | Port (Protocol in tantu_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
@@ -18,7 +20,7 @@ The active dependency catalogue for the Python reference implementation, mirrori
 | `Router` (room routing) | our code — config strategies (centroid default) | loci prior, composite cascade, scripted adapters | — (no package; see routing.md) |
 | `DecisionModel` (typed decisions) | none until Phase 0 picks one — opt-in extra `tantu[jev]` | laya, jevos, gliner-decide, Ollama tev1/kev; hosted Jev (distributed profile only) | candidates + licences: routing.md §4 (cc-by-nc entry excluded) |
 | `Miner` (ingestion sources) | filesystem + transcripts + markdown | wiki, web, PDF, git, code, live-watch | see §5 |
-| `Transport` (interfaces) | CLI + MCP stdio | MCP Streamable HTTP (FastAPI), Tauri app | mcp 2.3.0 (official SDK), typer 0.27.2, fastapi 0.142.2 |
+| `Transport` (interfaces) | CLI + MCP stdio (**fastmcp**) | MCP Streamable HTTP (fastmcp native), Tauri app | fastmcp 2.x (asyncio-native — verify at adoption), typer 0.27.2 |
 | `Telemetry` | structlog | OpenTelemetry export | structlog 26.1.0, opentelemetry-api 1.45.0 |
 
 Rank fusion, routing, positional bias and spreading are **our own code** on top of these ports — no package gives us the walk, which is the point: the walk is the product; the engines are commodities.
@@ -53,7 +55,8 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 ## 4. Configuration and validation
 
-- **pydantic 2.13.5** — the typed config object, with JSON schema generated for tooling (design.md §6). One config object, TOML + env merge.
+- **pydantic 2.13.5** — the typed config object, with JSON schema generated for tooling (design.md §6). One config object, loaded via **dynaconf**: YAML files + env merge.
+- **dynaconf (latest 3.x — verify at adoption)** — the settings loader: YAML + env merge, layered per profile. All tunables, model ids/dimensions and the model-cache directory live here; HF/fastembed models download once into the configured cache and are never re-downloaded.
 - **platformdirs 4.12.3** — cross-platform data locations (AGENT.md invariant 6: no hard-coded paths).
 
 ## 5. Miners: how memories get written
@@ -81,7 +84,7 @@ Every policy must emit the same explanation record (routing scores, boosts, fina
 
 ## 6a. Interfaces: MCP, CLI, UI
 
-- **mcp 2.3.0** — the official MCP SDK (Python). stdio (for Claude Code and local clients) and Streamable HTTP transports — exactly PLAN.md Phase 2 (stdio) and Phase 5 (HTTP + OAuth). MCP tools (`tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`) stay thin wrappers over `tantu_core` (invariants 4/5).
+- **fastmcp (2.x — verify at adoption)** — the MCP server framework (asyncio-native; stdio for Claude Code and local clients, Streamable HTTP for the later remote profile, PLAN.md Phase 2). MCP tools (`tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`) stay thin wrappers over `tantu_core` (invariants 4/5).
 - **typer 0.27.2** — the CLI surface (`save | recall | status | enter | walk | mine | mcp`), with **rich 15.0.0** for terminal output.
 - **FastAPI 0.142.2** — the HTTP transport and the Phase-5 remote zone (rate limits, project allowlist, its own credentials).
 - **Tauri 2** — the desktop app per PLAN.md Phase 3; the Tauri sidecar spawns `tantu mcp` over stdio — the app is a reader; graph viz in `ui/` with WebGL libs (sigma.js / cytoscape.js — test on Linux webviews early, per PLAN).

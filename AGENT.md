@@ -73,7 +73,13 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 
 ## Conventions
 
-- Python 3.11+ (floor documented in `pyproject.toml`). `ruff check` and `ruff format` must pass; type-check with `mypy` or `pyright` on `tantu_core`.
+- Python **3.15+** (floor documented in `pyproject.toml`; use current-stdlib features — lazy imports for heavy/optional dependencies). `ruff check` and `ruff format` must pass; type-check with `mypy` or `pyright` on `tantu_core`.
+- **Coverage ≥80%**, enforced via `--cov-fail-under` in the pytest config (wired in segment 0.1) — part of every segment's Verify gate.
+- **Imports at the top of the file.** The only exception: optional or lazy imports (inside functions or guarded by extras) for opt-in engines and heavy runtimes.
+- **Module structure:** the ports module defines the interfaces; each implementation gets its own file under its subsystem's adapters module; **one class per file**; interfaces import nothing from implementations — no circular imports.
+- **asyncio-first:** core pipelines (Scribe/Walker) and port methods are `async def`; sync engines (stdlib `sqlite3`, fastembed ONNX) run via `asyncio.to_thread` — no async DB driver on the default path (storage bullet below).
+- **Documentation:** docstrings on every public module, class and function. The package is **dual-purpose** — an embeddable library (an API to build into a harness) and a standalone MCP server (fastmcp) — and the core imports neither consumer (invariants 4–5).
+- **Models from Hugging Face:** model ids, dimensions and cache directory are settings keys; models download **once** into the configured cache (platformdirs user cache by default) and are never re-downloaded (invariant 3's first-run-download exception).
 
 - Errors: define exception hierarchies in `tantu_core`; the CLI translates them to user-facing messages. Never swallow exceptions silently.
 
@@ -83,7 +89,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 
 - Dependencies land behind a port (docs/stack.md lists them): every new dependency needs a row there — version, maintenance status, licence, and why. Re-verify status and licence at adoption time; embedded-database projects die young (kuzu, cozo are the cautionary tales).
 
-- Tunable numbers (similarity thresholds, boost weights, decay rates) live in one config object with documented defaults. The values in the design notes (e.g. 0.75 and 0.5 routing thresholds) are **starting guesses to be calibrated**, not facts.
+- Tunable numbers (similarity thresholds, boost weights, decay rates) live in the one **dynaconf settings object** (YAML + env merge) with documented defaults. The values in the design notes (e.g. 0.75 and 0.5 routing thresholds) are **starting guesses to be calibrated**, not facts.
 
 - Every retrieval returns an explanation record (routing scores, boosts applied, final rank) so the inspector UI can display it. Do not add retrieval logic that cannot explain itself.
 

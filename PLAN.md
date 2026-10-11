@@ -100,7 +100,7 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - `tantu save | recall | status | enter | walk`.
 
-- MCP server over stdio: `tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`.
+- MCP server over stdio (**fastmcp**): `tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`.
 
 - Claude Code integration: periodic save, pre-compaction save, session-end update, all calling the `tantu` CLI (no shell scripts). Measure hook latency in practice; if per-invocation interpreter startup is noticeable, the fallback is a small local daemon (long-lived MCP process holding warm embeddings), not a rewrite.
 
