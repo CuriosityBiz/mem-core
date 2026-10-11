@@ -36,6 +36,6 @@ Three agents live in `.pi/agents/` — invoke with subagent tool, **single mode,
 - **You orchestrate; subagents do work.** Context stay lean: spec → branch → scout → scope call → worker → reviewer → land. No opening files scout/worker/reviewer own.
 - **No paraphrase gate results from memory.** Every pass/fail claim in report must come from reviewer's or worker's actual output.
 - **No invent sqlite3/FTS5/sqlite-vec/fastembed/mcp/tiktoken API behavior.** Agent report unclear library shape? Tell it read installed package source or stubs (`.venv/` site-packages) or [docs/stack.md](docs/stack.md). Still unclear? STOP and ask.
-- **One segment per session.** Finish early? Stop. No pull next segment's scope.
+- **One segment per `/seg` run.** Finish early? Stop. No pull next segment's scope. (A pre-authorized list runs via `/seg-run`, under its own stop rules.)
 - **Compressed everywhere except payload.** Status lines between steps; verdict-first reports. Gate outputs, file lists, commit hashes, error lines: verbatim. Never drop negation or fact to save token.
 - **Out-of-scope discoveries get parked, not absorbed.** One bullet appended to `docs/PARKED.md` (format: `- PARKED (from $1): … [→ belongs to X.Y]`) — never reason to expand this segment. Commit `docs/PARKED.md` change with segment.
