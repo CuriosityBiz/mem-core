@@ -73,7 +73,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 
 ## Conventions
 
-- Python **3.15+** (floor documented in `pyproject.toml`; use current-stdlib features — lazy imports for heavy/optional dependencies). `ruff check` and `ruff format` must pass; type-check with `mypy` or `pyright` on `tantu_core`.
+- Python **3.14+** (floor documented in `pyproject.toml`). Dependency validation 2026-10-10 (uv resolution against CPython 3.15.0rc2): 26 of 28 stack packages resolve clean for cp315 — including all the Rust-backed wheels and fastmcp — but **fastembed→onnxruntime and sentence-transformers→torch have no cp315 wheels, stable or pre-release**, blocking the default embedding profile. Bump the floor to 3.15 when onnxruntime ships cp315 stable; re-run the validation then. Note: 3.15 has **no lazy-import feature** (checked against rc2's `__future__`) — the optional-import exception in the guideline below uses function-level imports or `importlib.util.LazyLoader`. `ruff check` and `ruff format` must pass; type-check with `mypy` or `pyright` on `tantu_core`.
 - **Coverage ≥80%**, enforced via `--cov-fail-under` in the pytest config (wired in segment 0.1) — part of every segment's Verify gate.
 - **Imports at the top of the file.** The only exception: optional or lazy imports (inside functions or guarded by extras) for opt-in engines and heavy runtimes.
 - **Module structure:** the ports module defines the interfaces; each implementation gets its own file under its subsystem's adapters module; **one class per file**; interfaces import nothing from implementations — no circular imports.

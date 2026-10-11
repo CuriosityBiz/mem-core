@@ -4,7 +4,7 @@ The active dependency catalogue for the Python reference implementation, mirrori
 
 **Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `tantu_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end).
 
-**Code platform (AGENT.md conventions):** Python **3.15+** floor; **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines; one class per file, ports module holds the interfaces, adapters live per-implementation.
+**Code platform (AGENT.md conventions):** Python **3.14+** floor (validated 2026-10-10: onnxruntime/torch have no cp315 wheels, so 3.15 would block fastembed and sentence-transformers — bump when onnxruntime ships cp315 stable); **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines (function-level imports or `importlib.util.LazyLoader` — 3.15 has no native lazy-import feature); one class per file, ports module holds the interfaces, adapters live per-implementation.
 
 ## 0. The port list — the battery slots
 
@@ -41,7 +41,7 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 ## 3. Embeddings and rerankers (the ML runtimes)
 
-- **fastembed 0.8.1** — default `EmbeddingProvider` + `Reranker`: in-process ONNX, downloads and caches models on first run, supports local cross-encoder reranking. Matches AGENT.md's ONNX plan and the first-run-download exception (invariant 3).
+- **fastembed 0.8.1** — default `EmbeddingProvider` + `Reranker`: in-process ONNX, downloads and caches models on first run, supports local cross-encoder reranking. Matches AGENT.md's ONNX plan and the first-run-download exception (invariant 3). *3.15 note: blocked by onnxruntime wheels — see the platform paragraph above; fine on the 3.14 floor.*
 - **sentence-transformers 6.1.0** — the heavier full-featured alternative embedding provider (torch-based); opt-in extra, not default — it drags in PyTorch. Beyond alternative embeddings it is the fine-tuning, SetFit and CrossEncoder escape hatch (a `Reranker` swap-in and the Phase 4 classifier-experiment path), always behind the port, never a hard dependency.
 - **Ollama (via its HTTP API)** — the supported server-side provider per PLAN.md.
 - Token math for tiered loading and chunk sizing: **tiktoken 0.14.0**.
