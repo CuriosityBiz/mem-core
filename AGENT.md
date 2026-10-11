@@ -36,8 +36,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.5 — metrics (recall@k, MRR, tokens, latency, write cost) — done 2026-10-10 (42 tests, 100% module coverage, ruff clean)
 - [x] 0.6 — embeddings + layer 1 (baseline A) — done 2026-10-10 (28 tests, 168 total, cov 98.55%)
 - [x] 0.7 — harness runner + RESULTS.md — done 2026-10-11 (30 tests, 198 total cov 98.58%, PASS after tokens id-map fix; 2 red rounds + resume)
-- [ ] 0.8 — layer 2 hybrid + rank fusion (baseline B) ← NEXT
-- [ ] 0.9 — layer 3 cross-encoder rerank (baseline C)
+- [x] 0.8 — layer 2 hybrid + rank fusion (baseline B) — done 2026-10-11 (221 tests, RRF hand-verified, CLI lift 0.39→0.94 recall@3)
+- [ ] 0.9 — layer 3 cross-encoder rerank (baseline C) ← NEXT
 - [ ] 0.10 — layer 4 room routing
 - [ ] 0.11 — layer 5 positional bias
 - [ ] 0.12 — layer 6 strand spreading
