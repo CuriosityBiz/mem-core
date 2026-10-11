@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.whl
+
+# Virtual env
+.venv/
+
+# Model caches
+fastembed/
+huggingface/
+.cache/huggingface/
+.cache/fastembed/
+
+# Eval data (imported datasets, git-ignored)
+eval/data/
+
+# SQLite databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Tooling caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+hypothesis/
+
+# IDE
+.vscode/
+.idea/
