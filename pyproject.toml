@@ -26,7 +26,7 @@ testpaths = ["src", "eval"]
 addopts = "--cov --cov-fail-under=80 --no-cov-on-fail"
 
 [tool.ruff]
-src = ["src"]
+src = ["src", "eval"]
 target-version = "py314"
 
 [tool.ruff.format]
