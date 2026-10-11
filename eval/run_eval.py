@@ -36,6 +36,7 @@ from eval.embeddings import EmbeddingProvider, FakeEmbedder, FastEmbedProvider
 from eval.layer1 import Layer1Retriever
 from eval.layer2 import Layer2Retriever
 from eval.layer3 import Layer3Retriever
+from eval.layer4 import Layer4Retriever
 from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
 from eval.store import MemoryStore
@@ -65,6 +66,7 @@ _VARIANT_REGISTRY: dict[str, type] = {
     "layer1": Layer1Retriever,
     "layer2": Layer2Retriever,
     "layer3": Layer3Retriever,
+    "layer4": Layer4Retriever,
 }
 """Dispatch table for retrieval variants.
 
@@ -79,10 +81,10 @@ and conforming to :class:`~eval.metrics.RetrievalCallable`.
 _RESULTS_HEADER = (
     "| date | model_id | variant | dataset_tag | "
     "recall@k | mrr | tokens_loaded | mean_latency_s | "
-    "write_cost_time_s | write_cost_count | per_ability |\n"
+    "routing_latency_s | write_cost_time_s | write_cost_count | per_ability |\n"
     "|------|----------|---------|-------------|"
     "----------|-----|---------------|----------------|"
-    "-------------------|------------------|-------------|\n"
+    "-----------------|-------------------|------------------|-------------|\n"
 )
 
 RESULTS_PATH: Path = Path(__file__).parent / "RESULTS.md"
@@ -103,6 +105,7 @@ def _append_results(
     dataset_tag: str,
     report: MetricReport,
     mean_latency: float,
+    routing_latency: float = 0.0,
 ) -> None:
     """Append a single run row to *path* (creating the file if needed).
 
@@ -122,6 +125,7 @@ def _append_results(
         f"| {report.mrr:.4f} "
         f"| {report.tokens_loaded} "
         f"| {mean_latency:.6f} "
+        f"| {routing_latency:.6f} "
         f"| {wc_time:.6f} "
         f"| {wc_count} "
         f"| {_format_per_ability(report.per_ability)} |"
@@ -289,6 +293,11 @@ def _run_variant(
     timings = report.timings
     mean_latency = sum(t.total for t in timings) / len(timings) if timings else 0.0
 
+    # Compute mean routing latency from retriever (layer4 only; 0 for others)
+    routing_latency = 0.0
+    if hasattr(retriever, "routing_seconds") and qa_pairs:
+        routing_latency = retriever.routing_seconds / len(qa_pairs)
+
     _append_results(
         RESULTS_PATH,
         model_id=provider.model_id(),
@@ -296,6 +305,7 @@ def _run_variant(
         dataset_tag=dataset_tag,
         report=report,
         mean_latency=mean_latency,
+        routing_latency=routing_latency,
     )
 
     print(f"variant={variant_name} recall@{k}={report.recall:.4f} mrr={report.mrr:.4f}")
