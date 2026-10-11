@@ -32,8 +32,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
 - [x] 0.2 — dataset contract (transcript export + QA-pair schema) — done 2026-10-10 (26 tests, cov 99.5%)
 - [x] 0.3 — chunking, turn-based default — done 2026-10-10 (57 tests, property-tested, PASS round 1)
-- [ ] 0.4 — shared store (SQLite + sqlite-vec + FTS5, fallback) ← NEXT
-- [ ] 0.5 — metrics (recall@k, MRR, tokens, latency, write cost)
+- [x] 0.4 — shared store (SQLite + sqlite-vec + FTS5, fallback) — done 2026-10-10 (98 tests, non-unit vec0≡exact-scan verified)
+- [ ] 0.5 — metrics (recall@k, MRR, tokens, latency, write cost) ← NEXT
 - [ ] 0.6 — embeddings + layer 1 (baseline A)
 - [ ] 0.7 — harness runner + RESULTS.md
 - [ ] 0.8 — layer 2 hybrid + rank fusion (baseline B)
