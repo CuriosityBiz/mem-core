@@ -29,8 +29,8 @@ Implementation plans live in `docs/plan/` — one dated file per plan, named `do
 
 Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-10-10-phase0-1.md](docs/plan/2026-10-10-phase0-1.md) (Phase 0 → Phase 1).
 
-- [ ] 0.1 — project scaffold (pyproject + package inits) ← NEXT
-- [ ] 0.2 — dataset contract (transcript export + QA-pair schema)
+- [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
+- [ ] 0.2 — dataset contract (transcript export + QA-pair schema) ← NEXT
 - [ ] 0.3 — chunking, turn-based default
 - [ ] 0.4 — shared store (SQLite + sqlite-vec + FTS5, fallback)
 - [ ] 0.5 — metrics (recall@k, MRR, tokens, latency, write cost)
