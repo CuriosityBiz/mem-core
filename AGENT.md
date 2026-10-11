@@ -34,8 +34,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.3 — chunking, turn-based default — done 2026-10-10 (57 tests, property-tested, PASS round 1)
 - [x] 0.4 — shared store (SQLite + sqlite-vec + FTS5, fallback) — done 2026-10-10 (98 tests, non-unit vec0≡exact-scan verified)
 - [x] 0.5 — metrics (recall@k, MRR, tokens, latency, write cost) — done 2026-10-10 (42 tests, 100% module coverage, ruff clean)
-- [ ] 0.6 — embeddings + layer 1 (baseline A) ← NEXT
-- [ ] 0.7 — harness runner + RESULTS.md
+- [x] 0.6 — embeddings + layer 1 (baseline A) — done 2026-10-10 (28 tests, 168 total, cov 98.55%)
+- [ ] 0.7 — harness runner + RESULTS.md ← NEXT
 - [ ] 0.8 — layer 2 hybrid + rank fusion (baseline B)
 - [ ] 0.9 — layer 3 cross-encoder rerank (baseline C)
 - [ ] 0.10 — layer 4 room routing
