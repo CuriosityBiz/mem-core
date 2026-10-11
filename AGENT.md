@@ -35,8 +35,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.4 — shared store (SQLite + sqlite-vec + FTS5, fallback) — done 2026-10-10 (98 tests, non-unit vec0≡exact-scan verified)
 - [x] 0.5 — metrics (recall@k, MRR, tokens, latency, write cost) — done 2026-10-10 (42 tests, 100% module coverage, ruff clean)
 - [x] 0.6 — embeddings + layer 1 (baseline A) — done 2026-10-10 (28 tests, 168 total, cov 98.55%)
-- [ ] 0.7 — harness runner + RESULTS.md ← NEXT
-- [ ] 0.8 — layer 2 hybrid + rank fusion (baseline B)
+- [x] 0.7 — harness runner + RESULTS.md — done 2026-10-11 (30 tests, 198 total cov 98.58%, PASS after tokens id-map fix; 2 red rounds + resume)
+- [ ] 0.8 — layer 2 hybrid + rank fusion (baseline B) ← NEXT
 - [ ] 0.9 — layer 3 cross-encoder rerank (baseline C)
 - [ ] 0.10 — layer 4 room routing
 - [ ] 0.11 — layer 5 positional bias
@@ -112,7 +112,8 @@ tantu status                # CLI smoke test
 Evaluation harness:
 
 ```sh
-cd eval && python run_eval.py --config configs/baseline.yaml
+python -m eval.run_eval --model all-MiniLM-L6-v2 --variant layer1 \
+    --dataset eval/data/my_qa.json --corpus eval/data/my_corpus.json
 ```
 
 *(Commands are the intended interface; update this section as the code lands.)*
