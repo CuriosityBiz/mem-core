@@ -8,7 +8,7 @@ Design memo for the Walker's first gate: how a recall decides **which rooms to v
 |---|---|---|
 | Question | Which room does a new memory *live in*? | Which rooms do I *visit* for this query? |
 | Path | Write — deterministic, no LLM (invariant 1) | Read — first cascade gate |
-| Swappable? | **No.** Thresholds are calibrated config (`room_fit_threshold` 0.75, `new_room_min_distance` 0.5 — AGENT.md starting guesses); merge/split is a separate PLAN.md open question | **Yes — the subject of this memo**, behind the `Router` port |
+| Swappable? | **No.** Thresholds are calibrated config (`room_fit_threshold` 0.75, `new_room_min_distance` 0.5 — AGENT.md starting guesses); merge/split is decided — deterministic offline consolidation pass (2026-10-10, [open-questions.md](open-questions.md) §2) | **Yes — the subject of this memo**, behind the `Router` port |
 | Why fixed | Palace stability: memories must not migrate rooms because the recall router changed; the walk's spatial statistics (`room_transitions`) assume placement is stationary | Routing is a recall-time hypothesis about *attention*; changing it must never mutate the store |
 | Explanation | Recorded at write time (the chosen `room_id`) | `ExplanationRecord.routing_scores` on every recall |
 
@@ -206,11 +206,11 @@ Adopted with open question 9.1 resolved as the full move. Applied changes:
 
 ## 9. Open questions
 
-1. **`route_scores` ownership** — *resolved 2026-10-10*: full move to the `Router` port. A scripted escape hatch, if ever needed, is a scripted `Router` adapter (same rhai/WASM machinery as `ScoringPolicy`), not a `ScoringPolicy` method. One decision type per interface.
+1. **`route_scores` ownership** — *resolved 2026-10-10*: full move to the `Router` port. A scripted escape hatch, if ever needed, is a scripted `Router` adapter (same machinery as `ScoringPolicy` — Python: RestrictedPython per stack.md §6; Rust: rhai; WASM/wasmtime at level 3), not a `ScoringPolicy` method. One decision type per interface.
 2. **Room criteria format** for decision models — *resolved 2026-10-10*: baseline ships name-only; auto-derived top-terms (FTS5-derived, regenerable per invariant 2) are a Phase 0 eval variant, adopted only on measured recall lift. Below ~50 rooms the question is moot (≤255 option ceiling).
 3. **Routing cache**: deterministic scores make (query hash, walk position, router_id) cacheable within a session; worth it only if measured. Centroid routing is sub-ms — parked until Phase 0 latency data says otherwise (see [open-questions.md](open-questions.md) §7).
 4. **Options ceiling** — *resolved 2026-10-10*: the batching rule is a centroid pre-filter — the DecisionModel never sees more than `max_options` rooms; no batched `choice` calls, one deterministic rule.
 5. **Distributed profile**: warm router service with centroid-cache invalidation over the bus (design.md §5.3 pattern) — design when the tier exists.
 6. **Calibration**: gate thresholds (e.g. the ambiguity `noul` floor) calibrated on our own held-out data before automated escalation; never trust raw probabilities.
-7. **Phase 4 sharing**: does the supersession classifier share the `DecisionModel` port with routing? Proposal: same port, separate adapter and `model_id` — one interface, two consumers, distinct audit trails.
+7. **Phase 4 sharing** — *resolved*: the supersession classifier shares the `DecisionModel` port with routing — same port, separate adapter and `model_id` — one interface, two consumers, distinct audit trails (wired in design.md §4.6 and PLAN.md Phase 4).
 8. **Custom per-user router** (jevlike/Kev/Bespoke recipes): train a tiny scorer on the user's own palace labels — offline, deterministic, never touches verbatim text. Phase 4+ material; the differentiation no hosted memory system can copy.
