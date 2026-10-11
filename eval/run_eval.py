@@ -38,6 +38,7 @@ from eval.layer2 import Layer2Retriever
 from eval.layer3 import Layer3Retriever
 from eval.layer4 import Layer4Retriever
 from eval.layer5 import Layer5Retriever
+from eval.layer6 import Layer6Retriever
 from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
 from eval.store import MemoryStore
@@ -69,6 +70,7 @@ _VARIANT_REGISTRY: dict[str, type] = {
     "layer3": Layer3Retriever,
     "layer4": Layer4Retriever,
     "layer5": Layer5Retriever,
+    "layer6": Layer6Retriever,
 }
 """Dispatch table for retrieval variants.
 
