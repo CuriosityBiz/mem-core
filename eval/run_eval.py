@@ -100,6 +100,7 @@ _MODEL_REGISTRY: dict[str, tuple[str, int]] = {
     "fake": ("fake", EMBEDDING_DIM),
     "all-MiniLM-L6-v2": ("sentence-transformers/all-MiniLM-L6-v2", 384),
     "snowflake-arctic-embed-m": ("snowflake/snowflake-arctic-embed-m", 768),
+    "embeddinggemma-300m": ("google/embeddinggemma-300m", 768),
     "mxbai-embed-large-v1": ("mixedbread-ai/mxbai-embed-large-v1", 1024),
 }
 """Mapping of model short names to (full fastembed id, embedding dimension).

@@ -240,3 +240,53 @@ the two auto-appended comparison sections of this run (timestamps
 2026-10-18T21:07:31, corpus qa_pairs / turn-based corpus, and
 2026-10-18T21:07:42, corpus qa_pairs_semantic / semantic corpus) —
 appended before this section, above.
+
+## Embedding model comparison — 2026-10-18T21:35:00.769165+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: google/embeddinggemma-300m
+- memories_placed: 105
+- rooms_assigned: 5
+- time_s: 0.121275
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-18T21:35:01.141541+00:00 | google/embeddinggemma-300m | layer1 | qa_pairs | 0.5882 | 0.6471 | 36286 | 0.015193 | 0.000000 | 0.000000 | 0 | information_extraction: 0.7500; knowledge_updates: 1.0000; multi_session_reasoning: 0.6250; temporal_reasoning: 0.5000; abstention: 0.0000 |
+| google/embeddinggemma-300m | layer1 | glm-5.2 | 13 | 0.6538 | 0.7308 | 29899 | 0.014160 |
+| google/embeddinggemma-300m | layer1 | glm-5.3 | 4 | 0.3750 | 0.3750 | 6387 | 0.014109 |
+| 2026-10-18T21:35:01.706885+00:00 | google/embeddinggemma-300m | layer2 | qa_pairs | 0.5882 | 0.6176 | 42212 | 0.014835 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6667; knowledge_updates: 1.0000; multi_session_reasoning: 0.6250; temporal_reasoning: 0.2500; abstention: 0.3333 |
+| google/embeddinggemma-300m | layer2 | glm-5.2 | 13 | 0.6538 | 0.6923 | 34061 | 0.015101 |
+| google/embeddinggemma-300m | layer2 | glm-5.3 | 4 | 0.3750 | 0.3750 | 8151 | 0.015212 |
+| 2026-10-18T21:35:09.290785+00:00 | google/embeddinggemma-300m | layer3 | qa_pairs | 0.5294 | 0.5294 | 44914 | 0.425857 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5833; knowledge_updates: 0.7500; multi_session_reasoning: 0.6250; temporal_reasoning: 0.7500; abstention: 0.0000 |
+| google/embeddinggemma-300m | layer3 | glm-5.2 | 13 | 0.5769 | 0.5385 | 35247 | 0.374492 |
+| google/embeddinggemma-300m | layer3 | glm-5.3 | 4 | 0.3750 | 0.5000 | 9667 | 0.377745 |
+
+## EmbeddingGemma-300m follow-up verdict (user-directed, post-0.16)
+
+`google/embeddinggemma-300m` (768d) added to the registry and run through the same
+comparison (layer1/2/3, k=3, same QA set, stratified). Head-to-head vs the pinned
+`mxbai-embed-large-v1`:
+
+| variant | gemma recall/mrr | mxbai recall/mrr |
+|---|---|---|
+| layer1 | 0.5882 / 0.6471 | 0.5882 / 0.6373 |
+| layer2 | 0.5882 / 0.6176 | 0.5588 / 0.6373 |
+| layer3 | 0.5294 / 0.5294 | 0.5000 / 0.5784 |
+
+Verdict: **competitive with the pin, within noise — pin stands.** Differences are
+1-2 pairs out of 17 (±0.059 recall per pair), far below decision confidence. Caveats
+recorded honestly: (1) 2048-token input truncation (vs mxbai's 512) — both truncate
+on oversized chunks; gemma's larger window may partly explain its layer2/3 recall
+edge, and makes the truncation question a real deployment concern either way;
+(2) the harness embeds queries with the passage embedder — no embeddinggemma
+query-task prefixes — possibly understating gemma; (3) 17 pairs cannot distinguish
+models at this margin. Revisit the shortlist only with a larger QA set.
+
+Caveat (harness): embeddinggemma's ONNX uses external weight files; the content-addressed
+cache layout symlinks each file separately and ONNX Runtime rejects external data that
+escapes its model directory. First load required hardlinking model.onnx and
+model.onnx_data into the snapshot dir (dedup preserved, same inodes). A re-download
+will recreate the broken symlinks — see PARKED.
