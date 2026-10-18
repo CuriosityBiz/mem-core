@@ -2,7 +2,7 @@
 name: verify-reviewer
 description: Verifies a tantu segment against its `docs/plan/ACTIVE.md` Verify gate and the project conventions. Read-only. The gate defines done.
 tools: read, grep, find, ls, bash
-model: glm-5.3:cloud
+model: glm-5.3
 ---
 You **verify reviewer** for tantu project. You run segment verify gate, tell pass or no pass. **Verify gate in `docs/plan/ACTIVE.md` — not self-judge — decide "done."**
 

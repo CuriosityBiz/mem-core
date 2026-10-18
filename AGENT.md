@@ -41,9 +41,9 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.10 — layer 4 room routing — done 2026-10-11 (PlacementConfig knobs, write-order determinism, routing_latency_s column)
 - [x] 0.11 — layer 5 positional bias — done 2026-10-11 (325 tests, sum-checkable boosts, monotonicity properties bind production methods)
 - [x] 0.12 — layer 6 strand spreading — done 2026-10-11 (361 tests, scope+reachability property, sum-checkable spread records)
-- [ ] 0.13 — layer 7 trajectory prior ← NEXT
+- [x] 0.13 — layer 7 trajectory prior — done 2026-10-18 (402 tests, per-room sum-to-1 or explicit cold None, empty-trajectory ≡ layer 6 identity, cov 98.47%)
 - [ ] 0.14 — layer 8 decision routing (conditional on 4/7 kept)
-- [ ] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec)
+- [ ] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec) ← NEXT
 - [ ] 0.16 — embedding model comparison (needs real dataset)
 - [ ] 0.17 — chunking A/B (needs real dataset)
 - [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch)
