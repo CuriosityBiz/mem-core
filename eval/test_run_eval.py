@@ -930,3 +930,368 @@ class TestMainCLI:
         )
         assert exit_code == 0
         assert DEFAULT_K == 3  # sanity: DEFAULT_K is still 3
+
+
+# ---------------------------------------------------------------------------
+# Stratification + comparison section (segment 0.16)
+# ---------------------------------------------------------------------------
+
+
+class TestStratifyByFamily:
+    def test_groups_by_family_sorted(self) -> None:
+        """Pairs group by answer_model_family; keys sorted."""
+        from eval.run_eval import _stratify_by_family
+
+        pairs: list[QAPair] = [
+            {
+                "question": "q1",
+                "gold_answer": "a",
+                "source_chunk_ids": ["c1"],
+                "ability_tag": "information_extraction",
+                "answer_model_family": "glm-5.3",
+            },
+            {
+                "question": "q2",
+                "gold_answer": "a",
+                "source_chunk_ids": ["c2"],
+                "ability_tag": "information_extraction",
+                "answer_model_family": "glm-5.2",
+            },
+            {
+                "question": "q3",
+                "gold_answer": "a",
+                "source_chunk_ids": ["c3"],
+                "ability_tag": "temporal_reasoning",
+                "answer_model_family": "glm-5.2",
+            },
+        ]
+        groups = _stratify_by_family(pairs)
+        assert list(groups.keys()) == ["glm-5.2", "glm-5.3"]
+        assert [p["question"] for p in groups["glm-5.2"]] == ["q2", "q3"]
+        assert [p["question"] for p in groups["glm-5.3"]] == ["q1"]
+
+    def test_empty(self) -> None:
+        from eval.run_eval import _stratify_by_family
+
+        assert _stratify_by_family([]) == {}
+
+
+class TestComparisonSection:
+    def test_section_then_family_rows(
+        self, results_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Heading + placement line + table header, then per-family rows."""
+        import eval.run_eval as runner_mod
+        from eval.metrics import MetricReport
+        from eval.run_eval import FamilyReport, PlacementCost
+
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_file)
+
+        runner_mod._append_comparison_section(
+            results_file,
+            model_id="fake",
+            dataset_tag="test",
+            k=3,
+            placement=PlacementCost(time_s=0.5, memories_placed=105, rooms_assigned=7),
+        )
+        inner = MetricReport(
+            recall=0.9,
+            mrr=0.8,
+            tokens_loaded=40,
+            timings=[],
+            write_costs={},
+            per_ability={},
+        )
+        runner_mod._append_comparison_row(
+            results_file,
+            model_id="fake",
+            variant="layer1",
+            family_report=FamilyReport(
+                family="glm-5.2", report=inner, n_pairs=13, mean_latency=0.01
+            ),
+        )
+
+        content = results_file.read_text(encoding="utf-8")
+        assert content.startswith("\n## Embedding model comparison")
+        assert "PARKED 0.10" in content
+        assert "memories_placed: 105" in content
+        assert "rooms_assigned: 7" in content
+        assert "| model_id | variant | answer_model_family |" in content
+        assert "| fake | layer1 | glm-5.2 | 13 | 0.9000 | 0.8000 | 40 |" in content
+
+
+class TestMeasurePlacement:
+    def test_measures_place_all(
+        self,
+        provider: FakeEmbedder,
+        corpus_file: Path,
+    ) -> None:
+        """Placement measurement counts memories and rooms, times place_all."""
+        from eval.run_eval import _measure_placement
+
+        cost = _measure_placement(corpus_file, provider, dim=384)
+        assert cost.memories_placed == 3
+        assert cost.rooms_assigned >= 1
+        assert cost.time_s >= 0.0
+
+
+class TestStratifyCLI:
+    def test_stratify_writes_section_and_rows(
+        self,
+        qa_file: Path,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """--stratify writes the comparison section + per-family rows."""
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "layer1",
+                "--stratify",
+                "--dataset",
+                str(qa_file),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 0
+        content = results_path.read_text(encoding="utf-8")
+        assert "## Embedding model comparison" in content
+        # 3 QA pairs all in family "any" → one family row + one overall row
+        data_rows = [
+            line
+            for line in content.strip().splitlines()
+            if line.startswith("|")
+            and "recall@k|" not in line.replace(" ", "")
+            and "----" not in line
+        ]
+        assert len(data_rows) == 2
+        family_rows = [r for r in data_rows if "| any |" in r]
+        assert len(family_rows) == 1
+        assert "| fake | layer1 | any | 3 |" in family_rows[0]
+
+    def test_stratify_allows_many_variants(
+        self,
+        qa_file: Path,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """--stratify lifts the 2-variant cap (comparison mode)."""
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "layer1",
+                "--variant",
+                "layer2",
+                "--variant",
+                "layer3",
+                "--stratify",
+                "--dataset",
+                str(qa_file),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 0
+        content = results_path.read_text(encoding="utf-8")
+        for variant in ("layer1", "layer2", "layer3"):
+            assert f"| fake | {variant} |" in content
+
+    def test_stratify_multi_family_rows(
+        self,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two families produce two family rows for one variant."""
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+
+        qa_path = tmp_path / "test_qa_multi.json"
+        _write_qa_fixture(
+            qa_path,
+            [
+                {
+                    "question": "alpha content",
+                    "gold_answer": "alpha",
+                    "source_chunk_ids": ["conv-alpha"],
+                    "ability_tag": "information_extraction",
+                    "answer_model_family": "glm-5.2",
+                },
+                {
+                    "question": "beta content",
+                    "gold_answer": "beta",
+                    "source_chunk_ids": ["conv-beta"],
+                    "ability_tag": "temporal_reasoning",
+                    "answer_model_family": "glm-5.3",
+                },
+            ],
+        )
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "layer1",
+                "--stratify",
+                "--dataset",
+                str(qa_path),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 0
+        content = results_path.read_text(encoding="utf-8")
+        assert "| fake | layer1 | glm-5.2 | 1 |" in content
+        assert "| fake | layer1 | glm-5.3 | 1 |" in content
+
+
+class TestDefaultModelPin:
+    def test_default_model_value(self) -> None:
+        """The pinned default is the evidence-backed mxbai 1024d model."""
+        from eval.run_eval import DEFAULT_MODEL
+
+        assert DEFAULT_MODEL == "mxbai-embed-large-v1"
+
+    def test_default_model_in_registry(self) -> None:
+        """DEFAULT_MODEL resolves in _MODEL_REGISTRY at 1024d."""
+        from eval.run_eval import DEFAULT_MODEL
+
+        assert _MODEL_REGISTRY[DEFAULT_MODEL] == (
+            "mixedbread-ai/mxbai-embed-large-v1",
+            1024,
+        )
+
+    def test_main_uses_default_model(
+        self,
+        qa_file: Path,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Omitting --model uses DEFAULT_MODEL (monkeypatched to fake)."""
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+        monkeypatch.setattr(runner_mod, "DEFAULT_MODEL", "fake")
+
+        exit_code = main(
+            [
+                "--variant",
+                "layer1",
+                "--dataset",
+                str(qa_file),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 0
+        content = results_path.read_text(encoding="utf-8")
+        assert "| fake " in content
+
+
+class TestLayer3RerankerWiring:
+    def test_real_provider_gets_fastembed_reranker(
+        self,
+        store: MemoryStore,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """layer3 + FastEmbedProvider wires the real reranker automatically."""
+        pytest.importorskip("fastembed")
+        import eval.run_eval as runner_mod
+        from eval.embeddings import FastEmbedProvider
+        from eval.layer3 import FastEmbedReranker
+
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")
+
+        captured: dict[str, object] = {}
+
+        class Capture:
+            def __init__(
+                self, provider: object, st: object, reranker: object = None, *, k: int
+            ) -> None:
+                captured["reranker"] = reranker
+                captured["k"] = k
+
+        monkeypatch.setitem(runner_mod._VARIANT_REGISTRY, "layer3", Capture)
+
+        real_provider = FastEmbedProvider(
+            model_name="sentence-transformers/all-MiniLM-L6-v2", dim=384
+        )
+        from eval.metrics import MetricReport
+
+        baseline = MetricReport(
+            recall=0.0,
+            mrr=0.0,
+            tokens_loaded=0,
+            timings=[],
+            write_costs={},
+            per_ability={},
+        )
+        monkeypatch.setattr(
+            runner_mod,
+            "batch_eval",
+            lambda *args, **kwargs: baseline,
+        )
+
+        _run_variant(real_provider, store, "layer3", "test", [], k=3)
+        assert captured["reranker"] is not None
+        assert isinstance(captured["reranker"], FastEmbedReranker)
+
+    def test_fake_provider_keeps_fake_reranker(
+        self,
+        store: MemoryStore,
+        provider: FakeEmbedder,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """layer3 + FakeEmbedder keeps the FakeReranker default (no reranker arg)."""
+        import eval.run_eval as runner_mod
+
+        captured: dict[str, object] = {}
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")
+
+        class Capture:
+            def __init__(
+                self, provider: object, st: object, reranker: object = None, *, k: int
+            ) -> None:
+                captured["reranker"] = reranker
+
+        monkeypatch.setitem(runner_mod._VARIANT_REGISTRY, "layer3", Capture)
+        from eval.metrics import MetricReport
+
+        monkeypatch.setattr(
+            runner_mod,
+            "batch_eval",
+            lambda *args, **kwargs: MetricReport(
+                recall=0.0,
+                mrr=0.0,
+                tokens_loaded=0,
+                timings=[],
+                write_costs={},
+                per_ability={},
+            ),
+        )
+
+        _run_variant(provider, store, "layer3", "test", [], k=3)
+        assert captured["reranker"] is None  # ctor default → FakeReranker

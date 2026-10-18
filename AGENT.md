@@ -44,8 +44,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.13 — layer 7 trajectory prior — done 2026-10-18 (402 tests, per-room sum-to-1 or explicit cold None, empty-trajectory ≡ layer 6 identity, cov 98.47%)
 - [ ] 0.14 — layer 8 decision routing (conditional on 4/7 kept)
 - [x] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec) — done 2026-10-18 (423 tests, 12/12 bench rows PASS, recall@k identical vec0≡exact at all sizes, thresholds pinned pre-run in RESULTS.md)
-- [ ] 0.16 — embedding model comparison (needs real dataset) ← NEXT
-- [ ] 0.17 — chunking A/B (needs real dataset)
+- [x] 0.16 — embedding model comparison (needs real dataset) — done 2026-10-18 (441 tests, 3 models × layer1/2/3 on real data, mxbai-embed-large-v1 pinned by evidence, cov 98.61%)
+- [ ] 0.17 — chunking A/B (needs real dataset) ← NEXT
 - [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch)
 - [ ] 1.1–1.10 — `tantu_core` MVP segments drafted in the plan file; checklist seeds here when Phase 0 gates close
 

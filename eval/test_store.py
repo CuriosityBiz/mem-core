@@ -26,10 +26,12 @@ from hypothesis import strategies as st
 
 from eval.store import (
     EMBEDDING_DIM,
+    Hit,
     Memory,
     MemoryStore,
     Room,
     _cosine_similarity,
+    fts5_escape,
     open_connection,
     serialize_embedding,
 )
@@ -528,6 +530,87 @@ def test_search_lexical_no_match(store_with_rooms: MemoryStore) -> None:
     store_with_rooms.append_memory(_make_memory("room-a", "hello world", 1200))
     hits = store_with_rooms.search_lexical("zzzz_nonexistent", k=10)
     assert len(hits) == 0
+
+
+# ---------------------------------------------------------------------------
+# Lexical search — natural-language MATCH escaping (PARKED 0.8)
+# ---------------------------------------------------------------------------
+
+
+def _fts_match_or_none(store: MemoryStore, query: str) -> list[Hit]:
+    """Run lexical search; return hits or the empty list if no rows stored."""
+    return store.search_lexical(query, k=10)
+
+
+def test_lexical_question_mark_does_not_crash(store_with_rooms: MemoryStore) -> None:
+    """Question text ending in '?' is a valid MATCH query (PARKED 0.8)."""
+    store_with_rooms.append_memory(
+        _make_memory("room-a", "the api key lives in settings.yaml", 1300)
+    )
+    # Raw '?' in MATCH previously raised: fts5 syntax error near "?"
+    hits = _fts_match_or_none(store_with_rooms, "Where is the API key stored?")
+    assert len(hits) >= 0  # must not raise; ranking content is separate
+
+
+def test_lexical_hyphenated_query_does_not_crash(store_with_rooms: MemoryStore) -> None:
+    """Hyphenated words are safe MATCH input (PARKED 0.8 'no such column')."""
+    store_with_rooms.append_memory(
+        _make_memory("room-a", "the on-call rotation changes weekly", 1301)
+    )
+    # Raw '-call' previously made FTS5 parse on-call as a column filter.
+    hits = _fts_match_or_none(store_with_rooms, "Who is on-call right now?")
+    assert len(hits) >= 1
+    mem = store_with_rooms.find_memory(hits[0]["memory_id"])
+    assert mem is not None
+    assert "on-call" in mem["content"]
+
+
+def test_lexical_em_dash_and_quotes_do_not_crash(store_with_rooms: MemoryStore) -> None:
+    """Em dashes, double quotes, and parentheses are safe MATCH input."""
+    store_with_rooms.append_memory(
+        _make_memory("room-a", "deployment uses docker compose", 1302)
+    )
+    hits = _fts_match_or_none(
+        store_with_rooms, 'Why "docker" compose — (deployment) — today?'
+    )
+    assert len(hits) >= 1
+
+
+def test_lexical_punctuation_only_query_returns_empty(
+    store_with_rooms: MemoryStore,
+) -> None:
+    """A query with no word tokens matches nothing instead of crashing."""
+    store_with_rooms.append_memory(_make_memory("room-a", "some content", 1303))
+    hits = store_with_rooms.search_lexical("??? — — ???", k=10)
+    assert hits == []
+
+
+def test_lexical_natural_questions_rank_relevant_first(
+    store_with_rooms: MemoryStore,
+) -> None:
+    """Realistic multi-token questions rank the relevant memory first."""
+    store_with_rooms.append_memory(
+        _make_memory("room-a", "the tantu project moved to python 3.14", 1304)
+    )
+    store_with_rooms.append_memory(
+        _make_memory("room-a", "wal mode is enabled on every connection", 1305)
+    )
+    hits = store_with_rooms.search_lexical(
+        "Why did the project move from Python 3.12 to 3.14?", k=5
+    )
+    assert len(hits) >= 1
+    mem = store_with_rooms.find_memory(hits[0]["memory_id"])
+    assert mem is not None
+    assert "python 3.14" in mem["content"]
+
+
+def test_fts5_escape_basic() -> None:
+    """fts5_escape wraps word tokens in quotes, dropping FTS5 syntax."""
+    assert fts5_escape("What is the API key?") == (
+        '"What" OR "is" OR "the" OR "API" OR "key"'
+    )
+    assert fts5_escape("??? — — ???") == ""
+    assert fts5_escape('say "hi" (now)') == '"say" OR "hi" OR "now"'
 
 
 # ---------------------------------------------------------------------------

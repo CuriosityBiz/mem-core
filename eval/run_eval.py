@@ -11,6 +11,22 @@ Usage::
         --dataset data/qa.json --corpus data/corpus.json
     python -m eval.run_eval --model fake --variant layer1 \
         --variant layer2 --dataset data/qa.json --corpus data/corpus.json
+    python -m eval.run_eval --variant layer1 --variant layer2 \
+        --variant layer3 --stratify \
+        --dataset eval/data/qa_pairs.json --corpus eval/data/corpus.json
+
+``--stratify`` switches to comparison mode: arbitrary many variants,
+no gate, metrics additionally stratified per ``answer_model_family``
+(MemDelta protocol) in a dedicated RESULTS.md section, and an explicit
+placement write-cost measurement (layer-4 ``place_all`` measured on a
+fresh store fed the same corpus).
+
+Embedding model: pass one of :data:`_MODEL_REGISTRY`'s short names via
+``--model``.  When ``--model`` is omitted the pinned default
+:data:`DEFAULT_MODEL` is used.  The pin (and its evidence — the real
+model-comparison section in ``eval/RESULTS.md``, segment 0.16) applies
+to every Phase-0 layer run; the tantu_core default stays 384d until a
+separate follow-up flips it.
 
 Local fixture files (``eval/data/test_*.json``) are git-ignored and serve
 as development conveniences only; they are not present on a fresh clone.
@@ -23,6 +39,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -35,7 +53,7 @@ from eval._store.types import (
 from eval.embeddings import EmbeddingProvider, FakeEmbedder, FastEmbedProvider
 from eval.layer1 import Layer1Retriever
 from eval.layer2 import Layer2Retriever
-from eval.layer3 import Layer3Retriever
+from eval.layer3 import FastEmbedReranker, Layer3Retriever, Reranker
 from eval.layer4 import Layer4Retriever
 from eval.layer5 import Layer5Retriever
 from eval.layer6 import Layer6Retriever
@@ -43,6 +61,36 @@ from eval.layer7 import Layer7Retriever
 from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
 from eval.store import MemoryStore
+
+# ---------------------------------------------------------------------------
+# Default model pin (Phase-0 layer runs)
+# ---------------------------------------------------------------------------
+
+DEFAULT_MODEL: str = "mxbai-embed-large-v1"
+"""Embedding model pinned for every Phase-0 layer run.
+
+Evidence: the real-dataset model comparison sections in
+``eval/RESULTS.md`` (segment 0.16, 17 QA pairs / 105-doc corpus,
+k=3) — ``mxbai-embed-large-v1`` has the best recall@k and mrr on the
+leading variants (layer1 0.5882 / 0.6373, layer2 0.5588 / 0.6373)
+versus ``all-MiniLM-L6-v2`` (0.4706 / 0.5490) and
+``snowflake-arctic-embed-m`` (0.0588 vector-only; only competitive
+behind the layer3 reranker, 0.5000).  This pins only the eval-harness
+runner's ``--model`` default; ``EMBEDDING_DIM`` (384) in
+``eval/_store/types.py`` still carries the old 384d default and is a
+reported follow-up.
+"""
+
+FASTEMBED_CACHE_DIR: str = str(
+    Path.home() / ".cache" / "tantu" / "fastembed",
+)
+"""Durable fastembed model cache (invariant 3: models download once).
+
+fastembed's own default cache location is under the system temp dir,
+which a reboot may wipe and force a re-download.  All Phase-0 runs
+point the provider and reranker at this directory instead; the dir is
+user-local, git-ignored, and shared across runs.
+"""
 
 # ---------------------------------------------------------------------------
 # Model registry — short name → (full fastembed id, dimension)
@@ -97,6 +145,44 @@ RESULTS_PATH: Path = Path(__file__).parent / "RESULTS.md"
 """Path to the append-only results file."""
 
 
+@dataclass
+class PlacementCost:
+    """Explicit placement write-cost measurement (PARKED 0.10).
+
+    Layer-4 ``place_all()`` normally runs lazily on the first query,
+    hiding its cost inside query-1 latency.  The comparison runner
+    measures it up front on a fresh store fed the same corpus and
+    records it in the RESULTS.md comparison section.
+
+    Attributes:
+        time_s: Wall-clock seconds spent inside ``place_all()``.
+        memories_placed: Number of memories assigned to a room.
+        rooms_assigned: Number of distinct rooms in the assignment.
+    """
+
+    time_s: float
+    memories_placed: int
+    rooms_assigned: int
+
+
+@dataclass
+class FamilyReport:
+    """Metrics for one ``answer_model_family`` subset.
+
+    Attributes:
+        family: The ``answer_model_family`` value of the subset.
+        report: Aggregated metrics over the family's QA pairs.
+        n_pairs: Number of QA pairs in the subset.
+        mean_latency: Mean per-query total latency (seconds) in the
+            subset.
+    """
+
+    family: str
+    report: MetricReport
+    n_pairs: int
+    mean_latency: float
+
+
 def _format_per_ability(per_ability: dict[str, MetricReport]) -> str:
     """Collapse per-ability breakdown into a compact ``tag: recall`` string."""
     parts = [f"{tag}: {data.recall:.4f}" for tag, data in per_ability.items()]
@@ -142,6 +228,108 @@ def _append_results(
     else:
         with open(path, "a", encoding="utf-8") as f:
             f.write(row + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Stratified comparison section (RESULTS.md)
+# ---------------------------------------------------------------------------
+
+_COMPARISON_HEADER = (
+    "| model_id | variant | answer_model_family | n_pairs | "
+    "recall@k | mrr | tokens_loaded | mean_latency_s |\n"
+    "|----------|---------|---------------------|---------|"
+    "---------|-----|---------------|----------------|\n"
+)
+
+
+def _append_comparison_section(
+    path: Path,
+    *,
+    model_id: str,
+    dataset_tag: str,
+    k: int,
+    placement: PlacementCost,
+) -> None:
+    """Open a new stratified comparison section in *path*.
+
+    Appends an ``##`` heading, the explicit placement write-cost record
+    (PARKED 0.10), and the header row of the per-family comparison
+    table.  Family rows follow via :func:`_append_comparison_row`.
+    Append-only: existing content is never rewritten.
+    """
+    heading = (
+        f"\n## Embedding model comparison — {datetime.now(UTC).isoformat()} "
+        f"(real dataset, {dataset_tag}, k={k})\n\n"
+        "Placement write cost measured explicitly (PARKED 0.10 — layer-4 "
+        "place_all on a fresh store fed the same corpus, excluded from "
+        "per-query latency columns):\n\n"
+        f"- model_id: {model_id}\n"
+        f"- memories_placed: {placement.memories_placed}\n"
+        f"- rooms_assigned: {placement.rooms_assigned}\n"
+        f"- time_s: {placement.time_s:.6f}\n\n"
+        "Metrics stratified per ``answer_model_family`` (MemDelta protocol):\n\n"
+        + _COMPARISON_HEADER
+    )
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(heading)
+
+
+def _append_comparison_row(
+    path: Path,
+    *,
+    model_id: str,
+    variant: str,
+    family_report: FamilyReport,
+) -> None:
+    """Append one per-family row to the open comparison table in *path*."""
+    row = (
+        f"| {model_id} | {variant} | {family_report.family} | "
+        f"{family_report.n_pairs} | {family_report.report.recall:.4f} | "
+        f"{family_report.report.mrr:.4f} | "
+        f"{family_report.report.tokens_loaded} | "
+        f"{family_report.mean_latency:.6f} |\n"
+    )
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(row)
+
+
+def _stratify_by_family(qa_pairs: list[QAPair]) -> dict[str, list[QAPair]]:
+    """Group QA pairs by ``answer_model_family`` (MemDelta stratification).
+
+    Keys are sorted for deterministic output; pairs keep their input
+    order within each group.
+    """
+    groups: dict[str, list[QAPair]] = {}
+    for pair in qa_pairs:
+        groups.setdefault(pair["answer_model_family"], []).append(pair)
+    return dict(sorted(groups.items()))
+
+
+def _measure_placement(
+    corpus_path: Path,
+    provider: EmbeddingProvider,
+    dim: int,
+) -> PlacementCost:
+    """Measure layer-4 placement cost on a fresh store (PARKED 0.10).
+
+    Ingests the same corpus into a throwaway in-memory store and times
+    a full ``place_all()`` pass.  The main eval store is never touched,
+    so room assignments of the compared variants are unaffected.
+    """
+    placement_store = MemoryStore(dim=dim)
+    try:
+        _ingest_corpus(corpus_path, provider, placement_store)
+        retriever = Layer4Retriever(provider, placement_store)
+        t0 = time.monotonic()
+        assignment = retriever.place_all()
+        elapsed = time.monotonic() - t0
+        return PlacementCost(
+            time_s=elapsed,
+            memories_placed=len(assignment),
+            rooms_assigned=len(set(assignment.values())),
+        )
+    finally:
+        placement_store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -228,10 +416,16 @@ def _run_variant(
     qa_pairs: list[QAPair],
     k: int,
     id_map: dict[str, str] | None = None,
+    *,
+    stratify: bool = False,
+    reranker: Reranker | None = None,
 ) -> MetricReport:
     """Run a single variant and return its :class:`MetricReport`.
 
     Appends results to ``RESULTS_PATH`` and prints a one-line summary.
+    With *stratify* set, also appends per-``answer_model_family`` rows
+    to the open comparison section (see
+    :func:`_append_comparison_section`).
 
     Args:
         provider: Embedding model instance.
@@ -244,9 +438,14 @@ def _run_variant(
             memory ids.  If provided, hit ids returned by the store
             are translated back to corpus ids so they match the
             ``source_chunk_ids`` in *qa_pairs*.
+        stratify: Additionally run and append per-family subsets.
+        reranker: Optional reranker for ``layer3``.  When ``None`` and
+            *provider* is a :class:`FastEmbedProvider`, the real
+            :class:`FastEmbedReranker` is used; for fake providers the
+            layer-3 default (:class:`FakeReranker`) applies.
 
     Returns:
-        The :class:`MetricReport` for this run.
+        The :class:`MetricReport` for this run (full set, unstratified).
 
     Raises:
         ValueError: If *variant_name* is not in the registry.
@@ -258,7 +457,14 @@ def _run_variant(
 
     reset_write_costs()
     retriever_class = _VARIANT_REGISTRY[variant_name]
-    retriever = retriever_class(provider, store, k=k)
+
+    # Layer 3 takes a reranker; other layers take only (provider, store).
+    if variant_name == "layer3":
+        if reranker is None and isinstance(provider, FastEmbedProvider):
+            reranker = FastEmbedReranker(cache_dir=FASTEMBED_CACHE_DIR)
+        retriever = retriever_class(provider, store, reranker, k=k)  # type: ignore[call-arg]
+    else:
+        retriever = retriever_class(provider, store, k=k)
 
     # Reverse map: store_id -> corpus_id (for translating hits)
     reverse_map: dict[str, str] = {}
@@ -314,6 +520,29 @@ def _run_variant(
         routing_latency=routing_latency,
     )
 
+    if stratify:
+        for family, subset in _stratify_by_family(qa_pairs).items():
+            sub_report = batch_eval(
+                subset, wrapped_retrieve, content_lookup=content_lookup, k=k
+            )
+            sub_timings = sub_report.timings
+            sub_latency = (
+                sum(t.total for t in sub_timings) / len(sub_timings)
+                if sub_timings
+                else 0.0
+            )
+            _append_comparison_row(
+                RESULTS_PATH,
+                model_id=provider.model_id(),
+                variant=variant_name,
+                family_report=FamilyReport(
+                    family=family,
+                    report=sub_report,
+                    n_pairs=len(subset),
+                    mean_latency=sub_latency,
+                ),
+            )
+
     print(f"variant={variant_name} recall@{k}={report.recall:.4f} mrr={report.mrr:.4f}")
     return report
 
@@ -331,8 +560,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--model",
-        required=True,
-        help="Embedding model name (e.g. all-MiniLM-L6-v2, fake for tests)",
+        default=DEFAULT_MODEL,
+        help=(
+            "Embedding model name (e.g. all-MiniLM-L6-v2, fake for tests). "
+            f"Defaults to {DEFAULT_MODEL!r} — the model pinned for every "
+            "Phase-0 layer run (evidence: the model-comparison section "
+            "in eval/RESULTS.md)."
+        ),
     )
     parser.add_argument(
         "--variant",
@@ -361,9 +595,19 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Path to corpus JSON file (array of {id, content} records)",
     )
+    parser.add_argument(
+        "--stratify",
+        action="store_true",
+        help=(
+            "Comparison mode: any number of --variant values, no gate; "
+            "metrics additionally stratified per answer_model_family "
+            "(MemDelta) in a dedicated RESULTS.md section, plus an explicit "
+            "placement write-cost measurement."
+        ),
+    )
     args = parser.parse_args(argv)
 
-    if len(args.variant) > 2:
+    if len(args.variant) > 2 and not args.stratify:
         parser.error("--variant may be specified at most twice")
 
     # --- construct provider --------------------------------------------------
@@ -379,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         provider = FastEmbedProvider(  # pragma: no cover — real model download
             model_name=model_name,
             dim=dim,
+            cache_dir=FASTEMBED_CACHE_DIR,
         )
 
     # --- construct store (shared across variants for fair comparison) ---------
@@ -391,6 +636,33 @@ def main(argv: list[str] | None = None) -> int:
         # --- load QA pairs ---------------------------------------------------
         qa_pairs = load_qa_pairs(args.dataset)
         dataset_tag = args.dataset.stem
+
+        # --- stratified comparison mode ---------------------------------------
+        if args.stratify:
+            placement = _measure_placement(args.corpus, provider, dim)
+            _append_comparison_section(
+                RESULTS_PATH,
+                model_id=provider.model_id(),
+                dataset_tag=dataset_tag,
+                k=args.k,
+                placement=placement,
+            )
+            try:
+                for variant_name in args.variant:
+                    _run_variant(
+                        provider,
+                        store,
+                        variant_name,
+                        dataset_tag,
+                        qa_pairs,
+                        args.k,
+                        id_map=id_map,
+                        stratify=True,
+                    )
+            except ValueError as exc:
+                print(f"error: {exc}")
+                return 2
+            return 0
 
         # --- first variant run -----------------------------------------------
         try:
