@@ -43,8 +43,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.12 — layer 6 strand spreading — done 2026-10-11 (361 tests, scope+reachability property, sum-checkable spread records)
 - [x] 0.13 — layer 7 trajectory prior — done 2026-10-18 (402 tests, per-room sum-to-1 or explicit cold None, empty-trajectory ≡ layer 6 identity, cov 98.47%)
 - [ ] 0.14 — layer 8 decision routing (conditional on 4/7 kept)
-- [ ] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec) ← NEXT
-- [ ] 0.16 — embedding model comparison (needs real dataset)
+- [x] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec) — done 2026-10-18 (423 tests, 12/12 bench rows PASS, recall@k identical vec0≡exact at all sizes, thresholds pinned pre-run in RESULTS.md)
+- [ ] 0.16 — embedding model comparison (needs real dataset) ← NEXT
 - [ ] 0.17 — chunking A/B (needs real dataset)
 - [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch)
 - [ ] 1.1–1.10 — `tantu_core` MVP segments drafted in the plan file; checklist seeds here when Phase 0 gates close
