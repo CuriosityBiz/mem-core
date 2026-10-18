@@ -11,6 +11,7 @@ No tantu_core imports — standalone eval module.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import struct
 from collections.abc import Generator
@@ -38,6 +39,7 @@ __all__ = [
     "Room",
     "Scope",
     "_cosine_similarity",
+    "fts5_escape",
     "normalize_embedding",
     "open_connection",
     "serialize_embedding",
@@ -467,6 +469,9 @@ class MemoryStore:
 
         Uses FTS5 ``MATCH`` against the contentless ``memories_fts``
         virtual table, joined to ``memories`` for room-scoping.
+        Raw queries are first rewritten through :func:`fts5_escape`, so
+        natural-language questions (``?``, hyphens, quotes, parentheses)
+        cannot be misparsed as FTS5 query syntax.
 
         FTS5 ``rank`` is a negative BM25 score (lower = worse), so we
         negate it for the "higher is better" convention.
@@ -481,6 +486,10 @@ class MemoryStore:
         """
         room_id: str | None = scope["room_id"] if scope else None
 
+        match_query = fts5_escape(query)
+        if not match_query:
+            return []
+
         if room_id is not None:
             rows = self._conn.execute(
                 """\
@@ -492,7 +501,7 @@ class MemoryStore:
             ORDER BY fts.rank ASC
             LIMIT ?
             """,
-                (query, room_id, k),
+                (match_query, room_id, k),
             ).fetchall()
         else:
             rows = self._conn.execute(
@@ -503,7 +512,7 @@ class MemoryStore:
             ORDER BY rank ASC
             LIMIT ?
             """,
-                (query, k),
+                (match_query, k),
             ).fetchall()
 
         return [
@@ -534,3 +543,40 @@ class MemoryStore:
     def conn(self) -> sqlite3.Connection:
         """The underlying :class:`sqlite3.Connection` (for advanced use)."""
         return self._conn
+
+
+def fts5_escape(query: str) -> str:
+    """Rewrite free-text into a safe FTS5 ``MATCH`` expression.
+
+    Natural-language questions routinely contain characters that FTS5's
+    query grammar treats as syntax: ``?`` is an illegal bare token,
+    hyphens start column filters or prefix markers, quotes and
+    parentheses break the expression.  Feeding raw question text to
+    ``MATCH`` therefore raises ``fts5 syntax error`` or ``no such
+    column`` (see PARKED 0.8).
+
+    The fix used here is lossless for the default ``unicode61``
+    tokenizer and preserves BM25 semantics: extract the word tokens
+    and wrap each one in double quotes (quoted string matching),
+    joined by `` OR `` (disjunction).  Any character the tokenizer
+    would discard (punctuation) is dropped, so a quoted token can
+    never re-introduce query syntax.
+
+    OR is chosen over the default implicit AND because these queries
+    are natural-language *questions* ("Where is the API key stored?"):
+    function words like "where"/"is" would otherwise make almost any
+    question match nothing.  With OR, BM25's idf weighting naturally
+    downweights ubiquitous tokens and ranks documents containing many
+    distinctive query tokens first.
+
+    Args:
+        query: Arbitrary user text.
+
+    Returns:
+        A safe ``MATCH`` string, e.g.
+        ``"where" OR "is" OR "the" OR "api" OR "key"``.
+        Empty string when *query* contains no word tokens (callers
+        should short-circuit and return no hits).
+    """
+    tokens = re.findall(r"\w+", query)
+    return " OR ".join(f'"{token}"' for token in tokens)
