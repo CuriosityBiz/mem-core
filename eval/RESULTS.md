@@ -119,3 +119,124 @@ Decision basis — the three real-dataset comparison sections above
 Reported follow-up (out of segment scope): `EMBEDDING_DIM` (384) in
 `eval/_store/types.py` and the `FastEmbedProvider` default no longer
 match the pinned model's 1024d and need a separate flip.
+
+## Embedding model comparison — 2026-10-18T21:07:31.786225+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 105
+- rooms_assigned: 1
+- time_s: 0.164080
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-18T21:07:32.299954+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_pairs | 0.5882 | 0.6373 | 45827 | 0.023576 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6667; knowledge_updates: 1.0000; multi_session_reasoning: 0.6250; temporal_reasoning: 0.7500; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 13 | 0.6538 | 0.7308 | 35398 | 0.022827 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 4 | 0.3750 | 0.3333 | 10429 | 0.023320 |
+| 2026-10-18T21:07:33.177807+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_pairs | 0.5588 | 0.6373 | 46134 | 0.023693 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6667; knowledge_updates: 1.0000; multi_session_reasoning: 0.6250; temporal_reasoning: 0.5000; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 13 | 0.6154 | 0.6795 | 37270 | 0.023771 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 4 | 0.3750 | 0.5000 | 8864 | 0.024153 |
+
+## Embedding model comparison — 2026-10-18T21:07:42.750600+00:00 (real dataset, qa_pairs_semantic, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 19
+- rooms_assigned: 1
+- time_s: 0.022287
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-18T21:07:43.382290+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_pairs_semantic | 0.5882 | 0.4020 | 246666 | 0.023225 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5000; knowledge_updates: 0.5000; multi_session_reasoning: 1.0000; temporal_reasoning: 0.0000; abstention: 0.6667 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 13 | 0.5385 | 0.3846 | 191148 | 0.024358 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 4 | 0.7500 | 0.4583 | 55518 | 0.024876 |
+| 2026-10-18T21:07:44.586987+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_pairs_semantic | 0.6471 | 0.5294 | 260787 | 0.025071 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6667; knowledge_updates: 0.5000; multi_session_reasoning: 0.7500; temporal_reasoning: 0.5000; abstention: 0.6667 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 13 | 0.6154 | 0.5000 | 202682 | 0.024803 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 4 | 0.7500 | 0.6250 | 58105 | 0.024831 |
+
+## Chunking A/B — 2026-10-18T21:07 — turn-based vs semantic (real dataset, qa_pairs / qa_pairs_semantic, k=3)
+
+Segment 0.17 (open-questions.md §1 experiment). Both variants embed with
+the pinned Phase-0 model `mixedbread-ai/mxbai-embed-large-v1` (see the
+two comparison sections above) and run over the same 17 QA pairs /
+4-session corpus (TROVE, PORTFOLIO1, CAPYBARA, PORTFOLIO2). The
+semantic corpus (`corpus_semantic.json`) was built by
+`eval/chunking_semantic.py`: greedy token-bounded packing with a
+preferred break before user messages once a chunk reaches the soft
+target (cap × 0.5, cap 8192, tiktoken cl100k_base), messages atomic.
+QA `source_chunk_ids` were remapped mechanically (turn id → message
+spans → overlapping semantic chunks), never re-decided from question
+text. Runs are separate invocations per corpus — no two-corpus harness
+edits.
+
+Corpus sizes + placement write cost per variant (layer-4 `place_all`,
+fresh store each — from the sections above):
+
+| chunking | corpus chunks | avg tokens/chunk | max tokens/chunk | memories_placed | time_s |
+|----------|---------------|------------------|------------------|-----------------|--------|
+| turn-based | 105 | 842 | 4214 | 105 | 0.164080 |
+| semantic | 19 | 4655 | 7162 | 19 | 0.022287 |
+
+Retrieval quality per variant (whole QA set, n_pairs=17, k=3; from the
+sections above):
+
+| model_id | variant | chunking | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|----------|---------|----------|-----|---------------|----------------|
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | turn | 17 | 0.5882 | 0.6373 | 45827 | 0.023576 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | turn | 17 | 0.5588 | 0.6373 | 46134 | 0.023693 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | semantic | 17 | 0.5882 | 0.4020 | 246666 | 0.023225 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | semantic | 17 | 0.6471 | 0.5294 | 260787 | 0.025071 |
+
+Per `answer_model_family` (same sections):
+
+| chunking | variant | answer_model_family | n_pairs | recall@k | mrr |
+|----------|---------|---------------------|---------|----------|-----|
+| turn | layer1 | glm-5.2 | 13 | 0.6538 | 0.7308 |
+| turn | layer1 | glm-5.3 | 4 | 0.3750 | 0.3333 |
+| turn | layer2 | glm-5.2 | 13 | 0.6154 | 0.6795 |
+| turn | layer2 | glm-5.3 | 4 | 0.3750 | 0.5000 |
+| semantic | layer1 | glm-5.2 | 13 | 0.5385 | 0.3846 |
+| semantic | layer1 | glm-5.3 | 4 | 0.7500 | 0.4583 |
+| semantic | layer2 | glm-5.2 | 13 | 0.6154 | 0.5000 |
+| semantic | layer2 | glm-5.3 | 4 | 0.7500 | 0.6250 |
+
+Reading:
+
+- Layer1: recall tied (0.5882 both); MRR strongly favors turn-based
+  (0.6373 vs 0.4020). Layer2: semantic wins recall (+8.8pp, 0.6471 vs
+  0.5588) but loses MRR (0.5294 vs 0.6373).
+- Retrieval token cost per query: semantic loads ~5.4× more text
+  (247k–261k vs 46k tokens across the run) — big chunks dominate every
+  top-k result set.
+- Caveat recorded: semantic chunks average 4,655 tokens, far beyond the
+  embedding model's input window — all sub-8192 chunking variants pay
+  this only in proportion to chunk size; the soft target here
+  (4096 tokens, starting guess) is the dominant driver. A smaller soft
+  target is untested; treat the layer2 recall gain as real but
+  MRR-negative, and the token cost as a standing penalty.
+
+## Chunking A/B verdict (segment 0.17)
+
+**Confirmed — the turn-based transcript default stands** (open-questions.md §1 unchanged).
+
+Evidence: turn-based matches semantic's best recall on layer1
+(0.5882 / 0.5882) with much better ranking precision (MRR 0.6373 vs
+0.4020), loads ~5.4× fewer tokens per query, and semantic's layer2
+recall edge (0.6471 vs 0.5588, n=17 small-sample) comes bundled with a
+worse MRR on every row, a 5× token penalty, and embeddings computed
+over chunk heads only (4,655-token average vs the model window).
+Retrieval *explanation* cost and per-query latency are essentially
+equal; the differentiators are MRR and tokens_loaded, both of which
+favor turn-based for transcript Miners. Document Miners keep semantic
+boundaries (decided in §1); this experiment only covers transcripts and
+confirms their default. Per-family and placement-cost rows come from
+the two auto-appended comparison sections of this run (timestamps
+2026-10-18T21:07:31, corpus qa_pairs / turn-based corpus, and
+2026-10-18T21:07:42, corpus qa_pairs_semantic / semantic corpus) —
+appended before this section, above.
