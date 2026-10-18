@@ -35,3 +35,6 @@ hypothesis/
 # IDE
 .vscode/
 .idea/
+
+# Local backups
+*.tar.gz
