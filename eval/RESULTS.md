@@ -396,3 +396,37 @@ Honest caveats recorded with the verdict:
    Its claim is interactive navigation priors; any future test needs session walk state.
 5. n=68 with hard-biased tags; absolute numbers are modest across the board (best 0.55).
    The QA set favors cross-session evidence — exactly where flat hybrid should and does win.
+
+## Vector gate-3 probe — LanceDB (user-directed, 2026-10-19)
+
+Bench: `eval/data/tools/bench_lance.py` (git-ignored tool; `uv run --with lancedb` overlay —
+lancedb 0.40.0 / pylance 13.0.0, cp310-abi3 wheels, Python 3.14 compatible). Same corpus,
+same pinned mxbai embeddings, same 68 questions — backend is the only variable (memo §1).
+
+**Real dataset (229 chunks, 68 questions, k=3):**
+
+| backend | recall@3 / MRR | top-3 agreement | query latency | write |
+|---|---|---|---|---|
+| sqlite-vec 0.1.9 (brute) | 0.4608 / 0.4926 | — | 1.18 ms/q | 0.067 s |
+| lancedb 0.40.0 (flat) | 0.4608 / 0.4926 | **68/68** | 3.54 ms/q | 0.008 s |
+
+Bit-identical results, exactly as the memo predicted (both are honest brute force);
+sqlite-vec queries ~3x faster at this scale.
+
+**Scale probe (synthetic uniform-random 1024d vectors — the ANN worst case; real
+embeddings cluster, so ANN recall here is a lower bound, not a deployment number):**
+
+| scale | sqlite-vec brute | lancedb flat | lancedb IVF_PQ | lancedb IVF_HNSW(flat) |
+|---|---|---|---|---|
+| 20k | 14.8 ms/q, recall 1.0 | 26.0 ms/q, recall 1.0 | 2.9 ms/q, recall 0.33 | — |
+| 50k | 36.7 ms/q, recall 1.0 | 67.8 ms/q, recall 1.0 | 3.4 ms/q, recall 0.23 | 5.3 ms/q, recall 0.40 |
+
+**Gate-3 verdict: LanceDB changes nothing for tantu at personal scale — sqlite-vec stays
+the embedded default.** Recall identical on the real dataset; sqlite-vec brute beats
+lancedb flat search at every tested scale; ANN recall on the worst-case probe does not
+justify a second store, and the memo's caveats stand unrefuted (second-store write
+atomicity break, pyarrow-class dependency weight ~83 MB wheel + pyarrow, walk
+round-trips). The ladder stays as written: LanceDB is the step *if* a store ever
+outgrows SQLite (far beyond personal scale — brute force is exact and ≤40 ms/q even
+at 50k). ANN-on-random-vectors recall is a lower bound; any future revisit should
+re-probe with real clustered embeddings.
