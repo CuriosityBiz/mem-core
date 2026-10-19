@@ -452,3 +452,68 @@ Metrics stratified per ``answer_model_family`` (MemDelta protocol):
 | sentence-transformers/all-MiniLM-L6-v2 | layer6 | gemma4 | 4 | 0.5417 | 0.7500 | 11644 | 0.008913 |
 | sentence-transformers/all-MiniLM-L6-v2 | layer6 | glm-5.2 | 39 | 0.3889 | 0.3718 | 94024 | 0.008481 |
 | sentence-transformers/all-MiniLM-L6-v2 | layer6 | glm-5.3 | 25 | 0.2800 | 0.2667 | 51634 | 0.008719 |
+
+## Embedding model comparison — 2026-10-19T03:23:36.205621+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.621425
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T03:23:38.497942+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_pairs | 0.4681 | 0.4926 | 176734 | 0.030197 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5556; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.6667; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | gemma4 | 4 | 0.6250 | 0.8333 | 7453 | 0.031642 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 39 | 0.5085 | 0.5214 | 112935 | 0.029485 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 25 | 0.3800 | 0.3933 | 56346 | 0.030165 |
+| 2026-10-19T03:23:43.091898+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_pairs | 0.5368 | 0.5784 | 219464 | 0.032216 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5278; knowledge_updates: 0.5333; multi_session_reasoning: 0.5351; temporal_reasoning: 0.7667; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | gemma4 | 4 | 0.4583 | 0.7500 | 8014 | 0.034296 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 39 | 0.5983 | 0.6154 | 145483 | 0.031765 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 25 | 0.4533 | 0.4933 | 65967 | 0.032563 |
+| 2026-10-19T03:24:13.764024+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_pairs | 0.5294 | 0.5392 | 184531 | 0.412939 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6528; knowledge_updates: 0.5333; multi_session_reasoning: 0.5088; temporal_reasoning: 0.7000; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | gemma4 | 4 | 0.4583 | 0.6250 | 7395 | 0.395814 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 39 | 0.5726 | 0.5556 | 121046 | 0.406592 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 25 | 0.4733 | 0.5000 | 56090 | 0.396501 |
+
+## Query-prefix rerun + paired bootstrap (review follow-up 2, 2026-10-18)
+
+Harness fix first: fastembed 0.8.1's `query_embed` applies NO prefix (verified identical
+output to `embed` for mxbai and arctic, despite its own metadata marking prefixes
+necessary). Query prefixes are now wired in the harness (`EmbeddingProvider.embed_query`,
+per-model `_QUERY_PREFIXES` table; layers 1/2/4 call it for the question side; corpus
+content stays unprefixed). Scorable set = 61 (68 minus 7 abstention — no valid recall
+metric for abstention). Paired bootstrap: 10k resamples over questions, percentile CIs.
+
+Prefixed chain (mxbai, 68 pairs, k=3; unprefixed in parentheses):
+
+| variant | recall@3 | mrr | scorable-61 recall/mrr |
+|---|---|---|---|
+| layer1 | 0.4681 (0.4608) | 0.4926 (0.4926) | 0.5137 / 0.5328 |
+| layer2 | 0.5368 (0.5515) | 0.5784 (0.5662) | 0.5902 / 0.6284 |
+| layer3 | 0.5294 (0.5441) | 0.5392 (0.5368) | 0.5902 / 0.6011 |
+
+Paired bootstrap (scorable-61):
+
+| comparison | metric | mean diff | 95% CI | P(diff<=0) |
+|---|---|---|---|---|
+| layer2 − layer1 | recall | +0.0765 | [−0.0137, +0.1721] | 0.0550 |
+| layer2 − layer1 | mrr | +0.0956 | [+0.0246, +0.1721] | 0.0039 |
+| layer3 − layer2 | recall | 0.0000 | [−0.1066, +0.1066] | 0.5198 |
+| layer3 − layer2 | mrr | −0.0273 | [−0.1202, +0.0656] | 0.7267 |
+
+Reading: the hybrid lift is **significant on MRR** (p≈0.004) and **borderline on recall**
+(p≈0.055, CI touches zero) at n=61 — rev-2's "+9.1 clean control" overstated confidence;
+the lift direction is stable but n=61 cannot separate recall from noise at 95%. Rerank
+changes recall by exactly zero and MRR within noise → the cut stands on no-gain + cost
+(1.2 GB model, ~0.4 s/query), now with statistical support. Prefixes barely move mxbai
+(±1.5 recall points either way) — the unprefixed model comparison below the top tier
+(esp. arctic 0.0588) remains provisional until re-run with prefixes now wired.
+
+Corpus accounting (review): 229 chunks = 171,030 tokens (avg 747/chunk, median 596,
+max 4,907). tokens_loaded is per-run total over 68 queries: baseline legs ≈2.4k–3.1k
+tokens/query (final k=3 hits); spreading legs ≈125,605/query ≈ 73% of the whole corpus
+per query — the single-room adjacency artifact quantified.

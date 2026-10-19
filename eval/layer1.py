@@ -79,7 +79,7 @@ class Layer1Retriever:
         top_k = k if k is not None else self._k
         effective_scope = scope if scope is not None else self._scope
 
-        query_emb = self._provider.embed([pair["question"]])[0]
+        query_emb = self._provider.embed_query([pair["question"]])[0]
         normalized = normalize_embedding(query_emb)
 
         return self._store.search_vectors(

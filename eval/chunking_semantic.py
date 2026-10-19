@@ -82,10 +82,22 @@ DEFAULT_SESSION_IDS: dict[str, str] = {
     # Session ↔ label map from eval/data/BUILD_REPORT.md (A/B scope, §Corpus).
     # The turn-corpus ids use readable prefixes; transcript files use the
     # session ids, so the builder needs this bridge to re-derive chunks.
+    # Extended 2026-10-18 when the corpus grew from 4 to 14 sessions
+    # (the 68-pair expansion; see RESULTS.md keep/cut chain section).
     "TROVE": "01a09a9e",
     "PORTFOLIO1": "019f7b25",
     "CAPYBARA": "01a014a0",
     "PORTFOLIO2": "019fb315",
+    "PF3": "019f9eb0",
+    "PF4": "019f84b6",
+    "PF5": "019f85cc",
+    "PF6": "019f8a0b",
+    "PF7": "019f81d6",
+    "TANTU1": "01a12661",
+    "TANTU2": "01a128c6",
+    "TROVE2": "01a0bfe7",
+    "TROVE3": "01a0deb6",
+    "HOME1": "01a13cba",
 }
 
 

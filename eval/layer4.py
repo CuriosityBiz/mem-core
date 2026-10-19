@@ -224,7 +224,7 @@ class Layer4Retriever:
         if not self._placed:
             self.place_all()
 
-        query_emb = self._provider.embed([pair["question"]])[0]
+        query_emb = self._provider.embed_query([pair["question"]])[0]
         normalized = normalize_embedding(query_emb)
 
         # --- routing: score against room centroids -------------------------

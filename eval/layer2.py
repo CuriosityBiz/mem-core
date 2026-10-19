@@ -189,7 +189,7 @@ class Layer2Retriever:
         n = top_k * SUB_LIST_N_MULTIPLIER
 
         # --- vector search -------------------------------------------------
-        query_emb = self._provider.embed([query_text])[0]
+        query_emb = self._provider.embed_query([query_text])[0]
         normalized = normalize_embedding(query_emb)
 
         vec_hits = self._store.search_vectors(

@@ -21,6 +21,21 @@ from typing import Any, Protocol, runtime_checkable
 
 from eval._store.types import EMBEDDING_DIM
 
+# Per-model query prefixes (review finding, 2026-10-18: fastembed 0.8.1's
+# query_embed applies NO prefix despite its own metadata marking prefixes
+# necessary — verified identical output for mxbai and arctic).  The harness
+# must prepend them itself.  Passage-side prompts (embeddinggemma wants a
+# task prefix on documents too) remain unwired.
+_MXBAI_QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
+_ARCTIC_QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
+_GEMMA_QUERY_PROMPT = "task: search result | query: "
+_QUERY_PREFIXES: dict[str, str] = {
+    "mixedbread-ai/mxbai-embed-large-v1": _MXBAI_QUERY_PROMPT,
+    "snowflake/snowflake-arctic-embed-m": _ARCTIC_QUERY_PROMPT,
+    "snowflake/snowflake-arctic-embed-m-long": _ARCTIC_QUERY_PROMPT,
+    "google/embeddinggemma-300m": _GEMMA_QUERY_PROMPT,
+}
+
 # ---------------------------------------------------------------------------
 # Protocol
 # ---------------------------------------------------------------------------
@@ -34,6 +49,8 @@ class EmbeddingProvider(Protocol):
 
     Methods:
         embed: Produce dense vectors for a batch of text inputs.
+        embed_query: Produce vectors for QUERIES (model query prompt
+            applied where the model requires one).
         model_id: Canonical identifier of the underlying model.
         dim: Dimensionality of produced vectors.
     """
@@ -49,6 +66,22 @@ class EmbeddingProvider(Protocol):
             ``dim()``.  Vectors are **not** guaranteed to be normalized —
             callers that need unit vectors should call
             :func:`eval._store.types.normalize_embedding`.
+        """
+        ...
+
+    def embed_query(self, texts: list[str]) -> list[list[float]]:
+        """Produce vectors for *texts* as QUERIES.
+
+        Applies the model's query prompt where the model requires one
+        (fastembed does not — see :data:`_QUERY_PREFIXES`).  Retrieval
+        layers use this for the question side; corpus content uses
+        :meth:`embed`.
+
+        Args:
+            texts: Query texts.
+
+        Returns:
+            List of vectors, same conventions as :meth:`embed`.
         """
         ...
 
@@ -96,6 +129,14 @@ class FakeEmbedder:
             List of L2-normalized vectors of length ``dim()``.
         """
         return [_fake_vec(text, self._dim) for text in texts]
+
+    def embed_query(self, texts: list[str]) -> list[list[float]]:
+        """Queries embed identically to passages for the fake provider.
+
+        No prompt is required by any test model, so queries pass
+        straight through to :meth:`embed`.
+        """
+        return self.embed(texts)
 
     def model_id(self) -> str:
         """Return the fake model identifier."""
@@ -152,6 +193,7 @@ class FastEmbedProvider:
     _model_name: str
     _cache_dir: str | None
     _dim: int
+    _query_prefix: str
     _engine: Any | None
 
     def __init__(
@@ -160,10 +202,15 @@ class FastEmbedProvider:
         model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
         cache_dir: str | None = None,
         dim: int = EMBEDDING_DIM,
+        query_prefix: str | None = None,
     ) -> None:
         self._model_name = model_name
         self._cache_dir = cache_dir
         self._dim = dim
+        default_prefix = _QUERY_PREFIXES.get(model_name, "")
+        self._query_prefix = (
+            query_prefix if query_prefix is not None else default_prefix
+        )
         self._engine = None
 
     # -- EmbeddingProvider -------------------------------------------------
@@ -197,6 +244,17 @@ class FastEmbedProvider:
     def model_id(self) -> str:
         """Return the pinned model identifier."""
         return self._model_name
+
+    def embed_query(self, texts: list[str]) -> list[list[float]]:
+        """Embed *texts* as queries with the model's query prompt.
+
+        fastembed 0.8.1 applies no query prompt itself (verified
+        2026-10-18), so the prefix from :data:`_QUERY_PREFIXES` — or the
+        *query_prefix* constructor override — is prepended here.
+        """
+        if not self._query_prefix:
+            return self.embed(texts)
+        return self.embed([f"{self._query_prefix}{text}" for text in texts])
 
     def dim(self) -> int:
         """Return the configured dimension."""

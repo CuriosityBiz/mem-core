@@ -509,6 +509,9 @@ def test_build_semantic_dataset_real(tmp_path: Path) -> None:
     turn_qa = json.loads((real_data / "qa_pairs.json").read_text())
     assert len(remapped_qa) == len(turn_qa)
     old_ids = {sid for p in turn_qa for sid in p["source_chunk_ids"]}
-    assert len(old_ids) == 23  # 26 ids, 23 unique after dedup — pinned
+    # 79 ids across the 68-pair set, 73 unique after dedup — pinned
+    # (was 23 unique over the 17-pair seed set; updated 2026-10-18
+    #  when the corpus grew to 14 sessions / 68 pairs — see RESULTS.md)
+    assert len(old_ids) == 73
     assert n_sources >= 1
     assert report["n_remapped_pairs"] == len(turn_qa)
