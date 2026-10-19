@@ -810,3 +810,52 @@ not 1.0.
 harness already takes `dim` as a constructor parameter everywhere (store,
 provider) with only the default constant fixed (eval/_store/types.py). Phase 1
 must keep it configuration-driven.
+
+## Review round 6: truncation control on all 4 models, hybrid-inside-rooms, family-wide Bonferroni (2026-10-19)
+
+**(A) Truncation-controlled hybrid, scorable-61, paired bootstrap (all-68 numbers of
+round 5 superseded).** FTS head-truncated to each embedder's window (cl100k cut, L1
+identical under both conditions for every model — sanity). "Residual" = lift with
+FTS restricted to what the embedder sees.
+
+| model (window) | full L1 | full L2 | trunc-FTS L2 | residual lift (recall/MRR) | residual CI |
+|---|---|---|---|---|---|
+| MiniLM (256) | 0.4754/0.4781 | 0.6148/0.6011 | 0.5574/0.5246 | **+0.0820/+0.0464** | recall **[+0.0164, +0.1585] significant**; MRR [−0.0191, +0.1175] |
+| arctic-m (512) | 0.5464/0.5492 | 0.6038/0.6202 | 0.5301/0.5383 | −0.0164/−0.0109 | all compensation |
+| gemma (2048) | 0.5191/0.5355 | 0.6448/0.6393 | 0.6284/0.6284 | **+0.1093/+0.0929** | recall **[+0.0137, +0.2077] significant**; MRR **[+0.0301, +0.1612] significant** |
+| mxbai (512, pinned) | 0.5137/0.5328 | 0.5902/0.6284 | 0.5082/0.5492 | −0.0055/+0.0164 | all compensation; CI [−0.0874, +0.0765] (round-5 "slightly worse" claim dropped — consistent with zero) |
+
+Interpretation: the keyword lift's composition is embedder-dependent. For mxbai and
+arctic (512-token windows) it is ~entirely truncation compensation. MiniLM keeps 59%
+of its recall lift as genuine complementarity (significant). **Gemma — whose 2048
+window covers 95% of this corpus — shows a nearly pure complementarity lift that is
+significant on both metrics: the first clean significant recall lift measured.**
+The "short-window models" generalization is withdrawn and replaced by this
+per-model decomposition (measured on all four).
+
+**(B/C) Routing vs the SHIPPED comparator (the comparison never run before):**
+exact union-scope hybrid (per-room scoped vec+lex, merged lists, RRF) inside k-means
+k=14 rooms, mxbai: r=1 → 0.5383/0.5738 vs flat hybrid 0.5902/0.6284 (−5.2 recall);
+r=3 → 0.5874/0.6230 (−0.3/−0.5). Vector-inside-rooms sweep reproduces round 5
+exactly (r=1: −0.0464 recall). No configuration gains on either comparator.
+
+**(D) Full routing family, Bonferroni over 16 tests (99.6875% CIs) — all printed in
+RESULTS (see tool output above):** every adjusted CI crosses zero, including
+size-capped-14 (recall adj [−0.3087, +0.0519]; its unadjusted 95% CI excluded zero).
+Even unadjusted, no r-sweep point is significant. vec-rooms r=5 MRR [0.0000,+0.0219]
+touches zero from above (noise, denominator effects). **Final routing summary: no
+gain observed in any configuration against either baseline; harms are
+configuration-dependent; after family-wide correction nothing is significant; at CI
+half-widths of ±0.10–0.12, effects below ~10 points cannot be ruled out (power).**
+
+**(E) Semantic-chunking truncation confound (measured, was asserted):** 42 semantic
+chunks, median 4322 / mean 4073 cl100k tokens; 100% over 256, **97.6% over 512,
+83.3% over 2048**. The 0.17 chunking A/B embedded semantic chunks head-only on every
+model (seed set, unprefixed, besides) — its token-cost gate (5.4×) stands on cost
+alone; its no-MRR-gain conclusion is confounded, direction unknown.
+
+**(F) Abstention-7 contribution, per model (resolves "no gold chunk" vs nonzero):**
+mxbai L1: recall 0.0714, MRR 0.1429; MiniLM L1: recall 0.0714, MRR 0.0476.
+Abstention pairs' recorded source chunks DO exist in the corpus (they seeded the
+question) — answering from them is the wrong behavior (info superseded there), but
+gold-based recall counts them as hits. Nonzero, model-specific contributions follow.
