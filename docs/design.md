@@ -270,12 +270,12 @@ sequenceDiagram
     H->>SRC: open transcript (pi / exporter JSON)
     SRC-->>H: normalized messages + provenance
     H->>ST: chunk(messages) — deterministic, turn-based
-    ST->>ST: assign topic (provenance-derived; classifier optional)
+    ST->>ST: assign topic (provenance-derived, classifier optional)
     ST->>DB: idempotency check (content-derived keys)
     DB-->>ST: new chunks only (replays deduped)
     ST->>ST: window-policy check (config)
     ST->>EP: embed(new chunks, batched 32, no prefix)
-    EP-->>ST: vectors (model from config; local, offline)
+    EP-->>ST: vectors (model from config, local, offline)
     ST->>DB: append_memory × N (verbatim + vector + provenance)
     DB-->>H: {ingested, deduped, chunk ids}
     H-->>U: one-line summary (silent on no-op)
@@ -327,7 +327,7 @@ sequenceDiagram
     end
     REC->>EV: preset smoke eval (prefix wired? recall sane?)
     EV-->>U: smoke result + old-vs-new summary
-    Note over U,DB: recall switches immediately after the run;<br>rollback = config swap + re-embed again
+    Note over U,DB: recall switches immediately after the run, rollback = config swap re-embed again
 ```
 
 No migration framework is needed for the switch — verbatim content and provenance
