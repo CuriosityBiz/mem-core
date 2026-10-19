@@ -145,7 +145,15 @@ class VectorIndex(Protocol):            # sqlite-vec today; exact-scan fallback 
 class FusionPolicy(Protocol):           # RRF today; swappable, never reweighted silently
 class QueryPreProcessor(Protocol):      # prefix application, per-model from config
 class Reranker(Protocol):               # optional; absent by default (cut, Phase 0)
+class SessionSource(Protocol):          # input adapters: pi transcripts today,
+    ...                                 # exporter-format sessions; yields verbatim
+                                        # {id, content + provenance} records
 ```
+
+Sources are adapters because input formats churn faster than the store does — the
+pi exporter (`eval/export_transcripts.py`, plus the git-ignored converter in
+`eval/data/tools/`) is the first one; anything that normalizes to the exporter
+shape plugs into the same write path (§9).
 
 Ports removed from v1 retrieval: `Router`, `RoomPlacement`, `SpreadPolicy`,
 `PositionalBias`, `WalkState`. The concepts live in `docs/routing.md` as a
