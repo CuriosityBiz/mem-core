@@ -29,6 +29,10 @@ from eval._store.types import EMBEDDING_DIM
 _MXBAI_QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
 _ARCTIC_QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
 _GEMMA_QUERY_PROMPT = "task: search result | query: "
+_EMBED_BATCH: int = 32
+"""Max texts per fastembed call — padding-safe batch size (see
+``FastEmbedProvider.embed``)."""
+
 _QUERY_PREFIXES: dict[str, str] = {
     "mixedbread-ai/mxbai-embed-large-v1": _MXBAI_QUERY_PROMPT,
     "snowflake/snowflake-arctic-embed-m": _ARCTIC_QUERY_PROMPT,
@@ -220,7 +224,12 @@ class FastEmbedProvider:
 
         Lazily imports ``fastembed.TextEmbedding`` and downloads/loads
         the model on first call.  Subsequent calls reuse the cached
-        engine instance.
+        engine instance.  Texts are embedded in batches of
+        :data:`_EMBED_BATCH` — fastembed pads every item in one call to
+        the longest input, so a full-corpus single call with a
+        long-window model (embeddinggemma 2048 tokens) peaked at
+        ~59 GB RSS and was OOM-killed (measured 2026-10-18); batching
+        keeps the padded tensor small for every model.
 
         Args:
             texts: Input texts to embed.
@@ -232,9 +241,12 @@ class FastEmbedProvider:
             RuntimeError: If fastembed is not installed.
         """
         engine = self._ensure_engine()
-        raw = list(engine.embed(texts))
-        # fastembed returns numpy arrays; convert to plain Python lists.
-        vectors: list[list[float]] = [list(v) for v in raw]
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), _EMBED_BATCH):
+            batch = texts[start : start + _EMBED_BATCH]
+            raw = list(engine.embed(batch))
+            for v in raw:
+                vectors.append(list(v))
         if vectors and len(vectors[0]) != self._dim:
             raise ValueError(
                 f"model output dim {len(vectors[0])} != expected {self._dim}"

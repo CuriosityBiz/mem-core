@@ -517,3 +517,167 @@ Corpus accounting (review): 229 chunks = 171,030 tokens (avg 747/chunk, median 5
 max 4,907). tokens_loaded is per-run total over 68 queries: baseline legs ≈2.4k–3.1k
 tokens/query (final k=3 hits); spreading legs ≈125,605/query ≈ 73% of the whole corpus
 per query — the single-room adjacency artifact quantified.
+
+## Embedding model comparison — 2026-10-19T03:44:34.691491+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.624936
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T03:44:37.621505+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer4 | qa_pairs | 0.4681 | 0.4926 | 176734 | 0.039562 | 0.000347 | 0.000000 | 0 | information_extraction: 0.5556; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.6667; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer4 | gemma4 | 4 | 0.6250 | 0.8333 | 7453 | 0.032158 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer4 | glm-5.2 | 39 | 0.5085 | 0.5214 | 112935 | 0.029969 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer4 | glm-5.3 | 25 | 0.3800 | 0.3933 | 56346 | 0.030756 |
+| 2026-10-19T03:44:43.617457+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer5 | qa_pairs | 0.4681 | 0.4926 | 176734 | 0.052759 | 0.000350 | 0.000000 | 0 | information_extraction: 0.5556; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.6667; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer5 | gemma4 | 4 | 0.6250 | 0.8333 | 7453 | 0.032303 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer5 | glm-5.2 | 39 | 0.5085 | 0.5214 | 112935 | 0.030175 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer5 | glm-5.3 | 25 | 0.3800 | 0.3933 | 56346 | 0.030908 |
+| 2026-10-19T03:44:55.943154+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer6 | qa_pairs | 0.1789 | 0.2712 | 8590122 | 0.082208 | 0.000351 | 0.000000 | 0 | information_extraction: 0.2500; knowledge_updates: 0.2000; multi_session_reasoning: 0.1667; temporal_reasoning: 0.2000; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer6 | gemma4 | 4 | 0.0000 | 0.2250 | 47156 | 0.033904 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer6 | glm-5.2 | 39 | 0.1880 | 0.2543 | 5253414 | 0.034748 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer6 | glm-5.3 | 25 | 0.1933 | 0.3050 | 3289552 | 0.035722 |
+| 2026-10-19T03:45:12.810142+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer7 | qa_pairs | 0.1789 | 0.2712 | 8590122 | 0.080831 | 0.000349 | 0.000000 | 0 | information_extraction: 0.2500; knowledge_updates: 0.2000; multi_session_reasoning: 0.1667; temporal_reasoning: 0.2000; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer7 | gemma4 | 4 | 0.0000 | 0.2250 | 47156 | 0.033690 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer7 | glm-5.2 | 39 | 0.1880 | 0.2543 | 5253414 | 0.034686 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer7 | glm-5.3 | 25 | 0.1933 | 0.3050 | 3289552 | 0.034951 |
+
+## Embedding model comparison — 2026-10-19T03:45:27.661960+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: sentence-transformers/all-MiniLM-L6-v2
+- memories_placed: 229
+- rooms_assigned: 52
+- time_s: 0.259025
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T03:45:28.066062+00:00 | sentence-transformers/all-MiniLM-L6-v2 | layer1 | qa_pairs | 0.4338 | 0.4338 | 166783 | 0.003049 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6389; knowledge_updates: 0.4333; multi_session_reasoning: 0.3333; temporal_reasoning: 0.5667; abstention: 0.0714 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer1 | gemma4 | 4 | 0.5417 | 0.7500 | 8401 | 0.003159 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer1 | glm-5.2 | 39 | 0.4444 | 0.4487 | 97436 | 0.002711 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer1 | glm-5.3 | 25 | 0.4000 | 0.3600 | 60946 | 0.002856 |
+| 2026-10-19T03:45:28.862207+00:00 | sentence-transformers/all-MiniLM-L6-v2 | layer2 | qa_pairs | 0.5588 | 0.5539 | 216241 | 0.004645 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6528; knowledge_updates: 0.6000; multi_session_reasoning: 0.4825; temporal_reasoning: 0.7667; abstention: 0.0714 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer2 | gemma4 | 4 | 0.4583 | 0.6250 | 8469 | 0.005303 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer2 | glm-5.2 | 39 | 0.6496 | 0.5897 | 136094 | 0.004457 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer2 | glm-5.3 | 25 | 0.4333 | 0.4867 | 71678 | 0.004876 |
+
+## Embedding model comparison — 2026-10-19T03:46:01.071524+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: snowflake/snowflake-arctic-embed-m
+- memories_placed: 229
+- rooms_assigned: 8
+- time_s: 0.374831
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T03:46:02.035542+00:00 | snowflake/snowflake-arctic-embed-m | layer1 | qa_pairs | 0.4975 | 0.5074 | 159160 | 0.011060 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6528; knowledge_updates: 0.5000; multi_session_reasoning: 0.4474; temporal_reasoning: 0.6333; abstention: 0.0714 |
+| snowflake/snowflake-arctic-embed-m | layer1 | gemma4 | 4 | 0.6250 | 0.8333 | 6866 | 0.011920 |
+| snowflake/snowflake-arctic-embed-m | layer1 | glm-5.2 | 39 | 0.5085 | 0.4786 | 98995 | 0.010920 |
+| snowflake/snowflake-arctic-embed-m | layer1 | glm-5.3 | 25 | 0.4600 | 0.5000 | 53299 | 0.011279 |
+| 2026-10-19T03:46:04.013718+00:00 | snowflake/snowflake-arctic-embed-m | layer2 | qa_pairs | 0.5490 | 0.5711 | 200771 | 0.013227 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6528; knowledge_updates: 0.4667; multi_session_reasoning: 0.5526; temporal_reasoning: 0.7667; abstention: 0.0714 |
+| snowflake/snowflake-arctic-embed-m | layer2 | gemma4 | 4 | 0.5417 | 0.6667 | 7665 | 0.014589 |
+| snowflake/snowflake-arctic-embed-m | layer2 | glm-5.2 | 39 | 0.5983 | 0.5983 | 129801 | 0.012925 |
+| snowflake/snowflake-arctic-embed-m | layer2 | glm-5.3 | 25 | 0.4733 | 0.5133 | 63305 | 0.013476 |
+
+## Embedding model comparison — 2026-10-19T04:01:16.499295+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: google/embeddinggemma-300m
+- memories_placed: 229
+- rooms_assigned: 13
+- time_s: 0.363854
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T04:01:17.947778+00:00 | google/embeddinggemma-300m | layer1 | qa_pairs | 0.4730 | 0.4951 | 154000 | 0.017996 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5972; knowledge_updates: 0.4667; multi_session_reasoning: 0.4211; temporal_reasoning: 0.6333; abstention: 0.0714 |
+| google/embeddinggemma-300m | layer1 | gemma4 | 4 | 0.5417 | 0.7500 | 8561 | 0.018894 |
+| google/embeddinggemma-300m | layer1 | glm-5.2 | 39 | 0.5043 | 0.4829 | 95048 | 0.017279 |
+| google/embeddinggemma-300m | layer1 | glm-5.3 | 25 | 0.4133 | 0.4733 | 50391 | 0.018298 |
+| 2026-10-19T04:01:20.842484+00:00 | google/embeddinggemma-300m | layer2 | qa_pairs | 0.5858 | 0.5882 | 205008 | 0.019993 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6528; knowledge_updates: 0.6000; multi_session_reasoning: 0.5526; temporal_reasoning: 0.8000; abstention: 0.0714 |
+| google/embeddinggemma-300m | layer2 | gemma4 | 4 | 0.4583 | 0.7500 | 7736 | 0.021404 |
+| google/embeddinggemma-300m | layer2 | glm-5.2 | 39 | 0.6709 | 0.6282 | 135161 | 0.019383 |
+| google/embeddinggemma-300m | layer2 | glm-5.3 | 25 | 0.4733 | 0.5000 | 62111 | 0.020240 |
+
+## Review round 3: prefixed spatial chain, prefixed shortlist, routing calibration, CI verification (2026-10-18)
+
+**Prefixed spatial chain (mxbai, 68 pairs, k=3, query prefixes ON):**
+L4 0.4681/0.4926 · L5 0.4681/0.4926 (both ≡ prefixed L1 — single room) ·
+L6 0.1789/0.2712 · L7 0.1789/0.2712 (identity). L6 prefixed tokens:
+8,590,122 total ≈ 126,325/query ≈ 74% of the 171,030-token corpus
+(unprefixed run: 125,605/query ≈ 73%). Spread's reach is limited by the
+adjacency config (edge_threshold 0.70, max_hops 2, decay 0.70) — within one
+dense room, ~3/4 of the corpus sits within 2 hops over >=0.70 edges.
+
+**Prefixed shortlist (68 pairs, k=3, query prefixes ON):**
+
+| model | layer1 recall/mrr | layer2 recall/mrr |
+|---|---|---|
+| all-MiniLM-L6-v2 | 0.4338/0.4338 | 0.5588/0.5539 |
+| snowflake-arctic-embed-m | 0.4975/0.5074 | 0.5490/0.5711 |
+| embeddinggemma-300m | 0.4730/0.4951 | 0.5858/0.5882 |
+| mxbai-embed-large-v1 (pinned) | 0.4681/0.4926 | 0.5368/0.5784 |
+
+Arctic's unprefixed 0.0588 → prefixed 0.4975: **prefix starvation
+confirmed** (seed-set 0.0588 was a harness artifact, not model quality).
+The seed-set ranking does NOT transfer: on the full set with prefixes,
+all four models sit within 5 recall points on layer2 (gemma nominally
+first, mxbai nominally last) — far inside the ±9-point CI half-width of
+recall differences at n=61. **The model pin is unsettled at this sample
+size**; mxbai remains the recorded working default, but choosing among
+the four needs a held-out or expanded QA set.
+
+**Routing calibration probe (reviewer-suggested experiment; turns
+"routing untested" into a result):** PlacementConfig sweep on mxbai,
+L4 = routing + room-scoped vector search, 68 pairs, k=3:
+
+| config | rooms after placement | recall@3 (68) | scorable-61 |
+|---|---|---|---|
+| default | 1 | 0.4681 (≡ L1) | 0.5137 |
+| fit 0.95 | 1 | 0.4681 (≡ L1) | 0.5137 |
+| fit 0.999 / dist 0.01 | 227 | 0.3260 | 0.3552 |
+| fit 0.9999 / dist 0.001 | 229 | 0.3260 | 0.3552 |
+| size-capped 20 | 14 | 0.3456 | 0.3852 |
+
+**Routing is tested and negative however rooms are formed**: balanced
+14-room placement costs −12.3 recall points vs flat vector search
+(0.3456 vs 0.4681 all-68); degenerate near-1-room-per-memory placement
+costs −14.2. Room-scoped search loses cross-room evidence on a QA set
+where answers routinely live outside the routed room. The single-room
+collapse was L4's LEAST harmful configuration (degenerate = full-corpus
+search).
+
+**CI coincidence check (review must-fix 4):** recall and MRR upper bounds
+both printed +0.1721 — verified at 6 decimals (+0.172131 both). Not a
+copy-paste error: both bootstrap calls use seed 42 (identical resample
+sequences), and the dominant per-question gain type (gold absent from
+top-3 → gold at rank 1) adds +1.0 to recall AND +1.0 to RR
+simultaneously, so upper-tail resamples coincide. Different seed
+(20261018): recall CI [−0.0164, +0.1749] vs MRR [+0.0246, +0.1721] —
+separated; recall CI still crosses zero (borderline verdict robust).
+
+**Rerank candidate pool (review must-fix 2):** CANDIDATE_EXPAND_FACTOR=2
+→ pool of 6 candidates at k=3. The zero recall diff means the
+cross-encoder promoted nothing from ranks 4-6 in any of 61 questions —
+a weak-pool null, not a demonstrated no-effect: the CI (±0.107 recall)
+cannot exclude modest gains. Cut stands on cost + no-gain-in-this-test.
+
+**Harness fix:** FastEmbedProvider.embed now batches (32/call) — a full
+229-doc single call with embeddinggemma's 2048-token window peaked at
+58.8 GB RSS (measured) and was OOM-killed; batching fixes every model.
+Prefix wiring landed earlier this day (embed_query + per-model table).
