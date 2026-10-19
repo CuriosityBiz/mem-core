@@ -681,3 +681,58 @@ cannot exclude modest gains. Cut stands on cost + no-gain-in-this-test.
 229-doc single call with embeddinggemma's 2048-token window peaked at
 58.8 GB RSS (measured) and was OOM-killed; batching fixes every model.
 Prefix wiring landed earlier this day (embed_query + per-model table).
+
+## Review round 4: rerank swaps, multi-seed CIs, routing significance, scorable-61 model table (2026-10-18/19)
+
+**(a) Rerank swap analysis (mxbai prefixed, k=3, pool = L2's top-6):** the earlier
+"nothing promoted from ranks 4-6" claim is WITHDRAWN — L3's top-3 differs from L2's
+top-3 in **65/68 questions**; **77 pool promotions** occurred; **gold membership flipped
+in 16 questions, netting to zero recall change** (0.5902 both). The token column
+(2.7k vs hybrid 3.2k) reflects the genuinely different returned sets. Rerank actively
+reorders across the pool boundary with zero net recall and noise-level MRR.
+
+**(b) Multi-seed bootstrap (L2-L1, scorable-61, 4 seeds):**
+
+| metric | seed 42 | seed 7 | seed 123 | seed 20261018 |
+|---|---|---|---|---|
+| recall CI | [−0.013730, +0.172131] | [−0.013730, +0.174863] | [−0.013661, +0.172131] | [−0.016393, +0.174863] |
+| mrr CI | [+0.024590, +0.172131] | [+0.027322, +0.172131] | [+0.024590, +0.169399] | [+0.024590, +0.172131] |
+
+Bounds repeat values across seeds because the per-question diffs are discrete and
+lumpy, not because CIs were reused. Recall CI crosses zero under all four seeds
+(borderline robust); MRR CI excludes zero under all four (significant robust).
+
+**(c) Routing significance (paired bootstrap, scorable-61):**
+- mxbai size-capped 14 rooms vs flat L1: recall −0.1284, CI [−0.2514, −0.0137] —
+  **excludes zero (significant)**; MRR −0.1366, CI [−0.2568, −0.0219] — significant.
+- MiniLM natural 52 rooms vs flat L1 (both prefixed): L4 0.4262/0.4208 vs L1
+  0.4754/0.4781 → recall −0.0492, CI [−0.1311, +0.0328] — **crosses zero (not
+  significant)**; MRR −0.0574, CI [−0.1257, +0.0055] — touches zero.
+- Singleton-room config (fit 0.999): returns **1 hit per query** (all 68) — the
+  −14.2 recorded there is a mechanical floor (routing to one singleton room cannot
+  fill top-3), **not semantic evidence**; demoted in the findings doc.
+
+Routing summary after all probes: direction negative in every configuration tested,
+never helped; the balanced-14-room loss is statistically significant; the natural
+52-room loss is negative but within noise; the singleton loss is mechanical. Cut
+stands on no-help + one significant harm.
+
+**(d) Scorable-61 model table (prefixed, recall@3/MRR — abstention pairs excluded):**
+
+| model | layer1 | layer2 |
+|---|---|---|
+| all-MiniLM-L6-v2 | 0.4754/0.4781 | 0.6148/0.6011 |
+| snowflake-arctic-embed-m | 0.5464/0.5492 | 0.6038/0.6202 |
+| embeddinggemma-300m | 0.5191/0.5355 | **0.6448/0.6393** |
+| mxbai-embed-large-v1 | 0.5137/0.5328 | 0.5902/0.6284 |
+
+Hybrid > vector for **all four embedders** on both metrics (recall +5.7 to +13.9,
+MRR +7.1 to +12.3) — consistent direction across models (shared questions, not
+independent evidence). Model ranking remains a near-tie within CI half-widths;
+mxbai nominally last on layer2; pin unsettled.
+
+**(e) Truncation confound (rev 2 note, restored):** mxbai's 512-token input window
+truncates over half the corpus (median chunk 596 tokens); FTS5 indexes full text.
+Vector-side truncation both handicaps the model comparison and contributes to the
+keyword lift (the lexical half sees text the vector half cannot). embeddinggemma
+(2048) truncates less — possibly part of its layer2 edge.
