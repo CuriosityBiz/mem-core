@@ -30,7 +30,12 @@ A local-first, cross-platform memory system for AI assistants that:
 
 The port happens only when a real constraint forces it, in this order: (1) hook latency budgets a Python daemon cannot meet; (2) distribution friction pip cannot solve; (3) a dependency we need has no Python binding.
 
-## Phase 0: Evaluation harness and prototype (Python)
+## Phase 0: Evaluation harness and prototype (Python) — LANDED 2026-10-19
+
+**Status: complete.** 465 tests, 98.41% coverage, ruff + mypy clean. Results in `eval/RESULTS.md` (append-only, rounds 1–7). The retrieval decision per six external review rounds: **the spatial layers were cut — no gain observed in any tested configuration** (routing across four placement families and a rooms-routed sweep against both baselines; bias/trajectory untestable statically; spreading mildly dilutive; rerank reorders at zero net recall and real cost) — **the hybrid baseline (vector + FTS5, RRF) ships**. Embeddings are configuration, not a pin (see the measured window/truncation mechanism). The Phase 1 design is **[docs/DESIGN_V2.md](docs/DESIGN_V2.md)**, which supersedes the retrieval half of docs/design.md.
+
+<details>
+<summary>original Phase 0 segment list (historical)</summary>
 
 **Purpose:** decide which spatial features are worth building.
 
@@ -76,21 +81,23 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 **Decision gate:** keep a layer only if it improves results over the previous layer on held-out questions. Record outcomes in `eval/RESULTS.md`.
 
+</details>
+
 ## Phase 1: `tantu_core` MVP (Python)
 
 - Package skeleton: `src/tantu_core/`, `src/tantu_cli/`, `pyproject.toml` with a `tantu` console script (typer app), distributed as `tantu-mem` on PyPI. CI on three platforms from day one.
 
-- SQLite schema and migrations: memories, rooms, strands, tunnels, trajectories, transitions.
+- SQLite schema and migrations: memories, rooms, strands, tunnels, trajectories, transitions. (v2 note: rooms/strands/tunnels/trajectories remain in the schema for compatibility and future revisit; the v2 retrieval path is flat — see DESIGN_V2 §2.)
 
-- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `GraphStore`, `ScoringPolicy`, `Router`, `Miner`, `Transport`; `DecisionModel` lands behind the opt-in decision extra (routing.md). Graph stays in SQL tables + in-process graph algorithms — embedded graph DBs are dead ends (kuzu archived, cozo dormant, verified 2026-10-02).
+- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `FusionPolicy`, `Miner`, `Transport`. (v2: `Router`/`ScoringPolicy` are cut from the retrieval path; the measured-rejected branch is preserved in docs/routing.md; an optional `Reranker` port exists but is absent by default.)
 
-- Build against docs/design.md: domain model, EngineRegistry, the Scribe/Walker pipelines, and the profile matrix (embedded → replicated → distributed).
+- Build against docs/DESIGN_V2.md (the post-Phase-0 retrieval design), with docs/design.md for the store schema, profiles, and explanation records.
 
-- Embedding provider port with an in-process ONNX implementation (fastembed) and an Ollama implementation.
+- Embedding provider port with an in-process ONNX implementation (fastembed) and an Ollama implementation. **Model is config, not a pin:** `{ model_id, dim, window_tokens, query_prefix }` from one config object; `EMBEDDING_DIM` never appears as a constant outside config (DESIGN_V2 §5); batched embedding mandatory (unbatched peaked 58.8 GB RSS, OOM — measured).
 
 - Vector search via the sqlite-vec extension or exact scan; FTS5 for keyword search; rank fusion.
 
-- Scribe: route, place, link, update centroid (only the pieces that survived Phase 0).
+- Scribe → **Storer**: embed and append verbatim chunks (routing/placement/linking were cut in Phase 0).
 
 - Retrieval with explanation records.
 

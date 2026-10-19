@@ -53,7 +53,7 @@ Tantu keeps raw conversation text, organizes it spatially (inspired by the metho
 
 ## Language plan
 
-Tantu starts as a **Python reference implementation**. The core logic — routing, placement, linking, the walk, the explanation records — is designed in [docs/design.md](docs/design.md) as ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
+Tantu starts as a **Python reference implementation**. The core logic — a measured hybrid-baseline retrieval pipeline (v2) over the same store and ports — is designed in [docs/DESIGN_V2.md](docs/DESIGN_V2.md) (post-Phase-0 retrieval design) with [docs/design.md](docs/design.md) retained as ports, domain model, and profile reference. Everything stays ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
 
 When the port happens, the Rust crate catalogue lives in [docs/rust-stack.md](docs/rust-stack.md); until then the active catalogue of Python dependencies and their adoption rules is [docs/stack.md](docs/stack.md).
 
@@ -91,7 +91,7 @@ eval/             evaluation harness (imports tantu_core directly)
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, graph store, routing, the rules that govern the walk, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
-**Design:** component, interface and profile diagrams (embedded and distributed) are in [docs/design.md](docs/design.md).
+**Design:** the measured retrieval design is [docs/DESIGN_V2.md](docs/DESIGN_V2.md); component, interface and profile diagrams (embedded and distributed) remain in [docs/design.md](docs/design.md) (retrieval layers superseded; store and profiles current).
 
 **Embeddings:** an ONNX model run in-process via fastembed, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
 
