@@ -32,7 +32,7 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 ## Phase 0: Evaluation harness and prototype (Python) — LANDED 2026-10-19
 
-**Status: complete.** 465 tests, 98.41% coverage, ruff + mypy clean. Results in `eval/RESULTS.md` (append-only, rounds 1–7). The retrieval decision per six external review rounds: **the spatial layers were cut — no gain observed in any tested configuration** (routing across four placement families and a rooms-routed sweep against both baselines; bias/trajectory untestable statically; spreading mildly dilutive; rerank reorders at zero net recall and real cost) — **the hybrid baseline (vector + FTS5, RRF) ships**. Embeddings are configuration, not a pin (see the measured window/truncation mechanism). The Phase 1 design is **[docs/DESIGN_V2.md](docs/DESIGN_V2.md)**, which supersedes the retrieval half of docs/design.md.
+**Status: complete.** 465 tests, 98.41% coverage, ruff + mypy clean. Results in `eval/RESULTS.md` (append-only, rounds 1–7). The retrieval decision per six external review rounds: **the spatial layers were cut — no gain observed in any tested configuration** (routing across four placement families and a rooms-routed sweep against both baselines; bias/trajectory untestable statically; spreading mildly dilutive; rerank reorders at zero net recall and real cost) — **the hybrid baseline (vector + FTS5, RRF) ships**. Embeddings are configuration, not a pin (see the measured window/truncation mechanism). The Phase 1 design is **[docs/design.md](docs/design.md)** (the original spatial draft is archived at docs/archive/design.md).
 
 <details>
 <summary>original Phase 0 segment list (historical)</summary>
@@ -87,21 +87,21 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - Package skeleton: `src/tantu_core/`, `src/tantu_cli/`, `pyproject.toml` with a `tantu` console script (typer app), distributed as `tantu-mem` on PyPI. CI on three platforms from day one.
 
-- SQLite schema and migrations: memories, **topics** (the spool taxonomy: `topic_id`, category, sub_category — see DESIGN_V2 §11), **strands** (typed links, any scope). The v1 rooms/tunnels/trajectories/transitions tables are dropped — the measured-rejected spatial branch is preserved in docs/archive/routing.md; a `room_id`-shaped migration column survives for one release if needed for compat.
+- SQLite schema and migrations: memories, **topics** (the spool taxonomy: `topic_id`, category, sub_category — see docs/design.md §11), **strands** (typed links, any scope). The v1 rooms/tunnels/trajectories/transitions tables are dropped — the measured-rejected spatial branch is preserved in docs/archive/routing.md; a `room_id`-shaped migration column survives for one release if needed for compat.
 
-- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `FusionPolicy`, `SessionSource`, `Classifier`, `Exchange`, `Miner`. (v2: `Router`/`ScoringPolicy` are cut from the retrieval path; the measured-rejected branch is preserved in docs/archive/routing.md; an optional `Reranker` port exists but is absent by default.) Embedded graph DBs remain dead ends (kuzu archived, cozo dormant, verified 2026-10-02) — strands are plain SQL tables.
+- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `FusionPolicy`, `SessionSource`, `Classifier`, `Exchange`, `Miner`. (post-Phase-0: `Router`/`ScoringPolicy` are cut from the retrieval path; the measured-rejected branch is preserved in docs/archive/routing.md; an optional `Reranker` port exists but is absent by default.) Embedded graph DBs remain dead ends (kuzu archived, cozo dormant, verified 2026-10-02) — strands are plain SQL tables.
 
-- Build against docs/DESIGN_V2.md (the post-Phase-0 retrieval design), with docs/archive/design.md retained as store-schema reference (v1 retrieval superseded).
+- Build against docs/design.md (the post-Phase-0 design), with docs/archive/design.md retained as store-schema reference (v1 retrieval superseded).
 
-- Embedding provider port with an in-process ONNX implementation (fastembed) and an Ollama implementation. **Model is config, not a pin:** `{ model_id, dim, window_tokens, query_prefix }` from one config object; `EMBEDDING_DIM` never appears as a constant outside config (DESIGN_V2 §5); batched embedding mandatory (unbatched peaked 58.8 GB RSS, OOM — measured).
+- Embedding provider port with an in-process ONNX implementation (fastembed) and an Ollama implementation. **Model is config, not a pin:** `{ model_id, dim, window_tokens, query_prefix }` from one config object; `EMBEDDING_DIM` never appears as a constant outside config (docs/design.md §5); batched embedding mandatory (unbatched peaked 58.8 GB RSS, OOM — measured).
 
 - Vector search via the sqlite-vec extension or exact scan; FTS5 for keyword search; rank fusion.
 
-- Write path: chunk verbatim, **assign topic** (provenance-derived default; `Classifier` adapters optional — eval-gated per DESIGN_V2 §11), embed batched, append idempotently. (The v1 Scribe's route/place/link was cut in Phase 0.)
+- Write path: chunk verbatim, **assign topic** (provenance-derived default; `Classifier` adapters optional — eval-gated per docs/design.md §11), embed batched, append idempotently. (The v1 Scribe's route/place/link was cut in Phase 0.)
 
 - Retrieval with explanation records (both leg lists + fused order; embedder id).
 
-- Export/import via `Exchange` (DESIGN_V2 §12): canonical `tantu-export` NDJSON, file/git/S3 adapters, merge-safe import by content-derived key, re-embed on model mismatch.
+- Export/import via `Exchange` (docs/design.md §12): canonical `tantu-export` NDJSON, file/git/S3 adapters, merge-safe import by content-derived key, re-embed on model mismatch.
 
 - Concurrency test: multiple writer processes against one file.
 
@@ -134,7 +134,7 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 ## Phase 4: Decision layer (optional)
 
 - Detect supersession and contradiction between memories with a small local classifier (candidates: a ModernBERT-based relation classifier or a small Qwen-based decision model; verify licences and accuracy first).
-- The classifier runs through the `Classifier` port (shared with topic classification; DESIGN_V2 §11). The v1 `DecisionModel` lineage is preserved in docs/archive/routing.md §9.7.
+- The classifier runs through the `Classifier` port (shared with topic classification; docs/design.md §11). The v1 `DecisionModel` lineage is preserved in docs/archive/routing.md §9.7.
 
 - Calibrate thresholds on held-out data from our own conversations; do not trust raw probabilities.
 
@@ -178,7 +178,7 @@ memories(memory_id, project, topic_id, content, embedding, idempotency_key, sour
 strands(strand_id, source_id, target_id, link_type, weight, created_at)
 ```
 
-All tables live in one SQLite file. Memories carry `project` and `topic_id` so one store serves several projects with scoped or cross-project retrieval (filters, not routing — DESIGN_V2 §11). The v1 schema (rooms/tunnels/trajectory_log/room_transitions) is superseded; recorded in docs/archive/design.md.
+All tables live in one SQLite file. Memories carry `project` and `topic_id` so one store serves several projects with scoped or cross-project retrieval (filters, not routing — docs/design.md §11). The v1 schema (rooms/tunnels/trajectory_log/room_transitions) is superseded; recorded in docs/archive/design.md.
 
 ## Open questions
 
@@ -186,15 +186,15 @@ All tables live in one SQLite file. Memories carry `project` and `topic_id` so o
 
 - Vector backend: **decided (2026-10-18, Phase 0 gate)** — sqlite-vec (bit-identical recall to exact scan and LanceDB; record in eval/RESULTS.md). Exact-scan fallback adapter retained. Candidate memo: [docs/archive/vector-backend-comparison.md](docs/archive/vector-backend-comparison.md).
 
-- Embedding model: **open by design** — models are configuration (DESIGN_V2 §5); Phase 0 measured a 4-way statistical tie at n=61 with window size the real differentiator (§4 mechanism table). Recorded default: mxbai-embed-large-v1, provisional. The pin between gemma-300m and mxbai awaits the held-out QA set (one of the frontier prerequisites).
+- Embedding model: **open by design** — models are configuration (docs/design.md §5); Phase 0 measured a 4-way statistical tie at n=61 with window size the real differentiator (§4 mechanism table). Recorded default: mxbai-embed-large-v1, provisional. The pin between gemma-300m and mxbai awaits the held-out QA set (one of the frontier prerequisites).
 
-- Topic taxonomy: **decided (2026-10-19)** — every memory has a topic (spool), category/sub-category optional; provenance-derived by default, `Classifier` adapters eval-gated (DESIGN_V2 §11).
+- Topic taxonomy: **decided (2026-10-19)** — every memory has a topic (spool), category/sub-category optional; provenance-derived by default, `Classifier` adapters eval-gated (docs/design.md §11).
 
 - Chunking strategy: **decided (2026-10-10)** — chunking is per-Miner (the `span` in `Provenance` decides), not a shared Chunker port: turn-based for transcripts, semantic boundaries for document Miners, fixed tiktoken windows as fallback; Phase 0 A/B confirms the transcript default **on the token-cost gate** (quality leg confounded by truncation — eval/RESULTS.md round 6 §E). Research memo: [docs/archive/open-questions.md](docs/archive/open-questions.md) §1.
 - Eval harness QA-pair schema: **decided (2026-10-10)** — `{question, gold_answer, source_chunk_ids, ability_tag, answer_model_family}` (LongMemEval five abilities). Research memo: [docs/archive/open-questions.md](docs/archive/open-questions.md) §6.
 - v1 room/routing decisions (creation policy, Router port): **superseded (2026-10-19)** — the spatial branch was Phase-0-measured and cut. History: [docs/archive/open-questions.md](docs/archive/open-questions.md) §2, [docs/archive/routing.md](docs/archive/routing.md).
 
-- Cross-machine sync: **designed (2026-10-19)** — the `Exchange` port and canonical `tantu-export` NDJSON envelope (DESIGN_V2 §12): export/import based (never a live DB file), merge-safe by content-derived keys, re-embed on model mismatch; file/git/S3 adapters. Optional COGX interop and the memorywire watch-list remain as the original scan recorded ([docs/archive/research-scan.md](docs/archive/research-scan.md) §8).
+- Cross-machine sync: **designed (2026-10-19)** — the `Exchange` port and canonical `tantu-export` NDJSON envelope (docs/design.md §12): export/import based (never a live DB file), merge-safe by content-derived keys, re-embed on model mismatch; file/git/S3 adapters. Optional COGX interop and the memorywire watch-list remain as the original scan recorded ([docs/archive/research-scan.md](docs/archive/research-scan.md) §8).
 
 - Licence: **decided** — Apache-2.0 (the LICENSE file is the reference); README updated to match.
 
@@ -202,8 +202,8 @@ All tables live in one SQLite file. Memories carry `project` and `topic_id` so o
 
 | Risk | Mitigation |
 |---|---|
-| ~~Spatial features give no measurable gain~~ — **materialized; Phase 0 cut executed, hybrid baseline ships** | Evidence: eval/RESULTS.md; design: DESIGN_V2 |
-| Topic auto-classification underperforms provenance derivation at personal scale | Eval gate before the `Classifier` defaults (DESIGN_V2 §11); provenance floor guarantees a topic regardless |
+| ~~Spatial features give no measurable gain~~ — **materialized; Phase 0 cut executed, hybrid baseline ships** | Evidence: eval/RESULTS.md; design: docs/design.md |
+| Topic auto-classification underperforms provenance derivation at personal scale | Eval gate before the `Classifier` defaults (docs/design.md §11); provenance floor guarantees a topic regardless |
 | Embedding runtime packaging breaks on one OS | Test ONNX packaging early on all three platforms |
 | Python per-hook startup latency is noticeable | Measure in Phase 2; fallback is a small local daemon (long-lived MCP process), and the compiled port remains the last resort |
 | Concurrent writers cause lock contention | WAL, short transactions, busy timeout; fallback to a small local daemon |

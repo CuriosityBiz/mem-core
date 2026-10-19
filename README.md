@@ -2,9 +2,9 @@
 
 **A memory web for your AI tools. Local, open source, cross-platform.**
 
-*Tantu* (तन्तु) is Sanskrit for thread or fibre. Tantu stores what you and your AI assistants discuss — **verbatim** — links memories with typed **strands**, classifies every memory into a **topic taxonomy**, and recalls it with measured hybrid search (vector + full-text, rank fusion). The original spatial design ("retrieval as a walk") was built, benchmarked on real conversation history in Phase 0, and cut: it showed no gain over this baseline in any tested configuration. The evidence-driven design is [docs/DESIGN_V2.md](docs/DESIGN_V2.md).
+*Tantu* (तन्तु) is Sanskrit for thread or fibre. Tantu stores what you and your AI assistants discuss — **verbatim** — links memories with typed **strands**, classifies every memory into a **topic taxonomy**, and recalls it with measured hybrid search (vector + full-text, rank fusion). The original spatial design ("retrieval as a walk") was built, benchmarked on real conversation history in Phase 0, and cut: it showed no gain over this baseline in any tested configuration. The evidence-driven design is [docs/design.md](docs/design.md).
 
-> **Status: Phase 0 evaluation complete (2026-10-19); design v2 — building Phase 1.** See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
+> **Status: v0.1 — Phase 0 evaluation complete (2026-10-19); design finalized, building Phase 1.** See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
 
 ---
 
@@ -55,7 +55,7 @@ Auto-routing queries into topic clusters was tested across four placement famili
 
 ## Language plan
 
-Tantu starts as a **Python reference implementation**. The measured design is [docs/DESIGN_V2.md](docs/DESIGN_V2.md), built on ports and adapters with [docs/archive/design.md](docs/archive/design.md) retained as the store-schema and profile reference (retrieval superseded). Everything stays ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
+Tantu starts as a **Python reference implementation**. The measured design is [docs/design.md](docs/design.md), built on ports and adapters with [docs/archive/design.md](docs/archive/design.md) retained as the store-schema and profile reference (retrieval superseded). Everything stays ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
 
 When the port happens, the Rust crate catalogue lives in [docs/rust-stack.md](docs/rust-stack.md); until then the active catalogue of Python dependencies and their adoption rules is [docs/stack.md](docs/stack.md).
 
@@ -85,13 +85,13 @@ eval/             evaluation harness (imports tantu_core directly)
 - **`src/tantu_core/`** — the domain logic. Everything downstream calls it; it calls nothing downstream (no UI, no transport deps).
 - **`src/tantu_cli/`** — the `tantu` command plus the MCP server, thin wrappers over the core.
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
-- **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided v2.
+- **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
 **Storage:** one SQLite file (WAL mode) holding memories, topics, and strands. Full-text search uses FTS5 over verbatim content; vector search uses the sqlite-vec extension (Phase 0 gate: bit-identical recall to an exact scan, ~200× faster; LanceDB compared and recorded). Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
-**Design:** [docs/DESIGN_V2.md](docs/DESIGN_V2.md); the superseded v1 document is [docs/archive/design.md](docs/archive/design.md).
+**Design:** [docs/design.md](docs/design.md); the superseded original draft is [docs/archive/design.md](docs/archive/design.md).
 
 **Embeddings:** an ONNX model run in-process via fastembed, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
 

@@ -1,19 +1,32 @@
-# Tantu design, v2 — the hybrid baseline
+# Tantu design (v0.1) — the hybrid baseline
 
-Supersedes the retrieval half of [archive/design.md](archive/design.md). The spatial thesis
-("retrieval is a walk, not a query") was tested in Phase 0 against this plain
-hybrid baseline and did not earn its complexity. This document is the design the
-measured evidence supports. Spatial machinery returns only if a named gap survives
-the measurement prerequisites in §7 — and only as an adapter behind an existing
-port, never as a rewrite.
+**The active design document.** First and only full design — project stage v0.1.
+
+**How we got here — the short version.** The original design
+([archive/design.md](archive/design.md)) proposed a spatial retrieval thesis —
+rooms, strands, walks, "retrieval is a walk, not a query." Before building it, we
+built the evaluation harness first (Phase 0, `eval/`): exported 78 real sessions
+into a corpus, authored QA pairs, implemented each proposed feature as a measured
+layer, and ran keep/cut gates with paired bootstraps — then survived six rounds of
+external adversarial review that demanded follow-up experiments (r-sweeps, routing
+calibration probes, tokenizer-aware truncation controls, family-wide multiplicity
+correction; raw record in `eval/RESULTS.md`, rounds 1–7). The verdict: the spatial
+layers showed no gain in any tested configuration; the plain hybrid baseline
+(vector + full-text, RRF) won. This document is that baseline's design — and the
+evidence trail behind every load-bearing claim. The old document is preserved in
+the archive as the record of what was tested and rejected.
+
+Spatial machinery returns only if a named gap survives the measurement
+prerequisites in §7 — and only as an adapter behind an existing port, never as a
+rewrite.
 
 House rule from Phase 0: every claim in the design that can carry a number must
 carry the number and its source. The evidence base is `eval/RESULTS.md`
 (append-only, rounds 1–7) and six rounds of third-party review.
 
-## 1. What v2 changes
+## 1. What this design changes
 
-| | design v1 | design v2 |
+| | archived design (v1) | this design |
 |---|---|---|
 | Retrieval | route to room → search locally → positional bias → strand spread → rerank | **hybrid vector + FTS5, RRF-fused, top-k** |
 | Corpus organization | Rooms (centroid clusters), strands, tunnels | **Flat corpus + topic taxonomy** — every memory has a topic (product word: spool), optional category/sub-category; organization, not routing (§11) |
@@ -131,7 +144,7 @@ the mechanism answer (window) mattered more than the model choice. So:
 - **Model changes require re-embedding** the corpus; the store tracks
   `embedding_model_id` per batch and the app offers a re-embed maintenance run.
 
-## 6. Ports (v2 surface)
+## 6. Ports
 
 ```python
 class EmbeddingProvider(Protocol):      # embed / embed_query / model_id / dim / window
@@ -325,7 +338,7 @@ of section 5: upgrading over time is the design's intent, not an exception.
 
 What Phase 0 cut was **routing** — steering queries into clusters. Grouping,
 classification and browsing were never on trial, and v1 conflated the two ("rooms"
-were both organization and routing units). v2 separates them cleanly: organization
+were both organization and routing units). This design separates them cleanly: organization
 exists; retrieval ignores it unless the *user* says otherwise.
 
 **The taxonomy.** Every `Memory` has a **topic** (required; product word: *spool* —

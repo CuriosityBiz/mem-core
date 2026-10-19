@@ -16,7 +16,7 @@ src/tantu_cli/    thin CLI and MCP server over tantu_core
 app/              Tauri shell (later); commands are thin wrappers over tantu_core
 ui/               frontend for the Tauri app
 eval/             evaluation harness and benchmark data tooling
-docs/             DESIGN_V2.md (active design), stack/PARKED; archive/ for superseded decisions
+docs/             design.md (active design), stack/PARKED; archive/ for superseded drafts
 docs/plan/       dated execution plans + ACTIVE.md symlink (created with the first implementation plan)
 .pi/              project-local agents and prompts (segment scout/worker/reviewer, /seg)
 ```
