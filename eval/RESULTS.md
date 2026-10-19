@@ -430,3 +430,25 @@ round-trips). The ladder stays as written: LanceDB is the step *if* a store ever
 outgrows SQLite (far beyond personal scale — brute force is exact and ≤40 ms/q even
 at 50k). ANN-on-random-vectors recall is a lower bound; any future revisit should
 re-probe with real clustered embeddings.
+
+## Embedding model comparison — 2026-10-19T03:13:25.894065+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: sentence-transformers/all-MiniLM-L6-v2
+- memories_placed: 229
+- rooms_assigned: 52
+- time_s: 0.259193
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T03:13:26.915733+00:00 | sentence-transformers/all-MiniLM-L6-v2 | layer5 | qa_pairs | 0.3824 | 0.3775 | 136661 | 0.012457 | 0.005437 | 0.000000 | 0 | information_extraction: 0.4306; knowledge_updates: 0.4000; multi_session_reasoning: 0.3860; temporal_reasoning: 0.5000; abstention: 0.0000 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer5 | gemma4 | 4 | 0.6667 | 0.7500 | 9280 | 0.008718 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer5 | glm-5.2 | 39 | 0.3932 | 0.3974 | 76196 | 0.008280 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer5 | glm-5.3 | 25 | 0.3200 | 0.2867 | 51185 | 0.008411 |
+| 2026-10-19T03:13:28.784320+00:00 | sentence-transformers/all-MiniLM-L6-v2 | layer6 | qa_pairs | 0.3578 | 0.3554 | 157302 | 0.015638 | 0.005489 | 0.000000 | 0 | information_extraction: 0.3889; knowledge_updates: 0.3000; multi_session_reasoning: 0.4035; temporal_reasoning: 0.5000; abstention: 0.0000 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer6 | gemma4 | 4 | 0.5417 | 0.7500 | 11644 | 0.008913 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer6 | glm-5.2 | 39 | 0.3889 | 0.3718 | 94024 | 0.008481 |
+| sentence-transformers/all-MiniLM-L6-v2 | layer6 | glm-5.3 | 25 | 0.2800 | 0.2667 | 51634 | 0.008719 |
