@@ -2,9 +2,9 @@
 
 **A memory web for your AI tools. Local, open source, cross-platform.**
 
-*Tantu* (तन्तु) is Sanskrit for thread or fibre. Tantu stores what you and your AI assistants discuss, weaves it into a web of rooms and strands, and retrieves it by walking that web rather than running a flat vector search.
+*Tantu* (तन्तु) is Sanskrit for thread or fibre. Tantu stores what you and your AI assistants discuss — **verbatim** — links memories with typed **strands**, classifies every memory into a **topic taxonomy**, and recalls it with measured hybrid search (vector + full-text, rank fusion). The original spatial design ("retrieval as a walk") was built, benchmarked on real conversation history in Phase 0, and cut: it showed no gain over this baseline in any tested configuration. The evidence-driven design is [docs/DESIGN_V2.md](docs/DESIGN_V2.md).
 
-> **Status: design stage / experimental.** Nothing here is built yet. See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
+> **Status: Phase 0 evaluation complete (2026-10-19); design v2 — building Phase 1.** See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
 
 ---
 
@@ -16,30 +16,29 @@ AI assistants forget everything between sessions. Existing memory tools tend to 
 
 - **Flat vector stores** put everything in one index. There is no sense of time, no structure, and no way to tell a current fact from a stale one.
 
-Tantu keeps raw conversation text, organizes it spatially (inspired by the method of loci), and treats *navigation* as a first-class part of retrieval.
+Tantu keeps raw conversation text verbatim, links memories with typed strands, files every memory under a topic (with optional category/sub-category), and treats *freshness* — knowing what you no longer know — as the frontier worth building.
 
 ## Core ideas
 
 | Concept | Meaning |
 |---|---|
-| **Room** | A cluster of related memories with a centroid embedding, an entry point and visit statistics. Rooms are living structures, not tags. |
-| **Memory** | A verbatim chunk of conversation, stored with its embedding, position in its room and validity window. |
-| **Strand** | A link between two memories inside a room (`near`, `caused`, `supersedes`). |
-| **Tunnel** | A link between memories in different rooms, possibly in different projects. |
-| **Walk** | The state of a session: current room, current position, and the trail of rooms visited. |
-| **Scribe** | The write path. Routes new chunks to a room, links them to neighbours, and updates the room. |
+| **Memory** | A verbatim chunk of conversation, stored with its embedding, provenance and validity window. |
+| **Strand** | A typed link between two memories (`near`, `caused`, `supersedes`) — any scope, cross-project included. |
+| **Topic** (product word: **spool**) | The required grouping: every memory belongs to a topic, derived from its source by default; **category** and **sub-category** optional. Organization, not routing. |
+| **The loom** (code: `Storer`) | The write path. Chunks verbatim, assigns a topic, embeds, appends. No LLM involved. |
+| **Export** (`Exchange` port) | Snapshots of memories — file, git remote, S3 — so memories can live wherever you keep things. |
 
-### Retrieval is a walk, not a query
+*Historical vocabulary* — Room, Tunnel, Walk, Scribe — was the v1 spatial design, Phase-0-measured and cut; the record is preserved under [docs/archive/](docs/archive/). Retrieval is deliberately flat: auto-routing to topics showed no measurable gain (Phase 0); explicit topic scoping is just a filter.
 
-1. **Route.** Compare the query embedding against room centroids and pick the top few rooms (cheap: one dot product per room). Routing is a swappable strategy behind a `Router` port — centroid by default, with loci-prior, decision-model and composite variants ([docs/routing.md](docs/routing.md)).
+### How recall works (measured in Phase 0)
 
-2. **Search locally.** Run hybrid search (vector + full-text) inside those rooms only.
+1. **Two legs.** Vector kNN over normalized embeddings, plus FTS5 BM25 over the full verbatim text — the lexical leg sees what short-window embedders truncate.
 
-3. **Bias by position.** Boost memories near where the session currently is, favour recent ones, and let unused memories decay.
+2. **Rank fusion.** RRF over the two ranked lists; no score calibration between modalities.
 
-4. **Spread along strands.** Pull in adjacent memories so related context arrives together.
+3. **Explainable.** Every recall returns an explanation record: embedder id, both leg lists, the fused order. Explicit scope filters (project, topic, category) narrow on demand.
 
-5. **Rerank** the final candidates with a cross-encoder, then load them in tiers to keep token cost low.
+Auto-routing queries into topic clusters was tested across four placement families and a rooms-routed sweep — no gain anywhere, so retrieval is one flat index. Cut features (routing, positional bias, spreading activation, rerank) and their measurements are recorded in `eval/RESULTS.md`.
 
 ### Principles
 
@@ -53,7 +52,7 @@ Tantu keeps raw conversation text, organizes it spatially (inspired by the metho
 
 ## Language plan
 
-Tantu starts as a **Python reference implementation**. The core logic — a measured hybrid-baseline retrieval pipeline (v2) over the same store and ports — is designed in [docs/DESIGN_V2.md](docs/DESIGN_V2.md) (post-Phase-0 retrieval design) with [docs/design.md](docs/design.md) retained as ports, domain model, and profile reference. Everything stays ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
+Tantu starts as a **Python reference implementation**. The measured design is [docs/DESIGN_V2.md](docs/DESIGN_V2.md), built on ports and adapters with [docs/archive/design.md](docs/archive/design.md) retained as the store-schema and profile reference (retrieval superseded). Everything stays ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
 
 When the port happens, the Rust crate catalogue lives in [docs/rust-stack.md](docs/rust-stack.md); until then the active catalogue of Python dependencies and their adoption rules is [docs/stack.md](docs/stack.md).
 
@@ -65,19 +64,17 @@ Why Python first:
 
 - Python's startup cost per hook call (tens of ms vs a native binary's ~1ms) is a real cost that Phase 2 must measure; the daemon fallback in the design (long-lived MCP process holding warm embeddings) already answers it for the interactive paths.
 
-## Honest caveat
+## Phase 0: the verdict
 
-Published analyses of similar systems suggest that most of their measured recall comes from storing text verbatim and using a good embedding model, not from the spatial structure. Tantu's navigation, trajectory and reinstatement ideas are **unproven**. The project's first milestone is a benchmark on real conversation history that decides which of them earn a place. Features that don't beat plain hybrid search will be cut.
-
-An October 2026 ecosystem sweep (docs/research-scan.md, §10) sharpens the caveat: the spatial *vocabulary* — rooms, tunnels, single store, Rust + SQLite — is already shipped by others (mempal, MemPalace's Rust engine), and "retrieval as a walk" exists as a concept (M-flow). What remains unoccupied at personal scale is the *dynamics* — navigation priors, positional bias, spreading activation, decay, trajectory — and walk-step inspection of them. That is the bet Phase 0 must test.
+The spatial thesis was the honest caveat here — and it was tested on 78 real sessions (229-chunk corpus, 68 QA pairs, paired bootstraps, six external review rounds; full record in `eval/RESULTS.md`). Verdicts: **hybrid vector+full-text fusion beats vector-only** (significant on MRR, borderline on recall; mechanism measured — for short-window embedders the lexical leg compensates for truncation, for long-window models the lift is genuine complementarity). **Routing showed no gain in any tested configuration.** Positional bias and trajectory are untestable statically; spreading was mildly dilutive; cross-encoder rerank reorders actively at zero net benefit and real cost. The embedding model remains **configuration, not a pin** — switching models is reconfig + re-embed, designed for upgrades as better models ship.
 
 ## Planned architecture
 
 ```
 tantu/
-src/tantu_core/   Scribe, Walker, router, scoring, storage (no UI dependencies)
-src/tantu_cli/    tantu save | recall | status | mcp  (used by hooks and MCP clients)
-app/              Tauri desktop app (palace map, retrieval inspector)
+src/tantu_core/   storer, recall, fusion, storage (no UI dependencies)
+src/tantu_cli/    tantu save | recall | status | export | mcp  (used by hooks and MCP clients)
+app/              Tauri desktop app (topic & strand browser, retrieval inspector)
 ui/               frontend for the Tauri app
 eval/             evaluation harness (imports tantu_core directly)
 ```
@@ -85,13 +82,13 @@ eval/             evaluation harness (imports tantu_core directly)
 - **`src/tantu_core/`** — the domain logic. Everything downstream calls it; it calls nothing downstream (no UI, no transport deps).
 - **`src/tantu_cli/`** — the `tantu` command plus the MCP server, thin wrappers over the core.
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
-- **`eval/`** — Phase 0 harness, now importing the real core instead of a parallel implementation.
+- **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided v2.
 
-**Storage:** one SQLite file (WAL mode) holding memories, rooms, strands, tunnels, trajectories and room-transition statistics. Full-text search uses FTS5. Vector search uses either an SQLite vector extension or an exact scan, which is sufficient at personal-memory scale. A LanceDB backend is an alternative to evaluate.
+**Storage:** one SQLite file (WAL mode) holding memories, topics, and strands. Full-text search uses FTS5 over verbatim content; vector search uses the sqlite-vec extension (Phase 0 gate: bit-identical recall to an exact scan, ~200× faster; LanceDB compared and recorded). Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
 
-**Swappable parts:** every engine — embeddings, vector index, full-text search, graph store, routing, the rules that govern the walk, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
+**Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
-**Design:** the measured retrieval design is [docs/DESIGN_V2.md](docs/DESIGN_V2.md); component, interface and profile diagrams (embedded and distributed) remain in [docs/design.md](docs/design.md) (retrieval layers superseded; store and profiles current).
+**Design:** [docs/DESIGN_V2.md](docs/DESIGN_V2.md); the superseded v1 document is [docs/archive/design.md](docs/archive/design.md).
 
 **Embeddings:** an ONNX model run in-process via fastembed, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
 
@@ -102,11 +99,13 @@ eval/             evaluation harness (imports tantu_core directly)
 ```sh
 tantu save  --project orion "Decided to move session auth to short-lived tokens because ..."
 tantu recall "why did we change session auth?"
-tantu status            # palace map and current walk
-tantu mcp               # start the MCP server
+tantu topics             # topic taxonomy browser
+tantu status             # store stats
+tantu export --to git     # memories to a git remote / S3 / file
+tantu mcp                # start the MCP server
 ```
 
-MCP tools (planned): `tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`.
+MCP tools (planned): `tantu_status`, `tantu_recall`, `tantu_save`, `tantu_topics`, `tantu_export`.
 
 ## Phone access
 
@@ -118,7 +117,7 @@ Linux, macOS (Intel and Apple Silicon) and Windows. The Python reference impleme
 
 ## Prior art and credits
 
-Research notes with sources live in [docs/prior-art.md](docs/prior-art.md). A scan of the wider memory-systems landscape (papers and projects; two passes, October 2026) is in [docs/research-scan.md](docs/research-scan.md) — including surveys of shipping open-source systems (§10) and commercial platform memory (§11). The record of how each open design question was closed is in [docs/open-questions.md](docs/open-questions.md).
+Research notes with sources live in [docs/archive/prior-art.md](docs/archive/prior-art.md). A scan of the wider memory-systems landscape (papers and projects; two passes, October 2026) is in [docs/archive/research-scan.md](docs/archive/research-scan.md) — including surveys of shipping open-source systems (§10) and commercial platform memory (§11). The record of how each open design question was closed is in [docs/archive/open-questions.md](docs/archive/open-questions.md).
 
 - MemPalace popularized the palace metaphor, verbatim storage and tiered loading for AI memory.
 

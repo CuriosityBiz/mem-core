@@ -12,7 +12,7 @@ Three agents live in `.pi/agents/` — invoke with subagent tool, **single mode,
 
 ## Execute these steps in order. Do not skip, do not improvise scope.
 
-1. **Load segment spec.** Specs live in **`docs/plan/ACTIVE.md`** (symlink to current dated plan file under `docs/plan/`). Find segment with ID `$1`; extract file list, **Verify** gate, constraints. Grounding when spec reference it: [docs/design.md](docs/design.md) (domain model, ports, profiles), [docs/stack.md](docs/stack.md) (package catalogue). Read `## Work status` section of `AGENT.md`. `docs/plan/ACTIVE.md` not exist? STOP and report — no execution plan yet. These reads = all repo browsing you do.
+1. **Load segment spec.** Specs live in **`docs/plan/ACTIVE.md`** (symlink to current dated plan file under `docs/plan/`). Find segment with ID `$1`; extract file list, **Verify** gate, constraints. Grounding when spec reference it: [docs/design.md](docs/archive/design.md) (domain model, ports, profiles), [docs/stack.md](docs/stack.md) (package catalogue). Read `## Work status` section of `AGENT.md`. `docs/plan/ACTIVE.md` not exist? STOP and report — no execution plan yet. These reads = all repo browsing you do.
 
 2. **Branch off `main`.** `git checkout -b feat/$1-<slug>`, `<slug>` = segment plan heading lowercased and dashed (e.g. `/seg 1.2` → `feat/1.2-package-skeleton`).
 

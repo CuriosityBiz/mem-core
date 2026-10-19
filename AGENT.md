@@ -16,7 +16,7 @@ src/tantu_cli/    thin CLI and MCP server over tantu_core
 app/              Tauri shell (later); commands are thin wrappers over tantu_core
 ui/               frontend for the Tauri app
 eval/             evaluation harness and benchmark data tooling
-docs/             design diagrams, prior-art and research notes, stack catalogue
+docs/             DESIGN_V2.md (active design), stack/PARKED; archive/ for superseded decisions
 docs/plan/       dated execution plans + ACTIVE.md symlink (created with the first implementation plan)
 .pi/              project-local agents and prompts (segment scout/worker/reviewer, /seg)
 ```
@@ -27,7 +27,7 @@ Implementation plans live in `docs/plan/` — one dated file per plan, named `do
 
 ## Work status
 
-Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-10-10-phase0-1.md](docs/plan/2026-10-10-phase0-1.md) (Phase 0 → Phase 1).
+Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/archive/plan/2026-10-10-phase0-1.md](docs/archive/plan/2026-10-10-phase0-1.md) (Phase 0 → Phase 1).
 
 - [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
 - [x] 0.2 — dataset contract (transcript export + QA-pair schema) — done 2026-10-10 (26 tests, cov 99.5%)

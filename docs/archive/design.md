@@ -1,10 +1,10 @@
 # Tantu design
 
-> **Superseded (retrieval half), 2026-10-19.** Phase 0's measured decision: the room-routing / positional-bias / spreading / rerank retrieval stack was cut — no gain over the hybrid baseline in any tested configuration (eval/RESULTS.md, rounds 1–7). The current retrieval design is **[DESIGN_V2.md](DESIGN_V2.md)**: hybrid vector + FTS5, RRF, flat corpus, models as configuration. What remains current in this document: principles 1–2, 4–7, the store schema and domain model, ports and profiles, and the explanation-record requirement. The measured-rejected spatial branch is preserved in [routing.md](routing.md) with evidence attached.
+> **Superseded (retrieval half), 2026-10-19.** Phase 0's measured decision: the room-routing / positional-bias / spreading / rerank retrieval stack was cut — no gain over the hybrid baseline in any tested configuration (eval/RESULTS.md, rounds 1–7). The current retrieval design is **[DESIGN_V2.md](../DESIGN_V2.md)**: hybrid vector + FTS5, RRF, flat corpus, models as configuration. What remains current in this document: principles 1–2, 4–7, the store schema and domain model, ports and profiles, and the explanation-record requirement. The measured-rejected spatial branch is preserved in [routing.md](routing.md) with evidence attached.
 
-Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../README.md) (what Tantu is), [PLAN.md](../PLAN.md) (what to build next), [AGENT.md](../AGENT.md) (rules), [stack.md](stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are), [routing.md](routing.md) (routing strategies — the adopted `Router` and `DecisionModel` ports).
+Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../../README.md) (what Tantu is), [PLAN.md](../../PLAN.md) (what to build next), [AGENT.md](../../AGENT.md) (rules), [stack.md](../stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](../rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are), [routing.md](routing.md) (routing strategies — the adopted `Router` and `DecisionModel` ports).
 
-This is the **Python reference implementation** of the design. Where a piece of machinery is language-specific, the doc names the Python package (see [stack.md](stack.md)); the compiled port (see [rust-stack.md](rust-stack.md)) will translate the same ports, not redesign them. The ports themselves — protocol/ABC interfaces — are the porting contract.
+This is the **Python reference implementation** of the design. Where a piece of machinery is language-specific, the doc names the Python package (see [stack.md](../stack.md)); the compiled port (see [rust-stack.md](../rust-stack.md)) will translate the same ports, not redesign them. The ports themselves — protocol/ABC interfaces — are the porting contract.
 
 Everything here is design-stage. Where a choice is a Phase 0 hypothesis rather than a fact, the doc says so.
 
@@ -15,12 +15,12 @@ Everything here is design-stage. Where a choice is a Phase 0 hypothesis rather t
 3. **Retrieval explains itself.** Every recall produces an `ExplanationRecord` (routing scores, boosts, spread contributions, final ranks) naming the `Router`, the `ScoringPolicy` and model IDs that produced it. Unexplainable retrieval is a design error, not just a code smell.
 4. **Offline by default.** The embedded profile makes no network calls except the explicit, cacheable first-run model download (invariant 3).
 5. **HA is a profile, not a rewrite.** The distributed profile uses the same `tantu_core` and the same ports, with server-tier adapters. If a feature cannot be reached through a port, it cannot ship.
-6. **Dependencies are mortal.** Embedded-DB projects die (kuzu archived, cozo dormant — verified). Ports survive their implementations; see the adoption rules in [stack.md](stack.md).
+6. **Dependencies are mortal.** Embedded-DB projects die (kuzu archived, cozo dormant — verified). Ports survive their implementations; see the adoption rules in [stack.md](../stack.md).
 7. **Stored content is untrusted** (invariant 7). Miners, policies and interfaces treat memory text as data, never as instructions.
 
 ## 2. Domain model
 
-One SQLite file (embedded profile) or one logical schema (distributed profile) per the data model in [PLAN.md](../PLAN.md). A `project` column scopes rooms and memories so one store serves several related projects; retrieval can run project-scoped or cross-project (tunnels).
+One SQLite file (embedded profile) or one logical schema (distributed profile) per the data model in [PLAN.md](../../PLAN.md). A `project` column scopes rooms and memories so one store serves several related projects; retrieval can run project-scoped or cross-project (tunnels).
 
 ```mermaid
 classDiagram
@@ -709,4 +709,4 @@ Properties:
 
 ## 7. Open design questions
 
-Tracked in [PLAN.md](../PLAN.md); the big one left to Phase 0 is whether the trajectory prior earns its keep (layer 7), plus the benchmark-side decisions (vector backend gate 2, which embedding model, numeric layer-gate thresholds). Routing strategy is decided — the `Router` port (§4.6) — its remaining sub-questions live in [routing.md](routing.md) §9. Chunking strategy and room merge/split are decided (2026-10-10) in [open-questions.md](open-questions.md) §1–2.
+Tracked in [PLAN.md](../../PLAN.md); the big one left to Phase 0 is whether the trajectory prior earns its keep (layer 7), plus the benchmark-side decisions (vector backend gate 2, which embedding model, numeric layer-gate thresholds). Routing strategy is decided — the `Router` port (§4.6) — its remaining sub-questions live in [routing.md](routing.md) §9. Chunking strategy and room merge/split are decided (2026-10-10) in [open-questions.md](open-questions.md) §1–2.

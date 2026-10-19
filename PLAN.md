@@ -59,7 +59,7 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 7. + trajectory prior (room transition model)
 
-8. + decision-model routing (`decision`/`composite` `Router` strategies, opt-in extra) — run atop the best of layers 4/7; report recall lift and cost (routing latency, tokens loaded, escalation rate); cut if the composite never escalates at personal scale ([docs/routing.md](docs/routing.md) §6)
+8. + decision-model routing (`decision`/`composite` `Router` strategies, opt-in extra) — run atop the best of layers 4/7; report recall lift and cost (routing latency, tokens loaded, escalation rate); cut if the composite never escalates at personal scale ([docs/archive/routing.md](docs/archive/routing.md) §6)
 
 - Metrics: Recall@k (use a stricter measure than "any in top 5"), MRR, tokens loaded, latency, routing-stage latency split out.
 
@@ -67,15 +67,15 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - Evaluation protocol controls (per MemDelta, arXiv 2606.29914): fix the embedding model across layer comparisons, stratify results by answer-model family, and report write-path cost per variant.
 
-- Benchmark hygiene (from the LoCoMo audit, research-scan.md §7): frozen judge prompt, verified gold answers, multi-run variance, and a full-context-with-same-CoT-prompt baseline. LoCoMo scores swing 30+ points across protocols; single-run, self-judged numbers are not evidence.
+- Benchmark hygiene (from the LoCoMo audit, archive/research-scan.md §7): frozen judge prompt, verified gold answers, multi-run variance, and a full-context-with-same-CoT-prompt baseline. LoCoMo scores swing 30+ points across protocols; single-run, self-judged numbers are not evidence.
 
-- Stretch benchmarks: LoCoMo-Plus (latent-constraint application) once the core set works; LongMemEval-V2's gotchas and premise-awareness categories as a secondary slice (research-scan.md §7).
+- Stretch benchmarks: LoCoMo-Plus (latent-constraint application) once the core set works; LongMemEval-V2's gotchas and premise-awareness categories as a secondary slice (archive/research-scan.md §7).
 
-- Failure attribution: report EvalMem's examiner split (encoding / retrieval / generation) and MemTrace's error taxonomy instead of end-to-end accuracy alone — retrieval is the dominant failure layer at 22.1% in published diagnostics (research-scan.md §6).
+- Failure attribution: report EvalMem's examiner split (encoding / retrieval / generation) and MemTrace's error taxonomy instead of end-to-end accuracy alone — retrieval is the dominant failure layer at 22.1% in published diagnostics (archive/research-scan.md §6).
 
-- Named comparison targets (both ship today): mempal (Rust rooms/tunnels, one-shot RRF — the scoping-only baseline to beat) and M-flow (path-walk retrieval, LLM-heavy document RAG) — research-scan.md §2–3.
+- Named comparison targets (both ship today): mempal (Rust rooms/tunnels, one-shot RRF — the scoping-only baseline to beat) and M-flow (path-walk retrieval, LLM-heavy document RAG) — archive/research-scan.md §2–3.
 
-- External validation: run the leading variants on LongMemEval-S and/or LoCoMo alongside our own dataset, so results are comparable to published systems (see docs/research-scan.md).
+- External validation: run the leading variants on LongMemEval-S and/or LoCoMo alongside our own dataset, so results are comparable to published systems (see docs/archive/research-scan.md).
 
 - Question taxonomy should cover LongMemEval's five abilities (information extraction, multi-session reasoning, temporal reasoning, knowledge updates, abstention) — the latter two are exactly what validity windows and supersession exist for.
 
@@ -87,19 +87,21 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - Package skeleton: `src/tantu_core/`, `src/tantu_cli/`, `pyproject.toml` with a `tantu` console script (typer app), distributed as `tantu-mem` on PyPI. CI on three platforms from day one.
 
-- SQLite schema and migrations: memories, rooms, strands, tunnels, trajectories, transitions. (v2 note: rooms/strands/tunnels/trajectories remain in the schema for compatibility and future revisit; the v2 retrieval path is flat — see DESIGN_V2 §2.)
+- SQLite schema and migrations: memories, **topics** (the spool taxonomy: `topic_id`, category, sub_category — see DESIGN_V2 §11), **strands** (typed links, any scope). The v1 rooms/tunnels/trajectories/transitions tables are dropped — the measured-rejected spatial branch is preserved in docs/archive/routing.md; a `room_id`-shaped migration column survives for one release if needed for compat.
 
-- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `FusionPolicy`, `Miner`, `Transport`. (v2: `Router`/`ScoringPolicy` are cut from the retrieval path; the measured-rejected branch is preserved in docs/routing.md; an optional `Reranker` port exists but is absent by default.)
+- Every engine behind a port (see docs/stack.md): `EmbeddingProvider`, `VectorIndex`, `LexicalIndex`, `FusionPolicy`, `SessionSource`, `Classifier`, `Exchange`, `Miner`. (v2: `Router`/`ScoringPolicy` are cut from the retrieval path; the measured-rejected branch is preserved in docs/archive/routing.md; an optional `Reranker` port exists but is absent by default.) Embedded graph DBs remain dead ends (kuzu archived, cozo dormant, verified 2026-10-02) — strands are plain SQL tables.
 
-- Build against docs/DESIGN_V2.md (the post-Phase-0 retrieval design), with docs/design.md for the store schema, profiles, and explanation records.
+- Build against docs/DESIGN_V2.md (the post-Phase-0 retrieval design), with docs/archive/design.md retained as store-schema reference (v1 retrieval superseded).
 
 - Embedding provider port with an in-process ONNX implementation (fastembed) and an Ollama implementation. **Model is config, not a pin:** `{ model_id, dim, window_tokens, query_prefix }` from one config object; `EMBEDDING_DIM` never appears as a constant outside config (DESIGN_V2 §5); batched embedding mandatory (unbatched peaked 58.8 GB RSS, OOM — measured).
 
 - Vector search via the sqlite-vec extension or exact scan; FTS5 for keyword search; rank fusion.
 
-- Scribe → **Storer**: embed and append verbatim chunks (routing/placement/linking were cut in Phase 0).
+- Write path: chunk verbatim, **assign topic** (provenance-derived default; `Classifier` adapters optional — eval-gated per DESIGN_V2 §11), embed batched, append idempotently. (The v1 Scribe's route/place/link was cut in Phase 0.)
 
-- Retrieval with explanation records.
+- Retrieval with explanation records (both leg lists + fused order; embedder id).
+
+- Export/import via `Exchange` (DESIGN_V2 §12): canonical `tantu-export` NDJSON, file/git/S3 adapters, merge-safe import by content-derived key, re-embed on model mismatch.
 
 - Concurrency test: multiple writer processes against one file.
 
@@ -117,13 +119,13 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 Build the retrieval inspector **first**; the pretty graph comes second.
 
-1. Retrieval inspector: for a query, show routing scores, boosts and final ranking.
+1. Retrieval inspector: for a query, show both leg lists (vector + lexical), the fused ranking, and the explanation record.
 
-2. Room view: memories in a room with strands, ordered by position.
+2. Topic browser: topics → categories → memories with strands.
 
-3. Palace map: rooms as nodes, tunnels as edges, centroids projected to 2D.
+3. Strand map: memories as nodes, strands as edges.
 
-4. Walk replay: animate a session's trajectory.
+4. Session-trail replay: animate a session's recall history (parked with the walk concept; build after the frontier work, if ever).
 
 5. Review queue for flagged contradictions (after Phase 4).
 
@@ -132,7 +134,7 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 ## Phase 4: Decision layer (optional)
 
 - Detect supersession and contradiction between memories with a small local classifier (candidates: a ModernBERT-based relation classifier or a small Qwen-based decision model; verify licences and accuracy first).
-- The classifier runs through the `DecisionModel` port — same port as routing, separate adapter and `model_id` (routing.md §9.7).
+- The classifier runs through the `Classifier` port (shared with topic classification; DESIGN_V2 §11). The v1 `DecisionModel` lineage is preserved in docs/archive/routing.md §9.7.
 
 - Calibrate thresholds on held-out data from our own conversations; do not trust raw probabilities.
 
@@ -142,7 +144,7 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 
 ## Phase 5: Remote access (phone apps) — aspirational
 
-**Not scheduled.** Kept as a design reference (the remote zone in design.md §5.3); revisit only if there is real demand. No gate is defined.
+**Not scheduled.** Kept as a design reference (the remote zone in docs/archive/design.md §5.3); revisit only if there is real demand. No gate is defined.
 
 - Streamable HTTP MCP transport.
 
@@ -166,38 +168,33 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 
 - Documentation, example hook configs, README screenshots.
 
-## Data model sketch
+## Data model sketch (v2)
 
 ```
-rooms(room_id, project, name, centroid, entry_memory_id, created_at, last_visited, visit_count)
+topics(topic_id, project, name, category, sub_category, created_at)
 
-memories(memory_id, project, room_id, content, embedding, idempotency_key, source_uri, span, observed_at, temporal_rank, centroid_distance, importance, created_at, valid_from, valid_to)
+memories(memory_id, project, topic_id, content, embedding, idempotency_key, source_uri, span, observed_at, importance, created_at, valid_from, valid_to)
 
-strands(strand_id, source_id, target_id, room_id, weight, link_type, created_at)
-
-tunnels(tunnel_id, memory_a, memory_b, strength, discovered_at)
-
-trajectory_log(session_id, step, room_id, memory_id, timestamp)
-
-room_transitions(from_room, to_room, count, probability)
+strands(strand_id, source_id, target_id, link_type, weight, created_at)
 ```
 
-All tables live in one SQLite file. Rooms and memories carry a `project` column so one store can serve several related projects with scoped or cross-project retrieval.
+All tables live in one SQLite file. Memories carry `project` and `topic_id` so one store serves several projects with scoped or cross-project retrieval (filters, not routing — DESIGN_V2 §11). The v1 schema (rooms/tunnels/trajectory_log/room_transitions) is superseded; recorded in docs/archive/design.md.
 
 ## Open questions
 
 - Names: `tantu-mem` is free on PyPI and crates.io (checked 2026-10-03); `tantu` is taken on PyPI by an unrelated language project and the GitHub repo exists (private, ours). Domains checked 2026-10-10 via RDAP: tantu.io/dev/ai/app/software are taken; **tantu-mem.io, tantumem.io and tantu.sh are available**.
 
-- Vector backend: SQLite extension, exact scan, or LanceDB? Decide with Phase 0 and Phase 1 benchmarks. Candidate comparison and the decision gates live in [docs/vector-backend-comparison.md](docs/vector-backend-comparison.md).
+- Vector backend: **decided (2026-10-18, Phase 0 gate)** — sqlite-vec (bit-identical recall to exact scan and LanceDB; record in eval/RESULTS.md). Exact-scan fallback adapter retained. Candidate memo: [docs/archive/vector-backend-comparison.md](docs/archive/vector-backend-comparison.md).
 
-- Which embedding model gives the best room separation at acceptable size? Compare 2 or 3. Shortlist decided 2026-10-10 (registry-verified, details in stack.md §3): `all-MiniLM-L6-v2` (384d floor/control), `snowflake-arctic-embed-m` (768d), `mxbai-embed-large-v1` (1024d); reserves `bge-small-en-v1.5`, `arctic-embed-l`. Phase 0 layer-4 gate (room separation) is the decider — leaderboard MTEB is context, not verdict.
+- Embedding model: **open by design** — models are configuration (DESIGN_V2 §5); Phase 0 measured a 4-way statistical tie at n=61 with window size the real differentiator (§4 mechanism table). Recorded default: mxbai-embed-large-v1, provisional. The pin between gemma-300m and mxbai awaits the held-out QA set (one of the frontier prerequisites).
 
-- Chunking strategy: **decided (2026-10-10)** — chunking is per-Miner (the `span` in `Provenance` decides), not a shared Chunker port: turn-based for transcripts, semantic boundaries for document Miners, fixed tiktoken windows as fallback; Phase 0 A/B confirms the transcript default. Research memo: [docs/open-questions.md](docs/open-questions.md) §1.
-- Room creation policy: **decided (2026-10-10)** — creation uses the two placement knobs (`room_fit_threshold`, `new_room_min_distance`); merge/split is a deterministic offline consolidation pass (sleep-time pattern): size-triggered split, centroid-proximity merge with a size floor, one short transaction, all thresholds in the config object; implemented Phase 1+, never inline in the Scribe. Research memo: [docs/open-questions.md](docs/open-questions.md) §2.
-- Eval harness QA-pair schema: **decided (2026-10-10)** — `{question, gold_answer, source_chunk_ids, ability_tag, answer_model_family}` (LongMemEval five abilities); numeric layer-gate thresholds, k, judge model and dataset size stay Phase 0 measurements. Research memo: [docs/open-questions.md](docs/open-questions.md) §6.
-- Routing strategy: **decided (2026-10-10)** — the `Router` port is adopted; `route_scores` moved out of `ScoringPolicy`, scripted routing is a `Router` adapter, and the `DecisionModel` engine port backs the opt-in `decision`/`composite` strategies. Remaining sub-questions tracked in routing.md §9. Design memo: [docs/routing.md](docs/routing.md).
+- Topic taxonomy: **decided (2026-10-19)** — every memory has a topic (spool), category/sub-category optional; provenance-derived by default, `Classifier` adapters eval-gated (DESIGN_V2 §11).
 
-- Cross-machine sync: export/import based (never a live DB file). Format decision (research-scan.md §8): own verbatim-first export primary; optional COGX interop for importing memories from other systems (COGX is a data-archive format with shipped importers); monitor memorywire (an operations protocol, single-author, zero adoption, unstable through v0.5) rather than adopting it.
+- Chunking strategy: **decided (2026-10-10)** — chunking is per-Miner (the `span` in `Provenance` decides), not a shared Chunker port: turn-based for transcripts, semantic boundaries for document Miners, fixed tiktoken windows as fallback; Phase 0 A/B confirms the transcript default **on the token-cost gate** (quality leg confounded by truncation — eval/RESULTS.md round 6 §E). Research memo: [docs/archive/open-questions.md](docs/archive/open-questions.md) §1.
+- Eval harness QA-pair schema: **decided (2026-10-10)** — `{question, gold_answer, source_chunk_ids, ability_tag, answer_model_family}` (LongMemEval five abilities). Research memo: [docs/archive/open-questions.md](docs/archive/open-questions.md) §6.
+- v1 room/routing decisions (creation policy, Router port): **superseded (2026-10-19)** — the spatial branch was Phase-0-measured and cut. History: [docs/archive/open-questions.md](docs/archive/open-questions.md) §2, [docs/archive/routing.md](docs/archive/routing.md).
+
+- Cross-machine sync: **designed (2026-10-19)** — the `Exchange` port and canonical `tantu-export` NDJSON envelope (DESIGN_V2 §12): export/import based (never a live DB file), merge-safe by content-derived keys, re-embed on model mismatch; file/git/S3 adapters. Optional COGX interop and the memorywire watch-list remain as the original scan recorded ([docs/archive/research-scan.md](docs/archive/research-scan.md) §8).
 
 - Licence: **decided** — Apache-2.0 (the LICENSE file is the reference); README updated to match.
 
@@ -205,7 +202,8 @@ All tables live in one SQLite file. Rooms and memories carry a `project` column 
 
 | Risk | Mitigation |
 |---|---|
-| Spatial features give no measurable gain | Phase 0 gate; cut them and ship the strong baseline |
+| ~~Spatial features give no measurable gain~~ — **materialized; Phase 0 cut executed, hybrid baseline ships** | Evidence: eval/RESULTS.md; design: DESIGN_V2 |
+| Topic auto-classification underperforms provenance derivation at personal scale | Eval gate before the `Classifier` defaults (DESIGN_V2 §11); provenance floor guarantees a topic regardless |
 | Embedding runtime packaging breaks on one OS | Test ONNX packaging early on all three platforms |
 | Python per-hook startup latency is noticeable | Measure in Phase 2; fallback is a small local daemon (long-lived MCP process), and the compiled port remains the last resort |
 | Concurrent writers cause lock contention | WAL, short transactions, busy timeout; fallback to a small local daemon |

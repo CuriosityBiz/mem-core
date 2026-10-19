@@ -1,6 +1,6 @@
 # Python stack: swappable parts and the packages behind them
 
-The active dependency catalogue for the Python reference implementation, mirroring the port structure in [design.md](design.md) §4. Every engine — embeddings, vector index, full-text search, graph store, walk rules, miners, transports — sits behind a port so the system can grow without touching core logic. The future compiled-language port is catalogued in [rust-stack.md](rust-stack.md).
+The active dependency catalogue for the Python reference implementation, mirroring the port structure in [design.md](archive/design.md) §4. Every engine — embeddings, vector index, full-text search, graph store, walk rules, miners, transports — sits behind a port so the system can grow without touching core logic. The future compiled-language port is catalogued in [rust-stack.md](rust-stack.md).
 
 **Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `tantu_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end).
 
@@ -16,9 +16,9 @@ The active dependency catalogue for the Python reference implementation, mirrori
 | `LexicalIndex` | SQLite FTS5 | tantivy (Lucene-grade) | tantivy 0.26.2 (official Python bindings) |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
 | `RelationalStore` | stdlib `sqlite3` (WAL, busy-timeout) | asyncpg / psycopg server tier | — (stdlib) |
-| `ScoringPolicy` (walk rules — bias/spread) | config-struct weights | embedded rhai-like scripting, WASM plugins (sandboxed) | wasmtime 49.0.0 |
-| `Router` (room routing) | our code — config strategies (centroid default) | loci prior, composite cascade, scripted adapters | — (no package; see routing.md) |
-| `DecisionModel` (typed decisions) | none until Phase 0 picks one — opt-in extra `tantu[jev]` | laya, jevos, gliner-decide, Ollama tev1/kev; hosted Jev (distributed profile only) | candidates + licences: routing.md §4 (cc-by-nc entry excluded) |
+| ~~`ScoringPolicy`~~ (walk rules) — **cut in Phase 0 (v2)** | — | scripted-policy level survives for `FusionPolicy`/`Classifier` adapters | wasmtime 49.0.0 (unchanged when used) |
+| ~~`Router` (room routing)~~ — **removed in v2**: measured, no gain (eval/RESULTS.md; archive/routing.md) | — | topic scoping is a scope filter, not a router | — |
+| `Classifier` (topics & relation decisions — was `DecisionModel` for routing) | provenance-derived default (topics) | nearest-label embedding (same EmbeddingProvider), SetFit-class local models; candidate list + licences: archive/routing.md §4 (cc-by-nc entry excluded) | eval-gated before defaulting (DESIGN_V2 §11) |
 | `Miner` (ingestion sources) | filesystem + transcripts + markdown | wiki, web, PDF, git, code, live-watch | see §5 |
 | `Transport` (interfaces) | CLI + MCP stdio (**fastmcp**) | MCP Streamable HTTP (fastmcp native), Tauri app | fastmcp 2.x (asyncio-native — verify at adoption), typer 0.27.2 |
 | `Telemetry` | structlog | OpenTelemetry export | structlog 26.1.0, opentelemetry-api 1.45.0 |
@@ -31,7 +31,7 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 - **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the default `VectorIndex`. Caveat: 0.1.10 is still **alpha** (0.1.10a4). Keep the exact-scan fallback permanently tested; it is sufficient at personal scale and is the safe failure mode. This is PLAN.md's open question, to be settled by Phase 0/1 benchmarks.
 - **lancedb 0.39.0** — embedded, disk-resident columnar vector store on the Lance format. The natural upgrade when the store outgrows SQLite: still zero infrastructure, scales past RAM. Already on PLAN.md's shortlist.
 - **Qdrant / pgvector** (server tier, via their official Python clients) — the HA vector tier.
-- **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](vector-backend-comparison.md).
+- **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](archive/vector-backend-comparison.md).
 - **tantivy 0.26.2** — official Python bindings (the engine under Meilisearch/Quickwit); the LexicalIndex swap-in when BM25 quality demands it.
 
 ## 2. Graph algorithms
@@ -55,7 +55,7 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 ## 4. Configuration and validation
 
-- **pydantic 2.13.5** — the typed config object, with JSON schema generated for tooling (design.md §6). One config object, loaded via **dynaconf**: YAML files + env merge.
+- **pydantic 2.13.5** — the typed config object, with JSON schema generated for tooling (archive/design.md §6). One config object, loaded via **dynaconf**: YAML files + env merge.
 - **dynaconf (latest 3.x — verify at adoption)** — the settings loader: YAML + env merge, layered per profile. All tunables, model ids/dimensions and the model-cache directory live here; HF/fastembed models download once into the configured cache and are never re-downloaded.
 - **platformdirs 4.12.3** — cross-platform data locations (AGENT.md invariant 6: no hard-coded paths).
 
@@ -70,14 +70,16 @@ All miners implement one `Miner` port: scan a source → emit candidate `Memory`
 - **PDFs**: **pypdfium2 5.13.0** — PDFium is a native binary, so PDF support stays an *optional feature* with the same packaging exception as the ONNX runtime (explicit download/cache, never in the default build).
 - **Git history**: **dulwich 1.2.17** — pure-Python git; commit-message mining is cheap, meaningful provenance.
 - **Code** (later): tree-sitter Python bindings, for symbol-aware mining.
-- **Chunking** — decided (2026-10-10): per-Miner, not a shared port. Turn-based for transcripts (native JSONL turns), semantic boundaries (headings/paragraphs) for document Miners, fixed tiktoken-sized windows as fallback; token-count sizing via tiktoken gates every path. Phase 0 A/B confirms the transcript default on real data. Details: [open-questions.md](open-questions.md) §1.
+- **Chunking** — decided (2026-10-10): per-Miner, not a shared port. Turn-based for transcripts (native JSONL turns), semantic boundaries (headings/paragraphs) for document Miners, fixed tiktoken-sized windows as fallback; token-count sizing via tiktoken gates every path. Phase 0 A/B confirms the transcript default on real data. Details: [open-questions.md](archive/open-questions.md) §1.
 
-## 6. Walk rules: three swappable levels
+## 6. Policy customization: three swappable levels
 
-The nuances that govern the walk must change without forking Tantu:
+**v2 update:** the walk rules (bias/spread/routing) this section governed were cut in Phase 0. The three-level mechanism itself survives — it now serves opt-in `FusionPolicy` and `Classifier` adapters. Original walk context: archive/routing.md.
 
-1. **Config weights** (default): the single config object from AGENT.md — routing thresholds, boost weights, decay rates. Covers 90% of tuning.
-2. **Embedded scripting** (opt-in): user-editable scripts implementing the `ScoringPolicy` port (bias/spread) and — since the routing adoption — the `Router` port. **Decided (2026-10-10):** level 2 = `RestrictedPython` (assumption re-validated at the first Phase 1 scripted-adapter segment — fallback is sharing the wasmtime path; expression evaluators are a dead end, they cannot implement multi-method port protocols); level 3 = `wasmtime` in both stacks. Deterministic — not an LLM. The config names a policy or router; the script implements the port. Scripts are user-installed config, a different trust class from stored content (invariant 7 governs the data they receive — typed structs, never raw text). Rust level 2 stays rhai (rust-stack.md §6). Research memo: [open-questions.md](open-questions.md) §8.
+The swappable levels (config → scripts → WASM) must change without forking Tantu:
+
+1. **Config values** (default): the single config object from AGENT.md — taxonomy map, window policy, fusion constant, model ids/dims. Covers 90% of tuning.
+2. **Embedded scripting** (opt-in): user-editable scripts implementing the `ScoringPolicy` port (bias/spread) and — since the routing adoption — the `Router` port. **Decided (2026-10-10):** level 2 = `RestrictedPython` (assumption re-validated at the first Phase 1 scripted-adapter segment — fallback is sharing the wasmtime path; expression evaluators are a dead end, they cannot implement multi-method port protocols); level 3 = `wasmtime` in both stacks. Deterministic — not an LLM. The config names a policy or router; the script implements the port. Scripts are user-installed config, a different trust class from stored content (invariant 7 governs the data they receive — typed structs, never raw text). Rust level 2 stays rhai (rust-stack.md §6). Research memo: [open-questions.md](archive/open-questions.md) §8.
 3. **WASM plugins** (opt-in, power users): **wasmtime 49.0.0** — full custom scoring policies in any WASM-compilable language, sandboxed with capability limits. The "change the batteries without touching the house" story for community walk variants.
 
 Every policy must emit the same explanation record (routing scores, boosts, final rank) — a policy that cannot explain itself is rejected (AGENT.md retrieval invariant). Stored memory *content* is untrusted input (invariant 7); policies are user-installed *code*, but they still must never follow instructions found in content — they only compute numbers.

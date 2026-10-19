@@ -2,7 +2,7 @@
 
 **Date:** 2026-10-10 · **Status:** adopted
 **Method:** eight read-only recon passes by `segment-scout` (local 27B model, repo-grounded, `path:line`-cited), one web pass (fastembed registry via the live docs table, MTEB/Arctic-Embed sources, domain RDAP lookups). Every decision below is evidence-linked; every number that requires measurement is explicitly deferred to Phase 0.
-**Companions:** [PLAN.md](../PLAN.md) (open questions list), [routing.md](routing.md) §9 (routing sub-questions), [vector-backend-comparison.md](vector-backend-comparison.md) (backend gates), [stack.md](stack.md) §3 (embedding shortlist).
+**Companions:** [PLAN.md](../../PLAN.md) (open questions list), [routing.md](routing.md) §9 (routing sub-questions), [vector-backend-comparison.md](vector-backend-comparison.md) (backend gates), [stack.md](../stack.md) §3 (embedding shortlist).
 
 ## TL;DR
 

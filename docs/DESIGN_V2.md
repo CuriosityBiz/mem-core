@@ -1,6 +1,6 @@
 # Tantu design, v2 — the hybrid baseline
 
-Supersedes the retrieval half of [design.md](design.md). The spatial thesis
+Supersedes the retrieval half of [archive/design.md](archive/design.md). The spatial thesis
 ("retrieval is a walk, not a query") was tested in Phase 0 against this plain
 hybrid baseline and did not earn its complexity. This document is the design the
 measured evidence supports. Spatial machinery returns only if a named gap survives
@@ -16,9 +16,9 @@ carry the number and its source. The evidence base is `eval/RESULTS.md`
 | | design v1 | design v2 |
 |---|---|---|
 | Retrieval | route to room → search locally → positional bias → strand spread → rerank | **hybrid vector + FTS5, RRF-fused, top-k** |
-| Corpus organization | Rooms (centroid clusters), strands, tunnels | **Flat** — one default room per project (schema keeps `room_id` for compatibility; it is set-and-ignored) |
-| Write path | Scribe routes/places/links | Storer embeds and appends verbatim chunks |
-| Embedding model | pinned mxbai-embed-large-v1, hard dim | **Configuration** — model id, dim, window all live in config (§5) |
+| Corpus organization | Rooms (centroid clusters), strands, tunnels | **Flat corpus + topic taxonomy** — every memory has a topic (product word: spool), optional category/sub-category; organization, not routing (§11) |
+| Write path | Scribe routes/places/links | **Storer (the loom)**: derive topic, chunk, embed, append |
+| Embeddings | — | **Configuration** — model id, dim, window all live in config (§5) |
 | Explainability | ExplanationRecord of a walk | ExplanationRecord of the fusion (both leg lists, fused ranks) |
 
 What survives unchanged from v1: the store (SQLite + sqlite-vec + FTS5 in one
@@ -148,6 +148,11 @@ class Reranker(Protocol):               # optional; absent by default (cut, Phas
 class SessionSource(Protocol):          # input adapters: pi transcripts today,
     ...                                 # exporter-format sessions; yields verbatim
                                         # {id, content + provenance} records
+class Classifier(Protocol):             # topic taxonomy assignment (§11):
+    ...                                 # provenance-derived default; optional
+                                        # label-embedding / small-model adapters
+class Exchange(Protocol):              # export/import/sync: file, git, S3 (§12)
+    ...
 ```
 
 Sources are adapters because input formats churn faster than the store does — the
@@ -156,7 +161,7 @@ pi exporter (`eval/export_transcripts.py`, plus the git-ignored converter in
 shape plugs into the same write path (§9).
 
 Ports removed from v1 retrieval: `Router`, `RoomPlacement`, `SpreadPolicy`,
-`PositionalBias`, `WalkState`. The concepts live in `docs/routing.md` as a
+`PositionalBias`, `WalkState`. The concepts live in [archive/routing.md](archive/routing.md) as a
 documented, measured, rejected branch — with the evidence attached.
 
 ## 7. What has NOT been measured — the frontier and its prerequisites
@@ -200,13 +205,13 @@ flowchart LR
     S["SessionSource adapter:<br>pi sessions / exporter JSON"]
     --> N["normalize:<br>filter trivial turns,<br>keep provenance"]
     --> C["turn-based chunker<br>(deterministic; median 596 cl100k tokens/chunk in the Phase-0 corpus)"]
+    C --> T["topic assignment (§11):<br>provenance-derived default —<br>every memory always has a topic"]
     C --> W{"chunk longer than model window?<br>(window_tokens from config)"}
     W -- no --> E
     W -- yes --> WP["window policy (config)<br>default: full-chunk embed;<br>options: head+tail dual embed / sub-split<br>56% of the Phase-0 corpus exceeded 512 — see section 4"]
     WP --> E["EmbeddingProvider.embed<br>BATCHED 32 — mandatory<br>(unbatched corpus embed peaked 58.8 GB RSS)<br>documents embedded WITHOUT the query prefix"]
-    E --> M["Memory record: verbatim content + embedding + provenance
-    (source_uri, span, observed_at) + validity (valid_from / valid_to)
-    + content-derived idempotency_key"]
+    T --> M
+    E --> M["Memory record: verbatim content + embedding + topic/category<br>+ provenance (source_uri, span, observed_at)<br>+ validity (valid_from / valid_to)<br>+ content-derived idempotency_key"]
     M --> A["MemoryStore.append_memory<br>ON CONFLICT(idempotency_key) DO NOTHING<br>replay returns the existing id"]
     A --> DB[("one SQLite file: memories + vec0 (kNN) + memories_fts (BM25) — contentless FTS, no double storage")]
 ```
@@ -229,6 +234,9 @@ Write-path rules, all measured or enforced in Phase 0:
 6. **Validity windows are written, not computed.** `valid_from` at ingest;
    `valid_to` open until supersession exists (frontier, section 7) — the write path
    does not judge content.
+7. **Topic assignment is derivation, not judgment.** Every memory gets a topic from
+   its provenance (source → config topic map); optional `Classifier` adapters only
+   refine category/sub-category and never block an append (§11).
 
 ## 10. End-to-end user workflows
 
@@ -249,6 +257,7 @@ sequenceDiagram
     H->>SRC: open transcript (pi / exporter JSON)
     SRC-->>H: normalized messages + provenance
     H->>ST: chunk(messages) — deterministic, turn-based
+    ST->>ST: assign topic (provenance-derived; classifier optional)
     ST->>DB: idempotency check (content-derived keys)
     DB-->>ST: new chunks only (replays deduped)
     ST->>ST: window-policy check (config)
@@ -311,3 +320,93 @@ sequenceDiagram
 No migration framework is needed for the switch — verbatim content and provenance
 are untouched; only the vec0 column changes. This workflow is the direct product
 of section 5: upgrading over time is the design's intent, not an exception.
+
+## 11. Organization — the topic taxonomy (spools)
+
+What Phase 0 cut was **routing** — steering queries into clusters. Grouping,
+classification and browsing were never on trial, and v1 conflated the two ("rooms"
+were both organization and routing units). v2 separates them cleanly: organization
+exists; retrieval ignores it unless the *user* says otherwise.
+
+**The taxonomy.** Every `Memory` has a **topic** (required; product word: *spool* —
+everything on one spool shares a topic), and an optional **category** and
+**sub-category** from a config-defined taxonomy tree. Code names are plain:
+`topics(topic_id, name, parent_category…)`; `memories` gains `topic_id`,
+`category`, `subcategory` columns. The v1 `rooms` schema column stays for
+migration compatibility; it no longer drives anything.
+
+**Assignment — derivation first, classification optional, never LLM by default:**
+
+1. **Derive (default, always on).** Topic comes from provenance: the
+   `SessionSource` adapter plus the config's source→topic map. In the Phase-0
+   corpus this is exact — the 9 projects *were* the natural topics. Fallback
+   guarantee: a memory with no rule match gets its source's default topic. Every
+   memory always has a topic because the floor is its source, not a classifier's
+   confidence.
+2. **Classify (optional adapters, measured before defaulting).** The `Classifier`
+   port — nearest-label embedding (reuse the configured `EmbeddingProvider` and
+   embed the label set once) or a small local SetFit-class model. No LLM. **Eval
+   gate first:** Phase 0's centroid placement collapsed to 1 room (mxbai) or 52
+   (MiniLM), so nearest-centroid-style assignment is an open question at personal
+   corpus scale — the classifier must beat provenance-derivation on the
+   project-labeled corpus (ground truth exists for free) before it defaults. Below
+   the confidence threshold, the derived topic stands: classification refines, it
+   never strands a memory.
+3. **Re-classify (explicit maintenance).** Bulk relabeling — optionally LLM-assisted —
+   is a user-triggered, recorded, reversible job, on the same precedent as the
+   re-embed run (§10.3). The write path never needs it.
+
+**How it interacts with retrieval.** Flat hybrid stays the only retrieval path —
+auto-routing remains cut (four placement families, r-swept, both baselines,
+§4.1). But **explicit scope is user intent**, and the mechanism is already
+measured: `search_vectors`/`search_lexical` accept scope filters (the Phase-0
+harness's room-scope plumbing becomes topic/scope filters). `recall(question,
+topic=…, category=…)` narrows on demand; `ExplanationRecord` reports matched
+topics regardless. The CLI/app facet views are the taxonomy browser and the
+strand map — the spatial UI ideas (palace map, walk replay) map here without the
+spatial machinery.
+
+**Strands** keep their v1 meaning minus the room boundary: typed links
+(`near`/`caused`/`supersedes`) between any two memories, cross-project included
+(what v1 called tunnels are just cross-scope strands). Supersession strands remain
+frontier-gated (§7).
+
+## 12. Export & sync — the `Exchange` port
+
+Memories outlive machines and formats; the store must travel. One canonical
+exchange format, one port, adapters where you keep things: **file, git, S3** —
+and anything an adapter can write. *Never a live database file*: export is a
+snapshot stream; import is a merge. Sync conflicts are designed out by
+construction (below) rather than resolved by machinery.
+
+**Format: `tantu-export` (NDJSON — one record per line, sorted by content hash):**
+
+```
+{"format": "tantu-export/1", "tantu_version": "…", "exported_at": "…",
+ "embedding": {"model_id": "…", "dim": 1024, "window": 512}, "counts": {"memories": N, "strands": M}}
+{"type": "topic", "topic_id": "…", "name": "…", "category": "…", "subcategory": null}
+{"type": "memory", "key": "<content-hash>", "content": "…", "provenance": {"source_uri": "…", "span": "…", "observed_at": "…"},
+ "valid_from": "…", "valid_to": null, "topic": "…", "importance": 1.0}
+{"type": "strand", "from": "<content-hash>", "to": "<content-hash>", "strand_type": "supersedes"}
+```
+
+- **Vectors excluded by default** — model-specific, heavy, and derivable; the
+  header carries `{model_id, dim, window}` so an importer knows whether anything
+  must be re-embedded. `--with-vectors` exists for same-model quick restores.
+- **Sorted, line-based, content-hashed keys → stable git diffs**; gzip for S3.
+- **Import is merge by content-derived idempotency key** (the measured
+  `ON CONFLICT DO NOTHING` behavior) — re-importing, importing twice across
+  machines, or git-merging two exports cannot duplicate a memory.
+- **Model/dim mismatch at import triggers the existing re-embed machinery**
+  (§10.3) — one workflow serves both model-switch and foreign-import.
+- **Append-only records** (validity stays open until supersession exists — §7):
+  no tombstones, no conflict resolution, no ordering hazards. When supersession
+  arrives, its merge semantics ship with it.
+- **Privacy is a stance:** export is explicit and local; git/S3 adapters carry the
+  user's own credentials; an `age`-encrypted envelope adapter is the noted
+  extension, not a promise.
+
+**Adapters:** `file` (reference), `git` (file + commit/push to any remote —
+GitHub, GitLab, self-hosted), `s3` (any S3-compatible endpoint; versioned objects +
+`latest` pointer). All behind `Exchange`; all resolved from the one config
+object per §6's capability rule.
