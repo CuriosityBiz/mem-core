@@ -736,3 +736,77 @@ truncates over half the corpus (median chunk 596 tokens); FTS5 indexes full text
 Vector-side truncation both handicaps the model comparison and contributes to the
 keyword lift (the lexical half sees text the vector half cannot). embeddinggemma
 (2048) truncates less — possibly part of its layer2 edge.
+
+## Review round 5: truncation-controlled hybrid, k-means r-sweep, Bonferroni, model-bootstraps (2026-10-19)
+
+**(A) Truncation-controlled hybrid (FTS head-truncated to the embedder's window,
+cl100k cut as approximation; L1 identical under both conditions per model — the
+vector leg sees the same head either way, sanity check passes):**
+
+| model (window, chunks truncated) | full-FTS L1→L2 lift (recall/MRR) | truncated-FTS lift | residual |
+|---|---|---|---|
+| mxbai (512, 129/229) | +0.0686/+0.0858 | **−0.0049/+0.0147** | **≈ all of the lift is truncation compensation** |
+| MiniLM (256, 180/229) | +0.1250/+0.1201 | +0.0735/+0.0515 | ~40-45% genuine complementarity |
+
+mxbai-pinned hybrid's keyword lift is mostly "FTS recovering tail text the
+truncated embedder cannot see", not semantic complementarity. MiniLM (and by
+implication gemma, 2048 window, 5% truncated, +12.6 lift) shows real
+complementarity. Also: hybrid with a truncated FTS leg is slightly *worse*
+than L1 for mxbai (0.4632 < 0.4681) — RRF with a weak leg can hurt.
+
+Verified windows via fastembed `list_supported_models()`: MiniLM **256** (0.09 GB,
+dim 384), arctic-m 512 (0.43 GB, 768), mxbai 512 (0.64 GB, 1024), embeddinggemma
+**2048** (1.24 GB, 768). "mxbai truncates most" was wrong — **MiniLM truncates
+most** (~79% of chunks over 256 cl100k tokens; mxbai/arctic ~56%; gemma ~5%).
+The rev-2 truncation note was an untested hypothesis; the controlled run above
+converts it to measurement for two models.
+
+**(B) K-means rooms-routed sweep (k=14 semantic k-means, cosine, mxbai
+prefixed, scorable-61, r = rooms routed per query):**
+
+| r | recall/MRR | Δrecall vs flat L1 (0.5137) |
+|---|---|---|
+| 1 | 0.4672/0.5437 | −4.7 |
+| 2 | 0.4836/0.5219 | −3.0 |
+| 3 | 0.5027/0.5383 | −1.1 |
+| 5 | 0.5109/0.5410 | −0.3 |
+| 14 (= all; ≡ L1, exact) | 0.5137/0.5328 | 0 |
+
+Routing is monotone-below-flat at every r tested: its best case is "no harm
+when you route to everything." No gain anywhere, at any r, on semantic rooms.
+(MRR at r=1 is +0.011 over flat — noise level.)
+
+**(C) Bonferroni ×3 (three routing configs tested) — 98.33% CIs:**
+- mxbai size-capped-14 recall: mean −0.1284, adj-CI [−0.2778, **+0.0164**] —
+  crosses zero: the rev-5 "significant" claim was unadjusted-only.
+- mxbai size-capped-14 MRR: mean −0.1366, adj-CI [−0.2869, **+0.0027**] — crosses.
+- MiniLM natural-52 recall/MRR: adj-CIs also cross zero.
+
+No routing configuration survives multiplicity adjustment. Routing summary,
+final: **no gain anywhere; harm is configuration-dependent and does not
+survive correction.**
+
+**(D) gemma vs mxbai, layer2, paired bootstrap (scorable-61, seed 42):**
+recall +0.0546, CI [−0.0246, +0.1393] — crosses zero (borderline); MRR +0.0109,
+CI [−0.0574, +0.0820] — crosses solidly. Models remain statistically
+indistinguishable, now on a paired bootstrap of its own (not the borrowed ±9-pt
+hybrid CI). Caveat: 1 of 6 pairwise model comparisons.
+
+**(E) Rerank swap split (all-68 basis):** 8 gold-gain questions vs 8 gold-loss
+questions, net 0 — the 16 flips of round 4 are exactly balanced.
+
+**(F) MiniLM L1 recheck:** all-68 0.4338/0.4338 confirmed (recall and MRR sums
+coincide at 29.5/68); scorable-61 0.4754/0.4781 confirmed. Abstention-7
+contribution: recall mean 0.0714, MRR mean 0.0476 — one abstention question has
+partial gold overlap with corpus chunks (same for mxbai), which resolves the
+suspicious implied-0.33 arithmetic: the abstention pairs score low-but-nonzero,
+not 1.0.
+
+**(G) Arctic like-for-like (all-68, L1):** unprefixed 0.0515/0.0466 → prefixed
+0.4975/0.5074 (scorable 0.5464/0.5492). The rev-5 line mixing the seed-set
+0.0588 with full-set numbers is replaced by this same-set, same-metric pair.
+
+**EMBEDDING_DIM configurability (checked):** tantu_core is unbuilt; the eval
+harness already takes `dim` as a constructor parameter everywhere (store,
+provider) with only the default constant fixed (eval/_store/types.py). Phase 1
+must keep it configuration-driven.
