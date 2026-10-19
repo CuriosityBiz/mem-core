@@ -180,3 +180,126 @@ re-embed tooling.
 - No LLM in the harness — answer quality never evaluated; recall is the proxy.
 - The personal QA corpus stays local (git-ignored); the findings doc that drove
   these decisions is deliberately uncommitted.
+
+## 9. The input pipeline (write path)
+
+The write path is deliberately boring: verbatim text, deterministic chunking,
+batched embedding, single idempotent append. **No LLM anywhere** (invariant 1) —
+everything below is a pure function plus storage.
+
+```mermaid
+flowchart LR
+    S["SessionSource adapter:<br>pi sessions / exporter JSON"]
+    --> N["normalize:<br>filter trivial turns,<br>keep provenance"]
+    --> C["turn-based chunker<br>(deterministic; median 596 cl100k tokens/chunk in the Phase-0 corpus)"]
+    C --> W{"chunk longer than model window?<br>(window_tokens from config)"}
+    W -- no --> E
+    W -- yes --> WP["window policy (config)<br>default: full-chunk embed;<br>options: head+tail dual embed / sub-split<br>56% of the Phase-0 corpus exceeded 512 — see section 4"]
+    WP --> E["EmbeddingProvider.embed<br>BATCHED 32 — mandatory<br>(unbatched corpus embed peaked 58.8 GB RSS)<br>documents embedded WITHOUT the query prefix"]
+    E --> M["Memory record: verbatim content + embedding + provenance
+    (source_uri, span, observed_at) + validity (valid_from / valid_to)
+    + content-derived idempotency_key"]
+    M --> A["MemoryStore.append_memory<br>ON CONFLICT(idempotency_key) DO NOTHING<br>replay returns the existing id"]
+    A --> DB[("one SQLite file: memories + vec0 (kNN) + memories_fts (BM25) — contentless FTS, no double storage")]
+```
+
+Write-path rules, all measured or enforced in Phase 0:
+
+1. **Verbatim, always.** The chunker slices; it never rewrites. Content lands once,
+   unmodified, in `memories`; vec0 and FTS5 index it (contentless FTS with
+   external content = `memories`).
+2. **Deterministic + idempotent.** Chunk boundaries and the content-derived
+   `idempotency_key` make re-ingesting the same session a no-op returning the
+   existing memory ids (measured: `ON CONFLICT DO NOTHING`). The pipeline can be
+   re-run freely — cron, hooks, retries.
+3. **Documents unprefixed; queries prefixed** (per-model, from config — prefix
+   starvation cost arctic 44 recall points when wrong).
+4. **Batching is mandatory** (unbatched gemma corpus embed peaked 58.8 GB RSS).
+5. **The window policy is where section 4's mechanism lands.** Default preserves
+   Phase-0 behavior (full-chunk embedding; FTS carrying compensation duty). The
+   config options exist because we now know exactly what the window costs.
+6. **Validity windows are written, not computed.** `valid_from` at ingest;
+   `valid_to` open until supersession exists (frontier, section 7) — the write path
+   does not judge content.
+
+## 10. End-to-end user workflows
+
+Three workflows cover Phase 1–2: ingest, recall, and the switch that "models are
+configuration" implies.
+
+### 10.1 Ingest — "remember this session" (hook or `tantu ingest`)
+
+```mermaid
+sequenceDiagram
+    actor U as User / agent session
+    participant H as Hook / CLI ingest
+    participant SRC as SessionSource
+    participant ST as Storer
+    participant EP as EmbeddingProvider
+    participant DB as MemoryStore (SQLite: vec0 + FTS5)
+    U->>H: session ends (or manual run)
+    H->>SRC: open transcript (pi / exporter JSON)
+    SRC-->>H: normalized messages + provenance
+    H->>ST: chunk(messages) — deterministic, turn-based
+    ST->>DB: idempotency check (content-derived keys)
+    DB-->>ST: new chunks only (replays deduped)
+    ST->>ST: window-policy check (config)
+    ST->>EP: embed(new chunks, batched 32, no prefix)
+    EP-->>ST: vectors (model from config; local, offline)
+    ST->>DB: append_memory × N (verbatim + vector + provenance)
+    DB-->>H: {ingested, deduped, chunk ids}
+    H-->>U: one-line summary (silent on no-op)
+```
+
+### 10.2 Recall — "what did we decide last week?" (agent turn, MCP/hook)
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant A as Agent
+    participant R as recall tool (MCP server / hook)
+    participant QP as QueryPreProcessor
+    participant EP as EmbeddingProvider
+    participant DB as MemoryStore
+    participant F as FusionPolicy (RRF, k=61)
+    U->>A: question in conversation
+    A->>R: recall(question, k, project scope?)
+    R->>QP: apply model's query prefix (config)
+    QP->>EP: embed_query(prefixed question)
+    par vector leg
+        EP->>DB: search_vectors(query_vec, k)
+        DB-->>F: vector hits (cosine ranks)
+    and lexical leg
+        R->>DB: search_lexical(question, k) — BM25 over full text
+        DB-->>F: lexical hits (BM25 ranks)
+    end
+    F-->>R: fused top-k
+    R-->>A: hits + ExplanationRecord (embedder id, both leg lists, fused order)
+    A-->>U: answer (retrieval inspectable on request)
+```
+
+### 10.3 Embedding-model switch — "a better model shipped"
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant CFG as Config (model_id, dim, window, prefix — one object)
+    participant REC as re-embed maintenance run
+    participant EP as EmbeddingProvider (new preset)
+    participant DB as MemoryStore
+    participant EV as smoke eval (per preset)
+    U->>CFG: pick a preset (e.g. mxbai → newer model)
+    U->>REC: run (or auto-offered on first use after the change)
+    loop batches of 32 chunks
+        REC->>DB: read verbatim contents (no re-chunk, no rewrite)
+        REC->>EP: embed batch
+        REC->>DB: rewrite vectors at the new dim (embedding_model_id tracked)
+    end
+    REC->>EV: preset smoke eval (prefix wired? recall sane?)
+    EV-->>U: smoke result + old-vs-new summary
+    Note over U,DB: recall switches immediately after the run;<br>rollback = config swap + re-embed again
+```
+
+No migration framework is needed for the switch — verbatim content and provenance
+are untouched; only the vec0 column changes. This workflow is the direct product
+of section 5: upgrading over time is the design's intent, not an exception.
