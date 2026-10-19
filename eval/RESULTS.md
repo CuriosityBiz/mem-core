@@ -859,3 +859,60 @@ mxbai L1: recall 0.0714, MRR 0.1429; MiniLM L1: recall 0.0714, MRR 0.0476.
 Abstention pairs' recorded source chunks DO exist in the corpus (they seeded the
 question) — answering from them is the wrong behavior (info superseded there), but
 gold-based recall counts them as hits. Nonzero, model-specific contributions follow.
+
+## Review round 6 addendum: full routing family, both metrics (2026-10-19)
+
+All 16 tests, scorable-61, seed 42, plus Bonferroni ×16 (99.6875%) — MRR rows were
+missing from the doc table; complete record:
+
+| test | mean | 95% CI | adj CI (×16) |
+|---|---|---|---|
+| vec-rooms r=1 recall | −0.0464 | [−0.1311, +0.0355] | [−0.1776, +0.0765] |
+| vec-rooms r=1 mrr | +0.0109 | [−0.0628, +0.0874] | [−0.1038, +0.1267] |
+| vec-rooms r=2 recall | −0.0301 | [−0.0956, +0.0273] | [−0.1366, +0.0492] |
+| vec-rooms r=2 mrr | −0.0109 | [−0.0684, +0.0383] | [−0.1049, +0.0601] |
+| vec-rooms r=3 recall | −0.0109 | [−0.0574, +0.0246] | [−0.0820, +0.0410] |
+| vec-rooms r=3 mrr | +0.0055 | [−0.0383, +0.0410] | [−0.0683, +0.0574] |
+| vec-rooms r=5 recall | −0.0027 | [−0.0246, +0.0164] | [−0.0410, +0.0219] |
+| vec-rooms r=5 mrr | +0.0082 | [+0.0000, +0.0219] | [+0.0000, +0.0301] |
+| size-cap-14 recall | −0.1284 | [−0.2514, −0.0137] | [−0.3087, +0.0519] |
+| size-cap-14 mrr | −0.1366 | [−0.2568, −0.0219] | [−0.3169, +0.0365] |
+| hybrid-in-rooms r=1 recall | −0.0519 | [−0.1612, +0.0546] | [−0.2213, +0.1066] |
+| hybrid-in-rooms r=1 mrr | −0.0164 | [−0.1284, +0.0847] | [−0.1879, +0.1339] |
+| hybrid-in-rooms r=3 recall | −0.0027 | [−0.0902, +0.0820] | [−0.1349, +0.1284] |
+| hybrid-in-rooms r=3 mrr | +0.0328 | [−0.0656, +0.1230] | [−0.1158, +0.1667] |
+| minilm-natural52 recall | −0.0492 | [−0.1311, +0.0328] | [−0.1803, +0.0738] |
+| minilm-natural52 mrr | −0.0574 | [−0.1257, +0.0055] | [−0.1694, +0.0355] |
+
+Reading: zero recall gains; four positive MRR point deltas, all within noise (CI
+crosses zero). Nothing significant in either direction after family correction.
+
+## Review round 7: tokenizer-aware truncation + lift-differentials + gemma practicality (2026-10-19)
+
+**(A) Truncation control re-run with each model's OWN tokenizer** (content tokens =
+window minus CLS/SEP specials; model-tokens-per-cl100k-token ratios measured:
+MiniLM **0.43**, arctic 0.86, gemma 1.07, mxbai 0.86 — the reviewer's predicted bias
+direction (wordpiece > cl100k on code) did not hold for the 256-token model; the
+cl100k cuts in round 6 had given MiniLM ~2.3× more FTS head than its embedder sees,
+inflating its residual; mxbai/arctic cuts were slightly short, deflating theirs).
+Paired bootstraps, scorable-61, unadjusted 95% and Bonferroni ×16 (family = 4 models
+× residual {rec,mrr} × diff {rec,mrr}):
+
+| model | residual recall | residual mrr | diff (full − trunc) recall | diff mrr |
+|---|---|---|---|---|
+| MiniLM | +0.0683 95% [+0.0027, +0.1448] **adj crosses** | +0.0546 95% crosses | +0.0710 95% crosses | +0.0683 95% [+0.0055,+0.1366] adj crosses |
+| arctic | −0.0082 95% crosses | −0.0109 crosses | +0.0656 crosses | +0.0820 95% [+0.0082,+0.1639] adj crosses |
+| gemma | +0.1093 95% [+0.0137,+0.2077] **adj crosses** | **+0.0847 95% [+0.0164,+0.1557] adj crosses** | +0.0164 95% [0,+0.0492] (13/229 truncated → control ≈ replicate) | +0.0191 95% [0,+0.0437] |
+| mxbai | −0.0055 crosses | +0.0082 crosses | +0.0820 95% [0,+0.1721] adj crosses | +0.0874 95% [+0.0328,+0.1503] adj [+0.0099,+0.1885] |
+
+Corrected interpretation: compensation is present for mxbai and arctic (diff point
+estimates ≈ their full lifts; residual ≈ 0) but the fraction cannot be pinned at
+n=61 (diff CIs wide); MiniLM retains a probable genuine residual (weakened by the
+tokenizer-aware cut); gemma's complementarity residual is the largest but none of
+the truncation-family results survives family-wide ×16 correction — unadjusted
+significance only. "First clean significant recall lift" is withdrawn.
+
+**(B) gemma practicality (measured, batched):** ingest 479 ms/doc, query 9 ms/query
+(68 queries in 0.6 s), model 1.24 GB on disk (process-level RSS delta not isolated;
+batched-embed peak-memory fix verified earlier). gemma tokens/query: L1 2,265,
+hybrid L2 3,015 (+33.1% — higher relative cost than mxbai's +24.2%).
