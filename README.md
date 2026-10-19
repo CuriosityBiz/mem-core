@@ -10,6 +10,9 @@
 
 ## Why
 
+- We are building ***persistent memory*** for agentic AI to develop a **reliable understanding of context**.
+- Agents need to **avoid hallucinations** during their work, and we want them to **know exactly what they don't know**.
+
 AI assistants forget everything between sessions. Existing memory tools tend to fall into two camps:
 
 - **Summarizing systems** let an LLM decide what to remember. The reasoning behind decisions gets thrown away.
