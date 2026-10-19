@@ -42,7 +42,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.11 — layer 5 positional bias — done 2026-10-11 (325 tests, sum-checkable boosts, monotonicity properties bind production methods)
 - [x] 0.12 — layer 6 strand spreading — done 2026-10-11 (361 tests, scope+reachability property, sum-checkable spread records)
 - [x] 0.13 — layer 7 trajectory prior — done 2026-10-18 (402 tests, per-room sum-to-1 or explicit cold None, empty-trajectory ≡ layer 6 identity, cov 98.47%)
-- [ ] 0.14 — layer 8 decision routing (conditional on 4/7 kept)
+- [x] 0.14 — layer 8 decision routing — MOOT 2026-10-19 (layers 4 and 7 cut at the Phase 0 decision gate; see RESULTS.md layer keep/cut chain section)
 - [x] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec) — done 2026-10-18 (423 tests, 12/12 bench rows PASS, recall@k identical vec0≡exact at all sizes, thresholds pinned pre-run in RESULTS.md)
 - [x] 0.16 — embedding model comparison (needs real dataset) — done 2026-10-18 (441 tests, 3 models × layer1/2/3 on real data, mxbai-embed-large-v1 pinned by evidence, cov 98.61%)
 - [x] 0.17 — chunking A/B (needs real dataset) — done 2026-10-18 (465 tests, turn-based default CONFIRMED on real data: semantic loses MRR and loads 5.4x tokens, cov 98.46%)
