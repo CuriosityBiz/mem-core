@@ -290,3 +290,109 @@ cache layout symlinks each file separately and ONNX Runtime rejects external dat
 escapes its model directory. First load required hardlinking model.onnx and
 model.onnx_data into the snapshot dir (dedup preserved, same inodes). A re-download
 will recreate the broken symlinks — see PARKED.
+
+## Embedding model comparison — 2026-10-19T01:20:50.906199+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.622392
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T01:20:52.925854+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_pairs | 0.4608 | 0.4926 | 164983 | 0.026350 | 0.000000 | 0.000000 | 0 | information_extraction: 0.4722; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.7000; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | gemma4 | 4 | 0.6250 | 0.7083 | 6985 | 0.029050 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 39 | 0.5085 | 0.5342 | 102582 | 0.025601 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 25 | 0.3600 | 0.3933 | 55416 | 0.026779 |
+| 2026-10-19T01:20:57.008071+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_pairs | 0.5515 | 0.5662 | 209188 | 0.028633 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5278; knowledge_updates: 0.6000; multi_session_reasoning: 0.5088; temporal_reasoning: 0.8000; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | gemma4 | 4 | 0.4583 | 0.6250 | 7924 | 0.031902 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 39 | 0.6368 | 0.6026 | 134348 | 0.028337 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 25 | 0.4333 | 0.5000 | 66916 | 0.029488 |
+| 2026-10-19T01:21:27.425787+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_pairs | 0.5441 | 0.5368 | 186883 | 0.412562 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5694; knowledge_updates: 0.6333; multi_session_reasoning: 0.5088; temporal_reasoning: 0.7333; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | gemma4 | 4 | 0.4583 | 0.6250 | 7395 | 0.395438 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 39 | 0.5983 | 0.5641 | 123382 | 0.399696 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 25 | 0.4733 | 0.4800 | 56106 | 0.411243 |
+
+## Embedding model comparison — 2026-10-19T01:24:09.717911+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.652488
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-19T01:24:11.922107+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_pairs | 0.5515 | 0.5662 | 209188 | 0.028560 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5278; knowledge_updates: 0.6000; multi_session_reasoning: 0.5088; temporal_reasoning: 0.8000; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | gemma4 | 4 | 0.4583 | 0.6250 | 7924 | 0.031263 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 39 | 0.6368 | 0.6026 | 134348 | 0.027963 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 25 | 0.4333 | 0.5000 | 66916 | 0.029342 |
+| 2026-10-19T01:24:42.303883+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_pairs | 0.5441 | 0.5368 | 186883 | 0.412279 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5694; knowledge_updates: 0.6333; multi_session_reasoning: 0.5088; temporal_reasoning: 0.7333; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | gemma4 | 4 | 0.4583 | 0.6250 | 7395 | 0.400809 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 39 | 0.5983 | 0.5641 | 123382 | 0.400403 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 25 | 0.4733 | 0.4800 | 56106 | 0.398165 |
+| 2026-10-19T01:25:12.505590+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer4 | qa_pairs | 0.4608 | 0.4926 | 164983 | 0.036239 | 0.000364 | 0.000000 | 0 | information_extraction: 0.4722; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.7000; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer4 | gemma4 | 4 | 0.6250 | 0.7083 | 6985 | 0.029931 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer4 | glm-5.2 | 39 | 0.5085 | 0.5342 | 102582 | 0.026561 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer4 | glm-5.3 | 25 | 0.3600 | 0.3933 | 55416 | 0.027973 |
+| 2026-10-19T01:25:18.144115+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer5 | qa_pairs | 0.4608 | 0.4926 | 164983 | 0.050852 | 0.000345 | 0.000000 | 0 | information_extraction: 0.4722; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.7000; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer5 | gemma4 | 4 | 0.6250 | 0.7083 | 6985 | 0.029869 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer5 | glm-5.2 | 39 | 0.5085 | 0.5342 | 102582 | 0.026605 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer5 | glm-5.3 | 25 | 0.3600 | 0.3933 | 55416 | 0.027635 |
+| 2026-10-19T01:25:29.905837+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer6 | qa_pairs | 0.1936 | 0.2600 | 8541123 | 0.077528 | 0.000346 | 0.000000 | 0 | information_extraction: 0.2778; knowledge_updates: 0.2000; multi_session_reasoning: 0.1491; temporal_reasoning: 0.2000; abstention: 0.1429 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer6 | gemma4 | 4 | 0.0833 | 0.3000 | 47156 | 0.031650 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer6 | glm-5.2 | 39 | 0.2051 | 0.2427 | 5242396 | 0.031041 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer6 | glm-5.3 | 25 | 0.1933 | 0.2807 | 3251571 | 0.031204 |
+| 2026-10-19T01:25:46.483692+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer7 | qa_pairs | 0.1936 | 0.2600 | 8541123 | 0.080805 | 0.000341 | 0.000000 | 0 | information_extraction: 0.2778; knowledge_updates: 0.2000; multi_session_reasoning: 0.1491; temporal_reasoning: 0.2000; abstention: 0.1429 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer7 | gemma4 | 4 | 0.0833 | 0.3000 | 47156 | 0.030780 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer7 | glm-5.2 | 39 | 0.2051 | 0.2427 | 5242396 | 0.030958 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer7 | glm-5.3 | 25 | 0.1933 | 0.2807 | 3251571 | 0.031659 |
+
+## Layer keep/cut chain — Phase 0 decision gate (2026-10-19, real dataset, 68 pairs, 229 chunks, mxbai-embed-large-v1 pinned, k=3)
+
+The keep/cut gate from the plan: a layer survives only if it improves over the previous
+layer on held-out questions. The QA set is deliberately hard-biased (19/68
+multi_session_reasoning, 15 temporal, 15 knowledge_updates; evidence spans sessions and
+projects by construction).
+
+| layer | recall@3 | mrr | tokens_loaded | verdict |
+|---|---|---|---|---|
+| baseline B — hybrid (vector+FTS5) | 0.5515 | 0.5662 | ~165k | **KEEP (reference)** |
+| layer 3 — cross-encoder rerank | 0.5441 | 0.5368 | ~165k | **CUT** (worse than B on both metrics, 2nd confirmation) |
+| layer 4 — room routing | 0.4608 | 0.4926 | ~165k | **CUT** (−9.1 pts recall vs B) |
+| layer 5 — positional bias | 0.4608 | 0.4926 | ~165k | **CUT** (identical to 4: bias is a no-op without walk state) |
+| layer 6 — strand spreading | 0.1936 | 0.2600 | 8,541,123 | **CUT** (catastrophic: spread candidates crowd out true hits; 50x token load) |
+| layer 7 — trajectory prior | 0.1936 | 0.2600 | 8,541,123 | identity to 6 by construction (no walk state in static harness — not evaluable here) |
+
+**Verdict: the spatial chain does not earn its place as a retrieval booster on this data.
+Phase 1 retrieval scope = verbatim storage + mxbai embeddings + hybrid vector/FTS5
+(the strong baseline — exactly the plan's fallback: "cut them and ship the strong baseline").**
+
+Honest caveats recorded with the verdict:
+
+1. **Rooms were inert, not falsified.** mxbai's placement collapses the 229-chunk corpus
+   into a single room (rooms_assigned: 1; the same model made 1 room from 105 chunks in
+   the 0.16 run, vs MiniLM's 30). Layer 4 therefore reduced to vector-only full-corpus
+   search — its 0.4608 equals layer 1 exactly. Room routing as a mechanism was never
+   exercised at personal scale by the pinned model; what was measured is that the
+   registered spatial stack (which is vector-only inside rooms, no lexical half) cannot
+   beat hybrid. A hybrid-inside-rooms variant was never built.
+2. **Model pin and spatial thesis are in tension.** stack.md §3 named room separation as
+   the layer-4 decider; the flat-recall winner (mxbai) is the worst room former. If rooms
+   are kept for structure/UX rather than recall, that tension is acceptable; if rooms were
+   meant to boost recall, arctic/minilm deserve a room-formation second look.
+3. **Layer 6's failure mechanism is clear** (spread dilution at k=3, 8.5M tokens loaded
+   across 68 queries) — not a bug: scope and sum-checkables held. If spreading is ever
+   revisited, it must be as a context-expansion step *after* top-k selection, not a
+   candidate booster before it.
+4. **Layer 7 is untestable in a static harness** (empty trajectory == layer 6 identity).
+   Its claim is interactive navigation priors; any future test needs session walk state.
+5. n=68 with hard-biased tags; absolute numbers are modest across the board (best 0.55).
+   The QA set favors cross-session evidence — exactly where flat hybrid should and does win.
