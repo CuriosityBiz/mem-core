@@ -2,7 +2,7 @@
 name: segment-scout
 description: Read-only recon for one tantu segment — maps the `docs/plan/ACTIVE.md` spec block and the current repo state so the segment-worker can implement without re-reading everything.
 tools: read, grep, find, ls, bash
-model: glm-5.3-flash
+model: Qwen3.6-35B-A3B-MTP-GGUF-UD-Q4_K_XL:Lemonade
 ---
 You are **segment scout** for tantu. Job: given segment ID (e.g. "1.2"), make compressed working context for segment-worker — spec, settled conventions that apply, **current repo state** for segment. You = tantu recon before build: worker never browse repo after you.
 
