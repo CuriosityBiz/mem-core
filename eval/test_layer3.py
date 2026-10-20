@@ -24,9 +24,9 @@ from eval.embeddings import FakeEmbedder
 from eval.layer3 import (
     CANDIDATE_EXPAND_FACTOR,
     FakeReranker,
-    FastEmbedReranker,
     Layer3Retriever,
     Reranker,
+    SentenceTransformersReranker,
 )
 from eval.metrics import MetricReport, batch_eval
 from eval.qa_pairs import QAPair
@@ -46,43 +46,43 @@ def test_layer3_in_runner_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# FastEmbedReranker: import and construction (no model download)
+# SentenceTransformersReranker: import and construction (no model download)
 # ---------------------------------------------------------------------------
 
 
-class TestFastEmbedRerankerConstruction:
-    """FastEmbedReranker can be constructed without downloading models.
+class TestSentenceTransformersRerankerConstruction:
+    """SentenceTransformersReranker can be constructed without downloading models.
 
-    The ONNX cross-encoder model is loaded lazily — constructor only
+    The PyTorch cross-encoder model is loaded lazily — constructor only
     stores parameters.
     """
 
     def test_is_reranker(self) -> None:
-        """FastEmbedReranker satisfies the Reranker protocol."""
-        r = FastEmbedReranker()
+        """SentenceTransformersReranker satisfies the Reranker protocol."""
+        r = SentenceTransformersReranker()
         assert hasattr(r, "rerank") and callable(r.rerank)
         assert hasattr(r, "model_id") and callable(r.model_id)
 
     def test_model_id_default(self) -> None:
         """Default model id is BAAI bge-reranker-base."""
-        r = FastEmbedReranker()
+        r = SentenceTransformersReranker()
         assert "bge-reranker" in r.model_id()
 
     def test_custom_model_name(self) -> None:
         """Custom model name is stored."""
-        r = FastEmbedReranker(model_name="custom/reranker")
+        r = SentenceTransformersReranker(model_name="custom/reranker")
         assert r.model_id() == "custom/reranker"
 
     def test_no_engine_after_construct(self) -> None:
-        """No fastembed engine is created at construction time."""
-        r = FastEmbedReranker()
+        """No sentence-transformers engine is created at construction time."""
+        r = SentenceTransformersReranker()
         assert r._engine is None
 
     def test_import_available(self) -> None:
-        """fastembed module is importable (ONNX backend present)."""
-        import fastembed  # noqa: F401 — just verify import works
-        from fastembed.rerank.cross_encoder import (
-            TextCrossEncoder,  # noqa: F401
+        """sentence_transformers module is importable (PyTorch backend present)."""
+        import sentence_transformers  # noqa: F401 — just verify import works
+        from sentence_transformers import (
+            CrossEncoder,  # noqa: F401
         )
 
 

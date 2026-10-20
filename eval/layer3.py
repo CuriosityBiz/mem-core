@@ -25,9 +25,9 @@ from eval.store import MemoryStore
 __all__ = [
     "CANDIDATE_EXPAND_FACTOR",
     "FakeReranker",
-    "FastEmbedReranker",
     "Layer3Retriever",
     "Reranker",
+    "SentenceTransformersReranker",
 ]
 
 # ---------------------------------------------------------------------------
@@ -129,49 +129,53 @@ def _fake_rerank_score(query: str, doc: str) -> float:
 
 
 # ---------------------------------------------------------------------------
-# FastEmbedReranker (real ONNX model, lazy import)
+# SentenceTransformersReranker (real PyTorch model, lazy import)
 # ---------------------------------------------------------------------------
 
 
-class FastEmbedReranker:
-    """Wraps ``fastembed.rerank.cross_encoder.TextCrossEncoder`` behind
+class SentenceTransformersReranker:
+    """Wraps ``sentence_transformers.CrossEncoder`` behind
     :class:`Reranker`.
 
-    The underlying ONNX cross-encoder model is imported and loaded
+    The underlying PyTorch cross-encoder model is imported and loaded
     lazily on the first call to :meth:`rerank`.  Constructor only
     validates parameters.
 
     Args:
         model_name: HuggingFace model id.  Defaults to
             ``BAAI/bge-reranker-base``.
-        cache_dir: Optional directory for cached model files.
+        cache_folder: Optional directory for cached model files.
 
     Raises:
-        RuntimeError: If fastembed is not installed.
+        RuntimeError: If sentence-transformers is not installed.
     """
 
     _model_name: str
-    _cache_dir: str | None
+    _cache_folder: str | None
     _engine: Any | None
 
     def __init__(
         self,
         *,
         model_name: str = "BAAI/bge-reranker-base",
-        cache_dir: str | None = None,
+        cache_folder: str | None = None,
     ) -> None:
         self._model_name = model_name
-        self._cache_dir = cache_dir
+        self._cache_folder = cache_folder
         self._engine = None
 
     # -- Reranker ----------------------------------------------------------
 
     def rerank(self, query: str, docs: list[str]) -> list[float]:
-        """Score *docs* against *query* via fastembed cross-encoder.
+        """Score *docs* against *query* via sentence-transformers cross-encoder.
 
-        Lazily imports ``fastembed.rerank.cross_encoder.TextCrossEncoder``
-        and downloads/loads the model on first call.  Subsequent calls
+        Lazily imports ``sentence_transformers.CrossEncoder`` and
+        downloads/loads the model on first call.  Subsequent calls
         reuse the cached engine instance.
+
+        The cross-encoder expects pairs ``[[q, d1], [q, d2], ...]``;
+        this method builds that pair list internally before calling
+        ``predict()``.
 
         Args:
             query: Query text.
@@ -181,10 +185,11 @@ class FastEmbedReranker:
             List of float scores, one per document.
 
         Raises:
-            RuntimeError: If fastembed is not installed.
+            RuntimeError: If sentence-transformers is not installed.
         """
         engine = self._ensure_engine()
-        scores = list(engine.rerank(query, docs))
+        pairs = [[query, doc] for doc in docs]
+        scores = engine.predict(pairs, convert_to_numpy=True).tolist()
         if len(scores) != len(docs):
             raise ValueError(
                 f"reranker returned {len(scores)} scores for {len(docs)} docs"
@@ -198,13 +203,13 @@ class FastEmbedReranker:
     # -- Internal ----------------------------------------------------------
 
     def _ensure_engine(self) -> Any:
-        """Return the fastembed cross-encoder engine, loading lazily."""
+        """Return the sentence-transformers cross-encoder engine, loading lazily."""
         if self._engine is None:
-            from fastembed.rerank.cross_encoder import TextCrossEncoder
+            from sentence_transformers import CrossEncoder  # lazy heavy import
 
-            self._engine = TextCrossEncoder(
-                model_name=self._model_name,
-                cache_dir=self._cache_dir,
+            self._engine = CrossEncoder(
+                self._model_name,
+                cache_folder=self._cache_folder,
             )
         return self._engine
 
