@@ -916,3 +916,29 @@ significance only. "First clean significant recall lift" is withdrawn.
 (68 queries in 0.6 s), model 1.24 GB on disk (process-level RSS delta not isolated;
 batched-embed peak-memory fix verified earlier). gemma tokens/query: L1 2,265,
 hybrid L2 3,015 (+33.1% — higher relative cost than mxbai's +24.2%).
+
+## Embedding model comparison — 2026-10-20T23:30:17.407475+00:00 (real dataset, qa_pairs, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.608153
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-20T23:30:21.334577+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_pairs | 0.4681 | 0.4926 | 176734 | 0.055164 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5556; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.6667; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | gemma4 | 4 | 0.6250 | 0.8333 | 7453 | 0.063262 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 39 | 0.5085 | 0.5214 | 112935 | 0.055528 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 25 | 0.3800 | 0.3933 | 56346 | 0.056597 |
+| 2026-10-20T23:30:29.329637+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_pairs | 0.5368 | 0.5784 | 219464 | 0.057435 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5278; knowledge_updates: 0.5333; multi_session_reasoning: 0.5351; temporal_reasoning: 0.7667; abstention: 0.0714 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | gemma4 | 4 | 0.4583 | 0.7500 | 8014 | 0.068827 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 39 | 0.5983 | 0.6154 | 145483 | 0.056753 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 25 | 0.4533 | 0.4933 | 65967 | 0.058225 |
+| 2026-10-20T23:33:22.296541+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_pairs | 0.5294 | 0.5392 | 184531 | 2.481688 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6528; knowledge_updates: 0.5333; multi_session_reasoning: 0.5088; temporal_reasoning: 0.7000; abstention: 0.0000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | gemma4 | 4 | 0.4583 | 0.6250 | 7395 | 0.574407 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 39 | 0.5726 | 0.5556 | 121046 | 0.555324 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 25 | 0.4733 | 0.5000 | 56090 | 0.564188 |
