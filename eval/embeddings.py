@@ -3,8 +3,9 @@
 Defines ``EmbeddingProvider`` protocol (``embed``, ``model_id``, ``dim``)
 with two adapters:
 
-* ``FastEmbedProvider`` — wraps ``fastembed.TextEmbedding`` (ONNX, lazy
-  import).  Real model loaded only when ``embed()`` is first called.
+* ``SentenceTransformersProvider`` — wraps
+  ``sentence_transformers.SentenceTransformer`` (PyTorch, lazy import).
+  Real model loaded only when ``embed()`` is first called.
 * ``FakeEmbedder`` — deterministic text → vector mapping for tests.
   Hashes each text to a seed, generates gauss(0,1) vector, L2-normalizes.
   Same text always produces the same vector, across runs and processes.
@@ -21,17 +22,18 @@ from typing import Any, Protocol, runtime_checkable
 
 from eval._store.types import EMBEDDING_DIM
 
-# Per-model query prefixes (review finding, 2026-10-18: fastembed 0.8.1's
-# query_embed applies NO prefix despite its own metadata marking prefixes
-# necessary — verified identical output for mxbai and arctic).  The harness
-# must prepend them itself.  Passage-side prompts (embeddinggemma wants a
-# task prefix on documents too) remain unwired.
+# Per-model query prefixes.  sentence-transformers does not auto-apply
+# these query prefixes on plain encode() — the harness prepends them itself.
+# (Historical note, 2026-10-18: fastembed 0.8.1's query_embed also applied
+# no prefix despite its own metadata marking prefixes necessary — verified
+# identical output for mxbai and arctic.)  Passage-side prompts
+# (embeddinggemma wants a task prefix on documents too) remain unwired.
 _MXBAI_QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
 _ARCTIC_QUERY_PROMPT = "Represent this sentence for searching relevant passages: "
 _GEMMA_QUERY_PROMPT = "task: search result | query: "
 _EMBED_BATCH: int = 32
-"""Max texts per fastembed call — padding-safe batch size (see
-``FastEmbedProvider.embed``)."""
+"""Max texts per sentence-transformers call — padding-safe batch size
+(see ``SentenceTransformersProvider.embed``)."""
 
 _QUERY_PREFIXES: dict[str, str] = {
     "mixedbread-ai/mxbai-embed-large-v1": _MXBAI_QUERY_PROMPT,
@@ -76,8 +78,9 @@ class EmbeddingProvider(Protocol):
     def embed_query(self, texts: list[str]) -> list[list[float]]:
         """Produce vectors for *texts* as QUERIES.
 
-        Applies the model's query prompt where the model requires one
-        (fastembed does not — see :data:`_QUERY_PREFIXES`).  Retrieval
+        Applies the model's query prompt where the model requires one.
+        The harness prepends query prefixes via :data:`_QUERY_PREFIXES`
+        (see :meth:`embed_query` implementation).  Retrieval
         layers use this for the question side; corpus content uses
         :meth:`embed`.
 
@@ -172,20 +175,21 @@ def _fake_vec(text: str, dim: int) -> list[float]:
 
 
 # ---------------------------------------------------------------------------
-# FastEmbedProvider (real ONNX model, lazy import)
+# SentenceTransformersProvider (real PyTorch model, lazy import)
 # ---------------------------------------------------------------------------
 
 
-class FastEmbedProvider:
-    """Wraps ``fastembed.TextEmbedding`` behind :class:`EmbeddingProvider`.
+class SentenceTransformersProvider:
+    """Wraps ``sentence_transformers.SentenceTransformer`` behind
+    :class:`EmbeddingProvider`.
 
-    The underlying ONNX model is imported and loaded lazily on the first
+    The underlying PyTorch model is imported and loaded lazily on the first
     call to :meth:`embed`.  Constructor only validates parameters.
 
     Args:
         model_name: HuggingFace model id.  Defaults to
             ``sentence-transformers/all-MiniLM-L6-v2`` (384d).
-        cache_dir: Optional directory for cached model files.
+        cache_folder: Optional directory for cached model files.
         dim: Expected embedding dimension.  Defaults to
             :data:`EMBEDDING_DIM` (384).
 
@@ -195,7 +199,7 @@ class FastEmbedProvider:
     """
 
     _model_name: str
-    _cache_dir: str | None
+    _cache_folder: str | None
     _dim: int
     _query_prefix: str
     _engine: Any | None
@@ -204,12 +208,12 @@ class FastEmbedProvider:
         self,
         *,
         model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
-        cache_dir: str | None = None,
+        cache_folder: str | None = None,
         dim: int = EMBEDDING_DIM,
         query_prefix: str | None = None,
     ) -> None:
         self._model_name = model_name
-        self._cache_dir = cache_dir
+        self._cache_folder = cache_folder
         self._dim = dim
         default_prefix = _QUERY_PREFIXES.get(model_name, "")
         self._query_prefix = (
@@ -220,15 +224,14 @@ class FastEmbedProvider:
     # -- EmbeddingProvider -------------------------------------------------
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        """Produce vectors via fastembed.
+        """Produce vectors via sentence-transformers.
 
-        Lazily imports ``fastembed.TextEmbedding`` and downloads/loads
-        the model on first call.  Subsequent calls reuse the cached
-        engine instance.  Texts are embedded in batches of
-        :data:`_EMBED_BATCH` — fastembed pads every item in one call to
-        the longest input, so a full-corpus single call with a
-        long-window model (embeddinggemma 2048 tokens) peaked at
-        ~59 GB RSS and was OOM-killed (measured 2026-10-18); batching
+        Lazily imports ``sentence_transformers.SentenceTransformer`` and
+        downloads/loads the model on first call.  Subsequent calls reuse
+        the cached engine instance.  Texts are embedded in batches of
+        :data:`_EMBED_BATCH` — a full-corpus single call with a
+        long-window model (embeddinggemma 2048 tokens) can produce very
+        large padded tensors and was OOM-killed in prior runs; batching
         keeps the padded tensor small for every model.
 
         Args:
@@ -238,13 +241,13 @@ class FastEmbedProvider:
             List of vectors, one per input text.
 
         Raises:
-            RuntimeError: If fastembed is not installed.
+            RuntimeError: If sentence-transformers is not installed.
         """
         engine = self._ensure_engine()
         vectors: list[list[float]] = []
         for start in range(0, len(texts), _EMBED_BATCH):
             batch = texts[start : start + _EMBED_BATCH]
-            raw = list(engine.embed(batch))
+            raw = engine.encode(batch, convert_to_numpy=True).tolist()
             for v in raw:
                 vectors.append(list(v))
         if vectors and len(vectors[0]) != self._dim:
@@ -260,9 +263,11 @@ class FastEmbedProvider:
     def embed_query(self, texts: list[str]) -> list[list[float]]:
         """Embed *texts* as queries with the model's query prompt.
 
-        fastembed 0.8.1 applies no query prompt itself (verified
-        2026-10-18), so the prefix from :data:`_QUERY_PREFIXES` — or the
-        *query_prefix* constructor override — is prepended here.
+        sentence-transformers does not apply our manual query prefixes
+        (verified 2026-10-18: mxbai/arctic model-builtin prompts differ
+        from the manual prefix strings).  The prefix from
+        :data:`_QUERY_PREFIXES` — or the *query_prefix* constructor
+        override — is prepended here.
         """
         if not self._query_prefix:
             return self.embed(texts)
@@ -275,12 +280,12 @@ class FastEmbedProvider:
     # -- Internal ----------------------------------------------------------
 
     def _ensure_engine(self) -> Any:
-        """Return the fastembed engine, loading it on first call."""
+        """Return the sentence-transformers engine, loading it on first call."""
         if self._engine is None:
-            from fastembed import TextEmbedding  # lazy heavy import
+            from sentence_transformers import SentenceTransformer  # lazy heavy import
 
-            self._engine = TextEmbedding(
-                model_name=self._model_name,
-                cache_dir=self._cache_dir,
+            self._engine = SentenceTransformer(
+                self._model_name,
+                cache_folder=self._cache_folder,
             )
         return self._engine

@@ -196,7 +196,7 @@ class TestModelRegistry:
             assert isinstance(val[1], int)
 
     def test_full_ids(self) -> None:
-        """Short names map to correct full fastembed model ids."""
+        """Short names map to correct full sentence-transformers model ids."""
         assert _MODEL_REGISTRY["all-MiniLM-L6-v2"][0] == (
             "sentence-transformers/all-MiniLM-L6-v2"
         )
@@ -212,20 +212,20 @@ class TestModelRegistry:
         assert _MODEL_REGISTRY["snowflake-arctic-embed-m"][1] == 768
         assert _MODEL_REGISTRY["mxbai-embed-large-v1"][1] == 1024
 
-    def test_full_ids_resolve_in_fastembed(self) -> None:
-        """Each non-fake model id appears in TextEmbedding.list_supported_models().
+    def test_full_ids_resolve_in_sentence_transformers(self) -> None:
+        """Each non-fake model id is a valid HF repo name format.
 
-        Offline check — no download needed.
+        sentence-transformers doesn't expose a list_supported_models()
+        API; we validate repo-name format as the offline proxy.
         """
-        pytest.importorskip("fastembed")
-        from fastembed import TextEmbedding
-
-        supported = {m["model"] for m in TextEmbedding.list_supported_models()}
         for short_name, (full_id, _dim) in _MODEL_REGISTRY.items():
             if short_name == "fake":
                 continue
-            assert full_id in supported, (
-                f"{short_name} → {full_id!r} not in fastembed supported models"
+            assert "/" in full_id, (
+                f"{short_name} → {full_id!r} should be a HF repo name"
+            )
+            assert full_id.count("/") == 1, (
+                f"{short_name} → {full_id!r} should be org/model format"
             )
 
 
@@ -1210,17 +1210,17 @@ class TestDefaultModelPin:
 
 
 class TestLayer3RerankerWiring:
-    def test_real_provider_gets_fastembed_reranker(
+    def test_real_provider_gets_st_reranker(
         self,
         store: MemoryStore,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """layer3 + FastEmbedProvider wires the real reranker automatically."""
-        pytest.importorskip("fastembed")
+        """layer3 + ST provider wires the real reranker automatically."""
+        pytest.importorskip("sentence_transformers")
         import eval.run_eval as runner_mod
-        from eval.embeddings import FastEmbedProvider
-        from eval.layer3 import FastEmbedReranker
+        from eval.embeddings import SentenceTransformersProvider
+        from eval.layer3 import SentenceTransformersReranker
 
         monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")
 
@@ -1235,7 +1235,7 @@ class TestLayer3RerankerWiring:
 
         monkeypatch.setitem(runner_mod._VARIANT_REGISTRY, "layer3", Capture)
 
-        real_provider = FastEmbedProvider(
+        real_provider = SentenceTransformersProvider(
             model_name="sentence-transformers/all-MiniLM-L6-v2", dim=384
         )
         from eval.metrics import MetricReport
@@ -1256,7 +1256,7 @@ class TestLayer3RerankerWiring:
 
         _run_variant(real_provider, store, "layer3", "test", [], k=3)
         assert captured["reranker"] is not None
-        assert isinstance(captured["reranker"], FastEmbedReranker)
+        assert isinstance(captured["reranker"], SentenceTransformersReranker)
 
     def test_fake_provider_keeps_fake_reranker(
         self,

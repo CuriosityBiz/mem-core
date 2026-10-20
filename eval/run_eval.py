@@ -50,10 +50,14 @@ from eval._store.types import (
     Memory,
     Room,
 )
-from eval.embeddings import EmbeddingProvider, FakeEmbedder, FastEmbedProvider
+from eval.embeddings import (
+    EmbeddingProvider,
+    FakeEmbedder,
+    SentenceTransformersProvider,
+)
 from eval.layer1 import Layer1Retriever
 from eval.layer2 import Layer2Retriever
-from eval.layer3 import FastEmbedReranker, Layer3Retriever, Reranker
+from eval.layer3 import Layer3Retriever, Reranker, SentenceTransformersReranker
 from eval.layer4 import Layer4Retriever
 from eval.layer5 import Layer5Retriever
 from eval.layer6 import Layer6Retriever
@@ -81,19 +85,17 @@ runner's ``--model`` default; ``EMBEDDING_DIM`` (384) in
 reported follow-up.
 """
 
-FASTEMBED_CACHE_DIR: str = str(
-    Path.home() / ".cache" / "tantu" / "fastembed",
+ST_CACHE_DIR: str = str(
+    Path.home() / ".cache" / "tantu" / "sentence-transformers",
 )
-"""Durable fastembed model cache (invariant 3: models download once).
+"""Durable sentence-transformers model cache (invariant 3: models download once).
 
-fastembed's own default cache location is under the system temp dir,
-which a reboot may wipe and force a re-download.  All Phase-0 runs
-point the provider and reranker at this directory instead; the dir is
-user-local, git-ignored, and shared across runs.
+All Phase-0 runs point the provider and reranker at this directory
+instead; the dir is user-local, git-ignored, and shared across runs.
 """
 
 # ---------------------------------------------------------------------------
-# Model registry — short name → (full fastembed id, dimension)
+# Model registry — short name → (full sentence-transformers id, dimension)
 # ---------------------------------------------------------------------------
 
 _MODEL_REGISTRY: dict[str, tuple[str, int]] = {
@@ -103,11 +105,11 @@ _MODEL_REGISTRY: dict[str, tuple[str, int]] = {
     "embeddinggemma-300m": ("google/embeddinggemma-300m", 768),
     "mxbai-embed-large-v1": ("mixedbread-ai/mxbai-embed-large-v1", 1024),
 }
-"""Mapping of model short names to (full fastembed id, embedding dimension).
+"""Mapping of model short names to (sentence-transformers id, embedding dimension).
 
 ``fake`` selects :class:`~eval.embeddings.FakeEmbedder` (test-only).
-All other names select :class:`~eval.embeddings.FastEmbedProvider` with
-the full id as ``model_name``.
+All other names select :class:`~eval.embeddings.SentenceTransformersProvider`
+with the full id as ``model_name``.
 """
 
 # ---------------------------------------------------------------------------
@@ -441,9 +443,9 @@ def _run_variant(
             ``source_chunk_ids`` in *qa_pairs*.
         stratify: Additionally run and append per-family subsets.
         reranker: Optional reranker for ``layer3``.  When ``None`` and
-            *provider* is a :class:`FastEmbedProvider`, the real
-            :class:`FastEmbedReranker` is used; for fake providers the
-            layer-3 default (:class:`FakeReranker`) applies.
+            *provider* is a :class:`SentenceTransformersProvider`, the real
+            :class:`SentenceTransformersReranker` is used; for fake providers
+            the layer-3 default (:class:`FakeReranker`) applies.
 
     Returns:
         The :class:`MetricReport` for this run (full set, unstratified).
@@ -461,8 +463,8 @@ def _run_variant(
 
     # Layer 3 takes a reranker; other layers take only (provider, store).
     if variant_name == "layer3":
-        if reranker is None and isinstance(provider, FastEmbedProvider):
-            reranker = FastEmbedReranker(cache_dir=FASTEMBED_CACHE_DIR)
+        if reranker is None and isinstance(provider, SentenceTransformersProvider):
+            reranker = SentenceTransformersReranker(cache_folder=ST_CACHE_DIR)
         retriever = retriever_class(provider, store, reranker, k=k)  # type: ignore[call-arg]
     else:
         retriever = retriever_class(provider, store, k=k)
@@ -621,10 +623,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.model == "fake":
         provider: EmbeddingProvider = FakeEmbedder(dim=dim)
     else:
-        provider = FastEmbedProvider(  # pragma: no cover — real model download
+        provider = SentenceTransformersProvider(  # pragma: no cover
             model_name=model_name,
             dim=dim,
-            cache_dir=FASTEMBED_CACHE_DIR,
+            cache_folder=ST_CACHE_DIR,
         )
 
     # --- construct store (shared across variants for fair comparison) ---------

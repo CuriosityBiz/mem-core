@@ -6,7 +6,7 @@ Verifies:
 - FakeEmbedder model_id / dim correctness
 - FakeEmbedder embeds batches correctly
 - Different texts produce different vectors
-- FastEmbedProvider is importable and constructable (no model download)
+- SentenceTransformersProvider is importable and constructable (no model download)
 - EmbeddingProvider protocol shape
 """
 
@@ -18,7 +18,7 @@ from eval._store.types import EMBEDDING_DIM
 from eval.embeddings import (
     EmbeddingProvider,
     FakeEmbedder,
-    FastEmbedProvider,
+    SentenceTransformersProvider,
 )
 
 # ---------------------------------------------------------------------------
@@ -127,51 +127,51 @@ class TestFakeEmbedderProtocol:
 
 
 # ---------------------------------------------------------------------------
-# FastEmbedProvider: import and construction (no model download)
+# SentenceTransformersProvider: import and construction (no model download)
 # ---------------------------------------------------------------------------
 
 
-class TestFastEmbedProviderConstruction:
-    """FastEmbedProvider can be constructed without downloading models.
+class TestSentenceTransformersProviderConstruction:
+    """SentenceTransformersProvider can be constructed without downloading models.
 
-    The ONNX model is loaded lazily — constructor only stores parameters.
+    The PyTorch model is loaded lazily — constructor only stores parameters.
     """
 
     def test_is_embedding_provider(self) -> None:
-        """FastEmbedProvider satisfies the protocol (duck-typing check)."""
-        p = FastEmbedProvider()
+        """SentenceTransformersProvider satisfies the protocol (duck-typing check)."""
+        p = SentenceTransformersProvider()
         assert hasattr(p, "embed") and callable(p.embed)
         assert hasattr(p, "model_id") and callable(p.model_id)
         assert hasattr(p, "dim") and callable(p.dim)
 
     def test_model_id_default(self) -> None:
         """Default model id is MiniLM."""
-        p = FastEmbedProvider()
+        p = SentenceTransformersProvider()
         assert "MiniLM" in p.model_id()
 
     def test_dim_default(self) -> None:
         """Default dim is EMBEDDING_DIM."""
-        p = FastEmbedProvider()
+        p = SentenceTransformersProvider()
         assert p.dim() == EMBEDDING_DIM
 
     def test_custom_model_name(self) -> None:
         """Custom model name is stored."""
-        p = FastEmbedProvider(model_name="custom/model")
+        p = SentenceTransformersProvider(model_name="custom/model")
         assert p.model_id() == "custom/model"
 
     def test_custom_dim(self) -> None:
         """Custom dim is stored."""
-        p = FastEmbedProvider(dim=768)
+        p = SentenceTransformersProvider(dim=768)
         assert p.dim() == 768
 
     def test_no_engine_after_construct(self) -> None:
-        """No fastembed engine is created at construction time."""
-        p = FastEmbedProvider()
+        """No sentence-transformers engine is created at construction time."""
+        p = SentenceTransformersProvider()
         assert p._engine is None  # internal check — engine not loaded yet
 
     def test_import_available(self) -> None:
-        """fastembed module is importable (ONNX backend present)."""
-        import fastembed  # noqa: F401 — just verify import works
+        """sentence_transformers module is importable (PyTorch backend present)."""
+        import sentence_transformers  # noqa: F401 — just verify import works
 
         # Class is accessible
-        from fastembed import TextEmbedding  # noqa: F401
+        from sentence_transformers import SentenceTransformer  # noqa: F401
