@@ -14,7 +14,7 @@ Three agents live in `.pi/agents/` — invoke with subagent tool, **single mode,
 
 1. **Load segment spec.** Specs live in **`docs/plan/ACTIVE.md`** (symlink to current dated plan file under `docs/plan/`). Find segment with ID `$1`; extract file list, **Verify** gate, constraints. Grounding when spec reference it: [docs/design.md](docs/archive/design.md) (domain model, ports, profiles), [docs/stack.md](docs/stack.md) (package catalogue). Read `## Work status` section of `AGENT.md`. `docs/plan/ACTIVE.md` not exist? STOP and report — no execution plan yet. These reads = all repo browsing you do.
 
-2. **Branch off `main`.** `git checkout -b feat/$1-<slug>`, `<slug>` = segment plan heading lowercased and dashed (e.g. `/seg 1.2` → `feat/1.2-package-skeleton`).
+2. **Branch off the active base branch.** Base = `main`, or the open **phase feature branch** when one is active (current phase branch named in AGENT.md `## Segment execution`). `git checkout -b feat/$1-<slug>` from that base, `<slug>` = segment plan heading lowercased and dashed (e.g. `/seg 1.2` → `feat/1.2-package-skeleton`).
 
 3. **Recon — delegate to `segment-scout`.** Task: "Recon for segment $1. Segment spec: <paste the segment block from docs/plan/ACTIVE.md verbatim>. Additional notes: ${2:-none}." Scout return compressed context (spec, grounding sections, repo state, gotchas) — worker implement from that.
 
@@ -28,7 +28,7 @@ Three agents live in `.pi/agents/` — invoke with subagent tool, **single mode,
 7. **Land it — only after reviewer return PASS:**
    - **Update `## Work status` section in `AGENT.md`:** check off `- [x] $1 — done <today's date> (<one-line note>)`, move `← NEXT` marker to next pending segment.
    - `git add -A && git commit -m "$1: <one-line summary>"` (AGENT.md update ride in segment commit).
-   - `git checkout main && git merge --no-ff <branch> -m "$1: <summary>"`, then `git branch -d <branch>`. Merge commit = segment boundary in main history.
+   - `git checkout <base> && git merge --no-ff <branch> -m "$1: <summary>"`, then `git branch -d <branch>`. Merge commit = segment boundary in the base branch history. **Phase close:** the phase feature branch lands on `main` exactly once — via its PR, never a direct merge; segment merges accumulate on the phase branch until then.
 
 8. **Report — compressed.** Paste reviewer PASS verdict + gate output verbatim (payload), then worker file list + merge commit hash. No recaps, no prose between. No start next segment unless asked.
 
