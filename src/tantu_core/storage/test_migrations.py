@@ -16,12 +16,14 @@ Gates verified here:
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import tempfile
+from pathlib import Path
 
 import pytest
 
-from tantu_core.storage.migrations import apply_migrations
+from tantu_core.storage.migrations import _MIGRATIONS_TABLE, apply_migrations
 
 # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -490,3 +492,193 @@ def test_room_id_exists() -> None:
         assert "room_id" in cols
     finally:
         conn.close()
+
+
+# ── migration failure injection ───────────────────────────────────────────
+
+
+def test_failed_migration_not_recorded(tmp_path: Path) -> None:
+    """Failed migration is NOT recorded in _migrations after crash-inject.
+
+    Monkey-patches ``_discover_migrations`` to return a list of real
+    migration files with the last one replaced by bad SQL.  Calls
+    ``apply_migrations`` — it must raise on the bad migration and
+    must NOT record it in ``_migrations``.
+    """
+    import tantu_core.storage.migrations as mig_mod
+
+    src_dir = tmp_path / "src_migrations"
+    src_dir.mkdir()
+
+    # Copy the real migration SQL files to tmp_path.
+    real_dir = Path(__file__).resolve().parent / "migrations"
+    for sql_file in sorted(real_dir.glob("*.sql")):
+        shutil.copy2(sql_file, src_dir)
+
+    # Replace the last migration file with bad SQL.
+    files_list = sorted(src_dir.glob("*.sql"))
+    assert len(files_list) > 0, "no migration files to corrupt"
+    bad_file = files_list[-1]
+    bad_file.write_bytes(b"INVALID SQL THAT WILL NEVER PARSE;")
+    bad_file_name = bad_file.name
+
+    # Patch _discover_migrations to return our temp files.
+    orig_discover = mig_mod._discover_migrations
+
+    def _fake_discover() -> list[str]:
+        return sorted(f.name for f in sorted(src_dir.glob("*.sql")))
+
+    # Patch importlib.resources.files to serve our bad file's content.
+    import importlib.resources
+
+    real_files_fn = importlib.resources.files
+
+    # Patch _discover_migrations to return our temp files.
+    orig_discover = mig_mod._discover_migrations
+
+    class _TmpDirTraversable:
+        def __init__(self, d: Path) -> None:
+            self._dir = d
+
+        def iterdir(self) -> list[_TmpDirTraversable]:
+            return [self]
+
+        def joinpath(self, key: str) -> _TmpDirTraversable:
+            return self
+
+        def is_file(self) -> bool:
+            return True
+
+        def read_bytes(self) -> bytes:
+            return (self._dir / bad_file_name).read_bytes()
+
+    def fake_files(pkg: str) -> importlib.resources.abc.Traversable:
+        if pkg == "tantu_core.storage.migrations":
+            return _TmpDirTraversable(src_dir)  # type: ignore[return-value]
+        return real_files_fn(pkg)
+
+    importlib.resources.files = fake_files  # type: ignore[assignment]
+
+    try:
+        mig_mod._discover_migrations = _fake_discover
+
+        conn = _open_test_conn()
+        try:
+            # Run migrations — should raise on the bad last migration.
+            with pytest.raises(sqlite3.OperationalError):
+                mig_mod.apply_migrations(conn)
+
+            # Check _migrations table: the bad migration should NOT be
+            # recorded (INSERT happens AFTER executescript now).
+            migrated = set(
+                row[0]
+                for row in conn.execute(
+                    f"SELECT file_name FROM {_MIGRATIONS_TABLE}"
+                ).fetchall()
+            )
+            assert bad_file_name not in migrated, (
+                f"bad migration {bad_file_name} was recorded in _migrations"
+            )
+        finally:
+            conn.close()
+    finally:
+        importlib.resources.files = real_files_fn
+        mig_mod._discover_migrations = orig_discover
+
+
+def test_good_rerun_after_failure(tmp_path: Path) -> None:
+    """A subsequent good re-run works after a failed migration.
+
+    After the bad migration is NOT recorded, we should be able to
+    re-run with only good migration files and have them apply.
+    """
+    import tantu_core.storage.migrations as mig_mod
+
+    src_dir = tmp_path / "src_migrations"
+    src_dir.mkdir()
+
+    real_dir = Path(__file__).resolve().parent / "migrations"
+    for sql_file in sorted(real_dir.glob("*.sql")):
+        shutil.copy2(sql_file, src_dir)
+
+    # Replace the last migration file with bad SQL.
+    files_list = sorted(src_dir.glob("*.sql"))
+    assert len(files_list) > 0, "no migration files to corrupt"
+    bad_file = files_list[-1]
+    bad_file.write_bytes(b"INVALID SQL THAT WILL NEVER PARSE;")
+    bad_file_name = bad_file.name
+
+    def _fake_discover() -> list[str]:
+        return sorted(f.name for f in sorted(src_dir.glob("*.sql")))
+
+    import importlib.resources
+
+    real_files_fn = importlib.resources.files
+
+    # Patch _discover_migrations.
+    orig_discover = mig_mod._discover_migrations
+
+    class _TmpDirTraversable:
+        def __init__(self, d: Path) -> None:
+            self._dir = d
+
+        def iterdir(self) -> list[_TmpDirTraversable]:
+            return [self]
+
+        def joinpath(self, key: str) -> _TmpDirTraversable:
+            return self
+
+        def is_file(self) -> bool:
+            return True
+
+        def read_bytes(self) -> bytes:
+            return (self._dir / bad_file_name).read_bytes()
+
+    def fake_files(pkg: str) -> importlib.resources.abc.Traversable:
+        if pkg == "tantu_core.storage.migrations":
+            return _TmpDirTraversable(src_dir)  # type: ignore[return-value]
+        return real_files_fn(pkg)
+
+    importlib.resources.files = fake_files  # type: ignore[assignment]
+    mig_mod._discover_migrations = _fake_discover
+
+    try:
+        conn = _open_test_conn()
+        try:
+            # With bad SQL present, apply_migrations must raise.
+            with pytest.raises(sqlite3.OperationalError):
+                mig_mod.apply_migrations(conn)
+
+            # The bad file is NOT recorded in _migrations.
+            migrated = set(
+                row[0]
+                for row in conn.execute(
+                    f"SELECT file_name FROM {_MIGRATIONS_TABLE}"
+                ).fetchall()
+            )
+            assert bad_file_name not in migrated
+
+            # Now fix the file with real SQL.
+            real_sql = (real_dir / bad_file_name).read_bytes()
+            bad_file.write_bytes(real_sql)
+
+            # Re-run — should succeed and record all migrations.
+            executed = mig_mod.apply_migrations(conn)
+            assert len(executed) > 0, "good migrations should have been applied"
+
+            # Verify the _migrations table has all files.
+            migrated = set(
+                row[0]
+                for row in conn.execute(
+                    f"SELECT file_name FROM {_MIGRATIONS_TABLE}"
+                ).fetchall()
+            )
+            expected_files = set(f.name for f in sorted(src_dir.glob("*.sql")))
+            assert migrated == expected_files, (
+                f"expected {expected_files}, got {migrated}"
+            )
+        finally:
+            conn.close()
+    finally:
+        importlib.resources.files = real_files_fn
+        mig_mod._discover_migrations = orig_discover
