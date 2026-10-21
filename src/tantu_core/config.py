@@ -1,0 +1,200 @@
+"""Configuration object for tantu_core.
+
+Loads YAML defaults via dynaconf, merges with environment variable
+overrides (prefixed ``DYNACONF_``), and validates the merged result
+with pydantic.  Every tunable lives in ``settings.yaml`` — nothing
+is hard-coded as a literal anywhere else in the codebase.
+
+Design sources: design.md §3 (fusion constant), §5 (config object —
+model presets, cache dir, batch size), §9 (window policy, source→topic
+map, query prefixes).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from dynaconf import Dynaconf  # type: ignore[import-untyped]
+from pydantic import BaseModel, ConfigDict, Field
+
+# ---------------------------------------------------------------------------
+# Pydantic models
+# ---------------------------------------------------------------------------
+
+
+class EmbeddingPreset(BaseModel):
+    """A single embedding model preset.
+
+    Attributes:
+        model_id: HuggingFace model identifier (e.g.
+            ``"mixedbread-ai/mxbai-embed-large-v1"``).
+        dim: Output vector dimension.
+        window_tokens: Token window size for the model.
+        query_prefix: Prefix to prepend to query texts before embedding.
+            Empty string when the model requires no prefix.
+    """
+
+    model_id: str
+    dim: int
+    window_tokens: int
+    query_prefix: str
+
+
+class FusionConfig(BaseModel):
+    """Fusion policy configuration.
+
+    Attributes:
+        k: RRF constant.  The literature default is 61, used as-is.
+    """
+
+    k: int = Field(ge=1)
+
+
+class RetrievalConfig(BaseModel):
+    """Retrieval configuration.
+
+    Attributes:
+        k: Default number of results to return from retrieval.
+    """
+
+    k: int = Field(ge=1)
+
+
+class Settings(BaseModel):
+    """Top-level configuration for tantu_core.
+
+    All tunables are sourced from the merged settings dict (YAML
+    defaults + environment variable override).  Validation happens
+    on construction via pydantic.
+
+    Attributes:
+        presets: Named embedding presets (``{"mxbai": EmbeddingPreset, ...}``).
+        active_preset: The key into ``presets`` to use at runtime.
+        batch_size: Fixed batch size for embedding calls (mandatory: 32).
+        cache_dir: Directory where HF models are cached on first download.
+        fusion: Fusion policy (RRF constant, etc.).
+        retrieval: Retrieval defaults (k, etc.).
+        window_policy: Window policy for document chunking —
+            ``"full"``, ``"dual"``, or ``"split"``.
+        source_topics: Map of source identifier → topic id.
+        default_topic: Topic used when a source is not in ``source_topics``.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    presets: dict[str, EmbeddingPreset]
+    active_preset: str
+    batch_size: int = Field(ge=1)
+    cache_dir: str = Field(
+        description="Directory where HF models are cached on first download. "
+        "Expands ``~`` to the user's cache directory via ``Path.expanduser()`` "
+        "(platformdirs-based canonicalisation is deferred per invariant 6)."
+    )
+    fusion: FusionConfig
+    retrieval: RetrievalConfig
+    window_policy: str = Field(pattern=r"^(full|dual|split)$")
+    source_topics: dict[str, str]
+    default_topic: str
+
+    # ------------------------------------------------------------------
+    # Accessors
+    # ------------------------------------------------------------------
+
+    def get_preset(self, name: str = "") -> EmbeddingPreset:
+        """Return the active preset (or *name* if given).
+
+        Args:
+            name: Override the active preset.  If empty string, returns
+                the preset keyed by :attr:`active_preset`.
+
+        Returns:
+            The requested :class:`EmbeddingPreset`.
+
+        Raises:
+            KeyError: If *name* is not in :attr:`presets`.
+        """
+        key = name or self.active_preset
+        return self.presets[key]
+
+    @property
+    def active(self) -> EmbeddingPreset:
+        """Shorthand for ``get_preset()`` (active preset)."""
+        return self.get_preset()
+
+    @property
+    def cache_dir_path(self) -> Path:
+        """Expanded cache directory path (``~`` resolved via ``expanduser``)."""
+        return Path(self.cache_dir).expanduser()
+
+
+# ---------------------------------------------------------------------------
+# Loader
+# ---------------------------------------------------------------------------
+
+_SETTINGS_DIR: Path = Path(__file__).resolve().parent
+
+
+def load_settings(settings_path: str | Path | None = None) -> Settings:
+    """Load and validate the tantu_core configuration.
+
+    Reads YAML defaults via dynaconf, which automatically merges
+    ``DYNACONF_``-prefixed environment variables, then validates the
+    merged dict against the :class:`Settings` pydantic model.
+
+    Args:
+        settings_path: Optional override for the YAML settings file.
+            Defaults to ``settings.yaml`` alongside this module.
+
+    Returns:
+        A validated :class:`Settings` instance.
+
+    Raises:
+        FileNotFoundError: If the settings file does not exist.
+        pydantic.ValidationError: When merged settings fail validation
+            (e.g. missing required fields, wrong types, bad enum values).
+    """
+    path = Path(settings_path) if settings_path else _SETTINGS_DIR / "settings.yaml"
+    if not path.is_file():
+        raise FileNotFoundError(f"Settings file not found: {path}")
+
+    # Dynaconf handles DYNACONF_ env overrides natively — no manual merge needed.
+    raw: dict[str, Any] = {
+        k.lower(): v
+        for k, v in Dynaconf(settings_files=[str(path)]).as_dict().items()
+        if not k.endswith("_FOR_DYNACONF") and k != "RENAMED_VARS"
+    }
+
+    return Settings(**raw)
+
+
+# ---------------------------------------------------------------------------
+# Module-level cache
+# ---------------------------------------------------------------------------
+
+_settings: Settings | None = None
+
+
+def get_settings() -> Settings:
+    """Return the module-level cached :class:`Settings` singleton.
+
+    Loads on first call; subsequent calls return the cached instance.
+    Use :func:`reload_settings` in tests to clear the cache.
+
+    Returns:
+        The validated :class:`Settings` instance.
+    """
+    global _settings
+    if _settings is None:
+        _settings = load_settings()
+    return _settings
+
+
+def reload_settings() -> None:
+    """Clear the cached :class:`Settings` instance.
+
+    Intended for tests that need a fresh load with different env vars
+    or a different settings file.
+    """
+    global _settings
+    _settings = None
