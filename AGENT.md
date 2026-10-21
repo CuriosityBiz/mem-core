@@ -50,8 +50,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.19 — eval embedding engine swap fastembed → sentence-transformers — done 2026-10-20 (SentenceTransformersProvider/Reranker over ST 6.1.0, ports unchanged, 465 tests cov 98.32%, 2 fix rounds for stale fastembed mentions)
 - [x] 1.1 — tantu_core/tantu_cli skeleton + console script — done 2026-10-21 (typer 0.27.2, tantu --help gate, 468 tests cov 98.21%, reviewer PASS)
 - [x] 1.2 — ports + record types (design.md §6, async def, mypy --strict) — done 2026-10-21 (10 Protocols + 6 dataclasses; 1 fix round: 4 sync accessors → async def; reviewer PASS)
-- [ ] 1.3 — typed config object + dynaconf presets (models are configuration) ← NEXT
-- [ ] 1.4 — migration framework + migration-1 (topics/memories/strands)
+- [x] 1.3 — typed config object + dynaconf presets (models are configuration) — done 2026-10-21 (2 fix rounds: dynaconf loader restored, corrupt gemma preset, starved arctic/gemma prefixes; reviewer PASS)
+- [ ] 1.4 — migration framework + migration-1 (topics/memories/strands) ← NEXT
 - [ ] 1.5 — RelationalStore adapter (idempotent append, concurrency test)
 - [ ] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback)
 - [ ] 1.7 — LexicalIndex adapter (contentless FTS5)
