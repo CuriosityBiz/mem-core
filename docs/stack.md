@@ -1,17 +1,17 @@
 # Python stack: swappable parts and the packages behind them
 
-The active dependency catalogue for the Python reference implementation, mirroring the port structure in [design.md](archive/design.md) §4. Every engine — embeddings, vector index, full-text search, graph store, walk rules, miners, transports — sits behind a port so the system can grow without touching core logic. The future compiled-language port is catalogued in [rust-stack.md](rust-stack.md).
+The active dependency catalogue for the Python reference implementation, mirroring the port structure in [design.md](design.md) §6. Every engine — embeddings, vector index, full-text search, graph store, walk rules, miners, transports — sits behind a port so the system can grow without touching core logic. The future compiled-language port is catalogued in [rust-stack.md](rust-stack.md).
 
-**Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `tantu_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end).
+**Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `tantu_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end). The embedding-engine rows were re-verified at the **0.19 swap, 2026-10-20** (sentence-transformers 6.1.0 + torch 2.14.1 resolve and install on the 3.14 floor).
 
-**Code platform (AGENT.md conventions):** Python **3.14+** floor (validated 2026-10-10: onnxruntime/torch have no cp315 wheels, so 3.15 would block fastembed and sentence-transformers — bump when onnxruntime ships cp315 stable); **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines (function-level imports or `importlib.util.LazyLoader` — 3.15 has no native lazy-import feature); one class per file, ports module holds the interfaces, adapters live per-implementation.
+**Code platform (AGENT.md conventions):** Python **3.14+** floor (torch/sentence-transformers ship cp314 wheels — verified by the 0.19 install, 2026-10-20; cp315 remains unverified, so the floor stands until checked at the next bump); **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines (function-level imports or `importlib.util.LazyLoader` — 3.15 has no native lazy-import feature); one class per file, ports module holds the interfaces, adapters live per-implementation.
 
 ## 0. The port list — the battery slots
 
 | Port (Protocol in tantu_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
 |---|---|---|---|
-| `EmbeddingProvider` | fastembed (ONNX in-process) | Ollama, TEI/other servers, sentence-transformers | fastembed 0.8.1 (2026-09-22) |
-| `Reranker` | fastembed cross-encoder | TEI server; sentence-transformers CrossEncoder; Phase-4 local classifier | fastembed 0.8.1 |
+| `EmbeddingProvider` | sentence-transformers (PyTorch in-process) | Ollama, TEI/other servers, fastembed (ONNX) | sentence-transformers 6.1.0, torch 2.14.1 (0.19 swap, 2026-10-20) |
+| `Reranker` (optional — cut in Phase 0, port retained) | sentence-transformers CrossEncoder | TEI server, ONNX cross-encoder (optimum) | sentence-transformers 6.1.0 |
 | `VectorIndex` | sqlite-vec, with exact-scan fallback | FAISS/hnswlib/usearch (libraries), LanceDB (embedded), Qdrant/Milvus/Weaviate (server), pgvector (Postgres) | sqlite-vec 0.1.9 stable (0.1.10a4 alpha), lancedb 0.39.0 |
 | `LexicalIndex` | SQLite FTS5 | tantivy (Lucene-grade) | tantivy 0.26.2 (official Python bindings) |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
@@ -41,22 +41,22 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 ## 3. Embeddings and rerankers (the ML runtimes)
 
-- **fastembed 0.8.1** — default `EmbeddingProvider` + `Reranker`: in-process ONNX, downloads and caches models on first run, supports local cross-encoder reranking. Matches AGENT.md's ONNX plan and the first-run-download exception (invariant 3). *3.15 note: blocked by onnxruntime wheels — see the platform paragraph above; fine on the 3.14 floor.*
-- **sentence-transformers 6.1.0** — the heavier full-featured alternative embedding provider (torch-based); opt-in extra, not default — it drags in PyTorch. Beyond alternative embeddings it is the fine-tuning, SetFit and CrossEncoder escape hatch (a `Reranker` swap-in and the Phase 4 classifier-experiment path), always behind the port, never a hard dependency.
+- **sentence-transformers 6.1.0** — **default `EmbeddingProvider` since segment 0.19** (2026-10-20): torch-based (torch 2.14.1), in-process, loads any HuggingFace hub model into the configured cache on first run (invariant 3's download exception). Beyond embeddings it is the fine-tuning, SetFit and `CrossEncoder` escape hatch (`Reranker` swap-in and the Phase-4 classifier-experiment path), always behind the port. Measured swap vs the ONNX engine on the real dataset (`eval/RESULTS.md`, 2026-10-20 section): retrieval quality bit-identical (recall@3 layer1/2/3 0.4681 / 0.5368 / 0.5294); cost = torch dependency weight (~2.5 GB venv), ~2× embed latency, ~6× rerank latency.
+- **fastembed 0.8.1** — the Phase-0 default engine (in-process ONNX, no torch); the **lightweight swap-in** since 0.19. Where install weight or inference latency matters it remains the catalogue's cheaper option — same models, same prefixes, measured quality parity. 3.15 note: blocked by onnxruntime cp315 wheels.
 - **Ollama (via its HTTP API)** — the supported server-side provider per PLAN.md.
 - Token math for tiered loading and chunk sizing: **tiktoken 0.14.0**.
-- **Embedding shortlist** (Phase 0 compares 2–3; all in fastembed's registry, all Apache-2.0, ONNX; registry verified 2026-10-10 — re-check before adoption per §8 rule 2):
+- **Embedding shortlist** (Phase 0 compares 2–3; all Apache-2.0, all load in sentence-transformers; verified 2026-10-10 — re-check before adoption per §8 rule 2):
   1. `sentence-transformers/all-MiniLM-L6-v2` — 384d, 0.09 GB, ~42 NDCG@10 (BEIR). The floor and the control: it is the model behind MemPalace's audited results, so it anchors the room-separation comparison.
-  2. `snowflake/snowflake-arctic-embed-m` — 768d, 0.43 GB, ~58 NDCG@10. SOTA-for-size at release (arXiv 2405.05374). Note: arctic v2.0 models are **not** in fastembed's registry — v1 family only.
-  3. `mixedbread-ai/mxbai-embed-large-v1` — 1024d, ~0.7 GB, MTEB 64.68 (matches OpenAI `text-embedding-3-large` at 64.58).
+  2. `snowflake/snowflake-arctic-embed-m` — 768d, 0.43 GB, ~58 NDCG@10. SOTA-for-size at release (arXiv 2405.05374). Under sentence-transformers any HF model id loads — the old fastembed registry constraint (arctic v2.0 excluded, v1 family only) is gone.
+  3. `mixedbread-ai/mxbai-embed-large-v1` — 1024d, ~0.7 GB, MTEB 64.68 (matches OpenAI `text-embedding-3-large` at 64.58). **Current default** (provisional — pin re-decided on the held-out QA set, design.md §7).
   - Reserves: `BAAI/bge-small-en-v1.5` (384d, 0.067 GB, ~52 — stronger cheap floor if MiniLM separates rooms too weakly), `snowflake-arctic-embed-l` (1024d, ~1.3 GB, ~62) if mxbai disappoints.
-  - The decider is **room separation** (Phase 0 layer-4 gate), not leaderboard MTEB. MemDelta protocol: model comparison is its own experiment; one model pinned per layer run.
-  - Reranker coupling: registry cross-encoders are `BAAI/bge-reranker-base`, jina-reranker-v1-tiny/turbo, jina-reranker-v2-multilingual — no mxbai-family reranker exists; pick per quality, tokenizer family is secondary.
+  - The decider is **measured retrieval on the real corpus** (Phase-0 hybrid numbers; held-out QA set pending, design.md §7), not leaderboard MTEB. MemDelta protocol: model comparison is its own experiment; one model pinned per layer run.
+  - Reranker coupling: the harness pairs `BAAI/bge-reranker-base` with the providers; under sentence-transformers any HF cross-encoder loads into `CrossEncoder` — quality is the picker, tokenizer family is secondary.
 
 ## 4. Configuration and validation
 
-- **pydantic 2.13.5** — the typed config object, with JSON schema generated for tooling (archive/design.md §6). One config object, loaded via **dynaconf**: YAML files + env merge.
-- **dynaconf (latest 3.x — verify at adoption)** — the settings loader: YAML + env merge, layered per profile. All tunables, model ids/dimensions and the model-cache directory live here; HF/fastembed models download once into the configured cache and are never re-downloaded.
+- **pydantic 2.13.5** — the typed config object, with JSON schema generated for tooling (design.md §5). One config object, loaded via **dynaconf**: YAML files + env merge.
+- **dynaconf (latest 3.x — verify at adoption)** — the settings loader: YAML + env merge, layered per profile. All tunables, model ids/dimensions and the model-cache directory live here; HF/sentence-transformers models download once into the configured cache and are never re-downloaded.
 - **platformdirs 4.12.3** — cross-platform data locations (AGENT.md invariant 6: no hard-coded paths).
 
 ## 5. Miners: how memories get written
@@ -113,6 +113,6 @@ Observability for all profiles: structlog + OpenTelemetry export (respect AGENT.
 
 1. Every dependency lands behind a port, in an adapter module; `tantu_core` imports protocols, not engines.
 2. Before adopting: re-verify version, maintenance status (last release), licence, and platform support — this scan's statuses are point-in-time. The kuzu/cozo lesson: embedded-DB projects die; ports survive them.
-3. Prefer pure-Python/most-portable packages for the default build; native runtimes (ONNX, PDFium) are optional extras with explicit, cacheable downloads.
+3. Prefer pure-Python/most-portable packages for the default build; native runtimes are optional extras with explicit, cacheable downloads (PDFium), or — where the measured default requires the engine — a first-run-download ML runtime (torch since the 0.19 swap; the ONNX-era exception generalizes: the 0.19 gate showed quality parity, so the pick is a weight/latency trade, config behind the port either way).
 4. Anything user-editable that affects retrieval (weights, scripts, plugins) must produce explanation records and pass the Phase 0 gate before it becomes a default.
 5. Update this doc when the stack changes; a dep not in this doc is a dep without a rationale.
