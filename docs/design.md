@@ -60,7 +60,8 @@ scorable-61 subset, paired bootstraps throughout):
 4. **Strand spreading** was mildly dilutive whenever not artifact-swamped
    (multi-room probe −2.5 recall) at ~74% corpus token reach.
 5. **Cross-encoder rerank** reorders actively (top-3 changed in 65/68 questions;
-   8 gold gains vs 8 losses, net zero) for 1.2 GB and ~0.4 s/query — cut on cost.
+   8 gold gains vs 8 losses, net zero) for 1.2 GB and ~0.4 s/query (measured under
+   the Phase-0 ONNX engine; the torch engine is slower still, §5) — cut on cost.
 6. **Infrastructure:** sqlite-vec bit-identical recall to exact scan and LanceDB
    (~200× / 3× faster respectively); turn-based chunking over semantic (decided on
    the 5.4× token-cost gate; its quality leg is disclosed as truncation-confounded,
@@ -127,20 +128,33 @@ the mechanism answer (window) mattered more than the model choice. So:
   free-form entry. Switching models is reconfig + recompute (§6), never a code
   change. `EMBEDDING_DIM` is never a constant outside config: schema, provider,
   and store all take it from the config object at construction (the eval harness
-  already works this way — `MemoryStore(path, dim=…)`, `FastEmbedProvider(dim=…)`;
+  already works this way — `MemoryStore(path, dim=…)`,
+  `SentenceTransformersProvider(dim=…)`;
   Phase 1 keeps the pattern and adds the dynaconf wiring).
-- **The query prefix is part of the model config**, per-model — Phase 0 found
-  fastembed applies none itself and prefix starvation cost arctic 44 points of
+- **The query prefix is part of the model config**, per-model — Phase 0 found the
+  embedding engine applies none itself on a plain encode call (verified for
+  fastembed 0.8.1 then and for sentence-transformers 6.1.0 now — the harness
+  prepends prefixes itself) and prefix starvation cost arctic 44 points of
   recall (0.0515 → 0.4975 like-for-like). Prefixes ship in the preset table and are
   verified per preset by a smoke eval at first use.
-- **Batching is mandatory.** fastembed pads whole calls to the longest input: an
-  unbatched corpus embed peaked at 58.8 GB RSS (OOM, measured). The provider embeds
-  in fixed batches (32) regardless of model.
+- **Batching is mandatory.** Padding-to-longest-input makes unbatched corpus
+  embeds explode: 58.8 GB RSS, OOM-killed (measured 2026-10-18 under the
+  then-fastembed engine — the same shape applies to torch's batched attention).
+  The provider embeds in fixed batches (32) regardless of model or engine.
 - **Current default: mxbai-embed-large-v1** — recorded default, **provisional**. The
   pin decision (gemma vs mxbai, on cost dims 768/1.24 GB/2048-window vs 1024/0.64 GB/512-window)
   is deferred to the held-out QA set; either fits config-as-choice. Users may also
-  point at anything fastembed or a local engine serves; upgrades over time are the
-  design's intent, not an exception.
+  point at anything the engine serves — the HuggingFace hub via sentence-transformers
+  today; upgrades over time are the design's intent, not an exception.
+- **Engine behind the port: sentence-transformers 6.1.0 (PyTorch), swapped in
+  segment 0.19** (2026-10-20) for the Phase-0 fastembed/ONNX engine. The port
+  made the swap an adapter change, never a rewrite. Measured on the real
+  dataset (68 pairs, 229 chunks, k=3; `eval/RESULTS.md`, 2026-10-20 section):
+  retrieval quality **bit-identical** to the ONNX engine — recall@3 layer1/2/3
+  0.4681 / 0.5368 / 0.5294, MRR and per-ability breakdowns equal to the fourth
+  decimal. Cost: ~2× embed latency (0.030 → 0.055 s/query) and the torch
+  dependency weight (~2.5 GB venv vs onnxruntime's ~0.2 GB); the cut `Reranker`
+  (§6) would run ~6× slower under torch (0.41 → 2.48 s/query) — the cut stands.
 - **Model changes require re-embedding** the corpus; the store tracks
   `embedding_model_id` per batch and the app offers a re-embed maintenance run.
 
