@@ -101,8 +101,8 @@ def apply_migrations(conn: sqlite3.Connection) -> list[str]:
         sqlite3.Error: If any migration fails to execute.
     """
     # ── set storage conveniences (pragmas) ──────────────────────────────
-    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
 
     # ── ensure sidecar table exists ─────────────────────────────────────
@@ -128,11 +128,17 @@ def apply_migrations(conn: sqlite3.Connection) -> list[str]:
         )
         sql: str = raw.decode("utf-8")
 
-        # Execute in a single transaction for atomicity.
-        conn.execute(
-            f"INSERT INTO {_MIGRATIONS_TABLE} (file_name) VALUES (?)", (file_name,)
-        )
+        # Execute migration SQL first.  ``executescript`` auto-commits
+        # anything pending, so a failed migration cannot be undone —
+        # but we only record the migration *after* a successful script,
+        # ensuring a failure is never recorded as applied.
         conn.executescript(sql)
+
+        # Record the migration only if the script succeeded.
+        conn.execute(
+            f"INSERT OR IGNORE INTO {_MIGRATIONS_TABLE} (file_name) VALUES (?)",
+            (file_name,),
+        )
         conn.commit()
         executed.append(file_name)
         applied_files.add(file_name)
