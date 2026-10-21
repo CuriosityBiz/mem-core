@@ -1,1 +1,1 @@
-../archive/plan/2026-10-10-phase0-1.md
+2026-10-20-phase1.md

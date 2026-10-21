@@ -27,7 +27,7 @@ Implementation plans live in `docs/plan/` — one dated file per plan, named `do
 
 ## Work status
 
-Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/archive/plan/2026-10-10-phase0-1.md](docs/archive/plan/2026-10-10-phase0-1.md) (Phase 0 → Phase 1).
+Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (Phase 1 build + memory-quality frontier).
 
 - [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
 - [x] 0.2 — dataset contract (transcript export + QA-pair schema) — done 2026-10-10 (26 tests, cov 99.5%)
@@ -46,9 +46,31 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.15 — vector gate-2 benchmark (exact scan vs sqlite-vec) — done 2026-10-18 (423 tests, 12/12 bench rows PASS, recall@k identical vec0≡exact at all sizes, thresholds pinned pre-run in RESULTS.md)
 - [x] 0.16 — embedding model comparison (needs real dataset) — done 2026-10-18 (441 tests, 3 models × layer1/2/3 on real data, mxbai-embed-large-v1 pinned by evidence, cov 98.61%)
 - [x] 0.17 — chunking A/B (needs real dataset) — done 2026-10-18 (465 tests, turn-based default CONFIRMED on real data: semantic loses MRR and loads 5.4x tokens, cov 98.46%)
-- [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch) ← NEXT
+- [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch) — carried to the Phase 1 plan as segment 1.22
 - [x] 0.19 — eval embedding engine swap fastembed → sentence-transformers — done 2026-10-20 (SentenceTransformersProvider/Reranker over ST 6.1.0, ports unchanged, 465 tests cov 98.32%, 2 fix rounds for stale fastembed mentions)
-- [ ] 1.1–1.10 — `tantu_core` MVP segments drafted in the plan file; checklist seeds here when Phase 0 gates close
+- [ ] 1.1 — tantu_core/tantu_cli skeleton + console script ← NEXT
+- [ ] 1.2 — ports + record types (design.md §6, async def, mypy --strict)
+- [ ] 1.3 — typed config object + dynaconf presets (models are configuration)
+- [ ] 1.4 — migration framework + migration-1 (topics/memories/strands)
+- [ ] 1.5 — RelationalStore adapter (idempotent append, concurrency test)
+- [ ] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback)
+- [ ] 1.7 — LexicalIndex adapter (contentless FTS5)
+- [ ] 1.8 — FusionPolicy adapter (RRF k=61 + ExplanationRecord)
+- [ ] 1.9 — EmbeddingProvider adapters (sentence-transformers + fake)
+- [ ] 1.10 — SessionSource adapter (pi transcripts)
+- [ ] 1.11 — chunker (turn-based, deterministic)
+- [ ] 1.12 — topic assignment (spools, provenance-derived)
+- [ ] 1.13 — Storer write path (loom)
+- [ ] 1.14 — LocalSearch read path (hybrid + scope filters)
+- [ ] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import)
+- [ ] 1.16 — MCP server (fastmcp stdio)
+- [ ] 1.17 — Exchange format + file adapter (tantu-export NDJSON)
+- [ ] 1.18 — re-embed maintenance run
+- [ ] 1.19 — held-out QA set *(needs user-authored pairs)* — gates the model pin
+- [ ] 1.20 — abstention metric *(depends: 1.19)*
+- [ ] 1.21 — stale-hit/miss breakdown *(depends: 1.19)*
+- [ ] 1.22 — external validation *(stretch, carried from 0.18)*
+- [ ] 1.23 — eval hygiene (PARKED items: EMBEDDING_DIM flip, stale docstrings, type-ignore cleanup)
 
 ## Segment execution
 

@@ -85,6 +85,8 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 ## Phase 1: `tantu_core` MVP (Python)
 
+**Segment plan (ACTIVE):** [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) — 18 build segments + 5 memory-quality frontier segments, each `/seg`-sized for the local worker.
+
 - Package skeleton: `src/tantu_core/`, `src/tantu_cli/`, `pyproject.toml` with a `tantu` console script (typer app), distributed as `tantu-mem` on PyPI. CI on three platforms from day one.
 
 - SQLite schema and migrations: memories, **topics** (the spool taxonomy: `topic_id`, category, sub_category — see docs/design.md §11), **strands** (typed links, any scope). The v1 rooms/tunnels/trajectories/transitions tables are dropped — the measured-rejected spatial branch is preserved in docs/archive/routing.md; a `room_id`-shaped migration column survives for one release if needed for compat.
@@ -93,7 +95,7 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - Build against docs/design.md (the post-Phase-0 design), with docs/archive/design.md retained as store-schema reference (v1 retrieval superseded).
 
-- Embedding provider port with an in-process ONNX implementation (fastembed) and an Ollama implementation. **Model is config, not a pin:** `{ model_id, dim, window_tokens, query_prefix }` from one config object; `EMBEDDING_DIM` never appears as a constant outside config (docs/design.md §5); batched embedding mandatory (unbatched peaked 58.8 GB RSS, OOM — measured).
+- Embedding provider port with an in-process torch implementation (sentence-transformers 6.1.0 — default since segment 0.19; fastembed/ONNX demoted to catalogue swap-in) and an Ollama implementation. **Model is config, not a pin:** `{ model_id, dim, window_tokens, query_prefix }` from one config object; `EMBEDDING_DIM` never appears as a constant outside config (docs/design.md §5); batched embedding mandatory (unbatched peaked 58.8 GB RSS, OOM — measured).
 
 - Vector search via the sqlite-vec extension or exact scan; FTS5 for keyword search; rank fusion.
 
@@ -160,7 +162,7 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 
 - Python packaging: publish `tantu-mem` to PyPI with `uv`/pip installable wheels; console script `tantu`; Python-version floor documented and tested.
 
-- Early test of the ONNX runtime packaging on all platforms (fastembed's model download must be explicit and cacheable, per the offline invariant).
+- Early test of the ML runtime packaging on all platforms (sentence-transformers/torch model download must be explicit and cacheable, per the offline invariant; the ONNX swap-in carries the same requirement).
 
 - First-run model download with progress and cache.
 
