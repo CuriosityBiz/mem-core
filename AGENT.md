@@ -48,8 +48,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.17 — chunking A/B (needs real dataset) — done 2026-10-18 (465 tests, turn-based default CONFIRMED on real data: semantic loses MRR and loads 5.4x tokens, cov 98.46%)
 - [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch) — carried to the Phase 1 plan as segment 1.22
 - [x] 0.19 — eval embedding engine swap fastembed → sentence-transformers — done 2026-10-20 (SentenceTransformersProvider/Reranker over ST 6.1.0, ports unchanged, 465 tests cov 98.32%, 2 fix rounds for stale fastembed mentions)
-- [ ] 1.1 — tantu_core/tantu_cli skeleton + console script ← NEXT
-- [ ] 1.2 — ports + record types (design.md §6, async def, mypy --strict)
+- [x] 1.1 — tantu_core/tantu_cli skeleton + console script — done 2026-10-21 (typer 0.27.2, tantu --help gate, 468 tests cov 98.21%, reviewer PASS)
+- [ ] 1.2 — ports + record types (design.md §6, async def, mypy --strict) ← NEXT
 - [ ] 1.3 — typed config object + dynaconf presets (models are configuration)
 - [ ] 1.4 — migration framework + migration-1 (topics/memories/strands)
 - [ ] 1.5 — RelationalStore adapter (idempotent append, concurrency test)
