@@ -52,8 +52,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.2 — ports + record types (design.md §6, async def, mypy --strict) — done 2026-10-21 (10 Protocols + 6 dataclasses; 1 fix round: 4 sync accessors → async def; reviewer PASS)
 - [x] 1.3 — typed config object + dynaconf presets (models are configuration) — done 2026-10-21 (2 fix rounds: dynaconf loader restored, corrupt gemma preset, starved arctic/gemma prefixes; reviewer PASS)
 - [x] 1.4 — migration framework + migration-1 (topics/memories/strands) — done 2026-10-21 (runner + 001_init.sql, 22 tests, reviewer PASS; executescript autocommit hazard parked → mandatory fix in 1.5)
-- [ ] 1.5 — RelationalStore adapter (idempotent append, concurrency test) ← NEXT
-- [ ] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback)
+- [x] 1.5 — RelationalStore adapter (idempotent append, concurrency test) — done 2026-10-21 (525 tests cov 97.93%; 1 fix round: flaky concurrency data loss fixed via Queue error propagation + pragma ordering + INSERT OR IGNORE; reviewer independently re-ran suite 10×)
+- [ ] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback) ← NEXT
 - [ ] 1.7 — LexicalIndex adapter (contentless FTS5)
 - [ ] 1.8 — FusionPolicy adapter (RRF k=61 + ExplanationRecord)
 - [ ] 1.9 — EmbeddingProvider adapters (sentence-transformers + fake)
