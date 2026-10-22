@@ -427,7 +427,7 @@ class Exchange(Protocol):
     Methods:
         export: Stream memories (and optional topics/strands) out.
         import_: Stream memories in, merge by content-derived key.
-        sync: Sync between this store and a remote/exchange.
+        sync: Sync between this store and a remote/exchange (stub).
     """
 
     async def export(
@@ -435,6 +435,7 @@ class Exchange(Protocol):
         store: MemoryStore,
         *,
         with_vectors: bool = False,
+        exported_at: str | None = None,
     ) -> bytes:
         """Export store contents to the tantu-export format.
 
@@ -445,6 +446,8 @@ class Exchange(Protocol):
         Args:
             store: The store to export from.
             with_vectors: If True, include embedding vectors.
+            exported_at: Fixed timestamp for deterministic output.
+                ``None`` → generates fresh UTC timestamp.
 
         Returns:
             NDJSON bytes (sorted by content hash, one record per line).
@@ -457,6 +460,7 @@ class Exchange(Protocol):
         store: MemoryStore,
         *,
         require_matching_model: bool = True,
+        exported_at: str | None = None,
     ) -> dict[str, int]:
         """Import memories, merging by content-derived idempotency key.
 
@@ -468,9 +472,11 @@ class Exchange(Protocol):
             store: The store to import into.
             require_matching_model: If True, raise on model/dim mismatch
                 (triggers re-embed requirement).
+            exported_at: Placeholder for protocol alignment.
 
         Returns:
-            Dict with ``imported`` and ``skipped`` counts.
+            Dict with ``topics``, ``memories``, ``memories_skipped``,
+            ``strands`` counts.
         """
         ...
 

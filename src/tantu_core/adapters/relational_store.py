@@ -442,3 +442,138 @@ class RelationalStore:
         topic_count = self._conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
         strand_count = self._conn.execute("SELECT COUNT(*) FROM strands").fetchone()[0]
         return {"memories": mem_count, "topics": topic_count, "strands": strand_count}
+
+    # -- Extra: add_strand (sanctioned per 1.17) --------------------------
+
+    async def add_strand(
+        self,
+        strand_id: str,
+        source_id: str,
+        target_id: str,
+        link_type: str,
+        weight: float = 1.0,
+    ) -> None:
+        """Insert a strand with idempotent guard.
+
+        Uses ``INSERT OR IGNORE`` on ``strand_id`` so that replaying
+        the same strand is a no-op.
+
+        Args:
+            strand_id: Unique strand identifier (PK).
+            source_id: Source memory_id (FK → memories).
+            target_id: Target memory_id (FK → memories).
+            link_type: One of ``"near"``, ``"caused"``, ``"supersedes"``.
+            weight: Edge weight (default 1.0).
+        """
+        await asyncio.to_thread(
+            self._add_strand, strand_id, source_id, target_id, link_type, weight
+        )
+
+    def _add_strand(
+        self,
+        strand_id: str,
+        source_id: str,
+        target_id: str,
+        link_type: str,
+        weight: float,
+    ) -> None:
+        """Sync add_strand implementation."""
+        self._conn.execute(
+            """\
+            INSERT OR IGNORE INTO strands (strand_id, source_id, target_id,
+                                          link_type, weight)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (strand_id, source_id, target_id, link_type, weight),
+        )
+        if not self._in_tx:
+            self._conn.commit()
+
+    # -- Extra: bulk readers (sanctioned per 1.17) -------------------------
+
+    async def list_memories(self) -> list[Memory]:
+        """Return all memories in the store.
+
+        Bulk reader — sanctioned for exchange export.  Loads all
+        memories from the database, reconstructing each with full
+        field resolution (embedding BLOB → list[float]).
+
+        Returns:
+            List of :class:`Memory` records.
+        """
+        return await asyncio.to_thread(self._list_memories)
+
+    def _list_memories(self) -> list[Memory]:
+        """Sync list_memories implementation."""
+        rows = self._conn.execute(
+            """\
+            SELECT memory_id, project, topic_id, content, embedding,
+                   idempotency_key, embedding_model_id, source_uri,
+                   span, observed_at, importance, valid_from, valid_to,
+                   created_at, category, sub_category, room_id
+            FROM memories
+            """
+        ).fetchall()
+
+        result: list[Memory] = []
+        for row in rows:
+            blob = row[4]
+            dim = len(blob) // 4
+            result.append(
+                Memory(
+                    memory_id=row[0],
+                    project=row[1],
+                    topic_id=row[2],
+                    content=row[3],
+                    embedding=list(struct.unpack(f"<{dim}f", blob)),
+                    idempotency_key=row[5],
+                    embedding_model_id=row[6],
+                    source_uri=row[7],
+                    span=row[8],
+                    observed_at=row[9],
+                    importance=row[10],
+                    valid_from=row[11],
+                    valid_to=row[12],
+                    created_at=row[13],
+                    category=row[14],
+                    subcategory=row[15],
+                    room_id=row[16],
+                )
+            )
+        return result
+
+    async def list_topics(self) -> list[tuple[str, str, str, str | None, str | None]]:
+        """Return all topics with project.
+
+        Bulk reader — sanctioned for exchange export.  Each topic is
+        returned as a 5-tuple ``(topic_id, name, project, category, subcategory)``.
+
+        Returns:
+            List of topic tuples.
+        """
+        return await asyncio.to_thread(self._list_topics)
+
+    def _list_topics(self) -> list[tuple[str, str, str, str | None, str | None]]:
+        """Sync list_topics implementation."""
+        rows = self._conn.execute(
+            "SELECT topic_id, name, project, category, sub_category FROM topics"
+        ).fetchall()
+        return [(row[0], row[1], row[2], row[3], row[4]) for row in rows]
+
+    async def list_strands(self) -> list[tuple[str, str, str, float]]:
+        """Return all strands in the store.
+
+        Bulk reader — sanctioned for exchange export.  Each strand is
+        returned as a tuple ``(source_id, target_id, link_type, weight)``.
+
+        Returns:
+            List of strand tuples.
+        """
+        return await asyncio.to_thread(self._list_strands)
+
+    def _list_strands(self) -> list[tuple[str, str, str, float]]:
+        """Sync list_strands implementation."""
+        rows = self._conn.execute(
+            "SELECT source_id, target_id, link_type, weight FROM strands"
+        ).fetchall()
+        return [(row[0], row[1], row[2], row[3]) for row in rows]
