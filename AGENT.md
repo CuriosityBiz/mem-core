@@ -57,8 +57,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.7 — LexicalIndex adapter (contentless FTS5) — done 2026-10-21 (582 tests cov 98.01%; 2 fix rounds: migration-1 edit reverted, self-inflicted FTS5 staleness adjudicated to the 'delete'-command trigger form; reviewer probe proved the documented pattern)
 - [x] 1.8 — FusionPolicy adapter (RRF k=61 + ExplanationRecord) — done 2026-10-21 (reviewer hand-verified math independently, 605 tests cov 98.10%, PASS first gate; 3 one-liners parked)
 - [x] 1.9 — EmbeddingProvider adapters (sentence-transformers + fake) — done 2026-10-21 (624 tests cov 98.13%; 1 fix round: to_thread wrap + discriminating batching test; reviewer mutation-verified; lazy-torch proof)
-- [ ] 1.10 — SessionSource adapter (pi transcripts) ← NEXT
-- [ ] 1.11 — chunker (turn-based, deterministic)
+- [x] 1.10 — SessionSource adapter (pi transcripts) — done 2026-10-21 (24 tests, verbatim byte-fidelity proven incl. real-data spot check; PASS first gate; 2 low nits parked)
+- [ ] 1.11 — chunker (turn-based, deterministic) ← NEXT
 - [ ] 1.12 — topic assignment (spools, provenance-derived)
 - [ ] 1.13 — Storer write path (loom)
 - [ ] 1.14 — LocalSearch read path (hybrid + scope filters)
