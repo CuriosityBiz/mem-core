@@ -425,3 +425,20 @@ class RelationalStore:
         )
         if not self._in_tx:
             self._conn.commit()
+
+    # -- Extra: counts (sanctioned per 1.15 spec) -------------------------
+
+    def counts(self) -> dict[str, int]:
+        """Return row counts for the three core tables.
+
+        Convenience method for the CLI status command — performs
+        three ``COUNT(*)`` queries against ``memories``, ``topics``,
+        and ``strands``.
+
+        Returns:
+            ``{"memories": N, "topics": N, "strands": N}``.
+        """
+        mem_count = self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        topic_count = self._conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
+        strand_count = self._conn.execute("SELECT COUNT(*) FROM strands").fetchone()[0]
+        return {"memories": mem_count, "topics": topic_count, "strands": strand_count}

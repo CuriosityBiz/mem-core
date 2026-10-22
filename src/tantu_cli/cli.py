@@ -1,0 +1,327 @@
+"""tantu_cli — thin typer CLI for the tantu memory system.
+
+No business logic. Every command constructs core adapters from
+the same wiring function and calls ``tantu_core`` functions.
+
+Commands: ingest, recall, status, re-embed, export, import, version.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import typer
+
+from tantu_core import __version__ as __version__
+from tantu_core.adapters.fake_provider import FakeEmbedder
+from tantu_core.adapters.fts5_index import FTS5Index
+from tantu_core.adapters.relational_store import RelationalStore
+from tantu_core.adapters.rrf_fusion import RRFFusionPolicy
+from tantu_core.adapters.sentence_transformers_provider import (
+    SentenceTransformersProvider,
+)
+from tantu_core.adapters.source_pi import PiSessionSource
+from tantu_core.adapters.sqlite_vec_index import SqliteVecIndex
+from tantu_core.config import get_settings
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.search import LocalSearch
+from tantu_core.storer import Storer
+from tantu_core.types import Scope
+
+app = typer.Typer(
+    name="tantu",
+    help="Local-first AI memory system",
+    add_completion=False,
+)
+
+
+# ---------------------------------------------------------------------------
+# Adapter construction helpers (thin — no business logic)
+# ---------------------------------------------------------------------------
+
+
+def _build_store(
+    db_path: str | Path,
+    dim: int,
+) -> tuple[RelationalStore, SqliteVecIndex | None, FTS5Index | None]:
+    """Build a fully-wired RelationalStore with vector + lexical indexes.
+
+    Creates the store first (applies migrations) then the indexes so
+    that FTS5 triggers can reference tables that already exist.
+    After construction, the indexes are attached to the store so that
+    ``search_vectors``/``search_lexical`` delegate correctly.
+
+    Args:
+        db_path: Path to the SQLite database file.
+        dim: Embedding dimension (must match the vector index).
+
+    Returns:
+        ``(store, vec_idx, lex_idx)`` — caller should close indexes.
+    """
+    path_str = str(db_path)
+    store = RelationalStore(path_str)
+    vec_idx = SqliteVecIndex(path_str, dim=dim)
+    lex_idx = FTS5Index(path_str)
+    store._vector_index = vec_idx
+    store._lexical_index = lex_idx
+    return store, vec_idx, lex_idx
+
+
+def _build_provider(name: str) -> EmbeddingProvider:
+    """Build the active embedding provider.
+
+    Args:
+        name: ``"config"`` → SentenceTransformersProvider (real model),
+        ``"fake"`` → FakeEmbedder (deterministic, offline).
+
+    Returns:
+        An EmbeddingProvider instance.
+    """
+    if name == "fake":
+        return FakeEmbedder()
+    settings = get_settings()
+    return SentenceTransformersProvider(preset=settings.active)
+
+
+# ---------------------------------------------------------------------------
+# Exception wrapper (preserves original function name via functools.wraps)
+# ---------------------------------------------------------------------------
+
+
+def _cli_exception_handler(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Catch core exceptions and translate to user-facing messages.
+
+    Catches FileNotFoundError, ValueError, RuntimeError,
+    NotImplementedError → prints ``error: {msg}`` and exits 1.
+    Unexpected exceptions also print error + exit 1 (no traceback leak —
+    this is deliberate: typer CLI, business-logic-free).
+
+    Uses ``functools.wraps`` to preserve the original function name
+    so typer registers the correct command name.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return func(*args, **kwargs)
+        except (
+            FileNotFoundError,
+            ValueError,
+            RuntimeError,
+            NotImplementedError,
+        ) as exc:
+            typer.echo(f"error: {exc}", err=True)
+            sys.exit(1)
+        except Exception as exc:
+            typer.echo(f"error: {exc}", err=True)
+            sys.exit(1)
+
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+@_cli_exception_handler
+def version() -> None:
+    """Print the tantu version and exit."""
+    typer.echo(f"tantu {__version__}")
+
+
+@app.command()
+@_cli_exception_handler
+def ingest(
+    path: Path = typer.Argument(
+        ..., help="Path to a JSONL/JSON transcript file to ingest"
+    ),
+    db: Path = typer.Option(
+        Path("tantu.db"),
+        "--db",
+        help="Path to the SQLite database file (default: tantu.db)",
+    ),
+    provider: str = typer.Option(
+        "config",
+        "--provider",
+        help="Embedding provider: 'config' (real ST) or 'fake' (offline deterministic)",
+    ),
+    project: str = typer.Option(
+        "default",
+        "--project",
+        "-p",
+        help="Project scope for topics and memories",
+    ),
+) -> None:
+    """Ingest a transcript file into the tantu memory store.
+
+    Reads verbatim records from a JSONL or JSON file, chunks them,
+    embeds, and appends each chunk as a memory record.
+    """
+    if provider not in ("config", "fake"):
+        raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
+    source = PiSessionSource(path)
+    embedder = _build_provider(provider)
+    dim = asyncio.run(embedder.dim())
+    store, vec_idx, lex_idx = _build_store(db, dim)
+    try:
+        records = asyncio.run(source.records())
+        storer = Storer(records, store, embedder, project=project, vector_index=vec_idx)
+        ids = asyncio.run(storer.ingest())
+        typer.echo(f"ingested {len(ids)} memories into {db}")
+    finally:
+        if vec_idx is not None:
+            vec_idx.close()
+        if lex_idx is not None:
+            lex_idx.close()
+        store.close()
+
+
+@app.command()
+@_cli_exception_handler
+def recall(
+    query: str = typer.Argument(..., help="Search query text"),
+    db: Path = typer.Option(
+        Path("tantu.db"),
+        "--db",
+        help="Path to the SQLite database file (default: tantu.db)",
+    ),
+    provider: str = typer.Option(
+        "config",
+        "--provider",
+        help="Embedding provider: 'config' (real ST) or 'fake' (offline deterministic)",
+    ),
+    k: int | None = typer.Option(
+        None,
+        "-k",
+        help="Number of results to return (default: from config)",
+    ),
+    project: str | None = typer.Option(
+        None,
+        "--project",
+        "-p",
+        help="Project scope for search filtering",
+    ),
+    explain: bool = typer.Option(
+        False,
+        "--explain",
+        "-e",
+        help="Print retrieval explanation (fusion order, leg ranks)",
+    ),
+) -> None:
+    """Search the tantu memory store for relevant memories.
+
+    Hybrid retrieval: vector + lexical (BM25) → RRF fusion → top-k hits.
+    """
+    if provider not in ("config", "fake"):
+        raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
+    provider_instance = _build_provider(provider)
+    dim = asyncio.run(provider_instance.dim())
+    store, vec_idx, lex_idx = _build_store(db, dim)
+    try:
+        fusion = RRFFusionPolicy()
+        scope = Scope(project=project) if project else None
+        search = LocalSearch(
+            provider=provider_instance,
+            store=store,
+            fusion=fusion,
+            embedder_id=asyncio.run(provider_instance.model_id()),
+            scope=scope,
+        )
+        hits, explanation = asyncio.run(search.search(query, k=k, scope=scope))
+
+        for i, hit in enumerate(hits, start=1):
+            typer.echo(f"{i}. {hit.memory_id} score={hit.score:.4f}")
+
+        if explain:
+            typer.echo(f"embedder: {explanation.embedder_id}")
+            typer.echo(f"fused_order: {explanation.fused_order}")
+            typer.echo(f"vector_ranks: {explanation.vector_ranks}")
+            typer.echo(f"lexical_ranks: {explanation.lexical_ranks}")
+    finally:
+        if vec_idx is not None:
+            vec_idx.close()
+        if lex_idx is not None:
+            lex_idx.close()
+        store.close()
+
+
+@app.command()
+@_cli_exception_handler
+def status(
+    db: Path = typer.Option(
+        Path("tantu.db"),
+        "--db",
+        help="Path to the SQLite database file (default: tantu.db)",
+    ),
+) -> None:
+    """Show memory store statistics.
+
+    Prints row counts for memories/topics/strands, the database path,
+    and the store header line.
+    """
+    store = RelationalStore(str(db))
+    try:
+        counts = store.counts()
+        typer.echo(f"memories: {counts['memories']}")
+        typer.echo(f"topics: {counts['topics']}")
+        typer.echo(f"strands: {counts['strands']}")
+        typer.echo(f"db: {db}")
+        typer.echo("store: RelationalStore")
+    finally:
+        store.close()
+
+
+@app.command("re-embed")
+def re_embed(
+    db: Path = typer.Option(
+        Path("tantu.db"),
+        "--db",
+        help="Path to the SQLite database file (default: tantu.db)",
+    ),
+) -> None:
+    """Re-embed existing memories with a new model.
+
+    Pending core segment implementation.
+    """
+    typer.echo("error: re-embed core feature not yet available (pending core segment)")
+    sys.exit(2)
+
+
+@app.command()
+def export(
+    db: Path = typer.Option(
+        Path("tantu.db"),
+        "--db",
+        help="Path to the SQLite database file (default: tantu.db)",
+    ),
+) -> None:
+    """Export memories to tantu-exchange format.
+
+    Pending core segment implementation.
+    """
+    typer.echo("error: export core feature not yet available (pending core segment)")
+    sys.exit(2)
+
+
+@app.command("import")
+def import_cmd(
+    db: Path = typer.Option(
+        Path("tantu.db"),
+        "--db",
+        help="Path to the SQLite database file (default: tantu.db)",
+    ),
+    data: Path = typer.Argument(..., help="Path to the data file to import"),
+) -> None:
+    """Import memories from a tantu-exchange file.
+
+    Pending core segment implementation.
+    """
+    typer.echo("error: import core feature not yet available (pending core segment)")
+    sys.exit(2)
