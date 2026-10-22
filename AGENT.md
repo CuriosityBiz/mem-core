@@ -62,8 +62,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.12 — topic assignment (spools, provenance-derived) — done 2026-10-21 (22 tests incl. 200-example property, FK path proven; PASS first gate; minors parked)
 - [x] 1.13 — Storer write path (loom) — done 2026-10-21 (723 tests cov 98.01%; sha256 content-derived ids, replay pre-check, vec0 parity closed the 1.6 park; PASS first gate, LLM grep clean)
 - [x] 1.14 — LocalSearch read path (hybrid + scope filters) — done 2026-10-21 (10 tests; hybrid≥vector-only ported; RRF reconstruction hand-verified exact by reviewer; 1 fix round: mypy stub conformance + test strengthening; parks: multiplier config-promotion, embedder_id port-leak)
-- [ ] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import) ← NEXT
-- [ ] 1.16 — MCP server (fastmcp stdio)
+- [x] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import) — done 2026-10-21 (15 tests, e2e ingest→status→recall real chain; 1 fix round: -k tunable literal → config; deferred stubs exit 2)
+- [ ] 1.16 — MCP server (fastmcp stdio) ← NEXT
 - [ ] 1.17 — Exchange format + file adapter (tantu-export NDJSON)
 - [ ] 1.18 — re-embed maintenance run
 - [ ] 1.19 — held-out QA set *(needs user-authored pairs)* — gates the model pin
