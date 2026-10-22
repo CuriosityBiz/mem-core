@@ -577,3 +577,57 @@ class RelationalStore:
             "SELECT source_id, target_id, link_type, weight FROM strands"
         ).fetchall()
         return [(row[0], row[1], row[2], row[3]) for row in rows]
+
+    # -- Extra: update_embedding -----------------------------------------
+
+    async def update_embedding(
+        self,
+        memory_id: str,
+        embedding: list[float],
+        embedding_model_id: str,
+    ) -> None:
+        """Update a memory's embedding vector and model identifier.
+
+        Unlike :meth:`append`, this does NOT use idempotency-key
+        locking — it targets a specific ``memory_id`` with an
+        ``UPDATE`` statement.  Raises :class:`ValueError` if the
+        target row does not exist (data integrity guard).
+
+        Embedding is normalized and serialized the same way as
+        :meth:`append` so that the stored BLOB matches what
+        :class:`SqliteVecIndex` expects.
+
+        Args:
+            memory_id: The memory to update.
+            embedding: New dense vector.
+            embedding_model_id: Which model produced the new embedding.
+
+        Raises:
+            ValueError: If no row matches *memory_id*.
+        """
+        await asyncio.to_thread(
+            self._update_embedding, memory_id, embedding, embedding_model_id
+        )
+
+    def _update_embedding(
+        self,
+        memory_id: str,
+        embedding: list[float],
+        embedding_model_id: str,
+    ) -> None:
+        """Sync update_embedding implementation."""
+        blob = sqlite_vec.serialize_float32(normalize_embedding(embedding))
+        cursor = self._conn.execute(
+            """\
+            UPDATE memories
+            SET embedding = ?,
+                embedding_model_id = ?
+            WHERE memory_id = ?
+            """,
+            (blob, embedding_model_id, memory_id),
+        )
+        self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(
+                f"update_embedding: memory_id '{memory_id}' not found in store"
+            )

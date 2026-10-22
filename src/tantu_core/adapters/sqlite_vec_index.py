@@ -292,3 +292,24 @@ class SqliteVecIndex(VectorIndex):
         """
         count = self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()
         return int(count[0]) if count else 0
+
+    # -- Concrete: recreate_for_dim --------------------------------------
+
+    async def recreate_for_dim(self, dim: int) -> None:
+        """Rebuild the vec0 table for a new embedding dimension.
+
+        Drops the existing ``memories_vec`` table (if any), updates
+        the internal dimension, and recreates the vec0 virtual table
+        with the new dimension.  All previously indexed vectors are
+        lost — re-indexing is the caller's responsibility.
+
+        This is a fast, in-place table recreation — no connection
+        swap, no disk move.
+
+        Args:
+            dim: New embedding dimension for the vec0 table.
+        """
+        self._conn.execute("DROP TABLE IF EXISTS memories_vec")
+        self._dim = dim
+        self._ensure_schema()
+        self._conn.commit()
