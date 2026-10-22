@@ -151,11 +151,14 @@ class VerbatimRecord:
         id: Stable record identifier.
         content: The verbatim text. Never modified.
         provenance: Source metadata.
+        role: Conversation role (``'user'``/``'assistant'``) when the source
+            provides it.
     """
 
     id: str
     content: str
     provenance: Provenance
+    role: str | None = None
 
 
 # ---------------------------------------------------------------------------

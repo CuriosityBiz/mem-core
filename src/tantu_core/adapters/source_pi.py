@@ -359,6 +359,7 @@ class PiSessionSource(SessionSource):
                 id=f"{sid}:{ordinal}",
                 content=turn["content"],
                 provenance=provenance,
+                role=turn["role"],
             )
             records.append(record)
 
