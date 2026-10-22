@@ -138,7 +138,12 @@ class RelationalStore:
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
-        self._conn.close()
+        if self._conn:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass  # checkpoint can fail on locked/corrupt DB; harmless
+            self._conn.close()
 
     @contextlib.contextmanager
     def tx(
@@ -227,7 +232,6 @@ class RelationalStore:
         )
 
         if cursor.rowcount > 0:
-            # New row inserted — return the memory_id we just wrote.
             if not self._in_tx:
                 self._conn.commit()
             return memory.memory_id
