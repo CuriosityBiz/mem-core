@@ -59,8 +59,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.9 — EmbeddingProvider adapters (sentence-transformers + fake) — done 2026-10-21 (624 tests cov 98.13%; 1 fix round: to_thread wrap + discriminating batching test; reviewer mutation-verified; lazy-torch proof)
 - [x] 1.10 — SessionSource adapter (pi transcripts) — done 2026-10-21 (24 tests, verbatim byte-fidelity proven incl. real-data spot check; PASS first gate; 2 low nits parked)
 - [x] 1.11 — chunker (turn-based, deterministic) — done 2026-10-21 (34 tests incl. 7 hypothesis properties, byte-equal reconstruction; VerbatimRecord.role refinement sanctioned; 682 total green, reviewer PASS)
-- [ ] 1.12 — topic assignment (spools, provenance-derived) ← NEXT
-- [ ] 1.13 — Storer write path (loom)
+- [x] 1.12 — topic assignment (spools, provenance-derived) — done 2026-10-21 (22 tests incl. 200-example property, FK path proven; PASS first gate; minors parked)
+- [ ] 1.13 — Storer write path (loom) ← NEXT
 - [ ] 1.14 — LocalSearch read path (hybrid + scope filters)
 - [ ] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import)
 - [ ] 1.16 — MCP server (fastmcp stdio)
