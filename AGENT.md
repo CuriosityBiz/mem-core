@@ -60,8 +60,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.10 — SessionSource adapter (pi transcripts) — done 2026-10-21 (24 tests, verbatim byte-fidelity proven incl. real-data spot check; PASS first gate; 2 low nits parked)
 - [x] 1.11 — chunker (turn-based, deterministic) — done 2026-10-21 (34 tests incl. 7 hypothesis properties, byte-equal reconstruction; VerbatimRecord.role refinement sanctioned; 682 total green, reviewer PASS)
 - [x] 1.12 — topic assignment (spools, provenance-derived) — done 2026-10-21 (22 tests incl. 200-example property, FK path proven; PASS first gate; minors parked)
-- [ ] 1.13 — Storer write path (loom) ← NEXT
-- [ ] 1.14 — LocalSearch read path (hybrid + scope filters)
+- [x] 1.13 — Storer write path (loom) — done 2026-10-21 (723 tests cov 98.01%; sha256 content-derived ids, replay pre-check, vec0 parity closed the 1.6 park; PASS first gate, LLM grep clean)
+- [ ] 1.14 — LocalSearch read path (hybrid + scope filters) ← NEXT
 - [ ] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import)
 - [ ] 1.16 — MCP server (fastmcp stdio)
 - [ ] 1.17 — Exchange format + file adapter (tantu-export NDJSON)
