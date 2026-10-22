@@ -50,6 +50,8 @@ class FakeEmbedder:
     def __init__(self, dim: int = 384, window_tokens: int = 512) -> None:
         self._dim = dim
         self._window_tokens = window_tokens
+        self._embed_calls: int = 0  # number of embed() calls (for tests)
+        self._embed_texts: list[list[str]] = []  # texts passed to embed() (for tests)
 
     # -- EmbeddingProvider -------------------------------------------------
 
@@ -62,9 +64,11 @@ class FakeEmbedder:
         Returns:
             List of L2-normalized vectors of length ``dim()``.
         """
-        return await asyncio.to_thread(self._embed_texts, texts)
+        self._embed_calls += 1
+        self._embed_texts.append(list(texts))
+        return await asyncio.to_thread(self._embed_texts_fn, texts)
 
-    def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+    def _embed_texts_fn(self, texts: list[str]) -> list[list[float]]:
         """Synchronous core — maps each text to a deterministic unit vector."""
         return [_fake_vec(text, self._dim) for text in texts]
 
