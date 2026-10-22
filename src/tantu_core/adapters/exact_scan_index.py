@@ -281,6 +281,21 @@ class ExactScanIndex(VectorIndex):
         count = self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()
         return int(count[0]) if count else 0
 
+    # -- Concrete: recreate_for_dim (no-op) ------------------------------
+
+    async def recreate_for_dim(self, dim: int) -> None:
+        """No-op: ExactScanIndex reads from the ``memories`` table.
+
+        No separate vec0 table exists for exact-scan — cosine
+        similarity is computed on-the-fly from stored embeddings.
+        The dimension parameter is accepted for protocol conformance
+        but has no effect.
+
+        Args:
+            dim: Ignored.
+        """
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Helper: float32 serialization (no sqlite_vec dependency)

@@ -29,6 +29,8 @@ from tantu_core.adapters.source_pi import PiSessionSource
 from tantu_core.adapters.sqlite_vec_index import SqliteVecIndex
 from tantu_core.config import get_settings
 from tantu_core.ports import EmbeddingProvider
+from tantu_core.reembed import ReEmbedResult
+from tantu_core.reembed import run as reembed_run
 from tantu_core.search import LocalSearch
 from tantu_core.storer import Storer
 from tantu_core.types import Scope
@@ -285,13 +287,72 @@ def re_embed(
         "--db",
         help="Path to the SQLite database file (default: tantu.db)",
     ),
+    provider: str = typer.Option(
+        "config",
+        "--provider",
+        help="Embedding provider: 'config' (real ST) or 'fake' (offline deterministic)",
+    ),
+    dim: int = typer.Option(
+        384,
+        "--dim",
+        help="Embedding dimension (used with --provider fake)",
+    ),
+    batch_size: int | None = typer.Option(
+        None,
+        "--batch-size",
+        help="Number of texts per embed call (None = all in one call)",
+    ),
 ) -> None:
     """Re-embed existing memories with a new model.
 
-    Pending core segment implementation.
+    Loads all memories from the store, embeds them with a new provider,
+    rewrites vectors, and updates ``embedding_model_id``.  Content,
+    hashes, and provenance are untouched.
+
+    Batches are governed by ``--batch-size`` (default: all texts in one
+    call, provider-internal batching applies).  The provider is resolved
+    via ``--provider``: ``'config'`` uses the active preset from the
+    config object; ``'fake'`` uses the deterministic FakeEmbedder.
+
+    Model switch on a fixture store rewrites vectors and touches nothing
+    else.  Config swap + re-embed is the documented rollback path.
     """
-    typer.echo("error: re-embed core feature not yet available (pending core segment)")
-    sys.exit(2)
+    if provider not in ("config", "fake"):
+        raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
+
+    if provider == "fake":
+        new_provider: EmbeddingProvider = FakeEmbedder(dim=dim)
+    else:
+        settings = get_settings()
+        new_provider = SentenceTransformersProvider(preset=settings.active)
+
+    store = RelationalStore(str(db))
+    vec_idx = SqliteVecIndex(str(db), dim=asyncio.run(new_provider.dim()))
+    store._vector_index = vec_idx
+
+    try:
+
+        def _progress(batch_idx: int, total: int) -> None:
+            typer.echo(f"re-embed: batch {batch_idx}/{total}")
+
+        result: ReEmbedResult = asyncio.run(
+            reembed_run(
+                store,
+                vec_idx,
+                new_provider,
+                batch_size=batch_size,
+                on_progress=_progress,
+            )
+        )
+        typer.echo(
+            f"re-embed complete: {result.reembedded} memories, "
+            f"{result.old_model_id} → {result.new_model_id}, "
+            f"dim_change={result.dim_changed}"
+        )
+    finally:
+        if vec_idx is not None:
+            vec_idx.close()
+        store.close()
 
 
 @app.command()

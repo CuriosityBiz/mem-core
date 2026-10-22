@@ -112,13 +112,6 @@ def test_help_import() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_re_embed_deferred() -> None:
-    """re-embed exits 2 with pending message."""
-    result = runner.invoke(app, ["re-embed", "--db", "/tmp/x.db"])
-    assert result.exit_code == 2
-    assert "re-embed core feature not yet available" in result.stdout
-
-
 def test_export_deferred() -> None:
     """export exits 2 with pending message."""
     result = runner.invoke(app, ["export", "--db", "/tmp/x.db"])
@@ -131,6 +124,87 @@ def test_import_deferred() -> None:
     result = runner.invoke(app, ["import", "/tmp/x.data", "--db", "/tmp/x.db"])
     assert result.exit_code == 2
     assert "import core feature not yet available" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Re-embed CLI e2e
+# ---------------------------------------------------------------------------
+
+
+def test_e2e_re_embed_fake(tmp_path: Path, transcript_file: Path) -> None:
+    """Re-embed with --provider fake on a tmp db works (exit 0)."""
+    db_path = tmp_path / "tantu.db"
+
+    # -- ingest -----------------------------------------------------------
+    result = runner.invoke(
+        app,
+        [
+            "ingest",
+            str(transcript_file),
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--project",
+            "test",
+        ],
+    )
+    assert result.exit_code == 0, f"ingest failed: {result.stdout}\n{result.stderr}"
+    assert "ingested" in result.stdout
+
+    # -- re-embed ---------------------------------------------------------
+    result = runner.invoke(
+        app,
+        [
+            "re-embed",
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--dim",
+            "384",
+        ],
+    )
+    assert result.exit_code == 0, f"re-embed failed: {result.stdout}\n{result.stderr}"
+    assert "re-embed complete" in result.stdout
+    assert "memories" in result.stdout
+
+
+def test_e2e_re_embed_dim_change(tmp_path: Path, transcript_file: Path) -> None:
+    """Re-embed with different dimension works (exit 0)."""
+    db_path = tmp_path / "tantu.db"
+
+    # -- ingest -----------------------------------------------------------
+    result = runner.invoke(
+        app,
+        [
+            "ingest",
+            str(transcript_file),
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--project",
+            "test",
+        ],
+    )
+    assert result.exit_code == 0
+
+    # -- re-embed with 256-dim fake ---------------------------------------
+    result = runner.invoke(
+        app,
+        [
+            "re-embed",
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--dim",
+            "256",
+        ],
+    )
+    assert result.exit_code == 0, f"re-embed failed: {result.stdout}\n{result.stderr}"
+    assert "re-embed complete" in result.stdout
 
 
 # ---------------------------------------------------------------------------
