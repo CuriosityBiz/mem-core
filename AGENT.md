@@ -53,8 +53,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.3 — typed config object + dynaconf presets (models are configuration) — done 2026-10-21 (2 fix rounds: dynaconf loader restored, corrupt gemma preset, starved arctic/gemma prefixes; reviewer PASS)
 - [x] 1.4 — migration framework + migration-1 (topics/memories/strands) — done 2026-10-21 (runner + 001_init.sql, 22 tests, reviewer PASS; executescript autocommit hazard parked → mandatory fix in 1.5)
 - [x] 1.5 — RelationalStore adapter (idempotent append, concurrency test) — done 2026-10-21 (525 tests cov 97.93%; 1 fix round: flaky concurrency data loss fixed via Queue error propagation + pragma ordering + INSERT OR IGNORE; reviewer independently re-ran suite 10×)
-- [ ] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback) ← NEXT
-- [ ] 1.7 — LexicalIndex adapter (contentless FTS5)
+- [x] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback) — done 2026-10-21 (equivalence battery 200-query rank-identical, 552 tests cov 97.94%; 2 fix rounds: skipped property test + write-hack exact-scan; vec0 TEXT-PK idempotency; index wiring parked → 1.13)
+- [ ] 1.7 — LexicalIndex adapter (contentless FTS5) ← NEXT
 - [ ] 1.8 — FusionPolicy adapter (RRF k=61 + ExplanationRecord)
 - [ ] 1.9 — EmbeddingProvider adapters (sentence-transformers + fake)
 - [ ] 1.10 — SessionSource adapter (pi transcripts)
