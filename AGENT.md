@@ -66,7 +66,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.16 — MCP server (fastmcp stdio) — done 2026-10-21 (fastmcp 4.1.3, 3 tools, 10 tests; 1 fix round: sha256 stripped from tool body, CWD isolation, wiring dedupe; save→recall round-trips)
 - [x] 1.17 — Exchange format + file adapter (tantu-export NDJSON) — done 2026-10-21 (34 tests; 2 fix rounds: port extension reverted → narrow ExchangeStore protocol, mypy/ruff red gates, silent settings-swallow → wrapped ExchangeError; byte-identical exports proven)
 - [x] 1.18 — re-embed maintenance run — done 2026-10-21 (811 tests cov 97.98%; append-no-op caught → update_embedding; dim-change vec0 rebuild; rollback byte-verified; PASS first gate; hygiene parks)
-- [ ] 1.19 — held-out QA set *(needs user-authored pairs)* — gates the model pin
+- [ ] 1.19 — held-out QA set *(pairs APPROVED 2026-10-21: 19 in eval/data/qa_heldout.json; qa_heldout.py tooling remains)* — gates the model pin
 - [ ] 1.20 — abstention metric *(depends: 1.19)*
 - [ ] 1.21 — stale-hit/miss breakdown *(depends: 1.19)*
 - [ ] 1.22 — external validation *(stretch, carried from 0.18)*
