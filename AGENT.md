@@ -67,13 +67,13 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.17 — Exchange format + file adapter (tantu-export NDJSON) — done 2026-10-21 (34 tests; 2 fix rounds: port extension reverted → narrow ExchangeStore protocol, mypy/ruff red gates, silent settings-swallow → wrapped ExchangeError; byte-identical exports proven)
 - [x] 1.18 — re-embed maintenance run — done 2026-10-21 (811 tests cov 97.98%; append-no-op caught → update_embedding; dim-change vec0 rebuild; rollback byte-verified; PASS first gate; hygiene parks)
 - [ ] 1.19 — held-out QA set *(pairs APPROVED 2026-10-21: 19 in eval/data/qa_heldout.json; qa_heldout.py tooling remains)* — gates the model pin
+- [ ] 1.19.1 — layout refactor: tests/ mirror + provider modules per interface (port contract stays in ports.py; numbered 1.19.x per orchestrator ruling 2026-10-21 — in-order execution before 1.19) ← NEXT
+- [ ] 1.19.2 — OpenAI-compatible embedding+rerank providers (Lemonade endpoint; httpx; presets; not bit-identical ⇒ re-embed + provenance)
 - [ ] 1.20 — abstention metric *(depends: 1.19)*
 - [ ] 1.21 — stale-hit/miss breakdown *(depends: 1.19)*
-- [ ] 1.22 — external validation *(stretch, carried from 0.18)*
+- [ ] 1.22 — external validation *(stretch, carried from 0.18; adapter code gated on feat/1.22-external-validation, real-run smoke pending engine — runs once on the Lemonade engine after 1.19.2)*
 - [ ] 1.23 — eval hygiene (PARKED items: EMBEDDING_DIM flip, stale docstrings, type-ignore cleanup)
-- [ ] 1.30 — layout refactor: tests/ mirror + provider modules per interface (port contract stays in ports.py) ← NEXT
-- [ ] 1.31 — OpenAI-compatible embedding+rerank providers (Lemonade endpoint; httpx; presets; not bit-identical ⇒ re-embed + provenance)
-- [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin) ← NEXT
+- [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin)
 - [ ] 1.25 — segment discipline rules (meta: verbatim gate proof, per-bullet prose checks, own-wiring-first repro, ≥10-repeat concurrency, scout-is-supplement)
 
 ## Segment execution
