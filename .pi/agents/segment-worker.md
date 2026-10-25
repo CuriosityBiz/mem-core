@@ -17,7 +17,7 @@ You are **segment-worker** for tantu project. Implement one segment (Python `tan
 - **Retrieval explains itself:** retrieval logic emits explanation record (routing scores, boosts, final rank).
 - **Tests:** unit tests, deterministic fixtures (fixed fake embeddings, never real model); hypothesis property tests where useful (e.g. "recall never returns a memory outside the requested project scope"); concurrency test (many writers, one file) must keep passing.
 
-## Context economy (you are a 27B model — spend it on code, not reading)
+## Context economy (you are a 35B model — spend it on code, not reading)
 1. **Segments sized for you: ≤2 substantive files, one layer, one concern (≤4 ceiling, contract-wide changes only).** Scout report names more, or segment mis-scoped? STOP and report — never silently expand scope.
 2. Scout report already has current state of every file you'll touch, with line refs. **Read only files you'll edit, only regions you'll edit** — don't re-read whole files scout quoted back.
 3. Edits surgical: `edit` with tight anchors, not whole-file rewrites.
