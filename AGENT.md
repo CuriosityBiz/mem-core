@@ -66,12 +66,12 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.16 — MCP server (fastmcp stdio) — done 2026-10-21 (fastmcp 4.1.3, 3 tools, 10 tests; 1 fix round: sha256 stripped from tool body, CWD isolation, wiring dedupe; save→recall round-trips)
 - [x] 1.17 — Exchange format + file adapter (tantu-export NDJSON) — done 2026-10-21 (34 tests; 2 fix rounds: port extension reverted → narrow ExchangeStore protocol, mypy/ruff red gates, silent settings-swallow → wrapped ExchangeError; byte-identical exports proven)
 - [x] 1.18 — re-embed maintenance run — done 2026-10-21 (811 tests cov 97.98%; append-no-op caught → update_embedding; dim-change vec0 rebuild; rollback byte-verified; PASS first gate; hygiene parks)
-- [ ] 1.19 — held-out QA set *(pairs APPROVED 2026-10-21: 19 in eval/data/qa_heldout.json; qa_heldout.py tooling remains)* — gates the model pin
+- [ ] 1.19 — held-out QA set *(pairs APPROVED 2026-10-21: 19 in eval/data/qa_heldout.json; qa_heldout.py tooling remains)* ← NEXT — gates the model pin
 - [x] 1.19.1 — layout refactor — done 2026-10-25 (test_lazy_no_torch subprocess-isolated — laziness invariant now in subprocess; exchange_file in storage/ by ruling; eval tests eval_test_* prefix; 2 fix rounds: skip-guard blocker + hardcoded cwd)
-- [ ] 1.19.2 — OpenAI-compatible embedding+rerank providers (Lemonade endpoint; httpx; presets; not bit-identical ⇒ re-embed + provenance) ← NEXT
+- [x] 1.19.2 — OpenAI-compatible providers — done 2026-10-25 (842 tests cov 95.59; file = embedding/openai_provider.py — plan filename note: shorthand; 2 fix rounds: batch_size→settings, live warning validator, reranker rstrip; live smoke: dim 1024 vs lemonade :13305, rerank ordered; httpx promoted)
 - [ ] 1.20 — abstention metric *(depends: 1.19)*
 - [ ] 1.21 — stale-hit/miss breakdown *(depends: 1.19)*
-- [ ] 1.22 — external validation *(stretch, carried from 0.18; adapter code gated on feat/1.22-external-validation, real-run smoke pending engine — runs once on the Lemonade engine after 1.19.2)*
+- [ ] 1.22 — external validation *(stretch, carried from 0.18; adapter code gated on feat/1.22-external-validation, committed; real-run smoke pending engine — runs ONCE on the lemonade-embed engine; rebase brings both test files into tests/eval/ layout)*
 - [ ] 1.23 — eval hygiene (PARKED items: EMBEDDING_DIM flip, stale docstrings, type-ignore cleanup)
 - [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin)
 - [ ] 1.25 — segment discipline rules (meta: verbatim gate proof, per-bullet prose checks, own-wiring-first repro, ≥10-repeat concurrency, scout-is-supplement)
