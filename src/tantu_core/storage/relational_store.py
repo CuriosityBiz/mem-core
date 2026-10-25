@@ -626,7 +626,8 @@ class RelationalStore:
             """,
             (blob, embedding_model_id, memory_id),
         )
-        self._conn.commit()
+        if not self._in_tx:
+            self._conn.commit()
         if cursor.rowcount == 0:
             raise ValueError(
                 f"update_embedding: memory_id '{memory_id}' not found in store"

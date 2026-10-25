@@ -7,7 +7,8 @@ Verifies:
 2. **Dim-change re-embed** — vec0 table rebuilt, store blobs now new dim.
 3. **Rollback** — re-embed back with original provider → vectors identical.
 4. **Smoke-eval hook** — called with new model id.
-5. **Mixed-model store** — raises ``ValueError``.
+5. **Mixed-model store** — three or more distinct model ids, or a foreign
+   two-model pair (neither matches the new provider), raise ``ValueError``.
 6. **Progress callback** — counts batches correctly.
 7. **Empty store** — returns ``ReEmbedResult`` with 0 reembedded.
 8. **Batch-size parameter** — respects batch boundaries.
@@ -152,6 +153,23 @@ def _get_embedding_blob(store: RelationalStore, memory_id: str) -> bytes:
     if row is None:
         raise ValueError(f"memory_id '{memory_id}' not found")
     return row[0]  # type: ignore[no-any-return]
+
+
+def _vec0_embedding_blob(vec_idx: SqliteVecIndex, memory_id: str) -> bytes:
+    """Read the raw embedding BLOB for a memory from the vec0 table.
+
+    Both the store and the vec0 index serialize embeddings as
+    ``sqlite_vec.serialize_float32(normalize_embedding(...))``, so the
+    two blobs are byte-comparable when the vector index is in sync
+    with the store.
+    """
+    row = vec_idx._conn.execute(
+        "SELECT embedding FROM memories_vec WHERE memory_id = ?",
+        (memory_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"memory_id '{memory_id}' not indexed in vec0")
+    return bytes(row[0])
 
 
 # ---------------------------------------------------------------------------
@@ -389,15 +407,78 @@ class TestSmokeEval:
 
 
 class TestMixedModelStore:
-    """Mixed embedding_model_id raises ValueError."""
+    """Inconsistent model-id sets are refused.
+
+    Three or more distinct model ids raise ``ValueError``; so does a
+    two-model store where neither id matches the new provider (a
+    foreign pair is NOT a resume of this provider's interrupted run).
+    Two models with one matching the new provider are accepted (resume
+    semantics).
+    """
 
     def test_mixed_model_id_raises(self) -> None:
-        """Store with different model ids raises ValueError."""
+        """Store with three different model ids raises ValueError.
+
+        Two models are accepted (resume semantics); three+ are refused.
+        """
         store = RelationalStore(":memory:")
         vec_idx = SqliteVecIndex(":memory:", dim=32)
         store._vector_index = vec_idx
 
-        # Manually insert memories with different model ids.
+        # Manually insert memories with three different model ids.
+        mem1 = Memory(
+            memory_id="mem-a",
+            project="test",
+            topic_id="t1",
+            content="content a",
+            embedding=[0.1] * 32,
+            idempotency_key="idem-a",
+            embedding_model_id="model-x",
+        )
+        mem2 = Memory(
+            memory_id="mem-b",
+            project="test",
+            topic_id="t1",
+            content="content b",
+            embedding=[0.2] * 32,
+            idempotency_key="idem-b",
+            embedding_model_id="model-y",
+        )
+        mem3 = Memory(
+            memory_id="mem-c",
+            project="test",
+            topic_id="t1",
+            content="content c",
+            embedding=[0.3] * 32,
+            idempotency_key="idem-c",
+            embedding_model_id="model-z",
+        )
+
+        asyncio.run(store.upsert_topic("t1", "test", "Test Topic"))
+        asyncio.run(store.append(mem1))
+        asyncio.run(store.append(mem2))
+        asyncio.run(store.append(mem3))
+
+        provider = FakeEmbedder(dim=32)
+
+        with pytest.raises(ValueError, match="foreign embedding_model_id"):
+            asyncio.run(run(store, vec_idx, provider))
+
+    def test_foreign_two_model_raises(self) -> None:
+        """Foreign two-model store (neither id is the new provider) raises.
+
+        A two-model store is only accepted as an interrupted run of the
+        new provider (one id matches).  A foreign pair — e.g. the
+        provider changed between the interrupted run and this one — is
+        refused instead of silently re-embedding only the first
+        memory's model and misreporting ``old_model_id``.
+        """
+        store = RelationalStore(":memory:")
+        vec_idx = SqliteVecIndex(":memory:", dim=32)
+        store._vector_index = vec_idx
+
+        # Two rows at two model ids, neither of which is "fake"
+        # (the new provider's id).
         mem1 = Memory(
             memory_id="mem-a",
             project="test",
@@ -421,13 +502,18 @@ class TestMixedModelStore:
         asyncio.run(store.append(mem1))
         asyncio.run(store.append(mem2))
 
-        provider = FakeEmbedder(dim=32)
+        provider = FakeEmbedder(dim=32)  # model_id "fake" — matches neither
 
-        with pytest.raises(ValueError, match="mixed embedding_model_id"):
+        with pytest.raises(ValueError, match="foreign embedding_model_id"):
             asyncio.run(run(store, vec_idx, provider))
 
-        # Neither memory should be modified.
-        assert store.counts()["memories"] == 2
+        # Refusal happens before any re-embed work: no embed calls, and
+        # both rows are untouched.
+        assert provider._embed_calls == 0
+        for mid, expected in (("mem-a", "model-x"), ("mem-b", "model-y")):
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == expected
 
 
 # ---------------------------------------------------------------------------
@@ -671,3 +757,273 @@ class TestUpdateEmbeddingError:
         store = RelationalStore(":memory:")
         with pytest.raises(ValueError, match="not found in store"):
             asyncio.run(store.update_embedding("nonexistent", [0.1] * 32, "model-x"))
+
+
+# ---------------------------------------------------------------------------
+# Test: Re-embed atomicity (crash mid-batch)
+# ---------------------------------------------------------------------------
+
+
+class TestReembedAtomicity:
+    """Re-embed crash recovery — store atomicity via ``tx()`` wrapper.
+
+    Verifies the PR #2 finding #5 fix: if the re-embed process crashes
+    mid-batch, the store never ends up dim-mixed.  The ``tx()`` context
+    manager rolls back all ``update_embedding`` calls so every memory
+    retains its original ``embedding_model_id``.
+
+    Vec0 may hold partial writes (separate connection survives rollback)
+    but the next run resumes (resume semantics) and vec0 is rebuilt on
+    dimension change.
+    """
+
+    def test_crash_mid_batch_no_dim_mixed_state(self) -> None:
+        """Simulate crash mid-batch → store not dim-mixed."""
+        import unittest.mock
+
+        dim = 32
+        store, vec_idx, memory_ids, _ = _make_fixture_store(dim=dim)
+
+        # Capture original model ids (all should be "fake").
+        pre_states: dict[str, str] = {}
+        for mid in memory_ids:
+            mem = asyncio.run(store.find_memory(mid))
+            assert mem is not None
+            pre_states[mid] = mem.embedding_model_id
+
+        # Mock update_embedding to raise mid-batch (6th call).
+        # With batch_size=None all 10 memories are in one batch
+        # → tx() rolls back everything.
+        original = store.update_embedding
+        call_count: list[int] = [0]
+
+        async def _mock_update(*args, **kwargs):
+            call_count[0] += 1
+            if call_count[0] >= 6:  # 6th UPDATE mid-batch → crash
+                raise RuntimeError("simulated crash mid-batch")
+            return await original(*args, **kwargs)
+
+        with unittest.mock.patch.object(store, "update_embedding", _mock_update):
+            with pytest.raises(RuntimeError, match="simulated crash"):
+                asyncio.run(run(store, vec_idx, FakeEmbedder(dim=dim)))
+
+        # Verify store is NOT dim-mixed: every memory retains original
+        # embedding_model_id (no partial batch was committed).
+        for mid in memory_ids:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == pre_states[mid], (
+                f"dim-mixed! {mid} expected {pre_states[mid]}, "
+                f"got {found.embedding_model_id}"
+            )
+
+    def test_batch_rollback_restores_original_model_id(self) -> None:
+        """tx() rollback restores original model_id per batch.
+
+        Uses batch_size=3 (4 batches) so the first batch commits while
+        the second rolls back — only the failed batch is rolled back.
+        Passes vec_index=None so only store UPDATEs participate.
+
+        Mocks ``store.update_embedding`` to crash on the 4th call
+        (batch 2, 1st memory).
+        """
+        import unittest.mock
+
+        dim = 32
+        store, _vec_idx, memory_ids, _ = _make_fixture_store(dim=dim)
+
+        # Capture original model ids.
+        pre_states: dict[str, str] = {}
+        for mid in memory_ids:
+            mem = asyncio.run(store.find_memory(mid))
+            assert mem is not None
+            pre_states[mid] = mem.embedding_model_id
+
+        # Mock update_embedding to raise on the 4th call
+        # (batch 2, 1st memory).  batch_size=3 → 4 batches:
+        # batch 1 = calls 1-3, batch 2 = call 4 → crash.
+        original = store.update_embedding
+        call_count: list[int] = [0]
+
+        async def _mock_update(*args, **kwargs):
+            call_count[0] += 1
+            if call_count[0] >= 4:
+                raise RuntimeError("simulated crash in batch 2")
+            return await original(*args, **kwargs)
+
+        offset_provider = OffsetFakeEmbedder(dim=dim)
+
+        with unittest.mock.patch.object(store, "update_embedding", _mock_update):
+            with pytest.raises(RuntimeError, match="simulated crash in batch 2"):
+                asyncio.run(run(store, None, offset_provider, batch_size=3))
+
+        # Batch 1 (memories 0-2) committed — new model_id.
+        for mid in memory_ids[:3]:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake-offset-0.1"
+
+        # Batch 2 (memories 3-5) rolled back — original model_id.
+        for mid in memory_ids[3:6]:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == pre_states[mid], (
+                f"batch 2 should have rolled back: {mid} has {found.embedding_model_id}"
+            )
+
+        # Batches 3-4 never touched — original model_id.
+        for mid in memory_ids[6:]:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == pre_states[mid]
+
+    def test_resume_converges_from_mixed_store(self) -> None:
+        """Resume semantics: re-run on mixed store converges to uniform new.
+
+        Simulates a crash between batches (batch 1 committed, batches 2-3
+        not).  A second run sees two model ids in the store, filters to
+        only rows at the OLD model, and completes — all memories end up at
+        the new model id, and the vec0 table matches the store:
+        fresh rows are re-embedded and re-indexed, rows already at the
+        new model id are re-indexed from their store embeddings (vec0
+        upsert is idempotent by memory_id PK).  Asserted byte-for-byte
+        per memory, plus the full vec0 row set.
+        """
+        import unittest.mock
+
+        dim = 32
+        store, vec_idx, memory_ids, _texts = _make_fixture_store(dim=dim)
+        offset_provider = OffsetFakeEmbedder(dim=dim)
+
+        # --- Simulate a crash after batch 1 commits -----------------
+        # Patch update_embedding to raise on call 4 (2nd batch, 1st mem)
+        # so batch 1 (calls 1-3) commits and batch 2+ roll back.
+        original = store.update_embedding
+        call_count: list[int] = [0]
+
+        async def _mock_update_crash(*args, **kwargs):
+            call_count[0] += 1
+            if call_count[0] >= 4:  # batch 2, 1st memory
+                raise RuntimeError("crash between batches")
+            return await original(*args, **kwargs)
+
+        with unittest.mock.patch.object(store, "update_embedding", _mock_update_crash):
+            with pytest.raises(RuntimeError, match="crash between batches"):
+                asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
+
+        # Verify mixed state: batch 1 committed (new model), rest old.
+        batch1_ids = memory_ids[:3]
+        rest_ids = memory_ids[3:]
+        for mid in batch1_ids:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake-offset-0.1"
+        for mid in rest_ids:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake"
+
+        # --- Second run: resume semantics converge -----------------
+        result = asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
+
+        # Only the still-old rows (3-9) were re-embedded; batch 1's rows
+        # count as already-converted.
+        assert result.reembedded == 7
+
+        # All memories now at the new model id.
+        for mid in memory_ids:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake-offset-0.1", (
+                f"{mid} still at {found.embedding_model_id}, expected new model"
+            )
+
+        # Vec0 healed: for every memory the vec0 blob is byte-identical
+        # to the store blob (no stale old-model vectors — the committed
+        # batch's rows were re-indexed from the store), and the vec0 row
+        # set matches the store row set exactly.
+        for mid in memory_ids:
+            assert _vec0_embedding_blob(vec_idx, mid) == _get_embedding_blob(
+                store, mid
+            ), f"vec0 out of sync with store for {mid}"
+        vec0_ids = {
+            row[0]
+            for row in vec_idx._conn.execute("SELECT memory_id FROM memories_vec")
+        }
+        assert vec0_ids == set(memory_ids)
+
+    def test_commit_index_window_crash_heals_vec0_on_resume(self) -> None:
+        """Crash after a batch's tx commit but before its index writes.
+
+        The store tx commits a batch, then vec0 indexing runs on its own
+        connection.  A crash in that window leaves committed rows with
+        valid store embeddings but stale vec0 entries (the ingest-time
+        old-model vectors).  A resumed run must heal vec0: the committed
+        rows count as already-converted and are re-indexed from their
+        store embeddings.  Asserted byte-for-byte per memory.
+        """
+        import unittest.mock
+
+        dim = 32
+        store, vec_idx, memory_ids, _texts = _make_fixture_store(dim=dim)
+        offset_provider = OffsetFakeEmbedder(dim=dim)
+
+        # Patch index_memory to crash on the 4th call (batch 2, 1st
+        # memory).  batch_size=3 → batch 1 (memories 0-2) store-commits
+        # AND indexes (calls 1-3); batch 2 (memories 3-5) store-commits
+        # its tx, then its first index call raises — memories 3-5 keep
+        # their ingest-time old-model vec0 entries.
+        original_index = vec_idx.index_memory
+        index_calls: list[int] = [0]
+
+        async def _mock_index(*args, **kwargs):
+            index_calls[0] += 1
+            if index_calls[0] >= 4:
+                raise RuntimeError("simulated crash in index writes")
+            return await original_index(*args, **kwargs)
+
+        with unittest.mock.patch.object(vec_idx, "index_memory", _mock_index):
+            with pytest.raises(RuntimeError, match="simulated crash in index writes"):
+                asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
+
+        # Crash state: batches 1-2 committed in the store (6 rows at the
+        # new model); batches 3-4 never ran.
+        for mid in memory_ids[:6]:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake-offset-0.1"
+        for mid in memory_ids[6:]:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake"
+
+        # Batch 2's rows are the commit/index-window victims: store has
+        # new-model vectors, vec0 still holds old-model vectors.
+        victim = memory_ids[3]
+        assert _vec0_embedding_blob(vec_idx, victim) != _get_embedding_blob(
+            store, victim
+        )
+
+        # --- Resume heals the window ---------------------------------
+        result = asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
+
+        # Only rows 6-9 are still at the old model and get re-embedded;
+        # the committed rows 3-5 count as already-converted and are
+        # re-indexed from the store.
+        assert result.reembedded == 4
+
+        # Every memory: store and vec0 agree, byte-for-byte — the stale
+        # window victims are healed, batch 1's rows re-index idempotently.
+        for mid in memory_ids:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake-offset-0.1"
+            assert _vec0_embedding_blob(vec_idx, mid) == _get_embedding_blob(
+                store, mid
+            ), f"vec0 out of sync with store for {mid}"
+        vec0_ids = {
+            row[0]
+            for row in vec_idx._conn.execute("SELECT memory_id FROM memories_vec")
+        }
+        assert vec0_ids == set(memory_ids)
+        assert asyncio.run(vec_idx.indexed()) == 10
