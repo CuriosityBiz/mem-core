@@ -942,3 +942,54 @@ Metrics stratified per ``answer_model_family`` (MemDelta protocol):
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | gemma4 | 4 | 0.4583 | 0.6250 | 7395 | 0.574407 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 39 | 0.5726 | 0.5556 | 121046 | 0.555324 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 25 | 0.4733 | 0.5000 | 56090 | 0.564188 |
+
+## Held-out split (1.19)
+
+Question-level split: 68 dev questions vs 19 held-out questions, zero question
+overlap.  Shared corpus (229 chunks from 14 named session groups) and 4 shared
+sessions recorded below — the split is question-level, not session-level.
+
+Split characteristics (from ``eval.qa_heldout.split_report``):
+
+- **Dev sessions (14):** CAPYBARA, HOME1, PF3, PF4, PF5, PF6, PF7, PORTFOLIO1,
+  PORTFOLIO2, TANTU1, TANTU2, TROVE, TROVE2, TROVE3
+- **Held-out sessions (4):** CAPYBARA, PORTFOLIO2, TANTU2, TROVE
+- **Session overlap (4):** CAPYBARA, PORTFOLIO2, TANTU2, TROVE
+- **Chunk overlap (2):** PORTFOLIO2-c017, PORTFOLIO2-c019
+
+By design: the 4 held-out sessions (CAPYBARA, PORTFOLIO2, TANTU2, TROVE) and
+their evidence chunks PORTFOLIO2-c017/c019 overlap dev sessions. The tool
+quantifies and reports these overlaps; it does not enforce session/chunk
+disjointness.
+
+19 held-out pairs authored by kimi-k3, user-filtered 2026-10-21.  Needle rule
++ abstention convention follows the same protocol as the dev set.
+
+Held-out rows carry ``dataset_tag=qa_heldout``. The model-pin decision gate
+reads them alongside all other rows.
+
+No GGUF — this run is mxbai ST fp32.  Rows are engine-pinned like all rows;
+switching engines invalidates rows (1.18 mechanism).
+
+## Embedding model comparison — 2026-10-25T16:19:49.876154+00:00 (real dataset, qa_heldout, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.619311
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-25T16:19:51.600264+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_heldout | 0.5965 | 0.6667 | 50720 | 0.085924 | 0.000000 | 0.000000 | 0 | information_extraction: 0.8000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 10 | 0.7000 | 0.7833 | 31882 | 0.086176 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 9 | 0.4815 | 0.5370 | 18838 | 0.071482 |
+| 2026-10-25T16:19:54.864363+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_heldout | 0.5614 | 0.6491 | 58081 | 0.088767 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.8333; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 10 | 0.7333 | 0.8500 | 36888 | 0.083952 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 9 | 0.3704 | 0.4259 | 21193 | 0.087793 |
+| 2026-10-25T16:20:09.345006+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_heldout | 0.6754 | 0.7193 | 53940 | 0.672248 | 0.000000 | 0.000000 | 0 | information_extraction: 1.0000; multi_session_reasoning: 0.4167; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 10 | 0.8000 | 0.8667 | 35336 | 0.581959 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 9 | 0.5370 | 0.5556 | 18604 | 0.572655 |
