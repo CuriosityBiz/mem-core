@@ -8,6 +8,31 @@ Metric definitions from PLAN.md Phase 0:
 * Tokens loaded (sum of tiktoken-encoded content of retrieved memories)
 * Latency (wall-clock timing with routing-stage split)
 * Write-path cost per variant
+
+Abstention accuracy (segment 1.20):
+
+    The ``ability_tag == "abstention"`` bucket carries **abstention accuracy**
+    (inverted recall/MRR), NOT raw retrieval recall.  Definition:
+
+      abstention_recall  = mean(1 - recall_at_k)   # i.e. 1.0 when no evidence
+                           is retrieved (correct abstention), 0.0 when all
+                           gold chunks are found (failed-to-abstain).
+      abstention_mrr     = mean(1 - first_reciprocal_rank)
+
+    A higher value is better: the harness rewards *not finding* the evidence.
+    The per-ability column in run_eval.py's output (``tag: recall``) renders
+    these inverted values without any code change — no run_eval.py edits
+    required.
+
+    Threshold-based abstention scoring is simply a threshold reading of the
+    rendered accuracy value (e.g. ``abstention_recall > 0.9``).  There is no
+    retrieval-score cutoff mechanism in this harness.
+
+    Global recall and MRR in :func:`batch_eval` **exclude** abstention pairs
+    entirely — retrieving refuting evidence is a failure to abstain, not a
+    recall success.  Tokens_loaded and timings still include abstention pairs
+    (cost is real).  Non-abstention metrics are byte-identical to the
+    pre-1.20 behaviour.
 """
 
 from __future__ import annotations
@@ -337,6 +362,9 @@ def batch_eval(
     total_tokens = 0
 
     ability_data: dict[str, _AbilityAccum] = {}
+    # Abstention tracks inverted metrics separately (R2: accuracy, not recall).
+    abstention_scores: list[float] = []
+    abstention_rrs: list[float] = []
 
     for pair in qa_pairs:
         timing = RetrievalTiming()
@@ -347,6 +375,8 @@ def batch_eval(
         timing.finalize()
 
         relevant = set(pair["source_chunk_ids"])
+        tag = pair["ability_tag"]
+        is_abstention = tag == "abstention"
 
         if hits:
             recall_scores.append(recall_at_k(hits, relevant, k=k))
@@ -354,6 +384,11 @@ def batch_eval(
         else:
             recall_scores.append(0.0)
             rr_scores.append(0.0)
+
+        # R2: abstention pairs store inverted metrics (accuracy, not recall).
+        if is_abstention:
+            abstention_scores.append(1.0 - recall_scores[-1])
+            abstention_rrs.append(1.0 - rr_scores[-1])
 
         if content_lookup is not None:
             contents = [
@@ -365,22 +400,50 @@ def batch_eval(
 
         all_timings.append(timing)
 
-        tag = pair["ability_tag"]
-        if tag not in ability_data:
-            ability_data[tag] = _AbilityAccum()
-        ability_data[tag].recalls.append(recall_scores[-1])
-        ability_data[tag].rrs.append(rr_scores[-1])
-        ability_data[tag].timings.append(timing)
+        # R1: abstention excluded from global recall/mrr.
+        # Per-ability: abstention gets inverted metrics (accuracy).
+        if is_abstention:
+            if "abstention" not in ability_data:
+                ability_data["abstention"] = _AbilityAccum()
+            ability_data["abstention"].recalls.append(abstention_scores[-1])
+            ability_data["abstention"].rrs.append(abstention_rrs[-1])
+            ability_data["abstention"].timings.append(timing)
+        else:
+            if tag not in ability_data:
+                ability_data[tag] = _AbilityAccum()
+            ability_data[tag].recalls.append(recall_scores[-1])
+            ability_data[tag].rrs.append(rr_scores[-1])
+            ability_data[tag].timings.append(timing)
+
         if content_lookup is not None and hits:
+            tag_key = "abstention" if is_abstention else tag
             tag_contents = [
                 content_lookup(h["memory_id"])
                 for h in hits
                 if content_lookup(h["memory_id"]) is not None
             ]
-            ability_data[tag].tokens += tokens_loaded(tag_contents)
+            ability_data[tag_key].tokens += tokens_loaded(tag_contents)
 
-    overall_recall = sum(recall_scores) / len(recall_scores) if recall_scores else 0.0
-    overall_mrr = mean_reciprocal_rank(rr_scores)
+    # R1: global recall/mrr exclude abstention pairs entirely.
+    # abstention_pairs seen flag controls whether to filter.
+    global_recall_scores = recall_scores
+    global_rr_scores = rr_scores
+    if abstention_scores:  # at least one abstention pair was processed
+        # Build a parallel abstention-flag list to filter.
+        abstention_flags = []
+        for pair in qa_pairs:
+            abstention_flags.append(pair["ability_tag"] == "abstention")
+        global_recall_scores = [
+            s for s, f in zip(recall_scores, abstention_flags) if not f
+        ]
+        global_rr_scores = [s for s, f in zip(rr_scores, abstention_flags) if not f]
+
+    overall_recall = (
+        sum(global_recall_scores) / len(global_recall_scores)
+        if global_recall_scores
+        else 0.0
+    )
+    overall_mrr = mean_reciprocal_rank(global_rr_scores)
 
     per_ability: dict[str, MetricReport] = {}
     for tag, data in ability_data.items():

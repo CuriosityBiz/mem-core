@@ -993,3 +993,42 @@ Metrics stratified per ``answer_model_family`` (MemDelta protocol):
 | 2026-10-25T16:20:09.345006+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_heldout | 0.6754 | 0.7193 | 53940 | 0.672248 | 0.000000 | 0.000000 | 0 | information_extraction: 1.0000; multi_session_reasoning: 0.4167; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 10 | 0.8000 | 0.8667 | 35336 | 0.581959 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 9 | 0.5370 | 0.5556 | 18604 | 0.572655 |
+
+## Abstention metric correction (1.20)
+
+Superseded rows — the held-out leg run at 2026-10-25T16:19:49 (and all earlier
+runs) carry raw retrieval recall in the `abstention`
+per-ability bucket (e.g. `abstention: 0.5000` = recall@k of 0.5).  Corrected
+runs (2026-10-25T16:54 block) carry **abstention accuracy** = 1 − recall@k
+(segment 1.20: higher = better abstention).  The per-ability rendering via
+run_eval.py is unchanged — the same `tag: recall` column works for both
+semantics because run_eval.py is not modified.
+
+Threshold-based abstention scoring = accuracy threshold reading (e.g.
+`abstention_recall > 0.9`).  No retrieval-score cutoff exists in the harness.
+
+Global recall/MRR on old rows included abstention pairs; new rows exclude
+abstention pairs from global aggregations (R1).
+
+## Embedding model comparison — 2026-10-25T16:54:14.155700+00:00 (real dataset, qa_heldout, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.611913
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-25T16:54:15.735738+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_heldout | 0.6146 | 0.6979 | 50720 | 0.078397 | 0.000000 | 0.000000 | 0 | information_extraction: 0.8000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 10 | 0.6667 | 0.7593 | 31882 | 0.089182 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 9 | 0.5476 | 0.6190 | 18838 | 0.074753 |
+| 2026-10-25T16:54:19.010149+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_heldout | 0.5729 | 0.6771 | 58081 | 0.085971 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.8333; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 10 | 0.7037 | 0.8333 | 36888 | 0.086094 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 9 | 0.4048 | 0.4762 | 21193 | 0.080268 |
+| 2026-10-25T16:54:34.053203+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_heldout | 0.7083 | 0.7604 | 53940 | 0.704232 | 0.000000 | 0.000000 | 0 | information_extraction: 1.0000; multi_session_reasoning: 0.4167; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 10 | 0.7778 | 0.8519 | 35336 | 0.570625 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 9 | 0.6190 | 0.6429 | 18604 | 0.571835 |

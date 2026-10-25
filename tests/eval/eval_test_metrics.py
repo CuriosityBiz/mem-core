@@ -516,3 +516,170 @@ def test_batch_eval_empty_hits() -> None:
     report = batch_eval(pairs, retrieve)
     assert report.recall == 0.0
     assert report.mrr == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Abstention metrics (segment 1.20)
+# ---------------------------------------------------------------------------
+
+
+def _make_abstention_pair(
+    source_chunk_ids: list[str] | None = None,
+) -> QAPair:
+    """Build an abstention-type QAPair for testing."""
+    return QAPair(
+        question="abstain?",
+        gold_answer="n/a",
+        source_chunk_ids=source_chunk_ids or ["m99"],  # won't be retrieved
+        ability_tag="abstention",
+        answer_model_family="test",
+    )
+
+
+def test_abstention_no_refuting_hit_bucket_recall_1() -> None:
+    """Abstention + no evidence retrieved → bucket recall = 1.0 (correct abstention)."""
+    pairs = [_make_abstention_pair(source_chunk_ids=["m99"])]
+
+    def retrieve(pair: QAPair) -> list[Hit]:
+        return [
+            Hit(memory_id="m1", score=0.9, rank=1),
+        ]  # m99 not in hits
+
+    report = batch_eval(pairs, retrieve)
+    # abstention: recall_at_k(m99 in top-1) = 0 → inverted = 1.0
+    assert report.per_ability["abstention"].recall == pytest.approx(1.0)
+    # MRR: first_reciprocal_rank(m99) = 0 → inverted = 1.0
+    assert report.per_ability["abstention"].mrr == pytest.approx(1.0)
+
+
+def test_abstention_all_refuting_hit_bucket_recall_0() -> None:
+    """Abstention + all evidence retrieved → bucket recall = 0.0 (failed to abstain)."""
+    pairs = [_make_abstention_pair(source_chunk_ids=["m1"])]
+
+    def retrieve(pair: QAPair) -> list[Hit]:
+        return [
+            Hit(memory_id="m1", score=0.9, rank=1),
+        ]
+
+    report = batch_eval(pairs, retrieve)
+    # abstention: recall_at_k(m1 in top-1) = 1.0 → inverted = 0.0
+    assert report.per_ability["abstention"].recall == pytest.approx(0.0)
+    # MRR: first relevant at rank 1, RR=1.0 → inverted = 0.0
+    assert report.per_ability["abstention"].mrr == pytest.approx(0.0)
+
+
+def test_abstention_partial_bucket_recall() -> None:
+    """Abstention + partial hit → bucket recall = 1 - fraction."""
+    pairs = [_make_abstention_pair(source_chunk_ids=["m1", "m2"])]
+
+    def retrieve(pair: QAPair) -> list[Hit]:
+        return [
+            Hit(memory_id="m1", score=0.9, rank=1),  # only 1 of 2 relevant
+            Hit(memory_id="m3", score=0.5, rank=2),
+        ]
+
+    report = batch_eval(pairs, retrieve)
+    # recall_at_k = 1/2 = 0.5 → inverted = 0.5
+    assert report.per_ability["abstention"].recall == pytest.approx(0.5)
+    # RR = 1.0 (m1 at rank 1) → inverted = 0.0
+    assert report.per_ability["abstention"].mrr == pytest.approx(0.0)
+
+
+def test_abstention_mrr_inversion() -> None:
+    """Abstention MRR inversion: RR at rank 2 → inverted MRR."""
+    pairs = [_make_abstention_pair(source_chunk_ids=["m2"])]
+
+    def retrieve(pair: QAPair) -> list[Hit]:
+        return [
+            Hit(memory_id="m1", score=0.9, rank=1),
+            Hit(memory_id="m2", score=0.8, rank=2),
+        ]
+
+    report = batch_eval(pairs, retrieve)
+    # RR = 0.5 (m2 at rank 2) → inverted = 0.5
+    assert report.per_ability["abstention"].mrr == pytest.approx(0.5)
+
+
+def test_abstention_excluded_from_global_recall() -> None:
+    """Abstention pairs excluded from global recall/mrr.
+
+    Fixture: 1 abstention pair + 2 normal pairs.
+    Global recall computed from the 2 normal pairs only.
+    Abstention bucket has its own (inverted) value.
+    """
+    pairs = [
+        _make_qa_pair(source_chunk_ids=["m1"]),  # normal, perfect recall
+        _make_abstention_pair(source_chunk_ids=["m99"]),  # abstention, no hit
+        _make_qa_pair(source_chunk_ids=["m2"]),  # normal, recall 0
+    ]
+
+    def retrieve(pair: QAPair) -> list[Hit]:
+        if pair["source_chunk_ids"] == ["m1"]:
+            return [Hit(memory_id="m1", score=0.9, rank=1)]
+        elif pair["ability_tag"] == "abstention":
+            return [Hit(memory_id="m3", score=0.5, rank=1)]  # no gold
+        else:
+            return [Hit(memory_id="m4", score=0.5, rank=1)]  # no gold (m2)
+
+    report = batch_eval(pairs, retrieve)
+
+    # Global: only the 2 normal pairs count.
+    # Normal pair 1: recall = 1.0, RR = 1.0.
+    # Normal pair 2: recall = 0.0, RR = 0.0.
+    # Global recall = (1.0 + 0.0) / 2 = 0.5
+    assert report.recall == pytest.approx(0.5)
+    # Global MRR = (1.0 + 0.0) / 2 = 0.5
+    assert report.mrr == pytest.approx(0.5)
+
+    # Abstention bucket: recall inverted.
+    # abstention pair: recall_at_k(m99) = 0 → inverted = 1.0
+    assert report.per_ability["abstention"].recall == pytest.approx(1.0)
+    # MRR inverted: RR=0 → inverted=1.0
+    assert report.per_ability["abstention"].mrr == pytest.approx(1.0)
+
+
+def test_abstention_tokens_and_timings_included() -> None:
+    """Tokens and timings include abstention pairs (cost is real)."""
+    pairs = [
+        _make_qa_pair(source_chunk_ids=["m1"]),
+        _make_abstention_pair(source_chunk_ids=["m99"]),
+    ]
+
+    def retrieve(pair: QAPair) -> list[Hit]:
+        if pair["ability_tag"] == "abstention":
+            return [Hit(memory_id="m4", score=0.5, rank=1)]
+        return [Hit(memory_id="m1", score=0.9, rank=1)]
+
+    content_map = {"m1": "hello", "m4": "world world world"}
+
+    report = batch_eval(
+        pairs,
+        retrieve,
+        content_lookup=content_map.get,
+    )
+
+    # Both pairs' hits counted in tokens.
+    tokens_normal = len(_ENCODER.encode("hello"))
+    tokens_abstention = len(_ENCODER.encode("world world world"))
+    assert report.tokens_loaded == tokens_normal + tokens_abstention
+
+    # Both pairs have timings.
+    assert len(report.timings) == 2
+
+
+def test_no_abstention_pairs_unchanged_global() -> None:
+    """Without abstention pairs, global recall is unchanged (all pairs)."""
+    pairs = [
+        _make_qa_pair(source_chunk_ids=["m1"]),
+        _make_qa_pair(source_chunk_ids=["m2"]),
+    ]
+
+    def retrieve(pair: QAPair) -> list[Hit]:
+        return [Hit(memory_id=pair["source_chunk_ids"][0], score=0.9, rank=1)]
+
+    report = batch_eval(pairs, retrieve)
+    # Both pairs hit their own chunk.
+    assert report.recall == pytest.approx(1.0)
+    assert report.mrr == pytest.approx(1.0)
+    # No abstention bucket.
+    assert "abstention" not in report.per_ability
