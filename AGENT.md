@@ -71,6 +71,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [ ] 1.21 — stale-hit/miss breakdown *(depends: 1.19)*
 - [ ] 1.22 — external validation *(stretch, carried from 0.18)*
 - [ ] 1.23 — eval hygiene (PARKED items: EMBEDDING_DIM flip, stale docstrings, type-ignore cleanup)
+- [ ] 1.30 — layout refactor: tests/ mirror + provider modules per interface (port contract stays in ports.py) ← NEXT
+- [ ] 1.31 — OpenAI-compatible embedding+rerank providers (Lemonade endpoint; httpx; presets; not bit-identical ⇒ re-embed + provenance)
 - [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin) ← NEXT
 - [ ] 1.25 — segment discipline rules (meta: verbatim gate proof, per-bullet prose checks, own-wiring-first repro, ≥10-repeat concurrency, scout-is-supplement)
 
