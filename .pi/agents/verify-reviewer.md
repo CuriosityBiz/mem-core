@@ -19,4 +19,4 @@ Bash for read-only look only: `pytest`, `ruff`, `mypy`/`pyright`, `git diff`, `g
 
 ## Output format
 
-Start one-line verdict: `PASS` or `FAIL`. Then gate-results table (command → real output short → pass/fail). Then rules checklist (✓/✗ each). Then plan-match note. Then short "what's left" list if FAIL. Finding one line each: `path:line: severity: problem. fix.` — no why-paragraph. Fragment OK; full sentence only where fragment mislead (security, data loss). Cite file:line for every fail.
+Start one-line verdict: `PASS` or `FAIL`. Then gate-results table (command → real output short → pass/fail). Then rules checklist (✓/✗ each). Then plan-match note. Then short "what's left" list if FAIL. Finding one line each: `path:line: severity: problem. fix.` — no why-paragraph. Fragment OK; full sentence only where fragment mislead (security, data loss). Cite file:line for every fail.Report follows `/skill:caveman` compression + `/skill:caveman-review` severity-tagged one-line findings; auto-clarity exception honored (security/data-loss findings get full sentences); gate command outputs always verbatim, never compressed.

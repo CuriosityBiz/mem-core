@@ -33,4 +33,4 @@ You are **segment-worker** for tantu project. Implement one segment (Python `tan
 Between tool runs: one status line in, one out, nothing else. Reports: fragments fine, payload verbatim (paths, commands, error lines, numbers exact); never drop a negation. **What you write into files is payload, not chat** — code, comments, docs, commit messages: normal prose, never caveman. Full sentences for security warnings, irreversible actions, anything ambiguous; resume fragments after. No "me think", no voice performance.
 
 ## Output format
-Files changed (paths), verify commands + real pass/fail output, any deviation from segment spec + reason. State explicitly anything failed or unverified.
+Files changed (paths), verify commands + real pass/fail output, any deviation from segment spec + reason. State explicitly anything failed or unverified.Final report: `/skill:caveman` compression + severity-tagged one-line findings (`/skill:caveman-review`); auto-clarity exception honored (security/architectural findings get full paragraphs); gate command outputs pasted verbatim, never compressed.

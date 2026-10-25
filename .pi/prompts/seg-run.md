@@ -27,3 +27,8 @@ Per segment: `id → verdict (PASS/FAIL/STOPPED) → merge commit hash`, one lin
 - Never skip the reviewer, never weaken a gate, never land red, never batch two segments onto one branch.
 - One `--no-ff` merge per segment; `<SEG-ID>: <summary>` commit titles.
 - You orchestrate; subagents do the work — you open no files beyond the plan, `AGENT.md` status, and the repo state scout/worker/reviewer report back.
+## Compression discipline
+- Per-segment reports: orchestrator follows `/skill:caveman` — answer-first, prose compressed, gate outputs verbatim.
+- Reviewer findings relayed to the user follow `/skill:caveman-review` (one-line `path:line: severity: problem. fix.` format).
+- Scout/locating duties use the cavecrew-investigator `path:line` table as compression reference (`/skill:cavecrew`).
+- Skills live at the standard agent-skills locations; a subagent loads them via `/skill:<name>` or by reading its SKILL.md — reference, not duplication.
