@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tantu_core.adapters.relational_store import RelationalStore
+    from tantu_core.storage.relational_store import RelationalStore
 
 # ---------------------------------------------------------------------------
 # Public API

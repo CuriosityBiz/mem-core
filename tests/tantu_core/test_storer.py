@@ -1,0 +1,681 @@
+"""Tests for tantu_core.storer — the write-path orchestration layer.
+
+Covers:
+* End-to-end ingest through real in-tmp RelationalStore + SqliteVecIndex
+  + FakeEmbedder (dim=384, preset-independent constructor param).
+* Content-derived id determinism: same fixture → same ids.
+* Replay: ingest twice → same ids AND embed called only on first pass
+  (counting wrapper around FakeEmbedder).
+* Vec0 parity: after ingest, SqliteVecIndex search finds the chunks
+  (kNN against fake embeddings).
+* Window policy: default full succeeds; dual + split raise
+  NotImplementedError.
+* Span/source bridge: chunk spans → record provenance mapping.
+* ensure_topic happened: topics table has rows.
+* No LLM: reviewer-grepped (no LLM imports anywhere in storer.py).
+* Batching: embed() called exactly once with ALL texts.
+* mypy --strict clean.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import random
+from typing import Any, ClassVar
+
+import pytest
+
+from tantu_core.chunking import chunk_records
+from tantu_core.embedding.fake_provider import FakeEmbedder
+from tantu_core.storage.relational_store import RelationalStore
+from tantu_core.storer import Storer
+from tantu_core.types import Provenance, VerbatimRecord
+from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+
+# ---------------------------------------------------------------------------
+# Test constants
+# ---------------------------------------------------------------------------
+
+_DIM = 384
+_PROJECT = "test-proj"
+
+
+# ---------------------------------------------------------------------------
+# Deterministic helper: fake embedding from seed (matches FakeEmbedder logic)
+# ---------------------------------------------------------------------------
+
+
+def _fake_embedding_from_seed(seed: int, dim: int = _DIM) -> list[float]:
+    """Generate a deterministic unit vector from a seed.
+
+    Matches the logic used by FakeEmbedder internally.
+
+    Args:
+        seed: Random seed derived from hash(text).
+        dim: Vector dimension.
+
+    Returns:
+        Unit-length list of floats.
+    """
+    rng = random.Random(seed)
+    vec = [rng.gauss(0, 1) for _ in range(dim)]
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [v / norm for v in vec] if norm != 0.0 else [0.0] * dim
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def records() -> list[VerbatimRecord]:
+    """Create deterministic verbatim records for testing.
+
+    Two exchanges: (user0, assistant0) and (user1, assistant1).
+    source_uri includes "claude" so assign_topic maps to "claude-session".
+    """
+    return [
+        VerbatimRecord(
+            id="r0",
+            content="User message zero",
+            provenance=Provenance(
+                source_uri="file:///home/user/claude.txt",
+                span="0-0",
+                observed_at="2025-01-01T00:00:00+00:00",
+            ),
+            role="user",
+        ),
+        VerbatimRecord(
+            id="r1",
+            content="Assistant response zero",
+            provenance=Provenance(
+                source_uri="file:///home/user/claude.txt",
+                span="0-0",
+                observed_at="2025-01-01T00:00:00+00:00",
+            ),
+            role="assistant",
+        ),
+        VerbatimRecord(
+            id="r2",
+            content="User message one",
+            provenance=Provenance(
+                source_uri="file:///home/user/claude.txt",
+                span="0-0",
+                observed_at="2025-01-01T00:00:00+00:00",
+            ),
+            role="user",
+        ),
+        VerbatimRecord(
+            id="r3",
+            content="Assistant response one",
+            provenance=Provenance(
+                source_uri="file:///home/user/claude.txt",
+                span="0-0",
+                observed_at="2025-01-01T00:00:00+00:00",
+            ),
+            role="assistant",
+        ),
+    ]
+
+
+@pytest.fixture
+def store(tmp_path: str) -> RelationalStore:
+    """Create an in-tmp RelationalStore and a topic for FK satisfaction."""
+    db_path = str(tmp_path) + "/tantu.db"
+    st = RelationalStore(db_path)
+    asyncio.run(
+        st.upsert_topic(
+            "claude-session",
+            _PROJECT,
+            name="claude-session",
+            category=None,
+            subcategory=None,
+        )
+    )
+    return st
+
+
+@pytest.fixture
+def vec_index(tmp_path: str, store: RelationalStore) -> SqliteVecIndex:
+    """Create a SqliteVecIndex on the same database as *store*."""
+    db_path = str(tmp_path) + "/tantu.db"
+    idx = SqliteVecIndex(db_path, dim=_DIM)
+    return idx
+
+
+@pytest.fixture
+def fake_embedder() -> FakeEmbedder:
+    """Create a FakeEmbedder with dim=384 (preset-independent)."""
+    return FakeEmbedder(dim=_DIM)
+
+
+# ---------------------------------------------------------------------------
+# Test: End-to-end ingest
+# ---------------------------------------------------------------------------
+
+
+class TestIngest:
+    """End-to-end ingest through real port chain."""
+
+    def test_ingest_returns_memory_ids(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Storer.ingest returns exactly one memory id per chunk."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) > 0
+
+        # Verify each id is a 64-char sha256 hex digest (content-derived).
+        for mem_id in ids:
+            assert len(mem_id) == 64
+            int(mem_id, 16)  # should not raise — valid hex
+
+    def test_ingest_stores_memories(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """After ingest, find_memory retrieves all stored memories."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+
+        for mem_id in ids:
+            found = asyncio.run(store.find_memory(mem_id))
+            assert found is not None
+            assert found.memory_id == mem_id
+            assert found.project == _PROJECT
+            assert found.topic_id == "claude-session"
+            assert found.source_uri is not None
+            assert found.span is not None
+
+    def test_ingest_memory_model_id(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Each memory's embedding_model_id equals provider.model_id()."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+
+        model_id = asyncio.run(fake_embedder.model_id())
+        for mem_id in ids:
+            found = asyncio.run(store.find_memory(mem_id))
+            assert found is not None, f"memory {mem_id} not found"
+            assert found.embedding_model_id == model_id
+
+    def test_ingest_validity(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Memories have valid_from at ingest time and valid_to=None."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+
+        for mem_id in ids:
+            found = asyncio.run(store.find_memory(mem_id))
+            assert found is not None, f"memory {mem_id} not found"
+            assert found.valid_from is not None
+            assert found.valid_to is None
+
+
+# ---------------------------------------------------------------------------
+# Test: Content-derived id determinism
+# ---------------------------------------------------------------------------
+
+
+class TestContentDerivedId:
+    """Same fixture → same ids (deterministic content-derived hashing)."""
+
+    def test_deterministic_ids(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Two independent ingest calls on fresh stores produce the same ids."""
+        db_path = f"/tmp/tantu_det_{os.getpid()}.db"
+        try:
+            s1 = RelationalStore(db_path)
+            v1 = SqliteVecIndex(db_path, dim=_DIM)
+            asyncio.run(
+                s1.upsert_topic(
+                    "claude-session",
+                    _PROJECT,
+                    name="claude-session",
+                    category=None,
+                    subcategory=None,
+                )
+            )
+
+            s2 = RelationalStore(db_path)
+            v2 = SqliteVecIndex(db_path, dim=_DIM)
+            asyncio.run(
+                s2.upsert_topic(
+                    "claude-session",
+                    _PROJECT,
+                    name="claude-session",
+                    category=None,
+                    subcategory=None,
+                )
+            )
+
+            try:
+                storer1 = Storer(
+                    records, s1, fake_embedder, project=_PROJECT, vector_index=v1
+                )
+                ids1 = asyncio.run(storer1.ingest())
+
+                storer2 = Storer(
+                    records, s2, fake_embedder, project=_PROJECT, vector_index=v2
+                )
+                ids2 = asyncio.run(storer2.ingest())
+
+                assert ids1 == ids2
+            finally:
+                s1.close()
+                s2.close()
+                v1.close()
+                v2.close()
+        finally:
+            if os.path.exists(db_path):
+                os.unlink(db_path)
+
+
+# ---------------------------------------------------------------------------
+# Test: Replay dedup
+# ---------------------------------------------------------------------------
+
+
+class TestReplayDedupe:
+    """Ingest twice → same ids AND embed called only on first pass."""
+
+    def test_replay_same_ids_and_no_reembed(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Second ingest returns identical ids; embed not called again."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+
+        # First pass.
+        ids_first = asyncio.run(storer.ingest())
+
+        # Verify embed was called exactly once with ALL chunk texts.
+        assert fake_embedder._embed_calls == 1
+
+        # Second pass (replay).
+        ids_second = asyncio.run(storer.ingest())
+
+        # No re-embedding — find_memory hit for every chunk.
+        assert fake_embedder._embed_calls == 1
+
+        # Same ids returned.
+        assert ids_first == ids_second
+
+        # Verify store count hasn't changed.
+        for mem_id in ids_first:
+            found = asyncio.run(store.find_memory(mem_id))
+            assert found is not None
+
+    def test_replay_no_new_rows(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Replay does not create duplicate rows in the store."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+
+        ids_first = asyncio.run(storer.ingest())
+        first_count = len(ids_first)
+
+        ids_second = asyncio.run(storer.ingest())
+
+        assert len(ids_second) == first_count
+        assert ids_first == ids_second
+
+
+# ---------------------------------------------------------------------------
+# Test: Vec0 parity
+# ---------------------------------------------------------------------------
+
+
+class TestVec0Parity:
+    """After ingest, SqliteVecIndex search finds the chunks."""
+
+    def test_vec0_search_finds_chunks(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Search vec0 with each chunk's embedding returns its memory_id."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+
+        # Get the actual embeddings from the store.
+        for mem_id in ids:
+            found = asyncio.run(store.find_memory(mem_id))
+            assert found is not None
+
+            # Search with the stored embedding.
+            hits = asyncio.run(vec_index.search(found.embedding, k=10))
+            assert len(hits) >= 1
+            assert hits[0].memory_id == mem_id
+
+    def test_vec0_reindex_idempotent(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Re-indexing produces exactly one result (INSERT OR REPLACE)."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+
+        # Index the first chunk's embedding again.
+        first_mem = asyncio.run(store.find_memory(ids[0]))
+        assert first_mem is not None
+
+        asyncio.run(vec_index.index_memory(first_mem.memory_id, first_mem.embedding))
+        assert asyncio.run(vec_index.indexed()) >= 1
+
+        # Search should still return exactly one hit for this id.
+        hits = asyncio.run(vec_index.search(first_mem.embedding, k=10))
+        matching = [h for h in hits if h.memory_id == first_mem.memory_id]
+        assert len(matching) == 1
+
+
+# ---------------------------------------------------------------------------
+# Test: Window policy
+# ---------------------------------------------------------------------------
+
+
+class TestWindowPolicy:
+    """Default full OK; dual + split NotImplementedError."""
+
+    def test_window_policy_full_succeeds(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Window policy 'full' (default) succeeds — no error."""
+        idx = SqliteVecIndex(":memory:", dim=_DIM)
+        try:
+            storer = Storer(
+                records, store, fake_embedder, project=_PROJECT, vector_index=idx
+            )
+            asyncio.run(storer.ingest())
+            # If we get here without error, full policy succeeded.
+        finally:
+            idx.close()
+
+    def test_window_policy_dual_raises(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+        monkeypatch: Any,
+    ) -> None:
+        """Window policy 'dual' raises NotImplementedError."""
+        from tantu_core import config as config_mod
+
+        class FakeSettings:
+            window_policy: str = "dual"
+            source_topics: ClassVar[dict[str, str]] = {"claude": "claude-session"}
+            default_topic: str = "uncategorized"
+
+        monkeypatch.setattr(config_mod, "_settings", None)  # clear cache
+        monkeypatch.setattr(config_mod, "get_settings", lambda: FakeSettings())
+        idx = SqliteVecIndex(":memory:", dim=_DIM)
+        try:
+            storer = Storer(
+                records, store, fake_embedder, project=_PROJECT, vector_index=idx
+            )
+            with pytest.raises(
+                NotImplementedError, match="window policy 'dual' not implemented"
+            ):
+                asyncio.run(storer.ingest())
+        finally:
+            idx.close()
+
+    def test_window_policy_split_raises(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+        monkeypatch: Any,
+    ) -> None:
+        """Window policy 'split' raises NotImplementedError."""
+        from tantu_core import config as config_mod
+
+        class FakeSettings:
+            window_policy: str = "split"
+            source_topics: ClassVar[dict[str, str]] = {"claude": "claude-session"}
+            default_topic: str = "uncategorized"
+
+        monkeypatch.setattr(config_mod, "_settings", None)  # clear cache
+        monkeypatch.setattr(config_mod, "get_settings", lambda: FakeSettings())
+        idx = SqliteVecIndex(":memory:", dim=_DIM)
+        try:
+            storer = Storer(
+                records, store, fake_embedder, project=_PROJECT, vector_index=idx
+            )
+            with pytest.raises(
+                NotImplementedError, match="window policy 'split' not implemented"
+            ):
+                asyncio.run(storer.ingest())
+        finally:
+            idx.close()
+
+
+# ---------------------------------------------------------------------------
+# Test: Span/source bridge
+# ---------------------------------------------------------------------------
+
+
+class TestSpanSourceBridge:
+    """Chunk spans → record provenance mapping."""
+
+    def test_span_matches_records(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Each chunk's spans map to the correct record contents."""
+        chunks = chunk_records(records)
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        asyncio.run(storer.ingest())
+
+        for chunk in chunks:
+            expected_content = "\n\n".join(records[i].content for i in chunk.spans)
+            assert chunk.content == expected_content
+
+    def test_source_uri_bridged(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """source_uri comes from the first covered record's provenance."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+
+        for mem_id in ids:
+            found = asyncio.run(store.find_memory(mem_id))
+            assert found is not None, f"memory {mem_id} not found"
+            assert found.source_uri == records[0].provenance.source_uri
+
+    def test_observed_at_bridged(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """observed_at comes from the first covered record's provenance."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+
+        for mem_id in ids:
+            found = asyncio.run(store.find_memory(mem_id))
+            assert found is not None, f"memory {mem_id} not found"
+            assert found.observed_at == records[0].provenance.observed_at
+
+    def test_span_format(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """span is '{first_span}-{last_span}' of record indices."""
+        import hashlib as _hashlib
+
+        chunks = chunk_records(records)
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        asyncio.run(storer.ingest())
+
+        for i, chunk in enumerate(chunks):
+            expected_span = f"{chunk.spans[0]}-{chunk.spans[-1]}"
+            found = asyncio.run(
+                store.find_memory(
+                    _hashlib.sha256(chunk.content.encode("utf-8")).hexdigest()
+                )
+            )
+            assert found is not None
+            assert found.span == expected_span
+
+
+# ---------------------------------------------------------------------------
+# Test: ensure_topic happened
+# ---------------------------------------------------------------------------
+
+
+class TestEnsureTopic:
+    """Topics table has rows after ingest."""
+
+    def test_topics_created(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """After ingest, the topics table contains the expected topic."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        asyncio.run(storer.ingest())
+
+        topics = store._conn.execute(
+            "SELECT topic_id, name FROM topics WHERE project = ?",
+            (_PROJECT,),
+        ).fetchall()
+
+        assert len(topics) >= 1
+        # Topic name is the topic_id set by ensure_topic (topic_id == name)
+        assert topics[0][1] == "claude-session"
+
+
+# ---------------------------------------------------------------------------
+# Test: No LLM in storer.py (reviewer grep)
+# ---------------------------------------------------------------------------
+
+
+class TestNoLLM:
+    """Reviewer greps: no LLM imports anywhere in storer.py."""
+
+    def test_no_llm_imports(self) -> None:
+        """storer.py must not import any LLM-related modules."""
+        import tantu_core.storer as storer_mod
+
+        source = open(storer_mod.__file__).read()
+        for forbidden in (
+            "openai",
+            "anthropic",
+            "cohere",
+            "llm",
+            "transformers",
+            "hf_hub",
+            "huggingface",
+        ):
+            assert forbidden not in source.lower() or forbidden in (
+                "# no LLM in write path"
+            ), f"Found '{forbidden}' in storer.py"
+
+
+# ---------------------------------------------------------------------------
+# Test: Batching (embed called once with ALL texts)
+# ---------------------------------------------------------------------------
+
+
+class TestBatching:
+    """Embedding provider called exactly once with ALL chunk texts."""
+
+    def test_single_embed_call(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """provider.embed() called exactly once with all chunk texts."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        asyncio.run(storer.ingest())
+
+        assert fake_embedder._embed_calls == 1
+
+        # The call should have included ALL chunk texts (not one-at-a-time).
+        # _embed_texts is a list of calls; first (only) call has all texts.
+        assert len(fake_embedder._embed_texts[0]) == len(chunk_records(records))

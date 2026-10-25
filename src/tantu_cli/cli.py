@@ -18,22 +18,22 @@ from typing import Any
 import typer
 
 from tantu_core import __version__ as __version__
-from tantu_core.adapters.fake_provider import FakeEmbedder
-from tantu_core.adapters.fts5_index import FTS5Index
-from tantu_core.adapters.relational_store import RelationalStore
-from tantu_core.adapters.rrf_fusion import RRFFusionPolicy
-from tantu_core.adapters.sentence_transformers_provider import (
+from tantu_core.config import get_settings
+from tantu_core.embedding.fake_provider import FakeEmbedder
+from tantu_core.embedding.sentence_transformers_provider import (
     SentenceTransformersProvider,
 )
-from tantu_core.adapters.source_pi import PiSessionSource
-from tantu_core.adapters.sqlite_vec_index import SqliteVecIndex
-from tantu_core.config import get_settings
+from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
+from tantu_core.lexical.fts5_index import FTS5Index
 from tantu_core.ports import EmbeddingProvider
 from tantu_core.reembed import ReEmbedResult
 from tantu_core.reembed import run as reembed_run
 from tantu_core.search import LocalSearch
+from tantu_core.source.source_pi import PiSessionSource
+from tantu_core.storage.relational_store import RelationalStore
 from tantu_core.storer import Storer
 from tantu_core.types import Scope
+from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
 
 app = typer.Typer(
     name="tantu",

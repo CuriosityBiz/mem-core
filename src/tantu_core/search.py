@@ -112,11 +112,11 @@ class LocalSearch:
 
     Usage:
         >>> import asyncio
-        >>> from tantu_core.adapters.relational_store import RelationalStore
-        >>> from tantu_core.adapters.sqlite_vec_index import SqliteVecIndex
-        >>> from tantu_core.adapters.fts5_index import FTS5Index
-        >>> from tantu_core.adapters.fake_provider import FakeEmbedder
-        >>> from tantu_core.adapters.rrf_fusion import RRFFusionPolicy
+        >>> from tantu_core.storage.relational_store import RelationalStore
+        >>> from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+        >>> from tantu_core.lexical.fts5_index import FTS5Index
+        >>> from tantu_core.embedding.fake_provider import FakeEmbedder
+        >>> from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
         >>> from tantu_core.search import LocalSearch
         >>> # (setup omitted — see tests for full pattern)
         >>> # results, explanation = await searcher.search("mitochondria", k=5)
@@ -276,7 +276,7 @@ class LocalSearch:
         ``fused_order``.
 
         This is equivalent to the scoring math in
-        :class:`~tantu_core.adapters.rrf_fusion.RRFFusionPolicy`
+        :class:`~tantu_core.fusion.rrf_fusion.RRFFusionPolicy`
         but reads directly from the explanation record — no tie-break
         logic duplication.
 

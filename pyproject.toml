@@ -25,11 +25,13 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["src", "eval"]
-addopts = "--cov --cov-fail-under=80 --no-cov-on-fail"
+testpaths = ["tests"]
+python_files = ["test_*.py", "eval_test_*.py"]
+pythonpath = "."
+addopts = "--cov=tantu_core --cov=tantu_cli --cov=eval --cov-fail-under=80 --no-cov-on-fail --import-mode=importlib"
 
 [tool.ruff]
-src = ["src", "eval"]
+src = ["src", "eval", "tests"]
 target-version = "py314"
 
 [tool.ruff.format]

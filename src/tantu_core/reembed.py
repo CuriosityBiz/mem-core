@@ -35,9 +35,9 @@ index adapters (same as the write path).
 VectorReindexer port
 --------------------
 A narrow local protocol satisfied by
-:class:`~tantu_core.adapters.sqlite_vec_index.SqliteVecIndex`
+:class:`~tantu_core.vector.sqlite_vec_index.SqliteVecIndex`
 and
-:class:`~tantu_core.adapters.exact_scan_index.ExactScanIndex`
+:class:`~tantu_core.vector.exact_scan_index.ExactScanIndex`
 (with a no-op :meth:`recreate_for_dim`).  The concrete store
 handles embedding updates; the reindexer handles vec0 table
 rebuilds.
@@ -56,7 +56,7 @@ from tantu_core.ports import EmbeddingProvider
 from tantu_core.types import Memory
 
 if typing.TYPE_CHECKING:
-    from tantu_core.adapters.relational_store import RelationalStore
+    from tantu_core.storage.relational_store import RelationalStore
 
 # ---------------------------------------------------------------------------
 # Result type
@@ -90,9 +90,9 @@ class ReEmbedResult:
 class VectorReindexer(typing.Protocol):
     """Narrow protocol for vector index operations needed by re-embed.
 
-    Satisfied by :class:`~tantu_core.adapters.sqlite_vec_index.SqliteVecIndex`
+    Satisfied by :class:`~tantu_core.vector.sqlite_vec_index.SqliteVecIndex`
     (full implementation) and
-    :class:`~tantu_core.adapters.exact_scan_index.ExactScanIndex`
+    :class:`~tantu_core.vector.exact_scan_index.ExactScanIndex`
     (``index_memory`` writes nothing, ``recreate_for_dim`` is a no-op).
 
     Methods:
@@ -145,11 +145,11 @@ async def run(
     Content, hashes, provenance, and non-embedding fields are untouched.
 
     Args:
-        store: Concrete :class:`~tantu_core.adapters.relational_store.RelationalStore`
+        store: Concrete :class:`~tantu_core.storage.relational_store.RelationalStore`
             holding the memories to re-embed.  Requires
-            :meth:`~tantu_core.adapters.relational_store.RelationalStore.list_memories`
+            :meth:`~tantu_core.storage.relational_store.RelationalStore.list_memories`
             and
-            :meth:`~tantu_core.adapters.relational_store.RelationalStore.update_embedding`.
+            :meth:`~tantu_core.storage.relational_store.RelationalStore.update_embedding`.
         vec_index: Vector index for post-update indexing. ``None`` →
             vector indexing is skipped (store still updated).
         new_provider: New embedding provider — all texts embedded with
