@@ -19,10 +19,8 @@ import typer
 
 from tantu_core import __version__ as __version__
 from tantu_core.config import get_settings
+from tantu_core.embedding.factory import build_embedding_provider
 from tantu_core.embedding.fake_provider import FakeEmbedder
-from tantu_core.embedding.sentence_transformers_provider import (
-    SentenceTransformersProvider,
-)
 from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
 from tantu_core.lexical.fts5_index import FTS5Index
 from tantu_core.ports import EmbeddingProvider
@@ -78,8 +76,9 @@ def _build_provider(name: str) -> EmbeddingProvider:
     """Build the active embedding provider.
 
     Args:
-        name: ``"config"`` → SentenceTransformersProvider (real model),
-        ``"fake"`` → FakeEmbedder (deterministic, offline).
+        name: ``"config"`` → factory dispatch on active preset's
+            ``engine`` field; ``"fake"`` → FakeEmbedder
+            (deterministic, offline).
 
     Returns:
         An EmbeddingProvider instance.
@@ -87,7 +86,7 @@ def _build_provider(name: str) -> EmbeddingProvider:
     if name == "fake":
         return FakeEmbedder()
     settings = get_settings()
-    return SentenceTransformersProvider(preset=settings.active)
+    return build_embedding_provider(settings.active)
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +323,7 @@ def re_embed(
         new_provider: EmbeddingProvider = FakeEmbedder(dim=dim)
     else:
         settings = get_settings()
-        new_provider = SentenceTransformersProvider(preset=settings.active)
+        new_provider = build_embedding_provider(settings.active)
 
     store = RelationalStore(str(db))
     vec_idx = SqliteVecIndex(str(db), dim=asyncio.run(new_provider.dim()))
