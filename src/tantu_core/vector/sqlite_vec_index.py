@@ -13,14 +13,21 @@ holds float32 BLOBs serialized via :func:`sqlite_vec.serialize_float32`.
 generates a UNIQUE constraint that ``INSERT OR REPLACE`` (with
 IntegrityError fallback to DELETE+INSERT) handles correctly.
 
+**Scope columns:** ``project TEXT`` and ``topic_id TEXT`` are stored
+in the vec0 virtual table so that scope filters are applied *inside*
+vec0's KNN match — before the ``k`` limit — ensuring scoped results
+are not starved by unrelated-project embeddings that happen to be
+nearer to the query vector.
+
 Score convention: ``1.0 - distance`` (vec0 returns L2 distance).
 Since stored embeddings are L2-normalized, ``1 - ‖a-b‖²`` is
 monotonically related to cosine similarity, yielding identical
 rankings to the exact-scan fallback.
 
-Scope pushdown: ``WHERE project = ?`` and optionally
-``AND topic_id = ?`` are pushed into the vec0 search query via a
-join to ``memories``.
+**Scope pushdown (1.26+):** ``project TEXT`` and ``topic_id TEXT``
+columns are stored in vec0 so scope filters are applied *before* the
+k limit.  When these columns are absent (pre-1.26 tables), a JOIN
+through ``memories`` provides backward-compatible scope filtering.
 
 Usage
 -----
@@ -38,6 +45,7 @@ from __future__ import annotations
 
 import sqlite3
 import typing
+from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
 
@@ -118,6 +126,23 @@ class SqliteVecIndex(VectorIndex):
         _load_vec0(self._conn)
         self._dim = dim
         self._ensure_schema()
+        self._scope_cols_available = self._check_scope_columns()
+
+    def _check_scope_columns(self) -> bool:
+        """Check whether vec0 table has scope columns (project, topic_id).
+
+        Returns True if both columns exist, enabling scope pushdown into
+        vec0's MATCH (scope filters applied before k limit).  Returns
+        False for old-style vec0 tables without these columns.
+
+        Returns:
+            True if scope columns are available in the vec0 table.
+        """
+        cols = [
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(memories_vec)").fetchall()
+        ]
+        return "project" in cols and "topic_id" in cols
 
     def _ensure_schema(self) -> None:
         """Create the vec0 virtual table if it doesn't exist.
@@ -130,13 +155,18 @@ class SqliteVecIndex(VectorIndex):
         * ``memory_id TEXT PRIMARY KEY`` — mirrors the memories table's
           primary key, enforcing UNIQUE via the TEXT PK constraint.
         * ``embedding float[{dim}]`` — serialized embedding vector.
+        * ``project TEXT`` — project scope (pushed into vec0 so scope
+          filters apply before the k limit).
+        * ``topic_id TEXT`` — topic FK (also pushed into vec0).
         """
         self._conn.execute(
             f"""\
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec
             USING vec0 (
                 memory_id   TEXT PRIMARY KEY,
-                embedding   float[{self._dim}]
+                embedding   float[{self._dim}],
+                project     TEXT,
+                topic_id    TEXT
             )
             """
         )
@@ -156,9 +186,11 @@ class SqliteVecIndex(VectorIndex):
     ) -> list[Hit]:
         """KNN search via vec0 MATCH.
 
-        Pushes ``project`` and ``topic`` from *scope* into the query
-        by joining ``memories_vec`` → ``memories`` and filtering on
-        the relational columns.
+        Scope columns (``project``, ``topic_id``) are stored directly in
+        the vec0 virtual table so that scope filters are pushed into
+        vec0's MATCH — applied *before* the ``k`` limit — ensuring scoped
+        results are not starved by unrelated-project embeddings that
+        happen to be nearer to the query vector.
 
         Args:
             query_embedding: Dense query vector (will be normalized).
@@ -176,22 +208,46 @@ class SqliteVecIndex(VectorIndex):
 
         scope_project = scope.project if scope else None
         scope_topic = scope.topic if scope else None
+        has_scope = self._scope_cols_available  # cached from _check_scope_columns
 
-        if scope_project is not None and scope_topic is not None:
+        if has_scope:
+            # Scope columns stored in vec0 — filter inside MATCH.
+            scope_clauses: list[str] = []
+            scope_params: list[str] = []
+            if scope_project is not None:
+                scope_clauses.append("mv.project = ?")
+                scope_params.append(scope_project)
+            if scope_topic is not None:
+                scope_clauses.append("mv.topic_id = ?")
+                scope_params.append(scope_topic)
+            scope_filter = (
+                (" AND " + " AND ".join(scope_clauses)) if scope_clauses else ""
+            )
+            params: list[Any] = [query_blob, k, *scope_params]
+
             rows = self._conn.execute(
-                """\
+                f"""\
                 SELECT mv.memory_id, 1.0 - mv.distance AS score
                 FROM memories_vec mv
-                JOIN memories m ON m.memory_id = mv.memory_id
                 WHERE mv.embedding MATCH ?
-                  AND mv.k = ?
-                  AND m.project = ?
-                  AND m.topic_id = ?
+                  AND mv.k = ?{scope_filter}
                 ORDER BY mv.distance ASC
                 """,
-                (query_blob, k, scope_project, scope_topic),
+                params,
             ).fetchall()
-        elif scope_project is not None:
+        elif scope_project is not None or scope_topic is not None:
+            # Old-style vec0 without scope columns — fall back to JOIN
+            # through memories table for scope filtering.
+            scope_clauses2: list[str] = []
+            scope_params2: list[str] = []
+            if scope_project is not None:
+                scope_clauses2.append("m.project = ?")
+                scope_params2.append(scope_project)
+            if scope_topic is not None:
+                scope_clauses2.append("m.topic_id = ?")
+                scope_params2.append(scope_topic)
+            scope_filter = " AND " + " AND ".join(scope_clauses2)
+
             rows = self._conn.execute(
                 """\
                 SELECT mv.memory_id, 1.0 - mv.distance AS score
@@ -199,25 +255,12 @@ class SqliteVecIndex(VectorIndex):
                 JOIN memories m ON m.memory_id = mv.memory_id
                 WHERE mv.embedding MATCH ?
                   AND mv.k = ?
-                  AND m.project = ?
-                ORDER BY mv.distance ASC
-                """,
-                (query_blob, k, scope_project),
-            ).fetchall()
-        elif scope_topic is not None:
-            rows = self._conn.execute(
-                """\
-                SELECT mv.memory_id, 1.0 - mv.distance AS score
-                FROM memories_vec mv
-                JOIN memories m ON m.memory_id = mv.memory_id
-                WHERE mv.embedding MATCH ?
-                  AND mv.k = ?
-                  AND m.topic_id = ?
-                ORDER BY mv.distance ASC
-                """,
-                (query_blob, k, scope_topic),
+                  """
+                + scope_filter,
+                (query_blob, k, *tuple(scope_params2)),
             ).fetchall()
         else:
+            # Unscoped — no scope filter needed.
             rows = self._conn.execute(
                 """\
                 SELECT mv.memory_id, 1.0 - mv.distance AS score
@@ -240,6 +283,9 @@ class SqliteVecIndex(VectorIndex):
         self,
         memory_id: str,
         embedding: list[float],
+        *,
+        project: str | None = None,
+        topic_id: str | None = None,
     ) -> None:
         """Index a single memory's embedding in the vec0 table.
 
@@ -248,9 +294,14 @@ class SqliteVecIndex(VectorIndex):
         ``TEXT PRIMARY KEY``; on vec0's ``OperationalError`` fallback
         does DELETE+INSERT for true idempotent replacement.
 
+        The ``project`` and ``topic_id`` columns are populated so that
+        scope filters can be applied inside vec0's KNN match.
+
         Args:
             memory_id: The memory's identifier (matches memories.memory_id).
             embedding: Dense vector to index.
+            project: Project scope (pushed into vec0 for scoped search).
+            topic_id: Topic FK (pushed into vec0 for scoped search).
         """
         from tantu_core.storage.relational_store import (
             normalize_embedding,
@@ -258,28 +309,80 @@ class SqliteVecIndex(VectorIndex):
 
         normalized = normalize_embedding(embedding)
         blob = sqlite_vec.serialize_float32(normalized)
-        try:
-            self._conn.execute(
-                """\
-                INSERT OR REPLACE INTO memories_vec (memory_id, embedding)
-                VALUES (?, ?)
-                """,
-                (memory_id, blob),
-            )
-        except sqlite3.OperationalError:
-            # vec0's INSERT OR REPLACE does not suppress UNIQUE violations
-            # on TEXT PRIMARY KEY; fall back to explicit DELETE+INSERT.
-            self._conn.execute(
-                "DELETE FROM memories_vec WHERE memory_id = ?",
-                (memory_id,),
-            )
-            self._conn.execute(
-                """\
-                INSERT INTO memories_vec (memory_id, embedding)
-                VALUES (?, ?)
-                """,
-                (memory_id, blob),
-            )
+        has_scope = self._scope_cols_available  # cached from _check_scope_columns
+
+        if has_scope:
+            # New vec0 with scope columns — 4-column INSERT.
+            # When project/topic_id are not provided, look them up from
+            # the memories table so scope pushdown filters work correctly
+            # even when index_memory was called without scope params.
+            proj_val = project
+            topic_val = topic_id
+            if proj_val is None or topic_val is None:
+                try:
+                    row = self._conn.execute(
+                        "SELECT project, topic_id FROM memories WHERE memory_id = ?",
+                        (memory_id,),
+                    ).fetchone()
+                    if row:
+                        proj_val = row[0] if proj_val is None else proj_val
+                        topic_val = row[1] if topic_val is None else topic_val
+                except sqlite3.OperationalError:
+                    # memories table not available (standalone vec0) —
+                    # fall through with original values.
+                    pass
+                # else: memory not in memories table yet — fall through
+
+            # Empty string for None to satisfy vec0 TEXT column constraints.
+            proj_val = proj_val or ""
+            topic_val = topic_val or ""
+            try:
+                self._conn.execute(
+                    """\
+                    INSERT OR REPLACE INTO memories_vec
+                        (memory_id, embedding, project, topic_id)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (memory_id, blob, proj_val, topic_val),
+                )
+            except sqlite3.OperationalError:
+                # vec0's INSERT OR REPLACE does not suppress UNIQUE violations
+                # on TEXT PRIMARY KEY; fall back to explicit DELETE+INSERT.
+                self._conn.execute(
+                    "DELETE FROM memories_vec WHERE memory_id = ?",
+                    (memory_id,),
+                )
+                self._conn.execute(
+                    """\
+                    INSERT INTO memories_vec (memory_id, embedding, project, topic_id)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (memory_id, blob, proj_val, topic_val),
+                )
+        else:
+            # Old-style vec0 without scope columns — 2-column INSERT.
+            try:
+                self._conn.execute(
+                    """\
+                    INSERT OR REPLACE INTO memories_vec (memory_id, embedding)
+                    VALUES (?, ?)
+                    """,
+                    (memory_id, blob),
+                )
+            except sqlite3.OperationalError:
+                # vec0's INSERT OR REPLACE does not suppress UNIQUE violations
+                # on TEXT PRIMARY KEY; fall back to explicit DELETE+INSERT.
+                self._conn.execute(
+                    "DELETE FROM memories_vec WHERE memory_id = ?",
+                    (memory_id,),
+                )
+                self._conn.execute(
+                    """\
+                    INSERT INTO memories_vec (memory_id, embedding)
+                    VALUES (?, ?)
+                    """,
+                    (memory_id, blob),
+                )
         self._conn.commit()
 
     async def indexed(self) -> int:
@@ -312,4 +415,41 @@ class SqliteVecIndex(VectorIndex):
         self._conn.execute("DROP TABLE IF EXISTS memories_vec")
         self._dim = dim
         self._ensure_schema()
+        self._scope_cols_available = True  # newly created table always has scope cols
         self._conn.commit()
+
+    async def rebuild_for_scope(self) -> int:
+        """Upgrade vec0 table to include scope columns (project, topic_id).
+
+        Drops the existing ``memories_vec`` table (if any), recreates
+        it with ``project TEXT`` and ``topic_id TEXT`` metadata columns,
+        and repopulates it from the ``memories`` table so that scope
+        filters can be applied inside vec0's KNN match.
+
+        This is the single-call upgrade path for a pre-1.26 database:
+        after calling this, scoped searches return results correct
+        under the scope pushdown semantics (k applied after scope).
+
+        Returns:
+            Number of rows repopulated into the new vec0 table.
+        """
+        # Drop old vec0 table.
+        self._conn.execute("DROP TABLE IF EXISTS memories_vec")
+
+        # Recreate with scope columns (same dimension as current).
+        self._ensure_schema()
+
+        # Repopulate from memories table (relational schema guarantees
+        # project and topic_id columns exist there).
+        cursor = self._conn.execute(
+            """\
+            INSERT OR REPLACE INTO memories_vec
+                (memory_id, embedding, project, topic_id)
+            SELECT memory_id, embedding, project, topic_id
+            FROM memories
+            """
+        )
+        count = cursor.rowcount
+        self._scope_cols_available = True
+        self._conn.commit()
+        return count
