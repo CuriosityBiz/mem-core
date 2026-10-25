@@ -10,6 +10,7 @@ No real models are loaded — all tests use fake/embedded YAML fixtures.
 from __future__ import annotations
 
 import os
+import warnings
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -223,3 +224,41 @@ def test_preset_query_prefixes_match_eval_table(yaml_default: Path) -> None:
             f"got '{preset_data.query_prefix}', "
             f"expected '{expected}'"
         )
+
+
+# ---------------------------------------------------------------------------
+# Tests — openai engine warning
+# ---------------------------------------------------------------------------
+
+
+def test_openai_preset_emits_user_warning() -> None:
+    """An embedding preset with engine='openai' must fire a UserWarning."""
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        EmbeddingPreset(
+            model_id="gguf-model",
+            dim=1024,
+            window_tokens=32768,
+            query_prefix="",
+            engine="openai",
+        )
+    # Exactly one warning for the GGUF non-bit-identical notice
+    assert len(captured) == 1
+    assert issubclass(captured[0].category, UserWarning)
+    assert "GGUF" in str(captured[0].message)
+    assert "bit-identical" in str(captured[0].message)
+
+
+def test_sentence_transformers_preset_no_warning() -> None:
+    """An embedding preset with engine='sentence_transformers' must NOT
+    emit the GGUF non-bit-identical warning."""
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        EmbeddingPreset(
+            model_id="sentence-transformers/all-MiniLM-L6-v2",
+            dim=384,
+            window_tokens=512,
+            query_prefix="Represent this sentence for searching relevant passages: ",
+        )
+    # No warnings at all
+    assert len(captured) == 0

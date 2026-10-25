@@ -12,11 +12,12 @@ map, query prefixes).
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any
 
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Pydantic models
@@ -33,12 +34,47 @@ class EmbeddingPreset(BaseModel):
         window_tokens: Token window size for the model.
         query_prefix: Prefix to prepend to query texts before embedding.
             Empty string when the model requires no prefix.
+        engine: Backend engine to use. Defaults to ``"sentence_transformers"``
+            for HuggingFace-based embedding providers. Set to ``"openai"``
+            for OpenAI-compatible API servers (e.g. Lemonade GGUF).
+        base_url: Base URL for the embedding API.  Empty string falls back
+            to the provider's built-in default.  Used by OpenAI-compatible
+            providers to point at a local server (e.g. Lemonade).
+        api_key_env: Name of the environment variable that carries the API
+            key for the provider.  Empty string means "no key needed".
+        timeout: Request timeout in seconds.  Defaults to ``60.0``.
+
+    .. warning::
+
+       When ``engine`` is ``"openai"`` the model runs
+       GGUF-quantised (via the GGUF engine) which is **not** bit-identical
+       to the fp32 ``sentence_transformers`` embedding.  Switching between
+       these presets requires a full re-embed (segment 1.18) with
+       ``RESULTS`` provenance — existing vectors become incompatible.
     """
 
     model_id: str
     dim: int
     window_tokens: int
     query_prefix: str
+    engine: str = "sentence_transformers"
+    base_url: str = ""
+    api_key_env: str = ""
+    timeout: float = 60.0
+
+    @model_validator(mode="after")
+    def _warn_openai_not_bit_identical(self) -> EmbeddingPreset:
+        """Emit a runtime warning when engine is ``openai`` (GGUF)."""
+        if self.engine == "openai":
+            warnings.warn(
+                "Preset engine 'openai' uses a GGUF-quantised model which is "
+                "NOT bit-identical to the fp32 sentence_transformers embedding. "
+                "Switching between these presets requires a full re-embed "
+                "with RESULTS provenance — existing vectors become incompatible.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return self
 
 
 class FusionConfig(BaseModel):
