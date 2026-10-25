@@ -19,9 +19,9 @@ from __future__ import annotations
 from fastmcp import FastMCP
 
 from tantu_cli.cli import _build_provider, _build_store
-from tantu_core.adapters.relational_store import RelationalStore
-from tantu_core.adapters.rrf_fusion import RRFFusionPolicy
+from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
 from tantu_core.search import LocalSearch
+from tantu_core.storage.relational_store import RelationalStore
 from tantu_core.storer import Storer
 from tantu_core.types import Provenance, Scope, VerbatimRecord
 

@@ -61,9 +61,9 @@ first covered record's ``Provenance``.  The ``Memory.span`` is
 
 Usage
 -----
->>> from tantu_core.adapters.relational_store import RelationalStore
->>> from tantu_core.adapters.sqlite_vec_index import SqliteVecIndex
->>> from tantu_core.adapters.fake_provider import FakeEmbedder
+>>> from tantu_core.storage.relational_store import RelationalStore
+>>> from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+>>> from tantu_core.embedding.fake_provider import FakeEmbedder
 >>> from tantu_core.storer import Storer
 >>> from tantu_core.types import VerbatimRecord, Provenance
 >>> records = [
@@ -116,9 +116,9 @@ class Storer:
             ``None`` → no-op (e.g. ``ExactScanIndex`` which is read-only).
 
     Usage:
-        >>> from tantu_core.adapters.relational_store import RelationalStore
-        >>> from tantu_core.adapters.sqlite_vec_index import SqliteVecIndex
-        >>> from tantu_core.adapters.fake_provider import FakeEmbedder
+        >>> from tantu_core.storage.relational_store import RelationalStore
+        >>> from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+        >>> from tantu_core.embedding.fake_provider import FakeEmbedder
         >>> from tantu_core.types import VerbatimRecord, Provenance
         >>> records = [
         ...     VerbatimRecord(
