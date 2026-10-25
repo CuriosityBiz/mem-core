@@ -75,8 +75,8 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [ ] 1.23 — eval hygiene *(PAUSED mid-scout 2026-10-25; → EVAL PR track; bullets ride 1.28's rewrite — EMBEDDING_DIM dissolves; branch deleted, nothing built)*
 - [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin)
 - [ ] 1.25 — segment discipline rules (meta: verbatim gate proof, per-bullet prose checks, own-wiring-first repro, ≥10-repeat concurrency, scout-is-supplement)
-- [ ] 1.26 — vec0 scoped-KNN fix *(CORE PR #2: `mv.k` caps candidates pre-scope-filter — probe-confirmed 20-B/2-A fixture; metadata/partition columns + numbered migration)* ← NEXT
-- [ ] 1.27 — provider factory + interface map *(CORE PR #2: engine-keyed factory in embedding/ + rank/; stack.md port table; cli/mcp/reembed wiring swap)*
+- [x] 1.26 — vec0 scoped-KNN fix — done 2026-10-25 (scope columns pushed into vec0 DDL, k applies after scope; migration waived per user — in-code rebuild_for_scope() upgrade; 1 fix round: ruff format on test file)
+- [ ] 1.27 — provider factory + interface map *(CORE PR #2: engine-keyed factory in embedding/ + rank/; stack.md port table; cli/mcp/reembed wiring swap)* ← NEXT
 - [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)*
 
 ## PR strategy (decided 2026-10-25 — B→C, user)
