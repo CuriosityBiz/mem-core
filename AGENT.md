@@ -74,10 +74,10 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [ ] 1.22 — external validation *(stretch → EVAL PR track per 2026-10-25 PR strategy: rebase feat/1.22-external-validation onto the eval PR branch after 1.28; adapter code gated, real-run smoke on the lemonade-embed engine)*
 - [ ] 1.23 — eval hygiene *(PAUSED mid-scout 2026-10-25; → EVAL PR track; bullets ride 1.28's rewrite — EMBEDDING_DIM dissolves; branch deleted, nothing built)*
 - [x] 1.24 — orchestrator protocol bugs — done 2026-10-25 (seg-run phase-base landing + generalized stop markers w/ landed-dep exception; design.md grounding + §-numbers aligned scout/worker/reviewer; 27B→35B; reviewer pin glm-5.3:cloud; 1 fix round: reviewer §4→§6 citations)
-- [ ] 1.25 — segment discipline rules (meta: verbatim gate proof, per-bullet prose checks, own-wiring-first repro, ≥10-repeat concurrency, scout-is-supplement) ← NEXT
+- [x] 1.25 — segment discipline rules — done 2026-10-25 (5 worker gate-discipline rules + 2 reviewer trust rules, each with failure-citation comments; insertions only, contradiction-scanned; first gate run under the new re-run-authority rule)
 - [x] 1.26 — vec0 scoped-KNN fix — done 2026-10-25 (scope columns pushed into vec0 DDL, k applies after scope; migration waived per user — in-code rebuild_for_scope() upgrade; 1 fix round: ruff format on test file)
 - [x] 1.27 — provider factory + interface map — done 2026-10-25 (build_embedding_provider/build_reranker engine-keyed factories, stack.md 10-port table, cli rewired; mcp.py/reembed.py zero-diff confirmed findings; 1 fix round: union return type, suppressions dropped)
-- [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)*
+- [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* ← NEXT (first buildable segment of the eval PR track — cut the eval PR branch from the landed phase branch after PR #2 merges)
 
 ## PR strategy (decided 2026-10-25 — B→C, user)
 
