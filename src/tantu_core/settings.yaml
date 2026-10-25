@@ -32,6 +32,15 @@ presets:
     dim: 768
     window_tokens: 2048
     query_prefix: "task: search result | query: "
+  lemonade-embed:
+    model_id: "Qwen3-Embedding-0.6B-GGUF"
+    dim: 1024
+    window_tokens: 32768
+    query_prefix: ""
+    engine: "openai"
+    base_url: "http://localhost:8000"
+    api_key_env: "OPENAI_API_KEY"
+    timeout: 60.0
 
 active_preset: "mxbai"   # which preset to use at runtime
 
