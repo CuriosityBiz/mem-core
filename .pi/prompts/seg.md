@@ -8,7 +8,12 @@ You **orchestrator** for exactly one segment of tantu. You load spec, confirm sc
 Additional notes: ${2:-none}
 
 ## Subagent invocation
-Three agents live in `.pi/agents/` — invoke with subagent tool, **single mode, `agentScope: "project"`**, cwd = repo root. Agent's own file define its behavior; give each focused task. Accept project-agent trust prompt if it appear. Subagent tool unavailable? STOP and report. No doing agent job self.
+Three agents live in `.pi/agents/` — invoke as **Paseo delegated subagents** (`subagent_run` tool): they are visible and interruptible in the Paseo Subagents panel, and they share the caller's workspace (repo root). Paseo delegated subagents do NOT auto-load `.pi/agents/` definitions — every launch prompt MUST open with: "You are acting as `<agent-name>` for the tantu repo at <repo root>. First read `.pi/agents/<agent-name>.md` and follow its behavior contract." Then the task body.
+- **Provider pin (model ladder):** scout + worker → `pi/Lemonade/Qwen3.6-35B-A3B-MTP-GGUF-UD-Q4_K_XL`; reviewer → `pi/ollama-cloud/glm-5.3`. ALWAYS pass `provider` explicitly — an omitted provider inherits the orchestrator session's model, which is the wrong rung of the ladder.
+- **Name each launch:** `segment-scout-$1`, `segment-worker-$1`, `verify-reviewer-$1`.
+- **No polling:** Paseo notifies this session when a delegated subagent finishes, errors, or needs permission. Use `subagent_wait` to block only when you cannot proceed without the result; `subagent_read` for intermediate activity.
+- **Write access:** delegated scouts run read-only — correct for recon. Worker and reviewer runs MUST be write-capable; if a worker/reviewer launch reports a read-only preamble or permission starvation, STOP and report. No doing agent job self.
+- `subagent_run` unavailable or provider pin rejected? STOP and report.
 
 ## Execute these steps in order. Do not skip, do not improvise scope.
 
