@@ -413,6 +413,10 @@ def _append_results(
     )
     if not path.exists() or path.stat().st_size == 0:
         path.write_text(_RESULTS_HEADER + row + "\n", encoding="utf-8")
+    elif _RESULTS_HEADER not in path.read_text(encoding="utf-8"):
+        # File exists with content but no header: rewrite with header prepended
+        existing = path.read_text(encoding="utf-8")
+        path.write_text(_RESULTS_HEADER + existing + row + "\n", encoding="utf-8")
     else:
         with open(path, "a", encoding="utf-8") as f:
             f.write(row + "\n")

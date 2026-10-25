@@ -365,7 +365,7 @@ def run_adapter(
                     variant_latencies.append(mean_lat)
                     variant_coverage.append(coverage)
                 except Exception as exc:
-                    print(f"  Instance {idx} ({inst['question_id']}) FAILED: {exc}")
+                    print(f"  Instance {idx} FAILED: {exc}")
                     report = MetricReport(
                         recall=0.0,
                         mrr=0.0,

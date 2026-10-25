@@ -410,6 +410,45 @@ class TestAppendResults:
         content = results_file.read_text(encoding="utf-8")
         assert "information_extraction: 0.8000" in content
 
+    def test_appends_header_no_existing_header(self, results_file: Path) -> None:
+        """Appending to a file without header prepends it."""
+        from eval._lmes_dataset import _RESULTS_HEADER
+        from eval.metrics import MetricReport
+
+        # Pre-seed a file with a data row but no header
+        existing_row = (
+            "| 2025-01-01 | old | variant | test | "
+            "0.5000 | 0.5000 | 100 | 0.010000 | 0.005000 | "
+            "0.001000 | 1 | per_ability: |\n"
+        )
+        results_file.write_text(existing_row, encoding="utf-8")
+
+        report = MetricReport(
+            recall=1.0,
+            mrr=1.0,
+            tokens_loaded=50,
+            timings=[],
+            write_costs={},
+            per_ability={},
+        )
+        _append_results(
+            results_file,
+            model_id="fake",
+            variant="layer1",
+            dataset_tag="test",
+            report=report,
+            mean_latency=0.001,
+        )
+
+        content = results_file.read_text(encoding="utf-8")
+        assert _RESULTS_HEADER in content
+        # Old row still present after header
+        assert "| old " in content
+        # New row also present
+        assert "| fake " in content
+        # Only one header
+        assert content.count("recall@k") == 1
+
 
 # ---------------------------------------------------------------------------
 # _ingest_corpus
