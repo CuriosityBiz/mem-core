@@ -1032,3 +1032,42 @@ Metrics stratified per ``answer_model_family`` (MemDelta protocol):
 | 2026-10-25T16:54:34.053203+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_heldout | 0.7083 | 0.7604 | 53940 | 0.704232 | 0.000000 | 0.000000 | 0 | information_extraction: 1.0000; multi_session_reasoning: 0.4167; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 10 | 0.7778 | 0.8519 | 35336 | 0.570625 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 9 | 0.6190 | 0.6429 | 18604 | 0.571835 |
+
+## Knowledge-update failure attribution (1.21) — mixedbread-ai/mxbai-embed-large-v1, k=3
+
+Classification taxonomy (mechanical, exhaustive, mutually exclusive):
+
+* ``hit`` — ≥1 of ``pair.source_chunk_ids`` in top-k (retrieval found the updated knowledge).
+* ``retrieval_miss`` — 0 gold chunks in top-k AND 0 hits sharing the pair's session prefix (retriever found nothing in the neighbourhood).
+* ``stale_collision`` — 0 gold chunks in top-k BUT ≥1 hit sharing the pair's session prefix (retriever anchored on the superseded neighbourhood — the corpus content is current, but the retrieved chunks predate or are siblings of the update; this is the collision the future validity/supersession design targets).
+
+Session prefix = chunk id before its last ``-`` (e.g. ``PORTFOLIO1-c016`` → ``PORTFOLIO1``).
+
+Per-pair breakdown:
+
+| # | question | gold_ids | hit_ids | label |
+|---|----------|----------|---------|-------|
+| 1 | Why did the project move from Python 3.12 to 3.14? | PORTFOLIO1-c016, PORTFOLIO1-c017 | PORTFOLIO1-c016, PORTFOLIO1-c017, TANTU1-c029 | hit |
+| 2 | What was the source folder originally called, and why did it change? | CAPYBARA-c001, CAPYBARA-c002 | CAPYBARA-c001, CAPYBARA-c002, TROVE-c033 | hit |
+| 3 | What was wrong with how avg_cost_basis was stored during Schwab statement import, and how was it fixed? | PF3-c011 | PF3-c011, PF3-c012, PF3-c008 | hit |
+| 4 | Why did the sector show 'Unknown' after the PR was merged? | PF3-c016, PF3-c017 | PF3-c016, PORTFOLIO2-c013, PORTFOLIO2-c023 | hit |
+| 5 | What data loss incident occurred during the PF5 session, and which files were affected? | PF5-c004 | PORTFOLIO2-c019, PF6-c002, PF4-c004 | retrieval_miss |
+| 6 | During the live move endpoint test, what caused the initial failure and how was it resolved? | PF5-c005 | PF6-c002, PORTFOLIO2-c019, TROVE-c021 | retrieval_miss |
+| 7 | What was the critical bug in PR #4's WebSocket backend that made streaming a 'no-op'? | PF7-c000 | PF7-c000, PF7-c001, PF7-c002 | hit |
+| 8 | What critical bug in PR #5 made the WebSocket feature entirely non-functional for the frontend? | PF7-c002 | PF7-c002, PF7-c000, PF5-c002 | hit |
+| 9 | What was the issue with the WebSocket hook that could cause subscribe messages to be lost? | PF7-c002 | PF7-c000, PF7-c001, TROVE-c019 | stale_collision |
+| 10 | What two new ports were introduced by the routing memo adoption, and what does each one do? | TANTU1-c001 | TANTU1-c001, TANTU1-c004, TANTU1-c014 | hit |
+| 11 | What was the chunking strategy that was decided for tantu, and how does it vary by data type? | TANTU1-c022 | TANTU1-c005, TANTU1-c022, TANTU1-c001 | hit |
+| 12 | Which segments in TROVE2 had reviewer FAIL verdicts, and what specific bugs were found in each? | TROVE2-c000, TROVE2-c001 | TROVE-c010, TROVE-c027, PF5-c004 | retrieval_miss |
+| 13 | What was the user's initial request for Phase 8 in TROVE3, and what segments did the phase include? | TROVE3-c006 | TROVE-c012, TANTU1-c006, TANTU1-c024 | retrieval_miss |
+| 14 | What plan was created for the v1.3 updates in TROVE3, and what segments did it include? | TROVE3-c007 | TROVE-c000, HOME1-c011, TANTU1-c006 | retrieval_miss |
+| 15 | What was diagnosed as the root cause of the 5GHz WiFi intermittency on the home machine, and what hardware is involved? | HOME1-c010, HOME1-c018 | HOME1-c010, HOME1-c015, HOME1-c012 | hit |
+
+Aggregate summary:
+
+- **hit**: 9 (0.6000)
+- **retrieval_miss**: 5 (0.3333)
+- **stale_collision**: 1 (0.0667)
+- **total**: 15
+
+→ Feeds future validity/supersession design (not built in this plan).
