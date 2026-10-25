@@ -13,8 +13,21 @@ Gates verified here:
 7. **Malformed NDJSON** → ``ExchangeFormatError``.
 8. **Sorted ordering check** — lines are correctly sorted.
 9. **sync stub** — raises ``NotImplementedError``.
+10. **Header derives from store** — a re-embedded store's export header
+    reports the STORE's model/dim; empty store falls back to config;
+    mixed-model stores refuse to export.
+11. **Key validation** — crafted file with a key ≠ sha256(content) is
+    rejected before any store mutation (no duplicate planting).
+12. **Vector leg blind** — import result carries ``vector_leg_blind: 1``.
+13. **Running-loop guard** — export/import from a live event loop raise
+    ``ExchangeLoopError``.
+14. **Strand weight round-trips** — non-default weight survives
+    export→import; old files without ``weight`` import at 1.0.
 
 Deterministic fixtures only (fake embeddings, never real model).
+Fixture memories use the ACTIVE CONFIG PRESET's model_id/dim so that
+store-derived export headers match the config preset and the default
+``require_matching_model=True`` import path stays exercisable.
 """
 
 from __future__ import annotations
@@ -27,9 +40,11 @@ from pathlib import Path
 
 import pytest
 
+from tantu_core import config as _config
 from tantu_core.exchange import (
     ExchangeError,
     ExchangeFormatError,
+    ExchangeLoopError,
     ExchangeModelMismatchError,
     MemoryData,
     StrandData,
@@ -42,28 +57,53 @@ from tantu_core.storage.exchange_file import ExchangeFile
 from tantu_core.storage.relational_store import RelationalStore
 from tantu_core.types import Memory
 
+# Fixture memories use the ACTIVE CONFIG PRESET's model_id/dim so that
+# store-derived export headers match the config preset and the default
+# ``require_matching_model=True`` import path stays exercisable.
+_PRESET = _config.get_settings().active
+
 # ---------------------------------------------------------------------------
 # Test fixture helpers
 # ---------------------------------------------------------------------------
 
 
+def _content_hash(content: str) -> str:
+    """sha256(content) — same recipe as ``Storer._content_hash``.
+
+    Fixture memories carry content-derived ids (the Storer invariant:
+    memory_id IS the digest), so imports pass the key validation.
+    """
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
 def _make_memory(
-    memory_id: str,
     content: str,
+    *,
+    memory_id: str | None = None,
     topic_id: str = "t1",
     project: str = "test-proj",
     embedding: list[float] | None = None,
-    embedding_model_id: str = "mxbai-test",
+    embedding_model_id: str | None = None,
 ) -> Memory:
-    """Build a deterministic Memory record for tests."""
+    """Build a deterministic Memory record for tests.
+
+    ``memory_id`` defaults to ``sha256(content)`` (content-derived-id
+    invariant); ``embedding`` defaults to ``[0.1] * preset.dim`` and
+    ``embedding_model_id`` to the preset's model_id so that store-derived
+    export headers match the config preset the import check compares
+    against.
+    """
+    mid = memory_id if memory_id is not None else _content_hash(content)
     return Memory(
-        memory_id=memory_id,
+        memory_id=mid,
         project=project,
         topic_id=topic_id,
         content=content,
-        embedding=embedding or [0.1] * 10,
-        idempotency_key=memory_id,
-        embedding_model_id=embedding_model_id,
+        embedding=embedding if embedding is not None else [0.1] * _PRESET.dim,
+        idempotency_key=mid,
+        embedding_model_id=(
+            embedding_model_id if embedding_model_id is not None else _PRESET.model_id
+        ),
         importance=1.0,
         source_uri="file:///test",
         span="0-0",
@@ -84,17 +124,18 @@ def _make_fixture_store() -> RelationalStore:
     asyncio.run(store.upsert_topic("t1", "test-proj", "Test Topic One"))
     asyncio.run(store.upsert_topic("t2", "test-proj", "Test Topic Two"))
 
-    mem1 = _make_memory("mem-1", "content one", topic_id="t1")
-    mem2 = _make_memory("mem-2", "content two", topic_id="t1")
-    mem3 = _make_memory("mem-3", "content three", topic_id="t2")
+    mem1 = _make_memory("content one", topic_id="t1")
+    mem2 = _make_memory("content two", topic_id="t1")
+    mem3 = _make_memory("content three", topic_id="t2")
     asyncio.run(store.append(mem1))
     asyncio.run(store.append(mem2))
     asyncio.run(store.append(mem3))
 
-    strand_id_a = hashlib.sha256(b"mem-1:mem-2:near").hexdigest()
-    strand_id_b = hashlib.sha256(b"mem-2:mem-3:caused").hexdigest()
-    asyncio.run(store.add_strand(strand_id_a, "mem-1", "mem-2", "near"))
-    asyncio.run(store.add_strand(strand_id_b, "mem-2", "mem-3", "caused"))
+    h1, h2, h3 = mem1.memory_id, mem2.memory_id, mem3.memory_id
+    strand_id_a = hashlib.sha256(f"{h1}:{h2}:near".encode()).hexdigest()
+    strand_id_b = hashlib.sha256(f"{h2}:{h3}:caused".encode()).hexdigest()
+    asyncio.run(store.add_strand(strand_id_a, h1, h2, "near"))
+    asyncio.run(store.add_strand(strand_id_b, h2, h3, "caused"))
 
     return store
 
@@ -125,7 +166,7 @@ class TestRoundTrip:
         assert dst_counts["memories"] == 3
         assert dst_counts["strands"] == 2
 
-        found = asyncio.run(dst.find_memory("mem-1"))
+        found = asyncio.run(dst.find_memory(_content_hash("content one")))
         assert found is not None
         assert found.content == "content one"
         assert found.topic_id == "t1"
@@ -147,7 +188,7 @@ class TestRoundTrip:
         for mem_line in memory_lines:
             assert "embedding" in mem_line
             assert isinstance(mem_line["embedding"], list)
-            assert len(mem_line["embedding"]) == 10
+            assert len(mem_line["embedding"]) == _PRESET.dim
 
 
 class TestRoundTripWithoutVectors:
@@ -223,9 +264,7 @@ class TestCrossStoreMerge:
 
         dst = RelationalStore(":memory:")
         asyncio.run(dst.upsert_topic("t3", "other-proj", "Other Topic"))
-        asyncio.run(
-            dst.append(_make_memory("mem-other", "other content", topic_id="t3"))
-        )
+        asyncio.run(dst.append(_make_memory("other content", topic_id="t3")))
 
         result = import_(exported, dst)
         assert result["memories"] == 3
@@ -234,7 +273,7 @@ class TestCrossStoreMerge:
         dst_counts = dst.counts()
         assert dst_counts["memories"] == 4
 
-        found = asyncio.run(dst.find_memory("mem-other"))
+        found = asyncio.run(dst.find_memory(_content_hash("other content")))
         assert found is not None
         assert found.content == "other content"
 
@@ -244,8 +283,8 @@ class TestCrossStoreMerge:
 
         dst = RelationalStore(":memory:")
         asyncio.run(dst.upsert_topic("t1", "test-proj", "Test Topic One"))
-        asyncio.run(dst.append(_make_memory("mem-1", "content one")))
-        asyncio.run(dst.append(_make_memory("mem-x", "extra content")))
+        asyncio.run(dst.append(_make_memory("content one")))
+        asyncio.run(dst.append(_make_memory("extra content")))
 
         exported = export(src)
         result = import_(exported, dst)
@@ -288,6 +327,268 @@ class TestStableExport:
         assert json.loads(lines2[0])["exported_at"] == "2024-02-01T00:00:00+00:00"
 
         assert lines1[1:] == lines2[1:]
+
+
+# ---------------------------------------------------------------------------
+# Header derives from store (config only as empty-store fallback)
+# ---------------------------------------------------------------------------
+
+
+class TestHeaderDerivesFromStore:
+    """Export header model/dim describe the STORE, not the config preset."""
+
+    def test_reembedded_store_header_reports_store_model(self) -> None:
+        """A store re-embedded to fake/384 exports a header claiming fake/384."""
+        store = RelationalStore(":memory:")
+        asyncio.run(store.upsert_topic("t1", "p", "T"))
+        asyncio.run(
+            store.append(
+                _make_memory(
+                    "fake model content",
+                    embedding=[0.2] * 384,
+                    embedding_model_id="fake/384-model",
+                )
+            )
+        )
+
+        exported = export(store)
+        header = json.loads(exported.decode("utf-8").split("\n")[0])
+        assert header["embedding"]["model_id"] == "fake/384-model"
+        assert header["embedding"]["dim"] == 384
+
+    def test_empty_store_falls_back_to_config_preset(self) -> None:
+        """Empty store has no memories to describe — config preset is used."""
+        store = RelationalStore(":memory:")
+        exported = export(store)
+        header = json.loads(exported.decode("utf-8").split("\n")[0])
+        assert header["embedding"]["model_id"] == _PRESET.model_id
+        assert header["embedding"]["dim"] == _PRESET.dim
+        assert header["embedding"]["window"] == _PRESET.window_tokens
+
+    def test_mixed_model_store_refuses_export(self) -> None:
+        """A store with mixed embedding_model_id values refuses to export."""
+        store = RelationalStore(":memory:")
+        asyncio.run(store.upsert_topic("t1", "p", "T"))
+        asyncio.run(store.append(_make_memory("mixed content one")))
+        asyncio.run(
+            store.append(
+                _make_memory(
+                    "mixed content two",
+                    embedding=[0.3] * 384,
+                    embedding_model_id="fake/384-model",
+                )
+            )
+        )
+        with pytest.raises(ExchangeError, match="not uniform"):
+            export(store)
+
+    def test_reembedded_store_imports_its_own_export(self) -> None:
+        """End-to-end: re-embedded store's export re-imports with matching check."""
+        src = RelationalStore(":memory:")
+        asyncio.run(src.upsert_topic("t1", "p", "T"))
+        asyncio.run(
+            src.append(
+                _make_memory(
+                    "fake model content",
+                    embedding=[0.2] * 384,
+                    embedding_model_id="fake/384-model",
+                )
+            )
+        )
+        exported = export(src)
+
+        # Importer whose config preset differs from the store's model:
+        # the header now tells the truth, so the mismatch IS caught.
+        dst = RelationalStore(":memory:")
+        with pytest.raises(ExchangeModelMismatchError):
+            import_(exported, dst)
+        # Explicit skip of the (now meaningful) check still merges.
+        result = import_(exported, dst, require_matching_model=False)
+        assert result["memories"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Untrusted-input key validation
+# ---------------------------------------------------------------------------
+
+
+class TestKeyValidation:
+    """Import refuses keys that are not sha256(content) — no planting."""
+
+    def _rekey_memory(self, exported: bytes, content: str, new_key: str) -> bytes:
+        """Rewrite the given memory record's key in an exported blob."""
+        lines = exported.decode("utf-8").strip().split("\n")
+        records = [json.loads(line) for line in lines[1:]]
+        hit = False
+        for rec in records:
+            if rec.get("type") == "memory" and rec.get("content") == content:
+                rec["key"] = new_key
+                hit = True
+        assert hit, f"memory with content {content!r} not found in export"
+        lines[1:] = [json.dumps(rec, separators=(",", ":")) for rec in records]
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def test_wrong_key_rejected_without_planting(self) -> None:
+        """Crafted file with key ≠ sha256(content) is refused, store untouched."""
+        src = _make_fixture_store()
+        exported = export(src)
+        crafted = self._rekey_memory(exported, "content one", "f" * 64)
+
+        dst = RelationalStore(":memory:")
+        with pytest.raises(ExchangeFormatError, match="does not match"):
+            import_(crafted, dst)
+
+        counts = dst.counts()
+        assert counts["memories"] == 0
+        assert counts["topics"] == 0
+        assert counts["strands"] == 0
+
+    def test_correct_hash_key_accepted(self) -> None:
+        """A key equal to sha256(content) (Storer recipe) imports cleanly."""
+        content = "crafted content"
+        key = _content_hash(content)
+        header = {
+            "format": "tantu-export/1",
+            "embedding": {
+                "model_id": _PRESET.model_id,
+                "dim": _PRESET.dim,
+                "window": _PRESET.window_tokens,
+            },
+            "counts": {"memories": 1, "strands": 0},
+        }
+        topic = {
+            "type": "topic",
+            "topic_id": "t9",
+            "name": "Crafted Topic",
+            "project": "p",
+        }
+        memory_line = {
+            "type": "memory",
+            "key": key,
+            "content": content,
+            "provenance": {"source_uri": None, "span": None, "observed_at": None},
+            "valid_from": "2024-01-01T00:00:00+00:00",
+            "valid_to": None,
+            "topic": "t9",
+            "importance": 1.0,
+            "project": "p",
+        }
+        blob = (
+            "\n".join(
+                json.dumps(obj, separators=(",", ":"))
+                for obj in (header, topic, memory_line)
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        dst = RelationalStore(":memory:")
+        result = import_(blob, dst)
+        assert result["memories"] == 1
+        found = asyncio.run(dst.find_memory(key))
+        assert found is not None
+        assert found.content == content
+
+
+# ---------------------------------------------------------------------------
+# Vector leg blind after import
+# ---------------------------------------------------------------------------
+
+
+class TestVectorBlindState:
+    """Import result surfaces that imported memories are not vec0-indexed."""
+
+    def test_import_result_carries_vector_blind_flag(self) -> None:
+        """``vector_leg_blind`` is 1 — vector leg stays blind until re-embed."""
+        exported = export(_make_fixture_store())
+        dst = RelationalStore(":memory:")
+        result = import_(exported, dst)
+        assert result["vector_leg_blind"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Strand weight round-trip (non-breaking optional format field)
+# ---------------------------------------------------------------------------
+
+
+class TestStrandWeightRoundTrip:
+    """Non-default strand weights survive export→import; old files default 1.0."""
+
+    def test_weight_round_trips(self) -> None:
+        """A 0.25-weight strand keeps its weight through export→import."""
+        src = _make_fixture_store()
+        h1 = _content_hash("content one")
+        h3 = _content_hash("content three")
+        sid = hashlib.sha256(f"{h3}:{h1}:supersedes".encode()).hexdigest()
+        asyncio.run(src.add_strand(sid, h3, h1, "supersedes", 0.25))
+
+        exported = export(src)
+        strand_lines = [
+            json.loads(line)
+            for line in exported.decode("utf-8").strip().split("\n")[1:]
+            if json.loads(line).get("type") == "strand"
+        ]
+        weights = {
+            (r["from"], r["to"], r["strand_type"]): r["weight"] for r in strand_lines
+        }
+        assert weights[(h3, h1, "supersedes")] == 0.25
+        assert weights[(h1, _content_hash("content two"), "near")] == 1.0
+
+        dst = RelationalStore(":memory:")
+        result = import_(exported, dst)
+        assert result["strands"] == 3
+        live = {
+            (s_from, s_to, s_type): w
+            for s_from, s_to, s_type, w in asyncio.run(dst.list_strands())
+        }
+        assert live[(h3, h1, "supersedes")] == 0.25
+
+    def test_old_format_without_weight_imports_at_one(self) -> None:
+        """Strand lines from pre-field files (no ``weight``) import at 1.0."""
+        src = _make_fixture_store()
+        exported = export(src)
+
+        lines = exported.decode("utf-8").strip().split("\n")
+        records = [json.loads(line) for line in lines[1:]]
+        for rec in records:
+            if rec.get("type") == "strand":
+                rec.pop("weight", None)
+        lines[1:] = [json.dumps(rec, separators=(",", ":")) for rec in records]
+        old_format = ("\n".join(lines) + "\n").encode("utf-8")
+
+        dst = RelationalStore(":memory:")
+        result = import_(old_format, dst)
+        assert result["strands"] == 2
+        for _s_from, _s_to, _s_type, w in asyncio.run(dst.list_strands()):
+            assert w == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Running-loop guard
+# ---------------------------------------------------------------------------
+
+
+class TestRunningLoopGuard:
+    """export/import from a live running loop raise ExchangeLoopError."""
+
+    def test_export_from_running_loop_raises(self) -> None:
+        """export() inside a coroutine raises the typed loop error."""
+        store = _make_fixture_store()
+
+        async def call() -> bytes:
+            return export(store)
+
+        with pytest.raises(ExchangeLoopError, match=r"asyncio\.to_thread"):
+            asyncio.run(call())
+
+    def test_import_from_running_loop_raises(self) -> None:
+        """import_() inside a coroutine raises the typed loop error."""
+        exported = export(_make_fixture_store())
+
+        async def call() -> dict[str, int]:
+            return import_(exported, RelationalStore(":memory:"))
+
+        with pytest.raises(ExchangeLoopError, match=r"asyncio\.to_thread"):
+            asyncio.run(call())
 
 
 # ---------------------------------------------------------------------------
@@ -537,7 +838,7 @@ class TestDataclasses:
         assert s1.strand_id != s3.strand_id
 
     def test_strand_data_to_dict(self) -> None:
-        """StrandData.to_dict uses 'from' not 'from_'."""
+        """StrandData.to_dict uses 'from' not 'from_', carries weight."""
         s = StrandData(from_="a", to="b", strand_type="near")
         d = s.to_dict()
         assert "from" in d
@@ -545,6 +846,10 @@ class TestDataclasses:
         assert d["from"] == "a"
         assert d["to"] == "b"
         assert d["strand_type"] == "near"
+        assert d["weight"] == 1.0
+
+        s_half = StrandData(from_="a", to="b", strand_type="near", weight=0.5)
+        assert s_half.to_dict()["weight"] == 0.5
 
     def test_memory_data_key_field(self) -> None:
         """MemoryData uses 'key' field for the content hash."""
@@ -605,7 +910,7 @@ class TestExchangeFileAdapter:
         assert b"tantu-export/1" in result
 
     def test_import_from_bytes_returns_dict(self) -> None:
-        """Core import returns dict with counts."""
+        """Core import returns dict with counts + vector-blind flag."""
         src = _make_fixture_store()
         exported = export(src)
         dst = RelationalStore(":memory:")
@@ -616,4 +921,5 @@ class TestExchangeFileAdapter:
             "memories",
             "memories_skipped",
             "strands",
+            "vector_leg_blind",
         }
