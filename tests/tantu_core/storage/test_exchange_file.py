@@ -19,45 +19,57 @@ from pathlib import Path
 
 import pytest
 
+from tantu_core import config as _config
 from tantu_core.exchange import export as _core_export
 from tantu_core.storage.exchange_file import ExchangeFile
 from tantu_core.storage.relational_store import RelationalStore
 from tantu_core.types import Memory
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+# Fixture memories use the ACTIVE CONFIG PRESET's model_id/dim so that
+# store-derived export headers match the config preset the import check
+# compares against (default ``require_matching_model=True`` path).
+_PRESET = _config.get_settings().active
+
+
+def _content_hash(content: str) -> str:
+    """sha256(content) — same recipe as ``Storer._content_hash``."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def _make_fixture_store() -> RelationalStore:
-    """Create a fixture store with topics, memories, and strands."""
+    """Create a fixture store with topics, memories, and strands.
+
+    Memories carry content-derived ids (memory_id IS sha256(content) —
+    the Storer invariant) and the preset embedding model/dim.
+    """
     store = RelationalStore(":memory:")
     asyncio.run(store.upsert_topic("t1", "test-proj", "Test Topic"))
     asyncio.run(store.upsert_topic("t2", "test-proj", "Other Topic"))
 
     mem1 = Memory(
-        memory_id="mem-1",
+        memory_id=_content_hash("first memory"),
         project="test-proj",
         topic_id="t1",
         content="first memory",
-        embedding=[0.1] * 10,
-        idempotency_key="mem-1",
-        embedding_model_id="mxbai",
+        embedding=[0.1] * _PRESET.dim,
+        idempotency_key=_content_hash("first memory"),
+        embedding_model_id=_PRESET.model_id,
     )
     mem2 = Memory(
-        memory_id="mem-2",
+        memory_id=_content_hash("second memory"),
         project="test-proj",
         topic_id="t2",
         content="second memory",
-        embedding=[0.2] * 10,
-        idempotency_key="mem-2",
-        embedding_model_id="mxbai",
+        embedding=[0.2] * _PRESET.dim,
+        idempotency_key=_content_hash("second memory"),
+        embedding_model_id=_PRESET.model_id,
     )
     asyncio.run(store.append(mem1))
     asyncio.run(store.append(mem2))
 
-    sid = hashlib.sha256(b"mem-1:mem-2:near").hexdigest()
-    asyncio.run(store.add_strand(sid, "mem-1", "mem-2", "near"))
+    h1, h2 = mem1.memory_id, mem2.memory_id
+    sid = hashlib.sha256(f"{h1}:{h2}:near".encode()).hexdigest()
+    asyncio.run(store.add_strand(sid, h1, h2, "near"))
 
     return store
 
@@ -174,6 +186,6 @@ class TestExchangeFileRoundTrip:
             assert result["strands"] == 1
             assert result["topics"] == 2
 
-            found = asyncio.run(dst.find_memory("mem-1"))
+            found = asyncio.run(dst.find_memory(_content_hash("first memory")))
             assert found is not None
             assert found.content == "first memory"

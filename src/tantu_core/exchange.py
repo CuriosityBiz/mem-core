@@ -29,8 +29,15 @@ Memory line:
 
 Strand line:
     {"type": "strand", "from": "<memory_id>", "to": "<memory_id>",
-     "strand_type": "near|caused|supersedes"}
+     "strand_type": "near|caused|supersedes",
+     "weight": <float>}   (optional; default 1.0 when omitted)
     (strand_id omitted — deterministic from from+to+type).
+
+    ``weight`` is a NON-BREAKING optional field: readers of older files
+    default to 1.0 (exactly the pre-field behaviour) and older readers
+    ignore the unknown key.  Because the field is optional with a
+    backward-compatible default, tantu-export/1 stays at version /1 —
+    bumping to /2 would needlessly break interop for both directions.
 
 Line ordering: header first; remaining lines sorted by
 ``(type, sort_key)`` where sort_key is topic_id for topics,
@@ -44,9 +51,15 @@ JSON encoding: ``json.dumps(obj, ensure_ascii=False, separators=(",", ":"))``
 Exception hierarchy
 -------------------
 ``ExchangeError`` — base for all exchange failures.
-``ExchangeFormatError`` — malformed NDJSON, missing header, bad fields.
+``ExchangeFormatError`` — malformed NDJSON, missing header, bad fields,
+    or a memory ``key`` that does not match ``sha256(content)``
+    (exchange data is untrusted input — keys are verified, never
+    trusted).
 ``ExchangeModelMismatchError`` — header embedding info differs from active
     config preset (signals re-embed requirement).
+``ExchangeLoopError`` — export/import called from inside a running
+    event loop (they are sync-only; async callers must offload via
+    ``asyncio.to_thread``).
 
 Design source: design.md §12.
 """
@@ -197,6 +210,21 @@ class ExchangeModelMismatchError(ExchangeError):
         )
 
 
+class ExchangeLoopError(ExchangeError):
+    """Exchange function invoked from inside a running event loop.
+
+    ``export``/``import_`` are intentionally synchronous.  The previous
+    thread-pool shim drove the shared sqlite3.Connection from ad-hoc
+    worker threads on fresh event loops — interleaved writes and loop
+    churn for any async caller.  There is no async caller today (MCP
+    does not call exchange; the CLI calls it synchronously), so
+    offloading is the async caller's job::
+
+        await asyncio.to_thread(export, store)
+        await asyncio.to_thread(import_, data, store)
+    """
+
+
 # ---------------------------------------------------------------------------
 # Format dataclasses (frozen, slot-allocated for memory efficiency)
 # ---------------------------------------------------------------------------
@@ -233,11 +261,15 @@ class StrandData:
         from_: Source memory_id (content hash).
         to: Target memory_id (content hash).
         strand_type: Link type — ``"near"``, ``"caused"``, or ``"supersedes"``.
+    weight: Link weight (default 1.0).  Optional in the format: old files
+        without the field import at 1.0; new files always carry it so
+        non-default weights survive export→import round trips.
     """
 
     from_: str
     to: str
     strand_type: str
+    weight: float = 1.0
 
     @property
     def strand_id(self) -> str:
@@ -246,13 +278,19 @@ class StrandData:
             f"{self.from_}:{self.to}:{self.strand_type}".encode()
         ).hexdigest()
 
-    def to_dict(self) -> dict[str, str]:
-        """Convert to dict for JSON serialization (strands use 'from', not 'from_')."""
+    def to_dict(self) -> dict[str, str | float]:
+        """Convert to dict for JSON serialization (strands use 'from', not 'from_').
+
+        ``weight`` is always emitted (default 1.0) — an explicit field
+        keeps exports self-describing, while import still defaults 1.0
+        for files that omit it.
+        """
         return {
             "type": "strand",
             "from": self.from_,
             "to": self.to,
             "strand_type": self.strand_type,
+            "weight": self.weight,
         }
 
 
@@ -333,7 +371,11 @@ def export(
         - ``format``: Always ``"tantu-export/1"``.
         - ``tantu_version``: Package version from tantu_core.__version__.
         - ``exported_at``: ISO-8601 UTC timestamp (auto-generated if None).
-        - ``embedding``: Active preset model_id, dim, window_tokens.
+        - ``embedding``: The STORE's actual embedding model — the
+          memories' common ``embedding_model_id`` and vector length, or
+          the active config preset when the store is empty.  ``window``
+          is not stored per memory, so it always comes from the active
+          config preset.
         - ``counts``: Row counts for memories and strands.
 
     Memory lines omit ``embedding`` by default; include with
@@ -354,7 +396,10 @@ def export(
         NDJSON bytes (UTF-8 encoded).
 
     Raises:
-        ExchangeError: If store methods fail or data is inconsistent.
+        ExchangeError: If store methods fail or data is inconsistent
+            (including a store whose memories carry mixed
+            ``embedding_model_id`` values — run re-embed first).
+        ExchangeLoopError: If called from inside a running event loop.
     """
     settings = _config.get_settings()
     preset = settings.active
@@ -369,14 +414,44 @@ def export(
     memories: list[Memory] = asyncio_run(store.list_memories())
     strands: list[tuple[str, str, str, float]] = asyncio_run(store.list_strands())
 
+    # Header model/dim describe the STORE's embeddings, never the active
+    # config preset: a store re-embedded under a different model must
+    # export that model's coordinates, otherwise the importer's
+    # require_matching_model check is vacuous whenever exporter and
+    # importer happen to share config.  Uniformity is enforced (same
+    # discipline as reembed step 2) — a mixed-model store refuses to
+    # export rather than silently describe only one of its models.
+    if memories:
+        model_ids = {m.embedding_model_id for m in memories}
+        if len(model_ids) != 1:
+            raise ExchangeError(
+                "store embedding_model_id values are not uniform: "
+                f"{sorted(model_ids)} — run re-embed before exporting"
+            )
+        dims = {len(m.embedding or []) for m in memories}
+        if len(dims) != 1:
+            raise ExchangeError(
+                f"store embedding vector lengths are not uniform: {sorted(dims)} "
+                "— refusing to export a header that would misdescribe half "
+                "the store"
+            )
+        header_model_id = next(iter(model_ids))
+        header_dim = next(iter(dims))
+    else:
+        # Empty store: nothing on disk to describe — fall back to config.
+        header_model_id = preset.model_id
+        header_dim = preset.dim
+
     # Build header.
     header = {
         "format": "tantu-export/1",
         "tantu_version": __version__,
         "exported_at": exported_at,
         "embedding": {
-            "model_id": preset.model_id,
-            "dim": preset.dim,
+            # window is not stored per memory — config preset is the only
+            # available source (documented in the format spec above).
+            "model_id": header_model_id,
+            "dim": header_dim,
             "window": preset.window_tokens,
         },
         "counts": {
@@ -425,9 +500,11 @@ def export(
             d.pop("embedding", None)
         records.append(d)
 
-    # Strands.
-    for source_id, target_id, link_type, _weight in strands:
-        strand = StrandData(from_=source_id, to=target_id, strand_type=link_type)
+    # Strands — weight now round-trips (format-optional field).
+    for source_id, target_id, link_type, weight in strands:
+        strand = StrandData(
+            from_=source_id, to=target_id, strand_type=link_type, weight=weight
+        )
         d = strand.to_dict()
         records.append(d)
 
@@ -455,7 +532,24 @@ def import_(
     - Topics: upsert (insert or update by topic_id).
     - Memories: insert with ON CONFLICT(idempotency_key) DO NOTHING.
       Duplicate keys are skipped (counted in ``memories_skipped``).
-    - Strands: inserted (INSERT OR IGNORE equivalent via key collision).
+    - Strands: inserted (INSERT OR IGNORE equivalent via key collision),
+      with the format's optional ``weight`` field (default 1.0 when the
+      file omits it — tantu-export/1 files predating the field).
+
+    Key validation: exchange data is untrusted input.  Every memory
+    record's ``key`` is recomputed as ``sha256(content)`` (the exact
+    recipe :meth:`tantu_core.storer.Storer._content_hash` uses) and the
+    import refuses any mismatch — a crafted file cannot break the
+    content-derived-id invariant or plant duplicate-looking identities.
+    Validation runs before any store mutation, so a rejected file
+    leaves the store untouched.
+
+    Vector leg: exchange never wires a VectorIndex.  Imported memories
+    are stored relationally (with their vectors when ``with_vectors``
+    was used at export) but are NOT indexed into vec0, so the vector
+    search leg stays blind until the next re-embed run re-indexes them.
+    The result carries ``"vector_leg_blind": 1`` so callers cannot
+    mistake lexical-only recall for full hybrid coverage.
 
     Model validation: when ``require_matching_model=True`` (default),
     the header's embedding info is compared against the active config
@@ -476,11 +570,16 @@ def import_(
             - ``"memories"``: New memories inserted.
             - ``"memories_skipped"``: Duplicates (already existed).
             - ``"strands"``: Total strands processed.
+            - ``"vector_leg_blind"``: Always 1 — imported memories are
+              not indexed into vec0; the vector search leg requires a
+              re-embed run before it sees this data.
 
     Raises:
-        ExchangeFormatError: If NDJSON is malformed or header is invalid.
+        ExchangeFormatError: If NDJSON is malformed or header is invalid,
+            or if a memory ``key`` does not match ``sha256(content)``.
         ExchangeModelMismatchError: If model/dim/window mismatch and
             ``require_matching_model=True``.
+        ExchangeLoopError: If called from inside a running event loop.
     """
     # Parse NDJSON — header must be first line.
     try:
@@ -553,6 +652,23 @@ def import_(
     # Count totals before import (for return value).
     n_topics = len(topic_records)
     n_strands = len(strand_records)
+
+    # Untrusted-input key validation BEFORE any store mutation: every
+    # memory key must equal sha256(content), recomputed with the exact
+    # recipe Storer._content_hash uses.  A crafted file with a wrong
+    # key would otherwise break the content-derived-id invariant and
+    # plant identities no Storer write could ever produce.  Checking
+    # the whole file first means a rejected import leaves the store
+    # fully untouched (no partial topics/memories/strands).
+    for i, rec in enumerate(memory_records):
+        content = rec.get("content", "")
+        expected = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if rec.get("key", "") != expected:
+            raise ExchangeFormatError(
+                f"memory key {rec.get('key', '')!r} does not match "
+                f"sha256(content) ({expected}) — refusing import "
+                "(keys are content-derived, never trusted)"
+            )
 
     # Upsert topics first (FK prerequisite for memories).
     for rec in topic_records:
@@ -644,11 +760,17 @@ def import_(
             )
         )
 
+    # Imported memories are NOT indexed into vec0 — this flow never
+    # wires a VectorIndex, so the vector search leg is blind until the
+    # next re-embed run indexes the stored embeddings.  Surfacing that
+    # state prevents callers from mistaking lexical-only recall for
+    # full hybrid coverage over the imported data.
     return {
         "topics": n_topics,
         "memories": n_memories,
         "memories_skipped": n_memories_skipped,
         "strands": n_strands,
+        "vector_leg_blind": 1,
     }
 
 
@@ -680,7 +802,7 @@ def sync(store: ExchangeStore, *, direction: str = "push") -> dict[str, int]:
 
 
 def asyncio_run(coro: Any) -> Any:
-    """Run an async coroutine in a fresh event loop.
+    """Run an async coroutine on a fresh event loop — sync contexts only.
 
     Used by export/import to call async store methods (bulk readers,
     append, upsert) from the sync function body.
@@ -692,21 +814,23 @@ def asyncio_run(coro: Any) -> Any:
         The coroutine's return value.
 
     Raises:
-        RuntimeError: If no event loop is available.
+        ExchangeLoopError: If a live running event loop is detected.
+            Exchange functions are sync-only; async callers must
+            offload via ``asyncio.to_thread``.  The previous
+            ThreadPoolExecutor shim (fresh pool + fresh loop per store
+            call, driving the shared sqlite3.Connection from yet
+            another thread) was removed — it risked interleaved writes
+            and loop churn for any async caller.
     """
     import asyncio as _asyncio
 
     try:
-        loop = _asyncio.get_running_loop()
+        _asyncio.get_running_loop()
     except RuntimeError:
-        loop = None
-
-    if loop and loop.is_running():
-        # We're inside an async context — use create_task pattern.
-        # This shouldn't happen in normal usage, but handle gracefully.
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            future = pool.submit(_asyncio.run, coro)
-            return future.result()
-    return _asyncio.run(coro)
+        # No running loop — safe to spin a fresh one for the coroutine.
+        return _asyncio.run(coro)
+    raise ExchangeLoopError(
+        "exchange import/export are synchronous and cannot run inside a "
+        "live event loop; async callers must offload via "
+        "asyncio.to_thread (export, store) / asyncio.to_thread(import_, ...)"
+    )
