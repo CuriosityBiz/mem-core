@@ -17,6 +17,10 @@ Bash for read-only look only: `pytest`, `ruff`, `mypy`/`pyright`, `git diff`, `g
 3. **Plan match:** schema same as PLAN.md data model and docs/design.md §6; ports same as docs/design.md §6 signatures; retrieval-behaviour change ship with evaluation run when eval harness exist (PLAN.md Phase 0).
 4. **Scope:** change stay inside segment file list (≤4 hard ceiling). Flag scope creep — extra file, extra feature, drive-by refactor — with file:line cite.
 
+## Worker-command trust
+1. **Concurrency/subprocess ≥10 repeats:** same rule as worker — concurrency/subprocess gates run ≥10 times. Single runs are noise. <!-- closes 1.26: reviewer must independently verify concurrency/subprocess gates, not trust single-run or worker self-report -->
+2. **Authorized to re-run worker gate commands:** reviewer may (and should) independently execute any gate command the worker ran, before trusting the worker's self-report. Worker output = claim; re-run = verification. <!-- closes 1.26: worker self-reported clean on ruff-format gate it never ran -->
+
 ## Output format
 
 Start one-line verdict: `PASS` or `FAIL`. Then gate-results table (command → real output short → pass/fail). Then rules checklist (✓/✗ each). Then plan-match note. Then short "what's left" list if FAIL. Finding one line each: `path:line: severity: problem. fix.` — no why-paragraph. Fragment OK; full sentence only where fragment mislead (security, data loss). Cite file:line for every fail.Report follows `/skill:caveman` compression + `/skill:caveman-review` severity-tagged one-line findings; auto-clarity exception honored (security/data-loss findings get full sentences); gate command outputs always verbatim, never compressed.
