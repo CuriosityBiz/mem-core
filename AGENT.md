@@ -73,10 +73,10 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.21 — stale-hit/miss breakdown — done 2026-10-25 (eval/analysis.py: mechanical taxonomy hit/retrieval_miss/stale_collision; REAL mxbai layer2 run: 9 hit / 5 miss / 1 stale, 0.6000 ↔ published 0.5333 reconciled (2 partial-gold pairs); 1 fix round: fake-embedder fabrication + id-map rowid bug caught by reviewer)
 - [ ] 1.22 — external validation *(stretch → EVAL PR track per 2026-10-25 PR strategy: rebase feat/1.22-external-validation onto the eval PR branch after 1.28; adapter code gated, real-run smoke on the lemonade-embed engine)*
 - [ ] 1.23 — eval hygiene *(PAUSED mid-scout 2026-10-25; → EVAL PR track; bullets ride 1.28's rewrite — EMBEDDING_DIM dissolves; branch deleted, nothing built)*
-- [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin)
+- [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin) ← NEXT
 - [ ] 1.25 — segment discipline rules (meta: verbatim gate proof, per-bullet prose checks, own-wiring-first repro, ≥10-repeat concurrency, scout-is-supplement)
 - [x] 1.26 — vec0 scoped-KNN fix — done 2026-10-25 (scope columns pushed into vec0 DDL, k applies after scope; migration waived per user — in-code rebuild_for_scope() upgrade; 1 fix round: ruff format on test file)
-- [ ] 1.27 — provider factory + interface map *(CORE PR #2: engine-keyed factory in embedding/ + rank/; stack.md port table; cli/mcp/reembed wiring swap)* ← NEXT
+- [x] 1.27 — provider factory + interface map — done 2026-10-25 (build_embedding_provider/build_reranker engine-keyed factories, stack.md 10-port table, cli rewired; mcp.py/reembed.py zero-diff confirmed findings; 1 fix round: union return type, suppressions dropped)
 - [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)*
 
 ## PR strategy (decided 2026-10-25 — B→C, user)

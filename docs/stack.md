@@ -8,6 +8,21 @@ The active dependency catalogue for the Python reference implementation, mirrori
 
 ## 0. The port list — the battery slots
 
+Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters live in adapter modules, selected at runtime from config.  This table lists all 10 ports with their adapters and variant back-ends.
+
+| # | Port (Protocol) | Adapter file | Variant back-ends | Factory | Default |
+|---|---|---|---|---|---|
+| 1 | `EmbeddingProvider` | `embedding/sentence_transformers_provider.py`, `embedding/openai_provider.py` | `sentence_transformers` (torch in-process), `openai` (httpx, /v1/embeddings), Ollama shim, TEI server | `build_embedding_provider(preset)` | `sentence_transformers` (preset.engine default) |
+| 2 | `MemoryStore` | `storage/relational_store.py` | stdlib sqlite3 (WAL, FTS5, sqlite-vec) | — (direct construction) | sqlite3 |
+| 3 | `LexicalIndex` | `lexical/fts5_index.py` | SQLite FTS5, tantivy (Lucene-grade) | — (direct construction) | FTS5 |
+| 4 | `VectorIndex` | `vector/sqlite_vec_index.py` | sqlite-vec, exact-scan fallback | — (direct construction) | sqlite-vec |
+| 5 | `FusionPolicy` | `fusion/rrf_fusion.py` | RRF, custom weighted fusion | — (direct construction) | RRF |
+| 6 | `QueryPreProcessor` | *(inline in providers)* | query prefix from preset | — (no separate adapter yet) | prefix from preset |
+| 7 | `Reranker` | `rank/openai_reranker.py` | `openai` (httpx, /v1/rerank) | `build_reranker(model_id, engine="openai")` | — (optional, cut Phase 0) |
+| 8 | `SessionSource` | `source/source_pi.py` | Pi (Claude Code transcripts), filesystem, wiki, web | — (direct construction) | PiSessionSource |
+| 9 | `Classifier` | *(pending — eval-gated)* | provenance-derived default, SetFit, nearest-label | — (direct construction) | provenance-derived |
+| 10 | `Exchange` | `exchange.py` | file (NDJSON), git, S3 (future) | — (direct construction) | file NDJSON |
+
 | Port (Protocol in tantu_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
 |---|---|---|---|
 | `EmbeddingProvider` | sentence-transformers (PyTorch in-process) | Ollama, TEI/other servers, fastembed (ONNX) | sentence-transformers 6.1.0, torch 2.14.1 (0.19 swap, 2026-10-20) |
