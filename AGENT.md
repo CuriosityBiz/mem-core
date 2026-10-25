@@ -71,10 +71,19 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.19.1 — layout refactor — done 2026-10-25 (test_lazy_no_torch subprocess-isolated — laziness invariant now in subprocess; exchange_file in storage/ by ruling; eval tests eval_test_* prefix; 2 fix rounds: skip-guard blocker + hardcoded cwd)
 - [x] 1.19.2 — OpenAI-compatible providers — done 2026-10-25 (842 tests cov 95.59; file = embedding/openai_provider.py — plan filename note: shorthand; 2 fix rounds: batch_size→settings, live warning validator, reranker rstrip; live smoke: dim 1024 vs lemonade :13305, rerank ordered; httpx promoted)
 - [x] 1.21 — stale-hit/miss breakdown — done 2026-10-25 (eval/analysis.py: mechanical taxonomy hit/retrieval_miss/stale_collision; REAL mxbai layer2 run: 9 hit / 5 miss / 1 stale, 0.6000 ↔ published 0.5333 reconciled (2 partial-gold pairs); 1 fix round: fake-embedder fabrication + id-map rowid bug caught by reviewer)
-- [ ] 1.22 — external validation *(stretch, carried from 0.18; adapter code gated on feat/1.22-external-validation, committed; real-run smoke pending engine — runs ONCE on the lemonade-embed engine; rebase brings both test files into tests/eval/ layout)* ← NEXT
-- [ ] 1.23 — eval hygiene (PARKED items: EMBEDDING_DIM flip, stale docstrings, type-ignore cleanup)
+- [ ] 1.22 — external validation *(stretch → EVAL PR track per 2026-10-25 PR strategy: rebase feat/1.22-external-validation onto the eval PR branch after 1.28; adapter code gated, real-run smoke on the lemonade-embed engine)*
+- [ ] 1.23 — eval hygiene *(PAUSED mid-scout 2026-10-25; → EVAL PR track; bullets ride 1.28's rewrite — EMBEDDING_DIM dissolves; branch deleted, nothing built)*
 - [ ] 1.24 — orchestrator protocol bugs (meta: seg-run main-merge, archive doc links, 27B→35B, depends-markers, glm pin)
 - [ ] 1.25 — segment discipline rules (meta: verbatim gate proof, per-bullet prose checks, own-wiring-first repro, ≥10-repeat concurrency, scout-is-supplement)
+- [ ] 1.26 — vec0 scoped-KNN fix *(CORE PR #2: `mv.k` caps candidates pre-scope-filter — probe-confirmed 20-B/2-A fixture; metadata/partition columns + numbered migration)* ← NEXT
+- [ ] 1.27 — provider factory + interface map *(CORE PR #2: engine-keyed factory in embedding/ + rank/; stack.md port table; cli/mcp/reembed wiring swap)*
+- [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)*
+
+## PR strategy (decided 2026-10-25 — B→C, user)
+
+- PR #2 (core) lands with 1.26 + 1.27 folded in; no history surgery on feat/phase1.
+- Second PR (eval PR) carries 1.28 + rebased 1.22 + 1.23 residues; cut after phase branch lands.
+- Phase-merge preconditions to main: 1.26 + 1.27 landed; PR #2 blocker triage recorded (fix in wave or parked, each with a decision).
 
 ## Segment execution
 
