@@ -279,9 +279,7 @@ class TestScopePushdownEquivalence:
         try:
             for mid, proj, tid, seed in configs:
                 emb = _fake_embedding(seed, _DIM)
-                asyncio.run(
-                    vec_idx.index_memory(mid, emb, project=proj, topic_id=tid)
-                )
+                asyncio.run(vec_idx.index_memory(mid, emb, project=proj, topic_id=tid))
 
             exact_idx = ExactScanIndex(db_path, dim=_DIM)
             try:
@@ -290,9 +288,7 @@ class TestScopePushdownEquivalence:
                 # Unscoped: both should return all 6.
                 v_hits = asyncio.run(vec_idx.search(query, k=10))
                 e_hits = asyncio.run(exact_idx.search(query, k=10))
-                assert [h.memory_id for h in v_hits] == [
-                    h.memory_id for h in e_hits
-                ]
+                assert [h.memory_id for h in v_hits] == [h.memory_id for h in e_hits]
 
                 # Project scope proj-a: vec0 should match exact-scan.
                 v_a = asyncio.run(
@@ -303,9 +299,7 @@ class TestScopePushdownEquivalence:
                 )
                 v_ids = [h.memory_id for h in v_a]
                 e_ids = [h.memory_id for h in e_a]
-                assert v_ids == e_ids, (
-                    f"proj-a mismatch: vec0={v_ids}, exact={e_ids}"
-                )
+                assert v_ids == e_ids, f"proj-a mismatch: vec0={v_ids}, exact={e_ids}"
 
                 # Project scope proj-b.
                 v_b = asyncio.run(
@@ -314,9 +308,7 @@ class TestScopePushdownEquivalence:
                 e_b = asyncio.run(
                     exact_idx.search(query, k=10, scope=Scope(project="proj-b"))
                 )
-                assert [h.memory_id for h in v_b] == [
-                    h.memory_id for h in e_b
-                ]
+                assert [h.memory_id for h in v_b] == [h.memory_id for h in e_b]
             finally:
                 exact_idx.close()
         finally:
@@ -369,26 +361,20 @@ class TestScopePushdownEquivalence:
         try:
             for mid, proj, tid, seed in configs:
                 emb = _fake_embedding(seed, _DIM)
-                asyncio.run(
-                    vec_idx.index_memory(mid, emb, project=proj, topic_id=tid)
-                )
+                asyncio.run(vec_idx.index_memory(mid, emb, project=proj, topic_id=tid))
 
             exact_idx = ExactScanIndex(db_path, dim=_DIM)
             try:
                 query = _fake_embedding(99, _DIM)
 
                 # Topic scope t1: should return mem-a, mem-b.
-                v_t = asyncio.run(
-                    vec_idx.search(query, k=10, scope=Scope(topic="t1"))
-                )
+                v_t = asyncio.run(vec_idx.search(query, k=10, scope=Scope(topic="t1")))
                 e_t = asyncio.run(
                     exact_idx.search(query, k=10, scope=Scope(topic="t1"))
                 )
                 v_ids = sorted(h.memory_id for h in v_t)
                 e_ids = sorted(h.memory_id for h in e_t)
-                assert v_ids == e_ids, (
-                    f"topic-t1 mismatch: vec0={v_ids}, exact={e_ids}"
-                )
+                assert v_ids == e_ids, f"topic-t1 mismatch: vec0={v_ids}, exact={e_ids}"
 
                 # Both+topic scope.
                 v_bt = asyncio.run(
@@ -405,9 +391,7 @@ class TestScopePushdownEquivalence:
                         scope=Scope(project="proj-a", topic="t1"),
                     )
                 )
-                assert [h.memory_id for h in v_bt] == [
-                    h.memory_id for h in e_bt
-                ]
+                assert [h.memory_id for h in v_bt] == [h.memory_id for h in e_bt]
             finally:
                 exact_idx.close()
         finally:
@@ -480,10 +464,17 @@ class TestRebuildUpgrade:
                     "(memory_id, project, topic_id, content, embedding, "
                     "idempotency_key, embedding_model_id, valid_from, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (mid, "proj-x", "t1", f"content {mid}", blob,
-                     f"idem-{mid}", "fake-0",
-                     "2025-01-01T00:00:00+00:00",
-                     "2025-01-01T00:00:00+00:00"),
+                    (
+                        mid,
+                        "proj-x",
+                        "t1",
+                        f"content {mid}",
+                        blob,
+                        f"idem-{mid}",
+                        "fake-0",
+                        "2025-01-01T00:00:00+00:00",
+                        "2025-01-01T00:00:00+00:00",
+                    ),
                 )
             vec_idx._conn.commit()
 
@@ -505,9 +496,7 @@ class TestRebuildUpgrade:
         vec_idx2 = SqliteVecIndex(db_path, dim=_DIM)
         try:
             count = asyncio.run(vec_idx2.rebuild_for_scope())
-            assert count == 3, (
-                f"Expected 3 repopulated rows, got {count}"
-            )
+            assert count == 3, f"Expected 3 repopulated rows, got {count}"
             assert asyncio.run(vec_idx2.indexed()) == 3
 
             # Post-rebuild search results match pre-rebuild.
@@ -530,9 +519,7 @@ class TestRebuildUpgrade:
             # Scoped queries now work (new columns available).
             # Memories were repopulated with project="proj-x".
             scope_hits = asyncio.run(
-                vec_idx2.search(
-                    query, k=10, scope=Scope(project="proj-x")
-                )
+                vec_idx2.search(query, k=10, scope=Scope(project="proj-x"))
             )
             assert len(scope_hits) == 3, (
                 f"proj-x scope should return 3, got {len(scope_hits)}"
@@ -540,9 +527,7 @@ class TestRebuildUpgrade:
 
             # Scope that matches no memories.
             empty_scope = asyncio.run(
-                vec_idx2.search(
-                    query, k=10, scope=Scope(project="proj-z")
-                )
+                vec_idx2.search(query, k=10, scope=Scope(project="proj-z"))
             )
             assert len(empty_scope) == 0
         finally:
@@ -585,27 +570,21 @@ class TestIndexMemoryWithScope:
 
             # Scoped search by project: proj-x returns m1, m3.
             hits_x = asyncio.run(
-                vec_idx.search(
-                    [0.15] * _DIM, k=10, scope=Scope(project="proj-x")
-                )
+                vec_idx.search([0.15] * _DIM, k=10, scope=Scope(project="proj-x"))
             )
             x_ids = sorted(h.memory_id for h in hits_x)
             assert x_ids == ["m1", "m3"], f"proj-x scope returned {x_ids}"
 
             # Scoped search by project: proj-y returns m2.
             hits_y = asyncio.run(
-                vec_idx.search(
-                    [0.15] * _DIM, k=10, scope=Scope(project="proj-y")
-                )
+                vec_idx.search([0.15] * _DIM, k=10, scope=Scope(project="proj-y"))
             )
             y_ids = [h.memory_id for h in hits_y]
             assert y_ids == ["m2"], f"proj-y scope returned {y_ids}"
 
             # Scoped search by topic: t1 returns m1.
             hits_t1 = asyncio.run(
-                vec_idx.search(
-                    [0.15] * _DIM, k=10, scope=Scope(topic="t1")
-                )
+                vec_idx.search([0.15] * _DIM, k=10, scope=Scope(topic="t1"))
             )
             assert len(hits_t1) == 1
             assert hits_t1[0].memory_id == "m1"
@@ -714,18 +693,14 @@ class TestKNNAfterScope:
                 norm = math.sqrt(sum(v * v for v in emb))
                 emb = [v / norm for v in emb]
                 asyncio.run(
-                    vec_idx.index_memory(
-                        f"b-{i}", emb, project="proj-b", topic_id="t2"
-                    )
+                    vec_idx.index_memory(f"b-{i}", emb, project="proj-b", topic_id="t2")
                 )
             for i in range(2):
                 emb = [0.9, 0.9, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
                 norm = math.sqrt(sum(v * v for v in emb))
                 emb = [v / norm for v in emb]
                 asyncio.run(
-                    vec_idx.index_memory(
-                        f"a-{i}", emb, project="proj-a", topic_id="t1"
-                    )
+                    vec_idx.index_memory(f"a-{i}", emb, project="proj-a", topic_id="t1")
                 )
 
             query = [0.7, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -734,9 +709,7 @@ class TestKNNAfterScope:
             hits = asyncio.run(
                 vec_idx.search(query, k=3, scope=Scope(project="proj-a"))
             )
-            assert len(hits) == 2, (
-                f"proj-a scoped k=3 should return 2, got {len(hits)}"
-            )
+            assert len(hits) == 2, f"proj-a scoped k=3 should return 2, got {len(hits)}"
 
             # Scoped k=3 on proj-b (5 members) → returns 3.
             hits_b = asyncio.run(
