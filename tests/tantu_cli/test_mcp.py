@@ -572,3 +572,95 @@ def test_save_invalid_provider(tmp_db: Path) -> None:
             assert "Use 'config' or 'fake'" in text
 
     asyncio.run(_check())
+
+
+# ---------------------------------------------------------------------------
+# Project scoping — unscoped default (1.32)
+# ---------------------------------------------------------------------------
+
+
+def test_recall_unscoped_default(tmp_db: Path) -> None:
+    """tantu_recall default (project="") searches all projects (regression guard).
+
+    Saves memories in two projects (alpha, beta). Calling tantu_recall
+    WITHOUT a project arg hits the "alpha" memory via unscoped default.
+    Calling with explicit project="beta" excludes the alpha memory.
+    """
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            # Save memory in project "alpha"
+            save_alpha = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": "Alpha-only secret: the password is foobar.",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "alpha",
+                },
+            )
+            assert save_alpha.is_error is False, save_alpha.content
+            alpha_ids = [
+                line.strip()
+                for line in save_alpha.content[0].text.strip().split("\n")
+                if line.strip()
+            ]
+            alpha_id = alpha_ids[0]
+
+            # Save memory in project "beta"
+            save_beta = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": "Beta-only secret: the password is bazqux.",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "beta",
+                },
+            )
+            assert save_beta.is_error is False, save_beta.content
+            beta_ids = [
+                line.strip()
+                for line in save_beta.content[0].text.strip().split("\n")
+                if line.strip()
+            ]
+            beta_id = beta_ids[0]
+
+            # Recall WITHOUT project arg → unscoped default → should hit BOTH
+            recall_unscoped = await client.call_tool(
+                "tantu_recall",
+                {
+                    "query": "password",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                },
+            )
+            assert recall_unscoped.is_error is False
+            unscoped_text = recall_unscoped.content[0].text
+            assert alpha_id in unscoped_text, (
+                f"Unscoped default missed alpha memory in: {unscoped_text}"
+            )
+            assert beta_id in unscoped_text, (
+                f"Unscoped default missed beta memory in: {unscoped_text}"
+            )
+
+            # Recall with explicit project="beta" → should NOT hit alpha
+            recall_beta = await client.call_tool(
+                "tantu_recall",
+                {
+                    "query": "password",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "beta",
+                },
+            )
+            assert recall_beta.is_error is False
+            beta_text = recall_beta.content[0].text
+            assert beta_id in beta_text, (
+                f"Explicit project=beta missed beta memory in: {beta_text}"
+            )
+            assert alpha_id not in beta_text, (
+                f"Explicit project=beta incorrectly matched alpha memory"
+                f" in: {beta_text}"
+            )
+
+    asyncio.run(_check())

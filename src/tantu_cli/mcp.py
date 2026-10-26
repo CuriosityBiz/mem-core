@@ -9,7 +9,7 @@ Exposes four thin tools over tantu_core:
 
 All tools accept optional ``db`` (default "tantu.db"),
 ``provider`` (default "config", "fake" or "config"), and
-``project`` (default "default") parameters.
+``project`` (default varies by tool — see each tool's docstring) parameters.
 
 Tool bodies are thin: argument handling + core calls + string formatting.
 No math, SQL, or hashing in tool bodies.
@@ -67,7 +67,7 @@ async def tantu_recall(
     query: str = "",
     db: str = "tantu.db",
     provider: str = "config",
-    project: str = "default",
+    project: str = "",
     k: int | None = None,
 ) -> str:
     """Search the tantu memory store for relevant memories.
@@ -79,7 +79,8 @@ async def tantu_recall(
         db: Path to the SQLite database file (default: "tantu.db").
         provider: Embedding provider — "config" (real ST) or "fake"
             (offline deterministic).
-        project: Project scope for search filtering.
+        project: Project scope for search filtering. Default ""
+            (global/unscoped — searches all projects).
         k: Number of results to return (default from config).
     """
     try:
