@@ -78,6 +78,9 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.26 — vec0 scoped-KNN fix — done 2026-10-25 (scope columns pushed into vec0 DDL, k applies after scope; migration waived per user — in-code rebuild_for_scope() upgrade; 1 fix round: ruff format on test file)
 - [x] 1.27 — provider factory + interface map — done 2026-10-25 (build_embedding_provider/build_reranker engine-keyed factories, stack.md 10-port table, cli rewired; mcp.py/reembed.py zero-diff confirmed findings; 1 fix round: union return type, suppressions dropped)
 - [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* ← NEXT (first buildable segment of the eval PR track — cut the eval PR branch from the landed phase branch after PR #2 merges)
+- [ ] 1.29 — CLI export/import wiring *(PR-review R4: wire the stubbed CLI commands to the landed ExchangeFile core)*
+- [ ] 1.30 — MCP content resolution — tantu_fetch *(PR-review R7: recall returns ids only — no tool resolves id→content)*
+- [ ] 1.31 — topics composite uniqueness — migration-2 *(PR-review R6: cross-project topic-id collision reassigns ownership; composite key (project, topic_id))*
 
 ## PR strategy (decided 2026-10-25 — B→C, user)
 
