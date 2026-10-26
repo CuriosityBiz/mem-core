@@ -381,6 +381,141 @@ class TestTransactions:
         finally:
             store.close()
 
+    def test_tx_reentry_raises(
+        self,
+    ) -> None:
+        """Entering tx() while a transaction is open raises typed error.
+
+        Guards the wave-B finding: while a reembed-batch transaction is
+        open, a concurrent writer sharing the store instance used to
+        silently skip its own commit and fold into the outer tx.
+        """
+        from tantu_core.storage.relational_store import TransactionReentrancyError
+
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("topic-1", "proj", "Topic"))
+            with store.tx():
+                with pytest.raises(TransactionReentrancyError, match="single-owner"):
+                    with store.tx():
+                        pass  # pragma: no cover — reached only if guard broken
+                # The outer transaction is still healthy after the
+                # failed re-entry.
+                mem = _make_memory(
+                    memory_id="mem-nested",
+                    idempotency_key="idem-nested",
+                )
+                asyncio.run(store.append(mem))
+                rows = {
+                    r[0]
+                    for r in store._conn.execute(
+                        "SELECT memory_id FROM memories"
+                    ).fetchall()
+                }
+                assert rows == {"mem-nested"}
+        finally:
+            store.close()
+
+    def test_tx_reentry_concurrent_raises(
+        self,
+    ) -> None:
+        """Concurrent (gathered) tx() on a shared instance raises, not interleaves."""
+        from tantu_core.storage.relational_store import TransactionReentrancyError
+
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            opened = asyncio.Event()
+
+            async def outer_tx() -> None:
+                with store.tx():
+                    opened.set()  # transaction is open — window for re-entry
+                    await asyncio.sleep(0.05)
+                    mem = _make_memory(
+                        memory_id="mem-outer",
+                        topic_id="t1",
+                        idempotency_key="idem-outer",
+                    )
+                    await store.append(mem)
+
+            async def inner_tx() -> None:
+                await opened.wait()  # only attempt once outer tx is open
+                with pytest.raises(TransactionReentrancyError):
+                    with store.tx():
+                        pass  # pragma: no cover — reached only if guard broken
+                mem = _make_memory(
+                    memory_id="mem-inner",
+                    topic_id="t1",
+                    idempotency_key="idem-inner",
+                )
+                # Guard fired before BEGIN, so append owns its own commit.
+                await store.append(mem)
+
+            async def driven() -> None:
+                await asyncio.gather(inner_tx(), outer_tx())
+
+            asyncio.run(driven())
+            rows = {
+                r[0]
+                for r in store._conn.execute(
+                    "SELECT memory_id FROM memories"
+                ).fetchall()
+            }
+            assert rows == {"mem-inner", "mem-outer"}
+        finally:
+            store.close()
+
+    def test_sequential_tx_commits_independently(
+        self,
+    ) -> None:
+        """Back-to-back (non-nested) tx() calls work — each commits its own writes."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            with store.tx():
+                mem_a = _make_memory(
+                    memory_id="mem-seq-1",
+                    topic_id="t1",
+                    idempotency_key="idem-seq-1",
+                )
+                asyncio.run(store.append(mem_a))
+            with store.tx():
+                mem_b = _make_memory(
+                    memory_id="mem-seq-2",
+                    topic_id="t1",
+                    idempotency_key="idem-seq-2",
+                )
+                asyncio.run(store.append(mem_b))
+            count = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            assert count == 2
+            rows = {
+                r[0]
+                for r in store._conn.execute(
+                    "SELECT memory_id FROM memories"
+                ).fetchall()
+            }
+            assert rows == {"mem-seq-1", "mem-seq-2"}
+        finally:
+            store.close()
+
+    def test_embedding_state_reads_blob_dim(
+        self,
+    ) -> None:
+        """embedding_state derives float32 dim from the blob, None on empty store."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("topic-1", "proj", "Topic"))
+            assert asyncio.run(store.embedding_state()) is None
+            mem = _make_memory(memory_id="mem-es", idempotency_key="idem-es")
+            asyncio.run(store.append(mem))
+            state = asyncio.run(store.embedding_state())
+            assert state is not None
+            dim, model_id = state
+            assert dim == len(mem.embedding)
+            assert model_id == mem.embedding_model_id
+        finally:
+            store.close()
+
 
 # ---------------------------------------------------------------------------
 # Scope pushdown

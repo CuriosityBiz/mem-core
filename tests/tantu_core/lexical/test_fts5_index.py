@@ -14,6 +14,8 @@ import random
 import sqlite3
 import typing
 
+import pytest
+
 from tantu_core.lexical.fts5_index import FTS5Index, fts5_escape
 from tantu_core.ports import LexicalIndex
 from tantu_core.storage.migrations import apply_migrations
@@ -199,6 +201,129 @@ class TestEmptyStore:
             assert asyncio.run(idx.indexed()) == 0
         finally:
             idx.close()
+
+
+class TestSeedOnCreate:
+    """Seed semantics: FTS5 rows backfill only when the table is created.
+
+    Wave-B finding 3: _ensure_fts5_schema used to run the seed INSERT
+    unconditionally on every construction — a write transaction on a
+    read path.  Now: seed only when the FTS5 table was just created,
+    and attachment to an existing DB is write-free.
+    """
+
+    def test_rows_before_index_found(self, tmp_path: pathlib.Path) -> None:
+        """Memory rows that pre-date the FTS5 table are recallable.
+
+        This is the property the seed exists to guarantee: populate a
+        store WITHOUT any FTS5 index, then attach — the rows must be
+        searchable immediately (seed-on-create backfills the fresh
+        table).
+        """
+        db_path = str(tmp_path / "pre_rows.db")
+        _create_schema(db_path)
+        store = RelationalStore(db_path)
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic"))
+            mem = _make_memory(
+                memory_id="mem-first",
+                topic_id="t1",
+                content="pre-existing searchable token quixotic",
+                idempotency_key="idem-first",
+            )
+            asyncio.run(store.append(mem))
+        finally:
+            store.close()
+
+        # No FTS5 table exists yet — first attach creates it and seeds.
+        idx = FTS5Index(db_path)
+        try:
+            hits = asyncio.run(idx.search("quixotic", k=10))
+            assert len(hits) == 1
+            assert hits[0].memory_id == "mem-first"
+            assert asyncio.run(idx.indexed()) == 1
+        finally:
+            idx.close()
+
+    def test_reopen_write_neutral(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Reattach to an existing FTS5 DB performs no write transaction.
+
+        Proven two ways: construction succeeds while another connection
+        holds the write lock (BEGIN IMMEDIATE — readers proceed under
+        WAL), and a read-only connection can recall.  Both would fail
+        with the old always-seed behavior with 'database is locked' /
+        'attempt to write a readonly database'.
+        """
+        db_path = str(tmp_path / "reopen.db")
+        _create_schema(db_path)
+        store = RelationalStore(db_path)
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic"))
+            mem = _make_memory(
+                memory_id="mem-locked",
+                topic_id="t1",
+                content="locked token zenzizenzic",
+                idempotency_key="idem-locked",
+            )
+            asyncio.run(store.append(mem))
+        finally:
+            store.close()
+
+        # First attach: table created + seeded.
+        idx = FTS5Index(db_path)
+        idx.close()
+
+        writer_conn = sqlite3.connect(db_path)
+        try:
+            writer_conn.execute("BEGIN IMMEDIATE")  # hold the write lock
+            writer_conn.execute(
+                "INSERT INTO memories (memory_id, project, topic_id, content, "
+                "embedding, idempotency_key, embedding_model_id, created_at, "
+                "valid_from, span) VALUES ('m2', 'proj', 't1', 'background insert', "
+                "zeroblob(1536), 'ik2', 'fake', 'now', 'now', '0-0')"
+            )
+            idx2 = FTS5Index(db_path)
+            try:
+                hits = asyncio.run(idx2.search("zenzizenzic", k=10))
+                assert len(hits) == 1
+                assert hits[0].memory_id == "mem-locked"
+            finally:
+                idx2.close()
+        finally:
+            writer_conn.rollback()
+            writer_conn.close()
+
+        # Read-only attach: recall must work with the schema already in
+        # place — executescript is a DDL no-op when every object exists,
+        # and seed-on-create never attempts the previously unconditional
+        # seed INSERT ('attempt to write a readonly database').
+        import tantu_core.lexical.fts5_index as fts5_module
+
+        real_connect = sqlite3.connect
+
+        def _ro_connect(path: object, *args: object, **kwargs: object) -> object:
+            if str(path) == db_path:
+                return real_connect(
+                    f"file:{db_path}?mode=ro", uri=True, check_same_thread=False
+                )
+            return real_connect(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(fts5_module.sqlite3, "connect", _ro_connect)
+        try:
+            idx_ro = FTS5Index(db_path)
+            try:
+                hits_ro = asyncio.run(idx_ro.search("zenzizenzic", k=10))
+                assert len(hits_ro) == 1
+                assert hits_ro[0].memory_id == "mem-locked"
+                assert asyncio.run(idx_ro.indexed()) >= 1
+            finally:
+                idx_ro.close()
+        finally:
+            monkeypatch.undo()
 
 
 # ---------------------------------------------------------------------------

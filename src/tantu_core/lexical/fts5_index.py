@@ -34,6 +34,7 @@ Usage
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 import typing
@@ -135,7 +136,7 @@ END;
 
 
 def _ensure_fts5_schema(conn: sqlite3.Connection) -> None:
-    """Create the FTS5 table + triggers if they don't exist.
+    """Create the FTS5 table + triggers if they don't exist; seed only on create.
 
     Uses ``IF NOT EXISTS`` so repeated calls are harmless (idempotent).
 
@@ -146,29 +147,40 @@ def _ensure_fts5_schema(conn: sqlite3.Connection) -> None:
     ``memories`` table on the same connection (and any other connection
     sharing the same DB file).
 
-    After creating the virtual table, this function seeds the FTS5
-    index with all existing rows from ``memories``.  FTS5's
-    external-content mode may auto-create stale entries from
-    pre-existing data, so we always run ``INSERT OR IGNORE`` to
-    refresh the inverted index.  The ``OR IGNORE`` ensures
-    idempotency on re-runs; deleted rowids are not re-seeded
-    because they no longer exist in ``memories``.
+    **Seed-on-create:** whether the FTS5 table existed is detected
+    BEFORE the ``CREATE``.  Only when the table was just created is it
+    seeded with all existing rows from ``memories`` — this preserves the
+    property "an FTS5 index finds rows inserted before the index
+    existed" while making attach-to-existing-DB construction write-free
+    (no write transaction on a read path): a read-only database can
+    still serve recall, and construction no longer races a concurrent
+    writer batch for the write lock.
 
     Args:
         conn: SQLite connection (WAL mode recommended).
     """
-    conn.executescript(_FTS5_SCHEMA)
-    # Always seed: FTS5 may have stale auto-entries from external-
-    # content mode.  INSERT OR IGNORE refreshes the inverted index
-    # and is idempotent on re-runs.  Deleted rowids don't re-appear
-    # because the SELECT only returns existing memories rows.
-    conn.execute(
-        """\
-        INSERT OR IGNORE INTO memories_fts(rowid, content)
-            SELECT rowid, content FROM memories
-        """
+    table_pre_existed = (
+        conn.execute(
+            """\
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'memories_fts'
+            """
+        ).fetchone()
+        is not None
     )
-    conn.commit()
+    conn.executescript(_FTS5_SCHEMA)
+    if not table_pre_existed:
+        # First construction on this DB: seed the freshly created table
+        # with all rows that pre-date the index.  Deleted rowids don't
+        # re-appear because the SELECT only returns existing memories
+        # rows.
+        conn.execute(
+            """\
+            INSERT OR IGNORE INTO memories_fts(rowid, content)
+                SELECT rowid, content FROM memories
+            """
+        )
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +246,12 @@ class FTS5Index(LexicalIndex):
         k: int = 10,
         scope: Scope | None = None,
     ) -> list[Hit]:
-        """BM25 lexical search via FTS5 MATCH.
+        """BM25 lexical search via FTS5 MATCH (runs off the event loop).
+
+        The sync FTS5 query fetch is executed via
+        :func:`asyncio.to_thread` (same pattern as
+        :class:`~tantu_core.storage.relational_store.RelationalStore`),
+        so recall never blocks the event loop.
 
         Joins ``memories_fts`` → ``memories`` on ``rowid`` to access
         the ``project`` and ``topic_id`` columns for scope pushdown.
@@ -256,6 +273,18 @@ class FTS5Index(LexicalIndex):
 
         scope_project = scope.project if scope else None
         scope_topic = scope.topic if scope else None
+        return await asyncio.to_thread(
+            self._search, match_query, scope_project, scope_topic, k
+        )
+
+    def _search(
+        self,
+        match_query: str,
+        scope_project: str | None,
+        scope_topic: str | None,
+        k: int,
+    ) -> list[Hit]:
+        """Sync BM25 search implementation (called via ``to_thread``)."""
 
         if scope_project is not None and scope_topic is not None:
             rows = self._conn.execute(

@@ -43,6 +43,7 @@ Usage
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import typing
 from typing import Any
@@ -184,7 +185,11 @@ class SqliteVecIndex(VectorIndex):
         k: int = 10,
         scope: Scope | None = None,
     ) -> list[Hit]:
-        """KNN search via vec0 MATCH.
+        """KNN search via vec0 MATCH (runs off the event loop).
+
+        The sync vec0 KNN scan is executed via :func:`asyncio.to_thread`
+        (same pattern as :class:`RelationalStore`), so the query never
+        blocks the event loop.
 
         Scope columns (``project``, ``topic_id``) are stored directly in
         the vec0 virtual table so that scope filters are pushed into
@@ -200,6 +205,15 @@ class SqliteVecIndex(VectorIndex):
         Returns:
             Ranked hits (highest score first, 1-indexed).
         """
+        return await asyncio.to_thread(self._search, query_embedding, k, scope)
+
+    def _search(
+        self,
+        query_embedding: list[float],
+        k: int,
+        scope: Scope | None,
+    ) -> list[Hit]:
+        """Sync KNN search implementation (called via ``to_thread``)."""
         from tantu_core.storage.relational_store import (
             normalize_embedding,
         )
@@ -289,6 +303,10 @@ class SqliteVecIndex(VectorIndex):
     ) -> None:
         """Index a single memory's embedding in the vec0 table.
 
+        The sync vec0 upsert runs via :func:`asyncio.to_thread` (same
+        pattern as :class:`RelationalStore` write methods), so indexing
+        never blocks the event loop.
+
         Normalizes the embedding and serializes it to a float32 BLOB
         before inserting. Uses ``INSERT OR REPLACE`` on the declared
         ``TEXT PRIMARY KEY``; on vec0's ``OperationalError`` fallback
@@ -303,6 +321,18 @@ class SqliteVecIndex(VectorIndex):
             project: Project scope (pushed into vec0 for scoped search).
             topic_id: Topic FK (pushed into vec0 for scoped search).
         """
+        await asyncio.to_thread(
+            self._index_memory, memory_id, embedding, project, topic_id
+        )
+
+    def _index_memory(
+        self,
+        memory_id: str,
+        embedding: list[float],
+        project: str | None,
+        topic_id: str | None,
+    ) -> None:
+        """Sync index_memory implementation (called via ``to_thread``)."""
         from tantu_core.storage.relational_store import (
             normalize_embedding,
         )

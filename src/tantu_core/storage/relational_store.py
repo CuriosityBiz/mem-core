@@ -80,6 +80,32 @@ def _open_store_connection(
 
 
 # ---------------------------------------------------------------------------
+# Error hierarchy
+# ---------------------------------------------------------------------------
+
+
+class RelationalStoreError(Exception):
+    """Base error for :class:`RelationalStore` adapter failures.
+
+    Raising typed errors (not bare ``RuntimeError``) lets the CLI
+    translate storage failures into user-facing messages without
+    inspecting exception strings, per the tantu_core error-hierarchy
+    convention (AGENT.md: exception hierarchies live in tantu_core).
+    """
+
+
+class TransactionReentrancyError(RelationalStoreError):
+    """Raised when ``tx()`` is entered while another transaction is open.
+
+    Transactions are single-owner: exactly one ``tx()`` context may be
+    active per store instance at a time.  While it is open, any second
+    (re-entrant or concurrent) ``tx()`` entry raises this error instead
+    of silently folding the inner caller's writes into the outer
+    transaction and skipping its own commit.
+    """
+
+
+# ---------------------------------------------------------------------------
 # RelationalStore
 # ---------------------------------------------------------------------------
 
@@ -149,17 +175,38 @@ class RelationalStore:
     def tx(
         self,
     ) -> Generator[RelationalStore]:
-        """Transaction context manager.
+        """Transaction context manager (single-owner).
 
         Groups statements in a single explicit transaction.  Commits
         on success, rolls back on exception.  While active, individual
         methods (``append``, ``upsert_topic``, ``upsert_room``) skip
         their own commits so the outer transaction controls the
-        boundary.
+        boundary — the transaction owner calls ``commit`` via the
+        context manager itself.
+
+        Transactions are **single-owner**: entering ``tx()`` while a
+        transaction is already open on this store instance (re-entrant
+        nesting or a concurrent caller sharing the instance) raises
+        :class:`TransactionReentrancyError` instead of silently folding
+        the second caller's statements into the first owner's boundary
+        and skipping its own commit.  Nothing in tantu_core nests
+        ``tx()`` — callers that need grouped writes must wait for the
+        open transaction to finish first.
 
         Yields:
             The store instance (for chaining).
+
+        Raises:
+            TransactionReentrancyError: If a transaction is already
+                open on this store instance.
         """
+        if self._in_tx:
+            raise TransactionReentrancyError(
+                "tx() re-entry detected: this RelationalStore already has an "
+                "open transaction, and transactions are single-owner.  The "
+                "pending transaction must commit or roll back before this "
+                "caller may open its own."
+            )
         self._in_tx = True
         self._conn.execute("BEGIN")
         try:
@@ -577,6 +624,36 @@ class RelationalStore:
             "SELECT source_id, target_id, link_type, weight FROM strands"
         ).fetchall()
         return [(row[0], row[1], row[2], row[3]) for row in rows]
+
+    # -- Extra: embedding_state (sanctioned per wave-B guard) --------------
+
+    async def embedding_state(self) -> tuple[int, str] | None:
+        """Return the embedding dim and model id of the store's first memory.
+
+        Lightweight compatibility probe for the write-path guard:
+        reads a single ``memories`` row and derives the embedding
+        dimension from the stored BLOB length (float32 — same
+        ``len(blob) // 4`` convention as ``find_memory`` and
+        ``list_memories``) instead of deserializing all vectors.
+
+        Returns:
+            ``(blob_dim, embedding_model_id)`` of the first memory, or
+            ``None`` when the store holds no memories.
+        """
+        return await asyncio.to_thread(self._embedding_state)
+
+    def _embedding_state(self) -> tuple[int, str] | None:
+        """Sync embedding_state implementation."""
+        row = self._conn.execute(
+            """\
+            SELECT embedding, embedding_model_id
+            FROM memories
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return (len(row[0]) // 4, str(row[1]))
 
     # -- Extra: update_embedding -----------------------------------------
 
