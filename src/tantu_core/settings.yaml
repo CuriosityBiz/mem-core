@@ -65,6 +65,7 @@ fusion:
 # ---------------------------------------------------------------------------
 retrieval:
   k: 3                    # default number of results to return
+  fetch_max_chars: 2048    # max characters for tantu_fetch (None = no truncation)
 
 # ---------------------------------------------------------------------------
 # Write-path tuning

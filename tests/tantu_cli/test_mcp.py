@@ -1,12 +1,13 @@
 """Tests for the tantu MCP server.
 
-In-process fastmcp Client over FastMCPTransport — exercises the three
-tools: tantu_status, tantu_recall, tantu_save.
+In-process fastmcp Client over FastMCPTransport — exercises the four
+tools: tantu_status, tantu_recall, tantu_save, tantu_fetch.
 
 Verifies:
-* Exactly 3 tools registered.
+* Exactly 4 tools registered.
 * tantu_status on a tmp db returns counts.
 * tantu_save → tantu_recall round-trip (fake provider).
+* tantu_fetch round-trip (save → fetch returns verbatim content).
 * Graceful error responses (nonexistent db → "error: ..." string).
 * No real model download (fake provider always in tests).
 """
@@ -21,6 +22,7 @@ from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 
 from tantu_cli.mcp import mcp
+from tantu_core.config import get_settings
 
 # ---------------------------------------------------------------------------
 # Fixture: tmp_path for database files
@@ -38,14 +40,256 @@ def tmp_db(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_list_tools_exactly_three(tmp_db: Path) -> None:
-    """Exactly three tools are registered: status, recall, save."""
+def test_list_tools_exactly_four(tmp_db: Path) -> None:
+    """Exactly four tools are registered: status, recall, save, fetch."""
 
     async def _check() -> None:
         async with Client(FastMCPTransport(mcp)) as client:
             tools = await client.list_tools()
             tool_names = {t.name for t in tools}
-            assert tool_names == {"tantu_status", "tantu_recall", "tantu_save"}
+            assert tool_names == {
+                "tantu_status",
+                "tantu_recall",
+                "tantu_save",
+                "tantu_fetch",
+            }
+
+    asyncio.run(_check())
+
+
+def test_fetch_round_trip(tmp_db: Path) -> None:
+    """tantu_save then tantu_fetch: returns verbatim content."""
+
+    async def _check() -> None:
+        save_content = "How do I authenticate with the API?"
+        async with Client(FastMCPTransport(mcp)) as client:
+            # Save
+            save_result = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": save_content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert save_result.is_error is False, save_result.content
+            saved_ids = [
+                line.strip()
+                for line in save_result.content[0].text.strip().split("\n")
+                if line.strip()
+            ]
+            assert len(saved_ids) >= 1
+            saved_id = saved_ids[0]
+
+            # Fetch
+            fetch_result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": saved_id, "db": str(tmp_db)},
+            )
+            assert fetch_result.is_error is False
+            text = fetch_result.content[0].text
+            assert text == save_content
+
+    asyncio.run(_check())
+
+
+def test_fetch_via_recall_chain(tmp_db: Path) -> None:
+    """tantu_save → tantu_recall → parse id → tantu_fetch: verbatim content."""
+
+    async def _check() -> None:
+        original = "You need to use an API key in the Authorization header."
+        async with Client(FastMCPTransport(mcp)) as client:
+            # Save
+            save_result = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": original,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert save_result.is_error is False, save_result.content
+
+            # Recall
+            recall_result = await client.call_tool(
+                "tantu_recall",
+                {
+                    "query": "authorization",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert recall_result.is_error is False
+            recall_text = recall_result.content[0].text
+
+            # Parse memory id from recall output: "1. {memory_id} score=..."
+            first_line = recall_text.strip().split("\n")[0]
+            prefix, _ = first_line.split(" score=")
+            mem_id = prefix.split(". ", 1)[1]
+
+            # Fetch
+            fetch_result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": mem_id, "db": str(tmp_db)},
+            )
+            assert fetch_result.is_error is False
+            text = fetch_result.content[0].text
+            assert text == original
+
+    asyncio.run(_check())
+
+
+def test_fetch_unknown_id(tmp_db: Path) -> None:
+    """tantu_fetch with unknown memory_id returns an error string."""
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": "nonexistent-id-12345", "db": str(tmp_db)},
+            )
+            assert result.is_error is False
+            text = result.content[0].text
+            assert text.startswith("error: unknown memory id: nonexistent-id-12345")
+
+    asyncio.run(_check())
+
+
+def test_fetch_truncation(tmp_db: Path) -> None:
+    """tantu_fetch truncates content when fetch_max_chars is set."""
+    # Build long content exceeding 2048 chars.
+    long_content = "A" * 3000
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            # Save long content
+            save_result = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": long_content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert save_result.is_error is False, save_result.content
+            saved_ids = [
+                line.strip()
+                for line in save_result.content[0].text.strip().split("\n")
+                if line.strip()
+            ]
+            assert len(saved_ids) >= 1
+            saved_id = saved_ids[0]
+
+            # Fetch with fetch_max_chars=2048 (from settings.yaml default)
+            fetch_result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": saved_id, "db": str(tmp_db)},
+            )
+            assert fetch_result.is_error is False
+            text = fetch_result.content[0].text
+            # Truncated: starts with first 2048 chars, ends with marker
+            truncation_marker = "\n[content truncated, use fetch_max_chars to adjust]"
+            assert text.startswith(long_content[:2048])
+            assert text.endswith(truncation_marker)
+            assert len(text) == 2048 + len(truncation_marker)
+
+    asyncio.run(_check())
+
+
+def test_fetch_no_truncation_when_none(
+    tmp_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tantu_fetch returns full content when fetch_max_chars is None."""
+    long_content = "B" * 3000
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            # Save
+            save_result = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": long_content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert save_result.is_error is False, save_result.content
+            saved_ids = [
+                line.strip()
+                for line in save_result.content[0].text.strip().split("\n")
+                if line.strip()
+            ]
+            assert len(saved_ids) >= 1
+            saved_id = saved_ids[0]
+
+            # Fetch with fetch_max_chars=None → full content
+            fetch_result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": saved_id, "db": str(tmp_db)},
+            )
+            assert fetch_result.is_error is False
+            text = fetch_result.content[0].text
+            assert text == long_content
+            assert "truncated" not in text
+
+    # Patch get_settings to return a config with fetch_max_chars=None.
+    from tantu_core.config import RetrievalConfig, Settings
+
+    fake_settings = Settings(
+        presets=get_settings().presets,
+        active_preset=get_settings().active_preset,
+        batch_size=get_settings().batch_size,
+        cache_dir=get_settings().cache_dir,
+        fusion=get_settings().fusion,
+        retrieval=RetrievalConfig(k=3, fetch_max_chars=None),
+        window_policy=get_settings().window_policy,
+        chunk_cap=get_settings().chunk_cap,
+        source_topics=get_settings().source_topics,
+        default_topic=get_settings().default_topic,
+    )
+
+    monkeypatch.setattr("tantu_cli.mcp.get_settings", lambda: fake_settings)
+    asyncio.run(_check())
+
+
+def test_fetch_db_param(tmp_db: Path) -> None:
+    """tantu_fetch against a custom db path works."""
+    save_content = "Custom db test content"
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            # Save to custom db
+            save_result = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": save_content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert save_result.is_error is False, save_result.content
+            saved_ids = [
+                line.strip()
+                for line in save_result.content[0].text.strip().split("\n")
+                if line.strip()
+            ]
+            assert len(saved_ids) >= 1
+            saved_id = saved_ids[0]
+
+            # Fetch from the same custom db
+            fetch_result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": saved_id, "db": str(tmp_db)},
+            )
+            assert fetch_result.is_error is False
+            text = fetch_result.content[0].text
+            assert text == save_content
 
     asyncio.run(_check())
 

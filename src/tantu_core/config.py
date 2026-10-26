@@ -80,9 +80,12 @@ class RetrievalConfig(BaseModel):
 
     Attributes:
         k: Default number of results to return from retrieval.
+        fetch_max_chars: Maximum characters for ``tantu_fetch`` output
+            (``None`` = no truncation).
     """
 
     k: int = Field(ge=1)
+    fetch_max_chars: int | None = None
 
 
 class Settings(BaseModel):
