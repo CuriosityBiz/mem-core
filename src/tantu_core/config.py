@@ -12,12 +12,11 @@ map, query prefixes).
 
 from __future__ import annotations
 
-import warnings
 from pathlib import Path
 from typing import Any
 
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 # ---------------------------------------------------------------------------
 # Pydantic models
@@ -44,13 +43,16 @@ class EmbeddingPreset(BaseModel):
             key for the provider.  Empty string means "no key needed".
         timeout: Request timeout in seconds.  Defaults to ``60.0``.
 
-    .. warning::
-
-       When ``engine`` is ``"openai"`` the model runs
-       GGUF-quantised (via the GGUF engine) which is **not** bit-identical
-       to the fp32 ``sentence_transformers`` embedding.  Switching between
-       these presets requires a full re-embed (segment 1.18) with
-       ``RESULTS`` provenance — existing vectors become incompatible.
+    Note:
+        When ``engine`` is ``"openai"`` the model runs GGUF-quantised (via
+        the GGUF engine) which is **not** bit-identical to the fp32
+        ``sentence_transformers`` embedding.  Switching between these
+        presets requires a full re-embed (segment 1.18) with ``RESULTS``
+        provenance — existing vectors become incompatible.  The runtime
+        warning is emitted when the GGUF engine is actually constructed
+        (in OpenAIEmbeddingProvider.__init__), not when presets are
+        validated — a defined-but-inactive GGUF preset (e.g.
+        ``lemonade-embed``) must not warn at every config load.
     """
 
     model_id: str
@@ -61,20 +63,6 @@ class EmbeddingPreset(BaseModel):
     base_url: str = ""
     api_key_env: str = ""
     timeout: float = 60.0
-
-    @model_validator(mode="after")
-    def _warn_openai_not_bit_identical(self) -> EmbeddingPreset:
-        """Emit a runtime warning when engine is ``openai`` (GGUF)."""
-        if self.engine == "openai":
-            warnings.warn(
-                "Preset engine 'openai' uses a GGUF-quantised model which is "
-                "NOT bit-identical to the fp32 sentence_transformers embedding. "
-                "Switching between these presets requires a full re-embed "
-                "with RESULTS provenance — existing vectors become incompatible.",
-                UserWarning,
-                stacklevel=2,
-            )
-        return self
 
 
 class FusionConfig(BaseModel):
@@ -113,6 +101,11 @@ class Settings(BaseModel):
         retrieval: Retrieval defaults (k, etc.).
         window_policy: Window policy for document chunking —
             ``"full"``, ``"dual"``, or ``"split"``.
+        chunk_cap: Maximum token count per chunk (tiktoken counting).
+            The Storer clamps this to the active preset's
+            ``window_tokens`` when the model window is smaller, so no
+            chunk is ever silently truncated by the embedding model.
+            Documented default: 8192 (``DEFAULT_CHUNK_CAP`` in chunking).
         source_topics: Map of source identifier → topic id.
         default_topic: Topic used when a source is not in ``source_topics``.
     """
@@ -130,6 +123,7 @@ class Settings(BaseModel):
     fusion: FusionConfig
     retrieval: RetrievalConfig
     window_policy: str = Field(pattern=r"^(full|dual|split)$")
+    chunk_cap: int = Field(default=8192, ge=1)
     source_topics: dict[str, str]
     default_topic: str
 

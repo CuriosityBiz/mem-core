@@ -418,11 +418,18 @@ class SqliteVecIndex(VectorIndex):
     async def indexed(self) -> int:
         """Return the number of indexed memories.
 
-        Counting the rows in the vec0 virtual table.
+        Counting the rows in the vec0 virtual table.  The sync COUNT
+        runs via :func:`asyncio.to_thread` (same pattern as
+        ``_search_sync`` / ``_index_memory_sync``) so it never blocks
+        the event loop.
 
         Returns:
             Number of indexed vector records.
         """
+        return await asyncio.to_thread(self._indexed)
+
+    def _indexed(self) -> int:
+        """Sync COUNT implementation (called via ``to_thread``)."""
         count = self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()
         return int(count[0]) if count else 0
 

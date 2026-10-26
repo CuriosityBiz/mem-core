@@ -48,7 +48,8 @@ stable across re-ingest).  Ordinal counts are session-scoped.
 
 Provenance
 ----------
-* ``source_uri``: ``"file://"`` + absolute source path.
+* ``source_uri``: the absolute source path rendered via
+  ``Path.as_uri()`` (a well-formed ``file://`` URI on all platforms).
 * ``span``: ``str(turn_ordinal)`` — positional (the chunker elaborates).
 * ``observed_at``: ISO-8601 UTC derived from the epoch-ms (or ISO) timestamp,
   formatted with ``strftime("%Y-%m-%dT%H:%M:%S")`` + ``"+00:00"``
@@ -342,7 +343,11 @@ class PiSessionSource(SessionSource):
         session_counters: dict[str, int] = {}  # session_id → next ordinal
 
         records: list[VerbatimRecord] = []
-        source_uri = f"file://{self._path}"
+        # Path.as_uri() — correct file URI on every platform (Windows
+        # drives become file:///C:/...; hand-concatenating f"file://{path}"
+        # would emit the malformed file://C:\...).  self._path is made
+        # absolute in __init__ (Path.resolve()), so this is always valid.
+        source_uri = self._path.as_uri()
 
         for turn in turns:
             if _is_trivial_turn(turn):

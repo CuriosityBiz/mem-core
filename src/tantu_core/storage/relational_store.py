@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import sqlite3
 import struct
@@ -27,6 +28,8 @@ from tantu_core.types import Hit, Memory, Scope
 
 if typing.TYPE_CHECKING:
     from tantu_core.ports import LexicalIndex, VectorIndex
+
+_LOG = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -163,12 +166,20 @@ class RelationalStore:
         self._in_tx = False
 
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
+        """Close the underlying SQLite connection.
+
+        Attempts a WAL checkpoint first; a failing checkpoint is logged
+        at DEBUG and swallowed only when it is a
+        :class:`sqlite3.OperationalError` (locked/corrupt DB — harmless
+        before close).  Any other exception propagates.
+        """
         if self._conn:
             try:
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:
-                pass  # checkpoint can fail on locked/corrupt DB; harmless
+            except sqlite3.OperationalError as exc:
+                # checkpoint can fail on locked/corrupt DB; harmless
+                # right before close — log, never crash the caller.
+                _LOG.debug("wal_checkpoint(TRUNCATE) failed on close: %s", exc)
             self._conn.close()
 
     @contextlib.contextmanager

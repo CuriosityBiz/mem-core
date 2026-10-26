@@ -360,10 +360,12 @@ class FTS5Index(LexicalIndex):
         or any other connection sharing the same DB file) is
         immediately reflected in FTS5 search results.
 
-        This method exists solely to satisfy the
-        :class:`~tantu_core.ports.LexicalIndex` Protocol which
-        declares ``index_memory`` (inherited from the broader adapter
-        pattern used by vector adapters).
+        This method is NOT part of the :class:`~tantu_core.ports.
+        LexicalIndex` Protocol — the Protocol declares only ``search``.
+        It exists for symmetry with the vector adapters' concrete
+        ``index_memory`` (adapters implement the broader adapter
+        pattern used by vector adapters); FTS5 sync itself is handled
+        by triggers, so no tantu_core caller invokes this.
 
         Args:
             memory_id: Ignored.
@@ -376,10 +378,17 @@ class FTS5Index(LexicalIndex):
 
         This is the number of memories that have been indexed (all
         memories since the index was initialized, thanks to triggers).
+        The sync COUNT runs via :func:`asyncio.to_thread` (same
+        sync-private pattern as ``_search_sync``) so it never blocks
+        the event loop.
 
         Returns:
             Number of indexed memory records.
         """
+        return await asyncio.to_thread(self._indexed)
+
+    def _indexed(self) -> int:
+        """Sync COUNT implementation (called via ``to_thread``)."""
         count = self._conn.execute("SELECT COUNT(*) FROM memories_fts").fetchone()
         return int(count[0]) if count else 0
 
