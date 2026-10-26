@@ -220,6 +220,62 @@ class TestIngest:
             assert found is not None, f"memory {mem_id} not found"
             assert found.embedding_model_id == model_id
 
+    def test_ingest_two_byte_identical_chunks(
+        self,
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """One ingest with two byte-identical chunks succeeds, vec0 indexed.
+
+        Regression for the reviewer-confirmed deadlock: the second
+        chunk's INSERT hit ``ON CONFLICT(idempotency_key) DO NOTHING``
+        and the no-op branch returned without committing, pinning the
+        WAL write lock.  The follow-up ``index_memory`` write from the
+        SqliteVecIndex's own connection then died with
+        ``sqlite3.OperationalError: database is locked``.
+        """
+        provenance = Provenance(
+            source_uri="file:///home/user/claude.txt",
+            span="0-0",
+            observed_at="2025-01-01T00:00:00+00:00",
+        )
+        dupe_records = [
+            VerbatimRecord(
+                id="dup-0",
+                content="Duplicate byte-identical message",
+                provenance=provenance,
+                role="user",
+            ),
+            VerbatimRecord(
+                id="dup-1",
+                content="Duplicate byte-identical message",
+                provenance=provenance,
+                role="user",
+            ),
+        ]
+        storer = Storer(
+            dupe_records,
+            store,
+            fake_embedder,
+            project=_PROJECT,
+            vector_index=vec_index,
+        )
+        # Pre-fix: raises sqlite3.OperationalError("database is locked").
+        ids = asyncio.run(storer.ingest())
+
+        # Both chunks map to the same content-derived memory id.
+        assert len(ids) == 2
+        assert ids[0] == ids[1]
+
+        # The memory is stored and vec0-indexed (index_memory succeeded).
+        found = asyncio.run(store.find_memory(ids[0]))
+        assert found is not None
+        assert found.content == "Duplicate byte-identical message"
+        hits = asyncio.run(vec_index.search(found.embedding, k=10))
+        assert len(hits) >= 1
+        assert hits[0].memory_id == ids[0]
+
     def test_ingest_validity(
         self,
         records: list[VerbatimRecord],

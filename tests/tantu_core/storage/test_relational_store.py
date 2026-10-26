@@ -306,6 +306,72 @@ class TestIdempotentReplay:
         finally:
             store.close()
 
+    def test_noop_append_ends_implicit_transaction(self, tmp_path: Path) -> None:
+        """Duplicate append leaves no open transaction on the connection.
+
+        Regression for the reviewer-confirmed deadlock: the no-op
+        branch of ``_append`` (INSERT ... ON CONFLICT DO NOTHING with
+        ``rowcount == 0``) previously returned without committing, so
+        the implicit transaction Python sqlite3 opened at the INSERT
+        stayed open and pinned the WAL write lock.  Any write from another
+        connection then blocked until its busy timeout expired and died
+        with ``sqlite3.OperationalError: database is locked``.
+        """
+        db_path = str(tmp_path) + "/tantu.db"
+        store = _make_store(db_path)
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-noop",
+                topic_id="t1",
+                idempotency_key="idem-noop",
+            )
+            first = asyncio.run(store.append(mem))
+            assert first == "mem-noop"
+
+            # Replay — takes the no-op (rowcount == 0) path.
+            second = asyncio.run(store.append(mem))
+            assert second == "mem-noop"
+
+            # The implicit transaction must be closed.
+            assert not store._conn.in_transaction
+
+            # A separate connection must be able to write immediately.
+            other = sqlite3.connect(db_path, timeout=0.1)
+            try:
+                other.execute(
+                    "INSERT INTO topics (topic_id, project, name, "
+                    "category, sub_category) VALUES (?, ?, ?, ?, ?)",
+                    ("t2", "proj", "Second Topic", None, None),
+                )
+                other.commit()
+            finally:
+                other.close()
+        finally:
+            store.close()
+
+    def test_noop_append_inside_tx_defers_to_owner(self) -> None:
+        """Duplicate append inside tx() skips its own commit (owner commits)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-noop-tx",
+                topic_id="t1",
+                idempotency_key="idem-noop-tx",
+            )
+            with store.tx():
+                first = asyncio.run(store.append(mem))
+                second = asyncio.run(store.append(mem))  # no-op path
+                assert first == second == "mem-noop-tx"
+                # Inside tx() the method must NOT commit itself; the
+                # owner's commit at the context-manager exit does.
+            assert not store._conn.in_transaction
+            count = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            assert count == 1
+        finally:
+            store.close()
+
     def test_replay_different_key_inserts_new(self) -> None:
         """Different idempotency_key inserts a new row."""
         store = _make_store(":memory:")

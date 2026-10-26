@@ -295,6 +295,26 @@ class RelationalStore:
             return memory.memory_id
 
         # Conflict on idempotency_key — return existing memory_id.
+        #
+        # The INSERT ... DO NOTHING still opened an implicit transaction
+        # (Python sqlite3 auto-BEGINs on INSERT), even though no row was
+        # written.  Leaving it open pins the WAL write lock until the
+        # next commit or close, so any write from a *different*
+        # connection (e.g. the vec index's index_memory) blocks until
+        # its busy timeout expires and fails with "database is locked".
+        #
+        # End the no-op transaction with a commit (not a rollback): this
+        # method runs no statement before the INSERT (ensure_topic is a
+        # separate top-level call), so the transaction contains only the
+        # no-op insert — commit discards nothing, and commit matches the
+        # convention used by every other write method in this file.  A
+        # rollback would also be state-safe here but loses nothing and
+        # reads as if it might undo unrelated work, which it can't.
+        # Inside tx() (_in_tx) the outer owner controls the boundary and
+        # its exit-commit closes this transaction — skip our own.
+        if not self._in_tx:
+            self._conn.commit()
+
         existing = self._conn.execute(
             "SELECT memory_id FROM memories WHERE idempotency_key = ?",
             (memory.idempotency_key,),
