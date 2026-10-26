@@ -225,11 +225,11 @@ def test_provenance_span_values(tmp_jsonl: Path) -> None:
 
 
 def test_provenance_source_uri(tmp_jsonl: Path) -> None:
-    """source_uri must be file:// + absolute path."""
+    """source_uri must be file:// + absolute path (Path.as_uri())."""
     path = tmp_jsonl.resolve()
     source = PiSessionSource(path)
     records = asyncio.run(source.records())
-    expected_uri = f"file://{path}"
+    expected_uri = path.as_uri()
     for rec in records:
         assert rec.provenance.source_uri == expected_uri
 

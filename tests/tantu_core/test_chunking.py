@@ -27,6 +27,7 @@ from tantu_core.chunking import (
     _chunk_content,
     _group_exchanges,
     chunk_records,
+    effective_chunk_cap,
 )
 from tantu_core.types import Provenance, VerbatimRecord
 
@@ -519,3 +520,48 @@ def test_property_single_record_chunks_can_exceed_cap(
             pass
         else:
             assert c.token_count <= cap
+
+
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# effective_chunk_cap — settings promotion + preset-window clamp (R14)
+# ---------------------------------------------------------------------------
+
+
+class TestEffectiveChunkCap:
+    """``effective_chunk_cap``: clamp the configured cap to the model window."""
+
+    def test_clamps_to_window(self) -> None:
+        """A cap larger than the model window is clamped to the window."""
+        assert effective_chunk_cap(8192, 512) == 512
+        assert effective_chunk_cap(8192, 256) == 256
+
+    def test_cap_below_window_unchanged(self) -> None:
+        """A cap smaller than the model window is left unchanged."""
+        assert effective_chunk_cap(256, 32768) == 256
+        assert effective_chunk_cap(64, 512) == 64
+
+    def test_no_window_unclamped(self) -> None:
+        """``window_tokens=None`` (no preset in pipeline) → cap unchanged."""
+        assert effective_chunk_cap(8192, None) == 8192
+
+    def test_equal_values(self) -> None:
+        """cap == window is a no-op clamp."""
+        assert effective_chunk_cap(512, 512) == 512
+
+    def test_clamped_cap_chunks_fit_and_stay_deterministic(
+        self, oversized_records: list[VerbatimRecord]
+    ) -> None:
+        """Clamped cap: chunks respect the cap AND replay is stable."""
+        clamped_cap = effective_chunk_cap(8192, 100)
+        assert clamped_cap == 100
+
+        first_pass = chunk_records(oversized_records, cap=clamped_cap)
+        second_pass = chunk_records(oversized_records, cap=clamped_cap)
+        assert [(c.content, c.spans) for c in first_pass] == [
+            (c.content, c.spans) for c in second_pass
+        ]
+        for chunk in first_pass:
+            assert chunk.token_count == len(_ENCODER.encode(chunk.content))

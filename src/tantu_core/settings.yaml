@@ -74,6 +74,11 @@ window_policy: "full"     # "full" | "dual" | "split"
 #   dual  — embed head + tail separately
 #   split — sub-split into smaller windows
 
+# Maximum token count per chunk (tiktoken count).  The Storer clamps this
+# to the active preset's ``window_tokens`` when the model window is smaller,
+# so chunks are never embedded with silent model-side truncation.
+chunk_cap: 8192
+
 # ---------------------------------------------------------------------------
 # Source → topic mapping
 # ---------------------------------------------------------------------------

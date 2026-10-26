@@ -31,6 +31,7 @@ Design source: R1-R4 of segment 1.19.2 specification.
 from __future__ import annotations
 
 import os
+import warnings
 from typing import Any
 
 import httpx
@@ -140,6 +141,21 @@ class OpenAIEmbeddingProvider:
             self._batch_size = batch_size
         else:
             self._batch_size = settings.batch_size
+
+        # GGUF provenance warning: fires when the GGUF (openai-engine)
+        # model is actually constructed — the true "you are using GGUF"
+        # moment.  Deliberately NOT emitted at preset-validation time:
+        # merely defining an inactive GGUF preset must not warn on every
+        # config load.
+        if self._preset.engine == "openai":
+            warnings.warn(
+                "Preset engine 'openai' uses a GGUF-quantised model which is "
+                "NOT bit-identical to the fp32 sentence_transformers embedding. "
+                "Switching between these presets requires a full re-embed "
+                "with RESULTS provenance — existing vectors become incompatible.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self._client: httpx.AsyncClient | None = None
 

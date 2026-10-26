@@ -70,9 +70,9 @@ Usage
 ...     VerbatimRecord(id="r0", content="hello",
 ...                    provenance=Provenance("file:///a", "0-0", None), role="user"),
 ... ]
->>> store = RelationalStore(":memory:")
->>> vec_idx = SqliteVecIndex(":memory:", dim=384)
->>> provider = FakeEmbedder(dim=384)
+>>> store = RelationalStore("tantu.db")
+>>> vec_idx = SqliteVecIndex("tantu.db", dim=1024)
+>>> provider = FakeEmbedder(dim=1024)
 >>> storer = Storer(records, store, provider, project="test",
 ...                 vector_index=vec_idx)
 >>> ids = storer.ingest()  # doctest: +SKIP
@@ -83,7 +83,7 @@ from __future__ import annotations
 import hashlib
 from typing import TYPE_CHECKING
 
-from tantu_core.chunking import chunk_records
+from tantu_core.chunking import DEFAULT_CHUNK_CAP, chunk_records, effective_chunk_cap
 from tantu_core.taxonomy import assign_topic, ensure_topic
 from tantu_core.types import Memory, VerbatimRecord
 
@@ -149,9 +149,9 @@ class Storer:
         ...         role="user",
         ...     ),
         ... ]
-        >>> store = RelationalStore(":memory:")
-        >>> vec_idx = SqliteVecIndex(":memory:", dim=384)
-        >>> provider = FakeEmbedder(dim=384)
+        >>> store = RelationalStore("tantu.db")
+        >>> vec_idx = SqliteVecIndex("tantu.db", dim=_DIM)
+        >>> provider = FakeEmbedder(dim=_DIM)
         >>> storer = Storer(records, store, provider, project="test",
         ...                 vector_index=vec_idx)
         >>> ids = storer.ingest()
@@ -185,6 +185,14 @@ class Storer:
             project: Project scope (default ``"default"``).
             vector_index: Vector index for post-append indexing.
                 ``None`` → no-op.
+
+        Note:
+            :class:`~tantu_core.storage.relational_store.
+            RelationalStore` and
+            :class:`~tantu_core.vector.sqlite_vec_index.
+            SqliteVecIndex` share the SAME database path here
+            (``tantu.db``) — two separate in-memory connections would
+            never see each other's writes.
         """
         self._records = records
         self._store = store
@@ -199,8 +207,9 @@ class Storer:
 
         Full write path:
 
-        1. Chunk records into token-bounded units (``chunk_records``,
-           default cap 8192).
+        1. Chunk records into token-bounded units (``chunk_records``;
+           settings ``chunk_cap`` clamped to the active preset's
+           ``window_tokens``, see :meth:`_effective_chunk_cap`).
         2. For each chunk, check ``find_memory(memory_id)`` — hit
            means the chunk already exists, collect its id and skip
            the remaining steps (cheap replay dedupe).
@@ -229,7 +238,7 @@ class Storer:
                 conflicts with the embeddings already stored.
         """
         settings = self._settings()
-        chunks = chunk_records(self._records)
+        chunks = chunk_records(self._records, cap=self._effective_chunk_cap(settings))
         if not chunks:
             return []
 
@@ -325,6 +334,30 @@ class Storer:
         import tantu_core.config as _config
 
         return _config.get_settings()
+
+    def _effective_chunk_cap(self, settings: Settings) -> int:
+        """Configured ``chunk_cap``, clamped to the active preset's window.
+
+        Reads the settings key ``chunk_cap`` (default 8192) and clamps it
+        to ``active_preset.window_tokens`` via
+        :func:`tantu_core.chunking.effective_chunk_cap` so no chunk
+        exceeds the embedding model's token window — a larger chunk would
+        be truncated model-side, silently changing what gets embedded.
+
+        Late-bound attribute access (``getattr`` with defaults) mirrors
+        :meth:`_settings`: test fakes may carry only the subset of
+        ``Settings`` the write path touches.
+
+        Args:
+            settings: Validated settings object.
+
+        Returns:
+            The effective token cap for chunking.
+        """
+        cap = int(getattr(settings, "chunk_cap", DEFAULT_CHUNK_CAP))
+        active = getattr(settings, "active", None)
+        window = getattr(active, "window_tokens", None)
+        return effective_chunk_cap(cap, window)
 
     async def _check_embedding_compat(
         self,

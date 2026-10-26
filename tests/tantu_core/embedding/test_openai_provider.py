@@ -23,6 +23,7 @@ import hashlib
 import json
 import random
 import unittest.mock
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -529,3 +530,40 @@ def test_port_conformance(embed_preset: EmbeddingPreset) -> None:
     provider = OpenAIEmbeddingProvider(preset=embed_preset)
     assert isinstance(provider, EmbeddingProvider)
     asyncio.run(provider.close())
+
+
+# ---------------------------------------------------------------------------
+# Tests — GGUF warning (engine openai)
+# ---------------------------------------------------------------------------
+
+
+def test_openai_engine_preset_warns_on_provider_construction(
+    embed_preset: EmbeddingPreset,
+) -> None:
+    """Constructing the provider with an engine='openai' (GGUF) preset
+    must fire exactly one GGUF non-bit-identical UserWarning — the true
+    "you are using GGUF" moment."""
+    reload_settings()
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        OpenAIEmbeddingProvider(preset=embed_preset)
+    gguf_warnings = [w for w in captured if "GGUF" in str(w.message)]
+    assert len(gguf_warnings) == 1
+    assert issubclass(gguf_warnings[0].category, UserWarning)
+    assert "bit-identical" in str(gguf_warnings[0].message)
+
+
+def test_sentence_transformers_engine_preset_no_warning() -> None:
+    """Constructing the provider with an engine='sentence_transformers'
+    preset must NOT emit the GGUF warning."""
+    reload_settings()
+    st_preset = EmbeddingPreset(
+        model_id="some/st-model",
+        dim=384,
+        window_tokens=256,
+        query_prefix="",
+    )
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        OpenAIEmbeddingProvider(preset=st_preset)
+    assert len(captured) == 0

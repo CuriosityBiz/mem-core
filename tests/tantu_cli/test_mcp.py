@@ -287,3 +287,44 @@ def test_tool_default_params(tmp_db: Path, monkeypatch: pytest.MonkeyPatch) -> N
             assert "RelationalStore" in text
 
     asyncio.run(_check())
+
+
+# ---------------------------------------------------------------------------
+# provider validation (N5)
+# ---------------------------------------------------------------------------
+
+
+def test_recall_invalid_provider(tmp_db: Path) -> None:
+    """tantu_recall with an unknown provider returns a keyed error."""
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(
+                "tantu_recall",
+                {"query": "hello", "db": str(tmp_db), "provider": "bogus"},
+            )
+            text = result.content[0].text
+            assert "Unknown provider: 'bogus'" in text
+            assert "Use 'config' or 'fake'" in text
+
+    asyncio.run(_check())
+
+
+def test_save_invalid_provider(tmp_db: Path) -> None:
+    """tantu_save with an unknown provider returns a keyed error."""
+
+    async def _check() -> None:
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": "hello",
+                    "db": str(tmp_db),
+                    "provider": "bogus",
+                },
+            )
+            text = result.content[0].text
+            assert "Unknown provider: 'bogus'" in text
+            assert "Use 'config' or 'fake'" in text
+
+    asyncio.run(_check())

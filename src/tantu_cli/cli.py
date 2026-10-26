@@ -82,7 +82,15 @@ def _build_provider(name: str) -> EmbeddingProvider:
 
     Returns:
         An EmbeddingProvider instance.
+
+    Raises:
+        ValueError: If *name* is neither ``"config"`` nor ``"fake"``
+            (validated here so every entrypoint — CLI and MCP — gets
+            the same check instead of silently mapping unknown names
+            to the config engine).
     """
+    if name not in ("config", "fake"):
+        raise ValueError(f"Unknown provider: '{name}'. Use 'config' or 'fake'.")
     if name == "fake":
         return FakeEmbedder()
     settings = get_settings()
@@ -280,6 +288,7 @@ def status(
 
 
 @app.command("re-embed")
+@_cli_exception_handler
 def re_embed(
     db: Path = typer.Option(
         Path("tantu.db"),

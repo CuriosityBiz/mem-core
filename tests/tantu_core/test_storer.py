@@ -836,3 +836,101 @@ class TestBatching:
         # The call should have included ALL chunk texts (not one-at-a-time).
         # _embed_texts is a list of calls; first (only) call has all texts.
         assert len(fake_embedder._embed_texts[0]) == len(chunk_records(records))
+
+
+# ---------------------------------------------------------------------------
+# Test: Settings chunk_cap → clamp wiring (R14)
+# ---------------------------------------------------------------------------
+
+
+class TestChunkCapClamp:
+    """Settings ``chunk_cap`` is promoted + clamped and wired into ingest.
+
+    Effective cap = min(settings.chunk_cap, active preset.window_tokens)
+    — chunks are never embedded with silent model-side truncation.
+    """
+
+    @staticmethod
+    def _exchange_over_tokens(n: int) -> list[VerbatimRecord]:
+        """A user+assistant exchange whose joined content is > *n* tokens.
+
+        The two record contents are distinct — identical contents would
+        produce identical memory ids (content-derived), which is a
+        deadlock in the store's ON CONFLICT no-op path (out of wave-C
+        scope; reported separately).
+        """
+        words = " ".join(f"word{i}" for i in range(n))
+        return [
+            VerbatimRecord(
+                id="cc:0",
+                content=words,
+                provenance=Provenance(
+                    source_uri="file:///home/user/claude.txt",
+                    span="0-0",
+                    observed_at="2025-01-01T00:00:00+00:00",
+                ),
+                role="user",
+            ),
+            VerbatimRecord(
+                id="cc:1",
+                content=words + " assistant tail words",
+                provenance=Provenance(
+                    source_uri="file:///home/user/claude.txt",
+                    span="0-1",
+                    observed_at="2025-01-01T00:00:00+00:00",
+                ),
+                role="assistant",
+            ),
+        ]
+
+    def test_ingest_honors_settings_chunk_cap(
+        self,
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+        vec_index: SqliteVecIndex,
+        monkeypatch: Any,
+    ) -> None:
+        """chunk_cap=64 (env override) splits an ~80-token exchange."""
+        from tantu_core import config as config_mod
+
+        os.environ["DYNACONF_CHUNK_CAP"] = "64"
+        monkeypatch.setattr(config_mod, "_settings", None)  # force reload
+        try:
+            records = self._exchange_over_tokens(40)  # ~80 joined tokens
+            storer = Storer(
+                records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+            )
+            ids = asyncio.run(storer.ingest())
+            assert len(ids) == 2, (
+                "chunk_cap=64 must split the oversized exchange (cap 8192 "
+                "would emit a single chunk)"
+            )
+        finally:
+            os.environ.pop("DYNACONF_CHUNK_CAP", None)
+            config_mod._settings = None
+
+    def test_ingest_clamps_cap_to_active_preset_window(
+        self,
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+        vec_index: SqliteVecIndex,
+        monkeypatch: Any,
+    ) -> None:
+        """Active preset window (10) clamps the 8192 settings cap."""
+        from tantu_core import config as config_mod
+
+        settings = config_mod.load_settings()
+        preset = settings.presets["mxbai"].model_copy(update={"window_tokens": 10})
+        clamped_settings = settings.model_copy(
+            update={"presets": {**settings.presets, "mxbai": preset}}
+        )
+        monkeypatch.setattr(config_mod, "get_settings", lambda: clamped_settings)
+        records = self._exchange_over_tokens(20)  # ~42 joined tokens
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 2, (
+            "effective cap must clamp to the active preset's window_tokens "
+            "(10), splitting the oversized exchange"
+        )

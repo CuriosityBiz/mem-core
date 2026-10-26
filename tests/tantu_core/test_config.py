@@ -231,8 +231,14 @@ def test_preset_query_prefixes_match_eval_table(yaml_default: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_openai_preset_emits_user_warning() -> None:
-    """An embedding preset with engine='openai' must fire a UserWarning."""
+def test_openai_preset_no_warning_at_validation() -> None:
+    """Defining an engine='openai' preset must NOT emit the GGUF warning.
+
+    The GGUF non-bit-identical notice moved to provider construction
+    (OpenAIEmbeddingProvider.__init__) — preset validation covers the
+    whole presets table, so a warning here would fire once per config
+    load even when the GGUF preset is inactive.
+    """
     with warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always")
         EmbeddingPreset(
@@ -242,11 +248,8 @@ def test_openai_preset_emits_user_warning() -> None:
             query_prefix="",
             engine="openai",
         )
-    # Exactly one warning for the GGUF non-bit-identical notice
-    assert len(captured) == 1
-    assert issubclass(captured[0].category, UserWarning)
-    assert "GGUF" in str(captured[0].message)
-    assert "bit-identical" in str(captured[0].message)
+    # No warnings at all at preset-validation time.
+    assert len(captured) == 0
 
 
 def test_sentence_transformers_preset_no_warning() -> None:

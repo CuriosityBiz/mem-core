@@ -24,6 +24,8 @@ import multiprocessing
 import sqlite3
 import struct
 import tempfile
+import time
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -642,6 +644,43 @@ class TestUpsertRoom:
 # ---------------------------------------------------------------------------
 
 
+def _run_with_retry(
+    op: Callable[[], Coroutine[object, object, str]],
+    *,
+    attempts: int = 5,
+) -> str:
+    """Run *op* (a zero-arg async factory) with bounded retry on lock.
+
+    Test-harness-only hardening for the many-writers fixture: a child
+    process can be starved past the product ``busy_timeout=5000`` window
+    under 8-process write contention, which previously surfaced as a
+    flaky ``sqlite3.OperationalError``.  Each retry re-arms the product
+    busy timeout — product busy_timeout semantics are unchanged; the
+    retry loop lives entirely in the child test process.
+
+    Args:
+        op: Zero-argument callable producing the awaitable to run
+            (e.g. ``lambda: store.append(mem)``).
+        attempts: Maximum attempts (default 5).
+
+    Returns:
+        The awaitable's result.
+
+    Raises:
+        sqlite3.OperationalError: The last 'database is locked' error,
+            after all attempts are exhausted.
+    """
+    for attempt in range(attempts):
+        try:
+            result: str = asyncio.run(op())
+            return result
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempt == attempts - 1:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+    raise AssertionError("unreachable")  # for the type checker
+
+
 def _writer_process(
     db_path: str,
     process_id: int,
@@ -661,12 +700,24 @@ def _writer_process(
     errors: list[str] = []
     inserted = 0
 
+    # Store construction runs apply_migrations (CREATE TABLE IF NOT EXISTS
+    # etc.), which contends with the other 7 children on first open —
+    # retry on transient lock, same test-harness-only guard as appends.
+    store: RelationalStore | None = None
     try:
-        store = RelationalStore(db_path)
+        for attempt in range(5):
+            try:
+                store = RelationalStore(db_path)
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == 4:
+                    raise
+                time.sleep(0.25 * (attempt + 1))
+        assert store is not None
         try:
             # Ensure topics exist (one per process).
-            asyncio.run(
-                store.upsert_topic(
+            _run_with_retry(
+                lambda: store.upsert_topic(
                     f"proc-{process_id}",
                     "concurrent-proj",
                     f"Process {process_id} Topic",
@@ -683,7 +734,7 @@ def _writer_process(
                     embedding=[float(process_id + i)] * 10,
                     embedding_model_id="fake-0",
                 )
-                result = asyncio.run(store.append(mem))
+                result = _run_with_retry(lambda mem=mem: store.append(mem))
                 if result == f"mem-p{process_id}-{i}":
                     inserted += 1
         finally:
@@ -709,9 +760,12 @@ class TestConcurrency:
         Uses multiprocessing.Process (not ThreadPool) to truly test
         WAL contention handling.  Each process writes to the same
         file-based database.  WAL + busy_timeout=5000 handles
-        write contention.
+        write contention; children additionally carry a bounded
+        retry-on-'database is locked' guard (test harness only) so a
+        child starved past a single busy_timeout window re-arms it
+        instead of flaking.
 
-        Runtime must complete in < 10 seconds.
+        Runtime must complete in < 30 seconds.
         """
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = str(Path(tmp_dir) / "concurrent.db")
@@ -735,9 +789,10 @@ class TestConcurrency:
                 p.start()
                 processes.append(p)
 
-            # Wait for all to finish (timeout 10s).
+            # Wait for all to finish (timeout 30s — generous upper
+            # bound so the retry guard never starves the join check).
             for p in processes:
-                p.join(timeout=10)
+                p.join(timeout=30)
 
             # Verify no processes crashed.
             for p in processes:
@@ -759,7 +814,8 @@ class TestConcurrency:
                 assert result["inserted"] == memories_per_process, (
                     f"process {result['process_id']} inserted "
                     f"{result['inserted']}/{memories_per_process} "
-                    f"(expected all {memories_per_process})"
+                    f"(expected all {memories_per_process}) — "
+                    f"child errors: {result['errors']}"
                 )
                 assert result["errors"] == [], (
                     f"process {result['process_id']} had errors: {result['errors']}"

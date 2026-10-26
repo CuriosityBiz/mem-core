@@ -28,7 +28,13 @@ from tantu_core.types import VerbatimRecord
 # ---------------------------------------------------------------------------
 
 DEFAULT_CHUNK_CAP: int = 8192
-"""Default token cap per chunk.  Matches common model context sizes."""
+"""Default token cap per chunk.  Matches common model context sizes.
+
+This value is the settings.yaml ``chunk_cap`` default — the Storer reads
+the settings key and clamps it to the active preset's ``window_tokens``
+(see :func:`effective_chunk_cap`), so chunks are never embedded with
+silent model-side truncation.
+"""
 
 # ---------------------------------------------------------------------------
 # Types
@@ -119,6 +125,35 @@ def _token_count(text: str, encoder: tiktoken.Encoding) -> int:
 # ---------------------------------------------------------------------------
 
 
+def effective_chunk_cap(
+    chunk_cap: int,
+    window_tokens: int | None = None,
+) -> int:
+    """Clamp *chunk_cap* to the model's *window_tokens*.
+
+    The chunker works on tiktoken counts while the embedding model has
+    its own token window (:attr:`~tantu_core.config.EmbeddingPreset.
+    window_tokens`).  A chunk larger than the model window would be
+    truncated model-side — silently changing what gets embedded.  This
+    clamp prevents that: the effective cap is the smaller of the
+    configured ``chunk_cap`` (settings.yaml) and the window.
+
+    Args:
+        chunk_cap: Configured per-chunk token cap (settings key
+            ``chunk_cap``; default :data:`DEFAULT_CHUNK_CAP`).
+        window_tokens: Token window of the active embedding preset
+            (``Settings.active.window_tokens``).  ``None`` (no preset in
+            the pipeline) leaves the cap unclamped.
+
+    Returns:
+        The effective chunk cap: ``min(chunk_cap, window_tokens)`` when a
+        window is provided, otherwise *chunk_cap* unchanged.
+    """
+    if window_tokens is not None and window_tokens < chunk_cap:
+        return window_tokens
+    return chunk_cap
+
+
 def chunk_records(
     records: list[VerbatimRecord],
     *,
@@ -146,7 +181,9 @@ def chunk_records(
     Args:
         records: Verbatim records in chronological order (all must have
             non-None roles).
-        cap: Maximum token count per chunk (via tiktoken).
+        cap: Maximum token count per chunk (via tiktoken).  Callers that
+            want the preset-window clamp should pass the value returned
+            by :func:`effective_chunk_cap`.
         encoding: Tiktoken encoding name (default ``cl100k_base``).
 
     Returns:

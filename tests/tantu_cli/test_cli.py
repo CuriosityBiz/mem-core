@@ -13,6 +13,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tantu_cli import app
+from tantu_cli.cli import _build_provider
 
 runner = CliRunner()
 
@@ -365,3 +366,15 @@ def test_e2e_recall_no_matches(tmp_path: Path, transcript_file: Path) -> None:
     assert result.exit_code == 0
     assert "Traceback" not in result.stdout
     assert "Traceback" not in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# _build_provider validation (N5)
+# ---------------------------------------------------------------------------
+
+
+def test_build_provider_rejects_unknown() -> None:
+    """_build_provider raises ValueError for names other than config/fake —
+    the same check the CLI commands apply, now covering every entrypoint."""
+    with pytest.raises(ValueError, match="Unknown provider: 'bogus'"):
+        _build_provider("bogus")
