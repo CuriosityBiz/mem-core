@@ -80,6 +80,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* ← NEXT (first buildable segment of the eval PR track — cut the eval PR branch from the landed phase branch after PR #2 merges)
 - [ ] 1.29 — CLI export/import wiring *(PR-review R4: wire the stubbed CLI commands to the landed ExchangeFile core)*
 - [x] 1.30 — MCP content resolution — tantu_fetch — landed 2026-10-26 (986 tests cov 93.65; merge 399bbcb; 1 fix round: chained save→recall→fetch test)
+- [x] 1.32 — MCP recall default scope — landed 2026-10-26 (987 tests; merge 0d329a0; recall default "" = unscoped, save "default" unchanged)
 - [ ] 1.31 — topics composite uniqueness — migration-2 *(PR-review R6: cross-project topic-id collision reassigns ownership; composite key (project, topic_id))*
 
 ## PR strategy (decided 2026-10-25 — B→C, user)
