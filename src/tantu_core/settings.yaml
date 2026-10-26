@@ -38,8 +38,8 @@ presets:
     window_tokens: 32768
     query_prefix: ""
     engine: "openai"
-    base_url: "http://localhost:8000"
-    api_key_env: "OPENAI_API_KEY"
+    base_url: "http://127.0.0.1:13305"
+    api_key_env: "LEMONADE_API_KEY"
     timeout: 60.0
 
 active_preset: "mxbai"   # which preset to use at runtime
