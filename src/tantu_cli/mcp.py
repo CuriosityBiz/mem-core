@@ -1,10 +1,11 @@
 """tantu_cli.mcp — MCP server (fastmcp) for the tantu memory system.
 
-Exposes three thin tools over tantu_core:
+Exposes four thin tools over tantu_core:
 
 * ``tantu_status`` — memory store statistics (counts + path).
 * ``tantu_recall`` — hybrid retrieval (vector + lexical → RRF fusion).
 * ``tantu_save`` — ingest a single piece of content.
+* ``tantu_fetch`` — retrieve full content by memory id.
 
 All tools accept optional ``db`` (default "tantu.db"),
 ``provider`` (default "config", "fake" or "config"), and
@@ -19,6 +20,7 @@ from __future__ import annotations
 from fastmcp import FastMCP
 
 from tantu_cli.cli import _build_provider, _build_store
+from tantu_core.config import get_settings
 from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
 from tantu_core.search import LocalSearch
 from tantu_core.storage.relational_store import RelationalStore
@@ -182,3 +184,43 @@ async def tantu_save(
             store.close()
     except Exception as exc:
         return f"error: {exc}"
+
+
+@mcp.tool()
+async def tantu_fetch(
+    memory_id: str,
+    db: str = "tantu.db",
+) -> str:
+    """Fetch full content for a single memory by id.
+
+    Returns the verbatim content stored for *memory_id*.  If
+    ``fetch_max_chars`` is set in settings and the content exceeds
+    that limit, the output is truncated with a marker.
+
+    Args:
+        memory_id: The memory identifier to fetch.
+        db: Path to the SQLite database file (default: "tantu.db").
+
+    Returns:
+        The verbatim content of the memory, or a truncation marker
+        if ``fetch_max_chars`` is set and content exceeds the limit.
+    """
+    store: RelationalStore | None = None
+    try:
+        store = RelationalStore(db)
+        memory = await store.find_memory(memory_id)
+        if memory is None:
+            return f"error: unknown memory id: {memory_id}"
+        content = memory.content
+        max_chars = get_settings().retrieval.fetch_max_chars
+        if max_chars is not None and len(content) > max_chars:
+            content = (
+                content[:max_chars]
+                + "\n[content truncated, use fetch_max_chars to adjust]"
+            )
+        return content
+    except Exception as exc:
+        return f"error: {exc}"
+    finally:
+        if store is not None:
+            store.close()
