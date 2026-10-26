@@ -87,6 +87,28 @@ from tantu_core.chunking import chunk_records
 from tantu_core.taxonomy import assign_topic, ensure_topic
 from tantu_core.types import Memory, VerbatimRecord
 
+
+class StorerError(Exception):
+    """Base error for :class:`Storer` write-path failures.
+
+    Typed errors let the CLI translate write-path failures into
+    user-facing messages without inspecting exception strings
+    (AGENT.md: exception hierarchies live in tantu_core).
+    """
+
+
+class EmbeddingMismatchError(StorerError):
+    """Raised when the ingest provider conflicts with stored embeddings.
+
+    Raised BEFORE any mutation: an ingest whose provider dimension or
+    model id differs from the memories already in the store is refused,
+    so a swapped preset can neither die mid-append (leaving
+    appended-but-unindexed rows) nor silently mix incompatible
+    embeddings into one recall corpus.  Mirrors the reembed step-3
+    dimension check (``reembed.re_embed_all``).
+    """
+
+
 if TYPE_CHECKING:
     from tantu_core.chunking import Chunk as ChunkType
     from tantu_core.config import Settings
@@ -191,9 +213,20 @@ class Storer:
         ``batch_size``) is the enforcement; Storer adds no extra
         batching.
 
+        Compatibility guard: when new chunks will be appended and the
+        store already holds memories, the provider's dim and model id
+        are compared against the stored embedding blob dim and model id
+        (mirrors the reembed step-3 dimension check).  A mismatch raises
+        :class:`EmbeddingMismatchError` BEFORE any mutation — pure
+        replays (append-only no-ops) are exempt and never trigger it.
+
         Returns:
             List of memory ids (content-derived sha256 hex digests),
             one per chunk, in chunk order.
+
+        Raises:
+            EmbeddingMismatchError: If the provider's dim or model id
+                conflicts with the embeddings already stored.
         """
         settings = self._settings()
         chunks = chunk_records(self._records)
@@ -230,6 +263,23 @@ class Storer:
                 chunks_to_embed.append(i)
                 ids.append(memory_id)
 
+        # Await model_id once (single source of truth for all memories).
+        embedding_model_id = await self._provider.model_id()
+
+        # Guard BEFORE any mutation (and before any embedding work): if
+        # the store already holds memories, the incoming provider's dim
+        # and model id must match the stored ones, else the store would
+        # end up with appended-but-unindexed rows (dim mismatch dies
+        # inside vec0 mid-append) or silently mixed incompatible
+        # embeddings under one recall corpus.
+        #
+        # Pure replays (no chunk to embed → no append → no vector) run
+        # without the guard: replay returns existing ids and mutates
+        # nothing, so a provider swap cannot corrupt a replay.
+        if chunks_to_embed:
+            provider_dim = await self._provider.dim()
+            await self._check_embedding_compat(provider_dim, embedding_model_id)
+
         # Batch-embed only the missing chunks — ONE call with ALL texts.
         # The provider's internal fixed-size batching (config batch_size)
         # is the enforcement; Storer adds no additional batching.
@@ -239,9 +289,6 @@ class Storer:
             all_embeddings = await self._provider.embed(texts)
             for idx, embedding in zip(chunks_to_embed, all_embeddings):
                 embeddings[idx] = embedding
-
-        # Await model_id once (single source of truth for all memories).
-        embedding_model_id = await self._provider.model_id()
 
         # Build and append memory records.
         result_ids: list[str] = []
@@ -278,6 +325,62 @@ class Storer:
         import tantu_core.config as _config
 
         return _config.get_settings()
+
+    async def _check_embedding_compat(
+        self,
+        provider_dim: int,
+        embedding_model_id: str,
+    ) -> None:
+        """Refuse to append vectors incompatible with the stored corpus.
+
+        Mirrors the reembed step-3 check: if the store already holds
+        memories, the incoming provider's dimension and model id are
+        compared against the stored embedding blob dimension (float32 —
+        ``len(blob) // 4``) and ``embedding_model_id``.  The blob-reading
+        itself is reused from the relational store —
+        :meth:`~tantu_core.storage.relational_store.RelationalStore.embedding_state`
+        — not re-implemented here.
+
+        Called BEFORE the first append (and before any embed call), so a
+        mismatch never leaves appended-but-unindexed rows behind and
+        never mixes incompatible embeddings into one recall corpus.
+
+        Stores without ``embedding_state`` (e.g. alternate MemoryStore
+        adapters) skip the guard — nothing to compare against is
+        assumed.
+
+        Args:
+            provider_dim: Dimension of vectors the provider produces.
+            embedding_model_id: Model identifier from the provider.
+
+        Raises:
+            EmbeddingMismatchError: On dim or model-id mismatch.
+        """
+        # embedding_state() is a concrete RelationalStore reader, not a
+        # MemoryStore port method — the port carries no bulk readers by
+        # design, so the concrete method is taken via getattr (same
+        # concrete-method wiring as ensure_topic / index_memory above).
+        get_state = getattr(self._store, "embedding_state", None)
+        if get_state is None:
+            return
+        stored: tuple[int, str] | None = await get_state()
+        if stored is None:
+            return
+        stored_dim, stored_model_id = stored
+        if stored_dim != provider_dim:
+            raise EmbeddingMismatchError(
+                f"provider dim {provider_dim} does not match stored embedding "
+                f"dim {stored_dim} — ingest refused before any mutation; "
+                "point the provider back at the model that built this store, "
+                "or run a re-embed with the new provider first"
+            )
+        if stored_model_id != embedding_model_id:
+            raise EmbeddingMismatchError(
+                f"provider model '{embedding_model_id}' does not match stored "
+                f"embedding model '{stored_model_id}' (same dim: {provider_dim}) "
+                "— ingest refused before any mutation; mixing different "
+                "models' embeddings is not supported without a re-embed"
+            )
 
     async def _process_chunk(
         self,

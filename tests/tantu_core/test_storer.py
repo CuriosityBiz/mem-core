@@ -30,7 +30,7 @@ import pytest
 from tantu_core.chunking import chunk_records
 from tantu_core.embedding.fake_provider import FakeEmbedder
 from tantu_core.storage.relational_store import RelationalStore
-from tantu_core.storer import Storer
+from tantu_core.storer import EmbeddingMismatchError, Storer
 from tantu_core.types import Provenance, VerbatimRecord
 from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
 
@@ -363,6 +363,163 @@ class TestReplayDedupe:
 
         assert len(ids_second) == first_count
         assert ids_first == ids_second
+
+
+class _SwappedModelEmbedder(FakeEmbedder):
+    """FakeEmbedder with a different model id (same dim) for guard tests."""
+
+    async def model_id(self) -> str:
+        """Return a swapped fake model identifier."""
+        return "fake-swap"
+
+
+# ---------------------------------------------------------------------------
+# Test: dim/model compatibility guard (wave-B finding 1)
+# ---------------------------------------------------------------------------
+
+
+class TestEmbeddingCompatibilityGuard:
+    """Ingest refuses providers that clash with the stored embeddings.
+
+    Verified failure being guarded: a second ingest with a different
+    dim used to die mid-path inside vec0 (``OperationalError``
+    'Dimension mismatch') AFTER the store append had committed —
+    leaving appended-but-unindexed rows — while a same-dim different
+    model silently mixed incompatible embeddings into one recall
+    corpus.
+    """
+
+    @staticmethod
+    def _swapped_records() -> list[VerbatimRecord]:
+        """Records with fresh content, ingested only by the swapped storer."""
+        return [
+            VerbatimRecord(
+                id=f"s{i}",
+                content=f"Swapped provider content {i}",
+                provenance=Provenance(
+                    source_uri="file:///home/user/claude.txt",
+                    span="0-0",
+                    observed_at="2025-01-02T00:00:00+00:00",
+                ),
+                role="user",
+            )
+            for i in range(2)
+        ]
+
+    def test_dim_mismatch_raises_before_mutation(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Dim mismatch raises typed error; store and vec0 untouched."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids_first = asyncio.run(storer.ingest())
+        rows_before = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        vec_before = asyncio.run(vec_index.indexed())
+        assert rows_before > 0
+
+        swapped = Storer(
+            self._swapped_records(),
+            store,
+            FakeEmbedder(dim=768),
+            project=_PROJECT,
+            vector_index=vec_index,
+        )
+        with pytest.raises(EmbeddingMismatchError, match="dim 768"):
+            asyncio.run(swapped.ingest())
+
+        # Nothing appended, nothing indexed — no partial state.
+        rows_after = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        assert rows_after == rows_before
+        assert asyncio.run(vec_index.indexed()) == vec_before
+
+        # The original provider still works on the intact store.
+        ids_again = asyncio.run(storer.ingest())
+        assert ids_again == ids_first
+
+    def test_model_mismatch_same_dim_raises(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Same-dim different-model provider is refused (no silent mixing)."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        asyncio.run(storer.ingest())
+        rows_before = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+
+        swapped = Storer(
+            self._swapped_records(),
+            store,
+            _SwappedModelEmbedder(dim=_DIM),
+            project=_PROJECT,
+            vector_index=vec_index,
+        )
+        with pytest.raises(EmbeddingMismatchError, match="fake-swap"):
+            asyncio.run(swapped.ingest())
+
+        rows_after = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        assert rows_after == rows_before
+
+    def test_empty_store_accepts_fresh_dim(
+        self,
+        store: RelationalStore,
+        tmp_path: str,
+    ) -> None:
+        """No stored memories → any dim/model is accepted (no false positive)."""
+        vec_768 = SqliteVecIndex(str(tmp_path) + "/tantu.db", dim=768)
+        try:
+            storer = Storer(
+                self._swapped_records(),
+                store,
+                FakeEmbedder(dim=768),
+                project=_PROJECT,
+                vector_index=vec_768,
+            )
+            ids = asyncio.run(storer.ingest())
+            assert len(ids) == 2
+        finally:
+            vec_768.close()
+
+    def test_pure_replay_skips_guard(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Replay-only ingest with a swapped provider mutates nothing, no raise."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        ids_first = asyncio.run(storer.ingest())
+
+        replay = Storer(records, store, FakeEmbedder(dim=768), project=_PROJECT)
+        ids_second = asyncio.run(replay.ingest())
+        assert ids_second == ids_first
+
+    def test_embedding_state_reader(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """RelationalStore.embedding_state returns first memory's (dim, model)."""
+        assert asyncio.run(store.embedding_state()) is None
+        storer = Storer(records, store, fake_embedder, project=_PROJECT)
+        asyncio.run(storer.ingest())
+        state = asyncio.run(store.embedding_state())
+        assert state is not None
+        stored_dim, stored_model = state
+        assert stored_dim == _DIM
+        assert stored_model == "fake"
 
 
 # ---------------------------------------------------------------------------
