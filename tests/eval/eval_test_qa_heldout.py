@@ -400,7 +400,13 @@ def test_cli_check_bad_heldout_ability_tag_exits_1(
         ),
         encoding="utf-8",
     )
-    corpus_path = Path("eval/data/corpus.json")
+    # Minimal synthetic corpus (eval/data/ is git-ignored imported data;
+    # tests must not depend on it). All referenced chunk ids included.
+    corpus_path = tmp_path / "corpus.json"
+    corpus_path.write_text(
+        json.dumps([{"id": chunk_id} for chunk_id in sorted(_CORPUS_CHUNK_IDS)]),
+        encoding="utf-8",
+    )
     exit_code = main(
         [
             "check",
