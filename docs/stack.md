@@ -8,6 +8,21 @@ The active dependency catalogue for the Python reference implementation, mirrori
 
 ## 0. The port list — the battery slots
 
+Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters live in adapter modules, selected at runtime from config.  This table lists all 10 ports with their adapters and variant back-ends.
+
+| # | Port (Protocol) | Adapter file | Variant back-ends | Factory | Default |
+|---|---|---|---|---|---|
+| 1 | `EmbeddingProvider` | `embedding/sentence_transformers_provider.py`, `embedding/openai_provider.py` | `sentence_transformers` (torch in-process), `openai` (httpx, /v1/embeddings), Ollama shim, TEI server | `build_embedding_provider(preset)` | `sentence_transformers` (preset.engine default) |
+| 2 | `MemoryStore` | `storage/relational_store.py` | stdlib sqlite3 (WAL, FTS5, sqlite-vec) | — (direct construction) | sqlite3 |
+| 3 | `LexicalIndex` | `lexical/fts5_index.py` | SQLite FTS5, tantivy (Lucene-grade) | — (direct construction) | FTS5 |
+| 4 | `VectorIndex` | `vector/sqlite_vec_index.py` | sqlite-vec, exact-scan fallback | — (direct construction) | sqlite-vec |
+| 5 | `FusionPolicy` | `fusion/rrf_fusion.py` | RRF, custom weighted fusion | — (direct construction) | RRF |
+| 6 | `QueryPreProcessor` | *(inline in providers)* | query prefix from preset | — (no separate adapter yet) | prefix from preset |
+| 7 | `Reranker` | `rank/openai_reranker.py` | `openai` (httpx, /v1/rerank) | `build_reranker(model_id, engine="openai")` | — (optional, cut Phase 0) |
+| 8 | `SessionSource` | `source/source_pi.py` | Pi (Claude Code transcripts), filesystem, wiki, web | — (direct construction) | PiSessionSource |
+| 9 | `Classifier` | *(pending — eval-gated)* | provenance-derived default, SetFit, nearest-label | — (direct construction) | provenance-derived |
+| 10 | `Exchange` | `exchange.py` | file (NDJSON), git, S3 (future) | — (direct construction) | file NDJSON |
+
 | Port (Protocol in tantu_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
 |---|---|---|---|
 | `EmbeddingProvider` | sentence-transformers (PyTorch in-process) | Ollama, TEI/other servers, fastembed (ONNX) | sentence-transformers 6.1.0, torch 2.14.1 (0.19 swap, 2026-10-20) |
@@ -42,8 +57,10 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 ## 3. Embeddings and rerankers (the ML runtimes)
 
 - **sentence-transformers 6.1.0** — **default `EmbeddingProvider` since segment 0.19** (2026-10-20): torch-based (torch 2.14.1), in-process, loads any HuggingFace hub model into the configured cache on first run (invariant 3's download exception). Beyond embeddings it is the fine-tuning, SetFit and `CrossEncoder` escape hatch (`Reranker` swap-in and the Phase-4 classifier-experiment path), always behind the port. Measured swap vs the ONNX engine on the real dataset (`eval/RESULTS.md`, 2026-10-20 section): retrieval quality bit-identical (recall@3 layer1/2/3 0.4681 / 0.5368 / 0.5294); cost = torch dependency weight (~2.5 GB venv), ~2× embed latency, ~6× rerank latency.
+- **httpx 0.28.1** — the async HTTP client used by OpenAI-compatible providers (`OpenAIEmbeddingProvider`, `OpenAIReranker`). Promoted from transitive to direct dependency (was already required by `huggingface-hub`). Segment 1.19.2.
 - **fastembed 0.8.1** — the Phase-0 default engine (in-process ONNX, no torch); the **lightweight swap-in** since 0.19. Where install weight or inference latency matters it remains the catalogue's cheaper option — same models, same prefixes, measured quality parity. 3.15 note: blocked by onnxruntime cp315 wheels.
 - **Ollama (via its HTTP API)** — the supported server-side provider per PLAN.md.
+- **Lemonade (GGUF engine via OpenAI-compatible API)** — deployment of quantised GGUF models (e.g. `Qwen3-Embedding-0.6B-GGUF`) on a custom host. Serves `/v1/embeddings` and `/v1/rerank`. Our machine overrides the documented default base URL (`http://localhost:8000`) at runtime — never hardcode machine-specific ports. Segment 1.19.2 adds `OpenAIEmbeddingProvider` and `OpenAIReranker` for this interface. GGUF output is **not** bit-identical to fp32 sentence-transformers embeddings.
 - Token math for tiered loading and chunk sizing: **tiktoken 0.14.0**.
 - **Embedding shortlist** (Phase 0 compares 2–3; all Apache-2.0, all load in sentence-transformers; verified 2026-10-10 — re-check before adoption per §8 rule 2):
   1. `sentence-transformers/all-MiniLM-L6-v2` — 384d, 0.09 GB, ~42 NDCG@10 (BEIR). The floor and the control: it is the model behind MemPalace's audited results, so it anchors the room-separation comparison.

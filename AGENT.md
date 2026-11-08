@@ -48,32 +48,50 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.17 — chunking A/B (needs real dataset) — done 2026-10-18 (465 tests, turn-based default CONFIRMED on real data: semantic loses MRR and loads 5.4x tokens, cov 98.46%)
 - [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch) — carried to the Phase 1 plan as segment 1.22
 - [x] 0.19 — eval embedding engine swap fastembed → sentence-transformers — done 2026-10-20 (SentenceTransformersProvider/Reranker over ST 6.1.0, ports unchanged, 465 tests cov 98.32%, 2 fix rounds for stale fastembed mentions)
-- [ ] 1.1 — tantu_core/tantu_cli skeleton + console script ← NEXT
-- [ ] 1.2 — ports + record types (design.md §6, async def, mypy --strict)
-- [ ] 1.3 — typed config object + dynaconf presets (models are configuration)
-- [ ] 1.4 — migration framework + migration-1 (topics/memories/strands)
-- [ ] 1.5 — RelationalStore adapter (idempotent append, concurrency test)
-- [ ] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback)
-- [ ] 1.7 — LexicalIndex adapter (contentless FTS5)
-- [ ] 1.8 — FusionPolicy adapter (RRF k=61 + ExplanationRecord)
-- [ ] 1.9 — EmbeddingProvider adapters (sentence-transformers + fake)
-- [ ] 1.10 — SessionSource adapter (pi transcripts)
-- [ ] 1.11 — chunker (turn-based, deterministic)
-- [ ] 1.12 — topic assignment (spools, provenance-derived)
-- [ ] 1.13 — Storer write path (loom)
-- [ ] 1.14 — LocalSearch read path (hybrid + scope filters)
-- [ ] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import)
-- [ ] 1.16 — MCP server (fastmcp stdio)
-- [ ] 1.17 — Exchange format + file adapter (tantu-export NDJSON)
-- [ ] 1.18 — re-embed maintenance run
-- [ ] 1.19 — held-out QA set *(needs user-authored pairs)* — gates the model pin
-- [ ] 1.20 — abstention metric *(depends: 1.19)*
-- [ ] 1.21 — stale-hit/miss breakdown *(depends: 1.19)*
-- [ ] 1.22 — external validation *(stretch, carried from 0.18)*
-- [ ] 1.23 — eval hygiene (PARKED items: EMBEDDING_DIM flip, stale docstrings, type-ignore cleanup)
+- [x] 1.1 — tantu_core/tantu_cli skeleton + console script — done 2026-10-21 (typer 0.27.2, tantu --help gate, 468 tests cov 98.21%, reviewer PASS)
+- [x] 1.2 — ports + record types (design.md §6, async def, mypy --strict) — done 2026-10-21 (10 Protocols + 6 dataclasses; 1 fix round: 4 sync accessors → async def; reviewer PASS)
+- [x] 1.3 — typed config object + dynaconf presets (models are configuration) — done 2026-10-21 (2 fix rounds: dynaconf loader restored, corrupt gemma preset, starved arctic/gemma prefixes; reviewer PASS)
+- [x] 1.4 — migration framework + migration-1 (topics/memories/strands) — done 2026-10-21 (runner + 001_init.sql, 22 tests, reviewer PASS; executescript autocommit hazard parked → mandatory fix in 1.5)
+- [x] 1.5 — RelationalStore adapter (idempotent append, concurrency test) — done 2026-10-21 (525 tests cov 97.93%; 1 fix round: flaky concurrency data loss fixed via Queue error propagation + pragma ordering + INSERT OR IGNORE; reviewer independently re-ran suite 10×)
+- [x] 1.6 — VectorIndex adapters (sqlite-vec + exact-scan fallback) — done 2026-10-21 (equivalence battery 200-query rank-identical, 552 tests cov 97.94%; 2 fix rounds: skipped property test + write-hack exact-scan; vec0 TEXT-PK idempotency; index wiring parked → 1.13)
+- [x] 1.7 — LexicalIndex adapter (contentless FTS5) — done 2026-10-21 (582 tests cov 98.01%; 2 fix rounds: migration-1 edit reverted, self-inflicted FTS5 staleness adjudicated to the 'delete'-command trigger form; reviewer probe proved the documented pattern)
+- [x] 1.8 — FusionPolicy adapter (RRF k=61 + ExplanationRecord) — done 2026-10-21 (reviewer hand-verified math independently, 605 tests cov 98.10%, PASS first gate; 3 one-liners parked)
+- [x] 1.9 — EmbeddingProvider adapters (sentence-transformers + fake) — done 2026-10-21 (624 tests cov 98.13%; 1 fix round: to_thread wrap + discriminating batching test; reviewer mutation-verified; lazy-torch proof)
+- [x] 1.10 — SessionSource adapter (pi transcripts) — done 2026-10-21 (24 tests, verbatim byte-fidelity proven incl. real-data spot check; PASS first gate; 2 low nits parked)
+- [x] 1.11 — chunker (turn-based, deterministic) — done 2026-10-21 (34 tests incl. 7 hypothesis properties, byte-equal reconstruction; VerbatimRecord.role refinement sanctioned; 682 total green, reviewer PASS)
+- [x] 1.12 — topic assignment (spools, provenance-derived) — done 2026-10-21 (22 tests incl. 200-example property, FK path proven; PASS first gate; minors parked)
+- [x] 1.13 — Storer write path (loom) — done 2026-10-21 (723 tests cov 98.01%; sha256 content-derived ids, replay pre-check, vec0 parity closed the 1.6 park; PASS first gate, LLM grep clean)
+- [x] 1.14 — LocalSearch read path (hybrid + scope filters) — done 2026-10-21 (10 tests; hybrid≥vector-only ported; RRF reconstruction hand-verified exact by reviewer; 1 fix round: mypy stub conformance + test strengthening; parks: multiplier config-promotion, embedder_id port-leak)
+- [x] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import) — done 2026-10-21 (15 tests, e2e ingest→status→recall real chain; 1 fix round: -k tunable literal → config; deferred stubs exit 2)
+- [x] 1.16 — MCP server (fastmcp stdio) — done 2026-10-21 (fastmcp 4.1.3, 3 tools, 10 tests; 1 fix round: sha256 stripped from tool body, CWD isolation, wiring dedupe; save→recall round-trips)
+- [x] 1.17 — Exchange format + file adapter (tantu-export NDJSON) — done 2026-10-21 (34 tests; 2 fix rounds: port extension reverted → narrow ExchangeStore protocol, mypy/ruff red gates, silent settings-swallow → wrapped ExchangeError; byte-identical exports proven)
+- [x] 1.18 — re-embed maintenance run — done 2026-10-21 (811 tests cov 97.98%; append-no-op caught → update_embedding; dim-change vec0 rebuild; rollback byte-verified; PASS first gate; hygiene parks)
+- [x] 1.19 — held-out QA set — done 2026-10-25 (qa_heldout.py split/carve + CLI check; held-out leg run on mxbai pin: layer1 0.5965/0.6667, layer2 0.5614/0.6491, layer3 0.6754/0.7193; split section in RESULTS.md — 4 shared sessions + 2 shared chunks recorded; stratification unchanged; 1 fix round: CLI hard-fail validation)
+- [x] 1.20 — abstention metric — done 2026-10-25 (inverted abstention bucket: recall=1−recall@k, mrr=1−rr, excluded from global; RESULTS.md corrected held-out leg: layer1 0.6146/0.6979, layer2 0.5729/0.6771, layer3 0.7083/0.7604; supersession note by timestamp; 1 fix round: cutline + type-ignore revert)
+- [x] 1.19.1 — layout refactor — done 2026-10-25 (test_lazy_no_torch subprocess-isolated — laziness invariant now in subprocess; exchange_file in storage/ by ruling; eval tests eval_test_* prefix; 2 fix rounds: skip-guard blocker + hardcoded cwd)
+- [x] 1.19.2 — OpenAI-compatible providers — done 2026-10-25 (842 tests cov 95.59; file = embedding/openai_provider.py — plan filename note: shorthand; 2 fix rounds: batch_size→settings, live warning validator, reranker rstrip; live smoke: dim 1024 vs lemonade :13305, rerank ordered; httpx promoted)
+- [x] 1.21 — stale-hit/miss breakdown — done 2026-10-25 (eval/analysis.py: mechanical taxonomy hit/retrieval_miss/stale_collision; REAL mxbai layer2 run: 9 hit / 5 miss / 1 stale, 0.6000 ↔ published 0.5333 reconciled (2 partial-gold pairs); 1 fix round: fake-embedder fabrication + id-map rowid bug caught by reviewer)
+- [ ] 1.22 — external validation *(stretch → EVAL PR track per 2026-10-25 PR strategy: rebase feat/1.22-external-validation onto the eval PR branch after 1.28; adapter code gated, real-run smoke on the lemonade-embed engine)*
+- [ ] 1.23 — eval hygiene *(PAUSED mid-scout 2026-10-25; → EVAL PR track; bullets ride 1.28's rewrite — EMBEDDING_DIM dissolves; branch deleted, nothing built)*
+- [x] 1.24 — orchestrator protocol bugs — done 2026-10-25 (seg-run phase-base landing + generalized stop markers w/ landed-dep exception; design.md grounding + §-numbers aligned scout/worker/reviewer; 27B→35B; reviewer pin glm-5.3:cloud; 1 fix round: reviewer §4→§6 citations)
+- [x] 1.25 — segment discipline rules — done 2026-10-25 (5 worker gate-discipline rules + 2 reviewer trust rules, each with failure-citation comments; insertions only, contradiction-scanned; first gate run under the new re-run-authority rule)
+- [x] 1.26 — vec0 scoped-KNN fix — done 2026-10-25 (scope columns pushed into vec0 DDL, k applies after scope; migration waived per user — in-code rebuild_for_scope() upgrade; 1 fix round: ruff format on test file)
+- [x] 1.27 — provider factory + interface map — done 2026-10-25 (build_embedding_provider/build_reranker engine-keyed factories, stack.md 10-port table, cli rewired; mcp.py/reembed.py zero-diff confirmed findings; 1 fix round: union return type, suppressions dropped)
+- [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* ← NEXT (first buildable segment of the eval PR track — cut the eval PR branch from the landed phase branch after PR #2 merges)
+- [ ] 1.29 — CLI export/import wiring *(PR-review R4: wire the stubbed CLI commands to the landed ExchangeFile core)*
+- [x] 1.30 — MCP content resolution — tantu_fetch — landed 2026-10-26 (986 tests cov 93.65; merge 399bbcb; 1 fix round: chained save→recall→fetch test)
+- [x] 1.32 — MCP recall default scope — landed 2026-10-26 (987 tests; merge 0d329a0; recall default "" = unscoped, save "default" unchanged)
+- [ ] 1.31 — topics composite uniqueness — migration-2 *(PR-review R6: cross-project topic-id collision reassigns ownership; composite key (project, topic_id))*
+
+## PR strategy (decided 2026-10-25 — B→C, user)
+
+- PR #2 (core) lands with 1.26 + 1.27 folded in; no history surgery on feat/phase1.
+- Second PR (eval PR) carries 1.28 + rebased 1.22 + 1.23 residues; cut after phase branch lands.
+- Phase-merge preconditions to main: 1.26 + 1.27 landed; PR #2 blocker triage recorded (fix in wave or parked, each with a decision).
 
 ## Segment execution
 
+- **Phase landing protocol:** when a phase feature branch is open, `/seg` segments branch off it and `--no-ff` merge back into it (steps 2/7 use the phase branch as base, not `main`); the phase branch lands on `main` exactly once per phase — via its PR, merged when the phase's segments and gates close. Per-segment reviewer PASS gates into the phase branch; the PR gates the phase. **Current phase branch: `feat/phase1`** (Phase 1 — opened 2026-10-20, draft PR https://github.com/nkanish2002/tantu/pull/2; merge when 1.1–1.23 close or the phase is intentionally cut short).
 - Invoke `/seg <SEG-ID>` (e.g. `/seg 1.1`) to run one segment of the ACTIVE plan. The session **orchestrates**: loads the spec, branches, drives `segment-scout` (recon) → `segment-worker` (implementation) → `verify-reviewer` (independent gate) via the subagent tool (`agentScope: "project"`), and lands the result. Do not expand scope. **The reviewer's PASS on the segment's Verify gate — not anyone's self-assessment — defines "done."**
 - `/seg-run <phase-id | segment-id> [more...]` runs a pre-authorized list in order — a bare phase id (`/seg-run 0`) means every `0.x` segment; explicit ids mean exactly those. Each segment gets its own full `/seg` cycle (branch, scout, worker, reviewer, land). The runner stops cleanly at: a red gate after 2 fix rounds, an unmet precondition (*(needs real dataset)*, *(conditional)*, *(depends: Phase 0)*), plan drift, or low context budget — the `Work status` tracker makes any stopped run resumable. Never add or reorder segments beyond the user's list.
 

@@ -108,7 +108,7 @@ tantu export --to git     # memories to a git remote / S3 / file
 tantu mcp                # start the MCP server
 ```
 
-MCP tools (planned): `tantu_status`, `tantu_recall`, `tantu_save`, `tantu_topics`, `tantu_export`.
+MCP tools: `tantu_status`, `tantu_recall`, `tantu_save`, `tantu_fetch` (live). Planned: `tantu_topics`, `tantu_export`.
 
 ## Phone access
 

@@ -942,3 +942,132 @@ Metrics stratified per ``answer_model_family`` (MemDelta protocol):
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | gemma4 | 4 | 0.4583 | 0.6250 | 7395 | 0.574407 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 39 | 0.5726 | 0.5556 | 121046 | 0.555324 |
 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 25 | 0.4733 | 0.5000 | 56090 | 0.564188 |
+
+## Held-out split (1.19)
+
+Question-level split: 68 dev questions vs 19 held-out questions, zero question
+overlap.  Shared corpus (229 chunks from 14 named session groups) and 4 shared
+sessions recorded below — the split is question-level, not session-level.
+
+Split characteristics (from ``eval.qa_heldout.split_report``):
+
+- **Dev sessions (14):** CAPYBARA, HOME1, PF3, PF4, PF5, PF6, PF7, PORTFOLIO1,
+  PORTFOLIO2, TANTU1, TANTU2, TROVE, TROVE2, TROVE3
+- **Held-out sessions (4):** CAPYBARA, PORTFOLIO2, TANTU2, TROVE
+- **Session overlap (4):** CAPYBARA, PORTFOLIO2, TANTU2, TROVE
+- **Chunk overlap (2):** PORTFOLIO2-c017, PORTFOLIO2-c019
+
+By design: the 4 held-out sessions (CAPYBARA, PORTFOLIO2, TANTU2, TROVE) and
+their evidence chunks PORTFOLIO2-c017/c019 overlap dev sessions. The tool
+quantifies and reports these overlaps; it does not enforce session/chunk
+disjointness.
+
+19 held-out pairs authored by kimi-k3, user-filtered 2026-10-21.  Needle rule
++ abstention convention follows the same protocol as the dev set.
+
+Held-out rows carry ``dataset_tag=qa_heldout``. The model-pin decision gate
+reads them alongside all other rows.
+
+No GGUF — this run is mxbai ST fp32.  Rows are engine-pinned like all rows;
+switching engines invalidates rows (1.18 mechanism).
+
+## Embedding model comparison — 2026-10-25T16:19:49.876154+00:00 (real dataset, qa_heldout, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.619311
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-25T16:19:51.600264+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_heldout | 0.5965 | 0.6667 | 50720 | 0.085924 | 0.000000 | 0.000000 | 0 | information_extraction: 0.8000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 10 | 0.7000 | 0.7833 | 31882 | 0.086176 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 9 | 0.4815 | 0.5370 | 18838 | 0.071482 |
+| 2026-10-25T16:19:54.864363+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_heldout | 0.5614 | 0.6491 | 58081 | 0.088767 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.8333; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 10 | 0.7333 | 0.8500 | 36888 | 0.083952 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 9 | 0.3704 | 0.4259 | 21193 | 0.087793 |
+| 2026-10-25T16:20:09.345006+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_heldout | 0.6754 | 0.7193 | 53940 | 0.672248 | 0.000000 | 0.000000 | 0 | information_extraction: 1.0000; multi_session_reasoning: 0.4167; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 10 | 0.8000 | 0.8667 | 35336 | 0.581959 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 9 | 0.5370 | 0.5556 | 18604 | 0.572655 |
+
+## Abstention metric correction (1.20)
+
+Superseded rows — the held-out leg run at 2026-10-25T16:19:49 (and all earlier
+runs) carry raw retrieval recall in the `abstention`
+per-ability bucket (e.g. `abstention: 0.5000` = recall@k of 0.5).  Corrected
+runs (2026-10-25T16:54 block) carry **abstention accuracy** = 1 − recall@k
+(segment 1.20: higher = better abstention).  The per-ability rendering via
+run_eval.py is unchanged — the same `tag: recall` column works for both
+semantics because run_eval.py is not modified.
+
+Threshold-based abstention scoring = accuracy threshold reading (e.g.
+`abstention_recall > 0.9`).  No retrieval-score cutoff exists in the harness.
+
+Global recall/MRR on old rows included abstention pairs; new rows exclude
+abstention pairs from global aggregations (R1).
+
+## Embedding model comparison — 2026-10-25T16:54:14.155700+00:00 (real dataset, qa_heldout, k=3)
+
+Placement write cost measured explicitly (PARKED 0.10 — layer-4 place_all on a fresh store fed the same corpus, excluded from per-query latency columns):
+
+- model_id: mixedbread-ai/mxbai-embed-large-v1
+- memories_placed: 229
+- rooms_assigned: 1
+- time_s: 0.611913
+
+Metrics stratified per ``answer_model_family`` (MemDelta protocol):
+
+| model_id | variant | answer_model_family | n_pairs | recall@k | mrr | tokens_loaded | mean_latency_s |
+|----------|---------|---------------------|---------|---------|-----|---------------|----------------|
+| 2026-10-25T16:54:15.735738+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_heldout | 0.6146 | 0.6979 | 50720 | 0.078397 | 0.000000 | 0.000000 | 0 | information_extraction: 0.8000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.2 | 10 | 0.6667 | 0.7593 | 31882 | 0.089182 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer1 | glm-5.3 | 9 | 0.5476 | 0.6190 | 18838 | 0.074753 |
+| 2026-10-25T16:54:19.010149+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_heldout | 0.5729 | 0.6771 | 58081 | 0.085971 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6000; multi_session_reasoning: 0.2917; temporal_reasoning: 0.8333; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.2 | 10 | 0.7037 | 0.8333 | 36888 | 0.086094 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer2 | glm-5.3 | 9 | 0.4048 | 0.4762 | 21193 | 0.080268 |
+| 2026-10-25T16:54:34.053203+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_heldout | 0.7083 | 0.7604 | 53940 | 0.704232 | 0.000000 | 0.000000 | 0 | information_extraction: 1.0000; multi_session_reasoning: 0.4167; temporal_reasoning: 0.7222; knowledge_updates: 0.6250; abstention: 0.5000 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.2 | 10 | 0.7778 | 0.8519 | 35336 | 0.570625 |
+| mixedbread-ai/mxbai-embed-large-v1 | layer3 | glm-5.3 | 9 | 0.6190 | 0.6429 | 18604 | 0.571835 |
+
+## Knowledge-update failure attribution (1.21) — mixedbread-ai/mxbai-embed-large-v1, k=3
+
+Classification taxonomy (mechanical, exhaustive, mutually exclusive):
+
+* ``hit`` — ≥1 of ``pair.source_chunk_ids`` in top-k (retrieval found the updated knowledge).
+* ``retrieval_miss`` — 0 gold chunks in top-k AND 0 hits sharing the pair's session prefix (retriever found nothing in the neighbourhood).
+* ``stale_collision`` — 0 gold chunks in top-k BUT ≥1 hit sharing the pair's session prefix (retriever anchored on the superseded neighbourhood — the corpus content is current, but the retrieved chunks predate or are siblings of the update; this is the collision the future validity/supersession design targets).
+
+Session prefix = chunk id before its last ``-`` (e.g. ``PORTFOLIO1-c016`` → ``PORTFOLIO1``).
+
+Per-pair breakdown:
+
+| # | question | gold_ids | hit_ids | label |
+|---|----------|----------|---------|-------|
+| 1 | Why did the project move from Python 3.12 to 3.14? | PORTFOLIO1-c016, PORTFOLIO1-c017 | PORTFOLIO1-c016, PORTFOLIO1-c017, TANTU1-c029 | hit |
+| 2 | What was the source folder originally called, and why did it change? | CAPYBARA-c001, CAPYBARA-c002 | CAPYBARA-c001, CAPYBARA-c002, TROVE-c033 | hit |
+| 3 | What was wrong with how avg_cost_basis was stored during Schwab statement import, and how was it fixed? | PF3-c011 | PF3-c011, PF3-c012, PF3-c008 | hit |
+| 4 | Why did the sector show 'Unknown' after the PR was merged? | PF3-c016, PF3-c017 | PF3-c016, PORTFOLIO2-c013, PORTFOLIO2-c023 | hit |
+| 5 | What data loss incident occurred during the PF5 session, and which files were affected? | PF5-c004 | PORTFOLIO2-c019, PF6-c002, PF4-c004 | retrieval_miss |
+| 6 | During the live move endpoint test, what caused the initial failure and how was it resolved? | PF5-c005 | PF6-c002, PORTFOLIO2-c019, TROVE-c021 | retrieval_miss |
+| 7 | What was the critical bug in PR #4's WebSocket backend that made streaming a 'no-op'? | PF7-c000 | PF7-c000, PF7-c001, PF7-c002 | hit |
+| 8 | What critical bug in PR #5 made the WebSocket feature entirely non-functional for the frontend? | PF7-c002 | PF7-c002, PF7-c000, PF5-c002 | hit |
+| 9 | What was the issue with the WebSocket hook that could cause subscribe messages to be lost? | PF7-c002 | PF7-c000, PF7-c001, TROVE-c019 | stale_collision |
+| 10 | What two new ports were introduced by the routing memo adoption, and what does each one do? | TANTU1-c001 | TANTU1-c001, TANTU1-c004, TANTU1-c014 | hit |
+| 11 | What was the chunking strategy that was decided for tantu, and how does it vary by data type? | TANTU1-c022 | TANTU1-c005, TANTU1-c022, TANTU1-c001 | hit |
+| 12 | Which segments in TROVE2 had reviewer FAIL verdicts, and what specific bugs were found in each? | TROVE2-c000, TROVE2-c001 | TROVE-c010, TROVE-c027, PF5-c004 | retrieval_miss |
+| 13 | What was the user's initial request for Phase 8 in TROVE3, and what segments did the phase include? | TROVE3-c006 | TROVE-c012, TANTU1-c006, TANTU1-c024 | retrieval_miss |
+| 14 | What plan was created for the v1.3 updates in TROVE3, and what segments did it include? | TROVE3-c007 | TROVE-c000, HOME1-c011, TANTU1-c006 | retrieval_miss |
+| 15 | What was diagnosed as the root cause of the 5GHz WiFi intermittency on the home machine, and what hardware is involved? | HOME1-c010, HOME1-c018 | HOME1-c010, HOME1-c015, HOME1-c012 | hit |
+
+Aggregate summary:
+
+- **hit**: 9 (0.6000)
+- **retrieval_miss**: 5 (0.3333)
+- **stale_collision**: 1 (0.0667)
+- **total**: 15
+
+→ Feeds future validity/supersession design (not built in this plan).

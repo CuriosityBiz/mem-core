@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "tantu": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        ".",
+        "python",
+        "-c",
+        "from tantu_cli.mcp import mcp; mcp.run()"
+      ],
+      "cwd": ".",
+      "exposure": "direct",
+      "description": "Tantu local-first memory system: save, recall (hybrid vector+lexical), and status over the tantu_core store",
+      "env": {
+        "LEMONADE_API_KEY": "lemonade",
+        "DYNACONF_ACTIVE_PRESET": "lemonade-embed"
+      }
+    }
+  }
+}
