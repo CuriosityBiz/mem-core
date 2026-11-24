@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-08 · **DRAFT — not yet ACTIVE.** Addresses [issue #3](https://github.com/nkanish2002/tantu/issues/3) (Design Questions). Companion: [design.md](../design.md) (v0.1 hybrid baseline), [PLAN.md](../../PLAN.md), Phase 1 plan ([2026-10-20-phase1.md](2026-10-20-phase1.md)).
 
-**Status of this document:** research-backed proposal awaiting maintainer approval. Nothing below is started. This document exists so the design can be reviewed, amended or rejected before any segment lands.
+**Status of this document:** research-backed proposal awaiting maintainer approval. Nothing below is started. **This plan becomes executable by `/seg` only after approval**: re-point `docs/plan/ACTIVE.md` at this file (per AGENT.md plan rules), then run segments as `/seg 2.1` … `/seg 2.9`, or `/seg-run 2` for the whole list. Until it is ACTIVE, `/seg` keeps executing the Phase 1 plan.
 
 ---
 
@@ -117,44 +117,86 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 
 `Miner` already exists in the Phase 1 port list; this phase gives it its first adapter. Contract: read new memories since last pass → propose (a) event-time resolutions for `NULL` event_from, (b) typed strand candidates between claims/memories, (c) contradiction candidates against semantically-near existing claims (bounded candidate search — Graphiti #1728 is the cautionary tale), (d) derived-conclusion claims with support links. All output is `proposed` with confidence + `proposed_by` provenance; nothing auto-applies to `verified`. Batching and cost accounting follow MemDelta protocol (write-path cost per variant, reported).
 
-## 5. Build segments (eval-gated, `/seg`-sized)
+## 5. Build segments (`/seg`-executable, eval-gated)
 
-Layering rule: each phase builds on the previous, but **nothing ships into a release until its gate passes**. Gates are declared now, before any run (Phase 0 hygiene).
+**Segment ids and ordering.** Segments carry the phase prefix `2.` and run in numeric order — `/seg 2.1` … `/seg 2.9`, or `/seg-run 2` for the whole list. `/seg-run` stops at any red gate after 2 fix rounds, any unmet precondition marker, plan drift, or low context budget (per AGENT.md); the Work status tracker makes a stopped run resumable. The three eval segments (2.3, 2.6, 2.9) are **stage gates**: a red stage gate stops the run — the next stage's precondition is unmet.
+
+**Worker context budget (Phase 1 conventions carry over).** `segment-scout`/`segment-worker` run Qwen3.6-35B locally (128k window): ≤2 substantive files per segment (≤4 ceiling for contract-wide changes only), files lean (<400 lines target, split before 600), scout output is a compressed map, no segment requires reading beyond the grounding blocks it names. Mis-scoped segment → STOP and report, never stretch.
+
+**Landing protocol.** Same shape as Phase 1: open phase branch `feat/phase2` (cut from the landed Phase 1 branch) when segment 2.1 starts; every `/seg` run branches off it and merges back `--no-ff` (`<SEG>: <summary>` merge titles); the phase lands on `main` as one PR at phase close — never per-segment merges to main. Reviewer PASS on the segment's Verify gate — not self-assessment — defines done.
+
+**Protocol constraints (eval segments 2.3/2.6/2.9).** MemDelta: one embedding model pinned per comparison, stratify by answer-model family, write-path cost per variant. Hygiene: frozen judge prompt, verified gold answers, multi-run variance, full-context baseline. RESULTS.md append-only; thresholds and gates declared before the first run — they are, below.
+
+**Preconditions.**
+
+- `*(depends: 1.28)*` — every segment requires the Phase 1 eval-on-src migration landed (eval slices run against `tantu_core` ports, not the old eval store).
+- `*(needs LLM judge)*` — eval segments 2.3/2.6/2.9 require a judge-model decision (pin recorded in RESULTS.md before the first run); until then they hold.
+- Segments 2.1–2.2 and 2.4–2.5 gate on deterministic fixtures only.
 
 ### Stage T — Time (pure SQL, no LLM anywhere)
 
-- **T1. Migration + type changes.** Rename validity columns, add `expired_at`, occurrences table; `event_from` default NULL. Migration must backfill old rows as `event_from = created_at`? **No — backfill as NULL** (unknown is unknown; issue #3 gap 4 is explicit). *Verify:* migration idempotent; old stores migrate; fixture tests for backfill semantics.
-- **T2. `as_of` / `as_known_at` recall filters.** Recall port grows optional temporal args; explanation records carry the applied temporal predicates. *Verify:* deterministic fixtures (fact true in window A, superseded in B; as_of before/during/after returns the right rows); mypy strict; explanation record shows the predicate.
-- **T3. Eval slice T (temporal).** LongMemEval temporal-reasoning + knowledge-update questions over our store with and without `as_of` semantics. **Gate:** temporal slice improves ≥10pp over the hybrid baseline (both configured for same token budget), else time layers stay schema-only (still useful for provenance) and no further temporal work ships.
+**2.1 Temporal migration** `*(depends: 1.28)*`
+**Files:** `src/tantu_core/storage/migrations/<next>_temporal.sql`, `src/tantu_core/types.py` (rename `valid_from`/`valid_to` → `event_from`/`event_to`; add `expired_at`; default `event_from` to `NULL` — **never** write time; add `occurrences` table per §4.5).
+**Verify:** migration idempotent + re-run safe; a fixture pre-phase store migrates with `event_from` backfilled **NULL** (issue #3 gap 4: unknown is unknown); idempotent duplicate insert still a no-op; mypy strict + ruff + coverage ≥80.
+**Notes:** the NULL-backfill decision is a plan-level review point — if maintainers overrule, change it here before 2.1 runs, never in the segment.
+
+**2.2 `as_of` / `as_known_at` recall** `*(depends: 2.1)*`
+**Files:** `src/tantu_core/search.py`, `src/tantu_cli/cli.py` + `src/tantu_cli/mcp.py` (optional temporal args threaded to recall).
+**Verify:** `as_of` applies `event_from <= t AND (event_to IS NULL OR t < event_to)`; `as_known_at` adds the transaction-time predicate on `created_at`/`expired_at`; explanation records carry the applied predicates verbatim; deterministic fixtures (fact true in window A, superseded at B: as_of before/during/after returns the right rows; NULL `event_from` never time-filtered out); absent temporal args = current behavior bit-identical; mypy strict.
+**Notes:** `as_of` is a scope filter, never a re-ranker — the fused order is untouched.
+
+**2.3 Stage gate T — temporal eval slice** `*(needs LLM judge)*` `*(depends: 2.2)*`
+**Files:** `eval/` slice harness — LongMemEval temporal-reasoning + knowledge-update categories ported onto `tantu_core`.
+**Verify:** hybrid baseline vs +`as_of` semantics, same embedding model, same token budget, multi-run variance; result appended to `eval/RESULTS.md`.
+**Gate:** temporal slice improves ≥10pp over the hybrid baseline → Stage D proceeds. Fail → time layers stay schema-only (provenance remains useful), `/seg-run 2` stops, cut decision recorded like Phase 0's.
 
 ### Stage D — Dependencies + status (one traversal, no LLM)
 
-- **D1. Strand vocabulary + claim tables.** New claim tables, claim_type inference from provenance, link_status columns. *Verify:* every save produces ≥1 claim with traceable `claim_support`; fixtures per claim_type; verification column independent of retrieval (a `contradicted` claim still recalls, flagged).
-- **D2. Revalidation traversal.** Supersession / contradiction events (user-initiated or via the `supersedes` strand) trigger the dependent-flag walk. *Verify:* fixture chains (A→B→C, change A: B,C flagged; independent support case: B retains `supported` when another `supports` edge survives — the selective-retention case Cascade Memory's reviewers demanded); traversal is a bounded BFS, no recursion-depth hazards.
-- **D3. Eval slice D (updates + premise change).** Knowledge-update questions; abstention measured as correctly-declined unsupported answers. **Gate:** update/abstention slice improves ≥10pp over baseline. If it fails: status columns stay (they cost nothing at write time), traversal stays, miner work in Stage M is cut.
+**2.4 Claim tables + strand vocabulary** `*(depends: 2.3 gate PASS)*`
+**Files:** `src/tantu_core/storage/migrations/<next>_claims.sql`, `src/tantu_core/types.py` + `src/tantu_core/storer.py` (claim projection at write per §4.2; strand `link_status`/`confidence`).
+**Verify:** every save produces ≥1 claim with traceable `claim_support`; fixtures per claim_type (session statement → `observation`; imported doc → `reported_claim`); a `contradicted` claim still recalls, flagged — verification never filters retrieval; migration idempotent.
+
+**2.5 Revalidation traversal** `*(depends: 2.4)*`
+**Files:** `src/tantu_core/revalidation.py` (bounded BFS over `derived_from`/`requires`/`supports` from a changed claim → `verification = 'needs_revalidation'`).
+**Verify:** fixture chains — A→B→C: change A, B and C flagged; independent-support case: B retains `supported` when another `supports` edge survives (the selective-retention case Cascade Memory's reviewers demanded); nothing deleted, no values recomputed; bounded BFS, no recursion-depth hazards; explanation records surface the flag.
+
+**2.6 Stage gate D — update/abstention eval slice** `*(needs LLM judge)*` `*(depends: 2.5)*`
+**Files:** `eval/` slice harness — knowledge-update + abstention categories.
+**Verify:** baseline vs +claims/traversal, same protocol as 2.3; abstention measured as correctly-declined unsupported answers; appended to RESULTS.md.
+**Gate:** update/abstention slice improves ≥10pp over baseline → Stage M proceeds. Fail → schema + traversal stay (zero write-path cost), Stage M is cut, run stops, recorded.
 
 ### Stage M — Miner (LLM, offline, proposals only)
 
-- **M1. Miner port contract + no-op adapter.** Port shape, provenance recording, cost accounting hooks. *Verify:* no-op miner changes nothing; schema records proposals correctly.
-- **M2. Extraction adapter (local model).** Event-time resolution + strand/contradiction proposals, bounded candidate sets, confidence-scored. *Verify:* proposal-accuracy fixture suite (precision of proposed `supports`/`contradicts` on labeled pairs ≥ threshold TBD after first calibration run); no proposal ever mutates verbatim memory or a `verified` strand; write path latency unchanged (miner is async by construction).
-- **M3. Eval slice M (full reasoning).** The Phase-1 frontier protocol with miner enabled vs disabled, all slices. **Gate:** net improvement across slices with cost reported (tokens, runtime per write); regressions on any slice ≥5pp block promotion of the miner to default-on. Miner ships **default-off**, opt-in.
+**2.7 Miner port + no-op adapter** `*(depends: 2.6 gate PASS)*`
+**Files:** `src/tantu_core/ports.py` (`Miner` contract per §4.6), `src/tantu_core/miner/noop.py`.
+**Verify:** no-op miner changes nothing (bit-identical store state); proposal rows record `proposed_by` + confidence; cost-accounting hooks present; mypy strict.
+
+**2.8 Extraction adapter (local model)** `*(depends: 2.7)*`
+**Files:** `src/tantu_core/miner/extract.py` — event-time resolution; strand/contradiction proposals with **bounded candidate sets** (Graphiti #1728 is the cautionary tale); derived-conclusion claims with support links.
+**Verify:** no proposal ever mutates a verbatim memory or a `verified` strand; write-path latency unchanged (miner is async by construction); proposal-precision fixtures on labeled pairs (threshold set in a first calibration run, recorded in RESULTS.md before gate 2.9).
+
+**2.9 Stage gate M — full reasoning eval** `*(needs LLM judge)*` `*(depends: 2.8)*`
+**Files:** `eval/` — miner enabled vs disabled across all slices; cost reported (tokens, runtime per write).
+**Gate:** net improvement across slices with no slice regressing ≥5pp → miner ships **default-off, opt-in**. Fail → miner stays experimental; phase closes with T+D.
 
 ### Deferred — Stage S (skills)
 
-Skill records (prerequisites, steps, outcomes, failure conditions, versions, execution evidence — issue #3 gap 9) are **not in this plan**. They depend on Stages T+D proving out; a skill is a claim with procedural content, and building it before revalidation works would stack speculation on unverified dependency tracking.
+Skill records (prerequisites, steps, outcomes, failure conditions, versions, execution evidence — issue #3 gap 9) are **not in this plan**. They depend on gates 2.3+2.6 proving out; a skill is a claim with procedural content, and building it before revalidation works would stack speculation on unverified dependency tracking.
 
 ## 6. Risks
 
 1. **Extraction noise poisons the graph** (Graphiti #1666/#1728 precedent). Mitigation: proposals-only, bounded search, default-off miner, review UI later.
-2. **Claim layer doubles the store** without measured gain. Mitigation: D1's deterministic claim projection is cheap; Stage gates can cut further miner investment while keeping schema.
+2. **Claim layer doubles the store** without measured gain. Mitigation: 2.4's deterministic claim projection is cheap; stage gates can cut further miner investment while keeping schema.
 3. **Eval slices too small for 10pp resolution.** Mitigation: combine LongMemEval slices + own dataset; multi-run variance reported; thresholds revisited only by a recorded decision in RESULTS.md, never post-hoc.
 4. **Backfill ambiguity** on existing stores (what did `valid_from` mean?). Mitigation: NULL backfill + one-time report of affected row counts; the user can bulk-assign via miner later.
 5. **This phase recreates Phase 0's over-build.** Mitigation: three of five stages contain zero LLM work; every stage has a killable gate; skills deferred.
 
 ## 7. What approval of this plan means
 
-- Stage T starts first (no LLM, no risk to existing behavior beyond a migration).
-- Each stage's gate result is recorded in `eval/RESULTS.md` before the next stage's gate is run.
+- Re-point `docs/plan/ACTIVE.md` at this file; `/seg 2.1` becomes runnable (after Phase 1's 1.28 lands — see preconditions §5).
+- Open `feat/phase2` cut from the landed Phase 1 branch at segment 2.1.
+- Stage order is time-first, miner-last; a red stage gate (2.3 / 2.6 / 2.9) stops `/seg-run 2` — the next stage's precondition is unmet.
+- Each stage's gate result is recorded in `eval/RESULTS.md` before the next stage's gate runs.
 - Anything failing a gate stays schema-only or is cut — cut decisions recorded like Phase 0's.
 
 ---
