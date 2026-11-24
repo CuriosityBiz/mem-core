@@ -27,7 +27,7 @@ Implementation plans live in `docs/plan/` — one dated file per plan, named `do
 
 ## Work status
 
-Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (Phase 1 build + memory-quality frontier).
+Maintained by `/seg` step 7 — this section is the live tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-11-08-reasoning-memory.md](docs/plan/2026-11-08-reasoning-memory.md) (Phase 2 — reasoning/time/context-aware memory, segments 2.0–2.13; adopted 2026-11-08 via PR #4). Phase 1 plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (historical record; open 1.28 carried into the ACTIVE plan as segment 2.0).
 
 - [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
 - [x] 0.2 — dataset contract (transcript export + QA-pair schema) — done 2026-10-10 (26 tests, cov 99.5%)
@@ -77,7 +77,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.25 — segment discipline rules — done 2026-10-25 (5 worker gate-discipline rules + 2 reviewer trust rules, each with failure-citation comments; insertions only, contradiction-scanned; first gate run under the new re-run-authority rule)
 - [x] 1.26 — vec0 scoped-KNN fix — done 2026-10-25 (scope columns pushed into vec0 DDL, k applies after scope; migration waived per user — in-code rebuild_for_scope() upgrade; 1 fix round: ruff format on test file)
 - [x] 1.27 — provider factory + interface map — done 2026-10-25 (build_embedding_provider/build_reranker engine-keyed factories, stack.md 10-port table, cli rewired; mcp.py/reembed.py zero-diff confirmed findings; 1 fix round: union return type, suppressions dropped)
-- [ ] 1.28 — eval-on-src migration *(EVAL PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* ← NEXT (first buildable segment of the eval PR track — cut the eval PR branch from the landed phase branch after PR #2 merges)
+- [x] 1.28 — eval-on-src migration *(carried into the Phase 2 plan as segment 2.0 when it took over ACTIVE, 2026-11-08 — run as `/seg 2.0`; the 1.23 bullets and eval-PR-track notes dissolve there)* ← NEXT moved to [2.0 in the ACTIVE plan](docs/plan/2026-11-08-reasoning-memory.md)
 - [ ] 1.29 — CLI export/import wiring *(PR-review R4: wire the stubbed CLI commands to the landed ExchangeFile core)*
 - [x] 1.30 — MCP content resolution — tantu_fetch — landed 2026-10-26 (986 tests cov 93.65; merge 399bbcb; 1 fix round: chained save→recall→fetch test)
 - [x] 1.32 — MCP recall default scope — landed 2026-10-26 (987 tests; merge 0d329a0; recall default "" = unscoped, save "default" unchanged)
