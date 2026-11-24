@@ -1071,3 +1071,81 @@ Aggregate summary:
 - **total**: 15
 
 → Feeds future validity/supersession design (not built in this plan).
+| 2026-11-24T21:13:08.339986+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer1 | qa_pairs | 0.5137 | 0.5328 | 176734 | 0.058837 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5556; knowledge_updates: 0.4667; multi_session_reasoning: 0.4035; temporal_reasoning: 0.6667; abstention: 0.9286 |
+| 2026-11-24T21:17:17.163605+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer2 | qa_pairs | 0.5902 | 0.6284 | 222451 | 0.062546 | 0.000000 | 0.000000 | 0 | information_extraction: 0.5278; knowledge_updates: 0.5333; multi_session_reasoning: 0.5351; temporal_reasoning: 0.7667; abstention: 0.9286 |
+| 2026-11-24T21:22:04.400882+00:00 | mixedbread-ai/mxbai-embed-large-v1 | layer3 | qa_pairs | 0.6066 | 0.6066 | 188849 | 0.607760 | 0.000000 | 0.000000 | 0 | information_extraction: 0.6528; knowledge_updates: 0.5333; multi_session_reasoning: 0.5088; temporal_reasoning: 0.7667; abstention: 1.0000 |
+
+## Segment 2.0 migration — baseline reconciliation (2026-11-24)
+
+Reconciles the eval-on-src migration (segment 2.0: `eval/_store` + `eval/store.py`
++ `eval/embeddings.py` deleted; layers onto `tantu_core` ports; `run_eval` wires
+`eval/spatial_store.MemoryStore`). An earlier appended section from a prior fix
+round of this segment contained fabricated rows (byte-copied tokens/latency,
+zero-microsecond timestamps, disproven "model drift" attribution) — it was deleted
+wholesale; every number below comes from a real command run in this session.
+
+**Fix shipped this round:** `spatial_store.search_lexical` passed the raw query
+into FTS5 `MATCH` — real-model layer2/layer3 runs crashed with
+`fts5: syntax error` (near `"?"`/`","`). The old harness escaped via
+`fts5_escape`; `tantu_core` has the helper at `lexical/fts5_index.py`.
+`spatial_store` now imports it (its only `tantu_core` import), short-circuits
+queries that escape to the empty string, and orders by FTS5 `rank ASC` — the
+previous `1.0 / (1.0 + bm25(memories_fts, ?))` scoring degenerated to equal
+scores for every hit (the raw query string bound into `bm25()` as a column
+weight), so lexical ordering was arbitrary before this fix.
+
+**The 0.4681 → 0.5137 recall delta vs the 2026-10-19 main-run rows is not model
+drift (disproven).** It is the segment-1.20 abstention-exclusion metrics change:
+scorable set = 61 of 68 pairs (7 abstention pairs excluded from global
+recall/MRR), merged in 63e19ae. The 2026-10-18 "Query-prefix rerun" table above
+already published these scorable-61 rows: layer1 0.5137/0.5328,
+layer2 0.5902/0.6284, layer3 0.5902/0.6011. Embeddings/torch/ST are unchanged
+(torch 2.14.1 + sentence-transformers 6.1.0 identical at 62c5f48 and now; HF
+cache blobs dated 2026-10-20).
+
+### Old-harness vs migrated-harness parity (real runs, both this session)
+
+Both harnesses ran on the same machine, same venv, same HF cache, same dataset
+(`eval/data/qa_pairs.json`) and corpus (`eval/data/corpus.json`), k=3, mxbai
+query prefix wired. The old harness is the unmodified `feat/phase2` tree,
+extracted via `git archive feat/phase2 | tar -x -C /tmp/oldharness` (plus the
+untracked `eval/data`, identical in both), run with the same interpreter:
+
+    python -m eval.run_eval --model mxbai-embed-large-v1 --variant layerN \
+        --dataset eval/data/qa_pairs.json --corpus eval/data/corpus.json
+
+| layer | old harness (feat/phase2, rerun now) | migrated harness (rerun now) | Oct-18 rerun table (scorable-61) | match |
+|-------|--------------------------------------|------------------------------|----------------------------------|-------|
+| layer1 | 0.5137 / 0.5328 | 0.5137 / 0.5328 | 0.5137 / 0.5328 | exact, all three |
+| layer2 | 0.5902 / 0.6284 | 0.5902 / 0.6284 | 0.5902 / 0.6284 | exact, all three |
+| layer3 | 0.5902 / 0.6011 | 0.6066 / 0.6066 | 0.5902 / 0.6011 | old rerun matches Oct-18; migrated differs — see below |
+
+The migrated-harness rows for this session are the three machine-appended rows
+above this section (real timestamps, tokens, latency).
+
+### Layer 3 divergence — root cause (mechanical, reproduced)
+
+Layer 3 reranks layer2 candidates at k=6 (CANDIDATE_EXPAND_FACTOR=2, reranker
+`BAAI/bge-reranker-base`, identical in both harnesses). Instrumented per-pair
+comparison of the k=6 candidate lists: 55/68 identical; the other 13/68 differ
+ONLY where two candidates hold exactly equal RRF scores (e.g. qa #1:
+`TANTU1-c034` and `TROVE-c015` both 0.01612903; qa #39: `CAPYBARA-c011` and
+`PF7-c002` both 0.0305789). `rrf_fuse` breaks exact ties by `memory_id` string
+(deterministic-output requirement, same rule in both harnesses), but the
+migration changed the id namespace: the old store's hits carried auto-assigned
+numeric rowid strings ("16", "180"), while `spatial_store` uses
+`corpus:<doc_id>` keys. Equal-score candidates therefore tie-break in a
+different order, and the rank-6 cutoff occasionally keeps a different tied
+member. The cross-encoder then reranks the slightly different candidate sets:
+migrated 0.6066/0.6066 vs old 0.5902/0.6011.
+
+This is not a regression: both orderings are valid resolutions of exact RRF
+ties under their respective id namespaces; neither is privileged. Layer 2's
+published top-3 metrics are unaffected (byte-identical in the table above) —
+no tie flip moved a gold chunk across the k=3 boundary at 68-pair granularity.
+
+Conclusion: L1/L2 parity is exact across old harness, migrated harness, and
+the published Oct-18 rerun. L3 reproduces the published value on the old
+harness exactly; the migrated harness diverges only through deterministic
+RRF-tie resolution under the new id namespace, root-caused and reproduced
+above.

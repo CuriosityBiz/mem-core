@@ -25,13 +25,14 @@ Embedding model: pass one of :data:`_MODEL_REGISTRY`'s short names via
 ``--model``.  When ``--model`` is omitted the pinned default
 :data:`DEFAULT_MODEL` is used.  The pin (and its evidence — the real
 model-comparison section in ``eval/RESULTS.md``, segment 0.16) applies
-to every Phase-0 layer run; the tantu_core default stays 384d until a
-separate follow-up flips it.
+to every Phase-0 layer run; the tantu_core default stays 384d.
 
 Local fixture files (``eval/data/test_*.json``) are git-ignored and serve
 as development conveniences only; they are not present on a fresh clone.
 
-No tantu_core imports — standalone eval module.
+Migration note (segment 2.0): eval now imports tantu_core (ports, types,
+RelationalStore).  The Phase-0 standalone rule is superseded by the
+eval-on-SRC migration.
 """
 
 from __future__ import annotations
@@ -40,22 +41,14 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, overload
 
-from eval._store.types import (
-    EMBEDDING_DIM,
-    Hit,
-    Memory,
-    Room,
-)
-from eval.embeddings import (
-    EmbeddingProvider,
-    FakeEmbedder,
-    SentenceTransformersProvider,
-)
-from eval.layer1 import Layer1Retriever
+from eval.fake_embedder import FakeEmbedder
+from eval.layer1 import Layer1Retriever, _sync_call
 from eval.layer2 import Layer2Retriever
 from eval.layer3 import Layer3Retriever, Reranker, SentenceTransformersReranker
 from eval.layer4 import Layer4Retriever
@@ -64,7 +57,75 @@ from eval.layer6 import Layer6Retriever
 from eval.layer7 import Layer7Retriever
 from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
+from tantu_core.config import EmbeddingPreset
+from tantu_core.embedding.sentence_transformers_provider import (
+    SentenceTransformersProvider,
+)
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.types import Hit, Memory
+
+# ---------------------------------------------------------------------------
+# Typed retriever dispatch
+# ---------------------------------------------------------------------------
+
+
+@overload
+def _make_retriever(
+    variant_name: Literal["layer1"],
+    retriever_cls: type[Layer1Retriever],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = ...,
+) -> Layer1Retriever: ...
+
+
+@overload
+def _make_retriever(
+    variant_name: Literal["layer2"],
+    retriever_cls: type[Layer2Retriever],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = ...,
+) -> Layer2Retriever: ...
+
+
+@overload
+def _make_retriever(
+    variant_name: Literal["layer3"],
+    retriever_cls: type[Layer3Retriever],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = ...,
+) -> Layer3Retriever: ...
+
+
+def _make_retriever(
+    variant_name: str,
+    retriever_cls: Callable[..., object],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = None,
+) -> object:
+    """Create a retriever instance with type-safe dispatch.
+
+    Auto-wires SentenceTransformersReranker for layer3 with an ST provider.
+    """
+    if variant_name == "layer3" and reranker is None:
+        if isinstance(provider, SentenceTransformersProvider):
+            reranker = SentenceTransformersReranker(cache_folder=ST_CACHE_DIR)
+        return retriever_cls(provider, store, reranker, k=k)
+    return retriever_cls(provider, store, k=k)
+
 
 # ---------------------------------------------------------------------------
 # Default model pin (Phase-0 layer runs)
@@ -74,15 +135,13 @@ DEFAULT_MODEL: str = "mxbai-embed-large-v1"
 """Embedding model pinned for every Phase-0 layer run.
 
 Evidence: the real-dataset model comparison sections in
-``eval/RESULTS.md`` (segment 0.16, 17 QA pairs / 105-doc corpus,
-k=3) — ``mxbai-embed-large-v1`` has the best recall@k and mrr on the
+``eval/RESULTS.md`` (segment 0.16, 17 QA pairs / 105-doc corpus, k=3)
+— ``mxbai-embed-large-v1`` has the best recall@k and mrr on the
 leading variants (layer1 0.5882 / 0.6373, layer2 0.5588 / 0.6373)
 versus ``all-MiniLM-L6-v2`` (0.4706 / 0.5490) and
 ``snowflake-arctic-embed-m`` (0.0588 vector-only; only competitive
 behind the layer3 reranker, 0.5000).  This pins only the eval-harness
-runner's ``--model`` default; ``EMBEDDING_DIM`` (384) in
-``eval/_store/types.py`` still carries the old 384d default and is a
-reported follow-up.
+runner's ``--model`` default.
 """
 
 ST_CACHE_DIR: str = str(
@@ -99,18 +158,36 @@ instead; the dir is user-local, git-ignored, and shared across runs.
 # ---------------------------------------------------------------------------
 
 _MODEL_REGISTRY: dict[str, tuple[str, int]] = {
-    "fake": ("fake", EMBEDDING_DIM),
+    "fake": ("fake", 384),
     "all-MiniLM-L6-v2": ("sentence-transformers/all-MiniLM-L6-v2", 384),
     "snowflake-arctic-embed-m": ("snowflake/snowflake-arctic-embed-m", 768),
-    "embeddinggemma-300m": ("google/embeddinggemma-300m", 768),
+    "embeddinggemma-300m": ("google/embeddinggemma-300m", 1024),
     "mxbai-embed-large-v1": ("mixedbread-ai/mxbai-embed-large-v1", 1024),
 }
 """Mapping of model short names to (sentence-transformers id, embedding dimension).
 
-``fake`` selects :class:`~eval.embeddings.FakeEmbedder` (test-only).
-All other names select :class:`~eval.embeddings.SentenceTransformersProvider`
+``fake`` selects :class:`~eval.fake_embedder.FakeEmbedder` (test-only).
+All other names select :class:`~tantu_core.embedding.SentenceTransformersProvider`
 with the full id as ``model_name``.
 """
+
+# Per-model query prefixes.  sentence-transformers does not auto-apply
+# these on plain encode() — the harness must prepend them.
+_QUERY_PREFIXES: dict[str, str] = {
+    "mixedbread-ai/mxbai-embed-large-v1": (
+        "Represent this sentence for searching relevant passages: "
+    ),
+    "snowflake/snowflake-arctic-embed-m": (
+        "Represent this sentence for searching relevant passages: "
+    ),
+    "google/embeddinggemma-300m": "task: search result | query: ",
+}
+
+
+def _model_query_prefix(model_id: str) -> str:
+    """Return the query prefix for a given model id."""
+    return _QUERY_PREFIXES.get(model_id, "")
+
 
 # ---------------------------------------------------------------------------
 # Variant registry — name → retriever constructor
@@ -312,6 +389,8 @@ def _measure_placement(
     corpus_path: Path,
     provider: EmbeddingProvider,
     dim: int,
+    *,
+    model_id: str = "",
 ) -> PlacementCost:
     """Measure layer-4 placement cost on a fresh store (PARKED 0.10).
 
@@ -321,7 +400,7 @@ def _measure_placement(
     """
     placement_store = MemoryStore(dim=dim)
     try:
-        _ingest_corpus(corpus_path, provider, placement_store)
+        _ingest_corpus(corpus_path, provider, placement_store, model_id=model_id)
         retriever = Layer4Retriever(provider, placement_store)
         t0 = time.monotonic()
         assignment = retriever.place_all()
@@ -344,6 +423,8 @@ def _ingest_corpus(
     corpus_path: Path,
     provider: EmbeddingProvider,
     store: MemoryStore,
+    *,
+    model_id: str,
 ) -> dict[str, str]:
     """Load a corpus of documents into *store* for retrieval evaluation.
 
@@ -383,20 +464,19 @@ def _ingest_corpus(
 
     # Batch-embed all content.
     contents = [r["content"] for r in records]
-    embeddings = provider.embed(contents)
+    embeddings = _sync_call(provider.embed, contents)
 
     now_str = datetime.now(UTC).isoformat()
     id_map: dict[str, str] = {}
     for record, embedding in zip(records, embeddings):
         doc_id = record["id"]
         mem = Memory(
-            memory_id=doc_id,
-            room_id="eval",
+            memory_id=f"corpus:{doc_id}",
+            project="eval",
+            topic_id="corpus",
             content=record["content"],
             embedding=embedding,
             idempotency_key=f"corpus:{doc_id}",
-            temporal_rank=0.0,
-            centroid_distance=0.0,
             importance=1.0,
             valid_from=now_str,
             valid_to=None,
@@ -404,6 +484,10 @@ def _ingest_corpus(
             source_uri=f"corpus://{doc_id}",
             span="0-0",
             observed_at=now_str,
+            embedding_model_id=model_id,
+            category=None,
+            subcategory=None,
+            room_id="eval",
         )
         store_id = store.append_memory(mem)
         id_map[doc_id] = store_id
@@ -422,6 +506,7 @@ def _run_variant(
     *,
     stratify: bool = False,
     reranker: Reranker | None = None,
+    model_id: str = "",
 ) -> MetricReport:
     """Run a single variant and return its :class:`MetricReport`.
 
@@ -462,12 +547,9 @@ def _run_variant(
     retriever_class = _VARIANT_REGISTRY[variant_name]
 
     # Layer 3 takes a reranker; other layers take only (provider, store).
-    if variant_name == "layer3":
-        if reranker is None and isinstance(provider, SentenceTransformersProvider):
-            reranker = SentenceTransformersReranker(cache_folder=ST_CACHE_DIR)
-        retriever = retriever_class(provider, store, reranker, k=k)  # type: ignore[call-arg]
-    else:
-        retriever = retriever_class(provider, store, k=k)
+    retriever = _make_retriever(
+        variant_name, retriever_class, provider, store, k=k, reranker=reranker
+    )
 
     # Reverse map: store_id -> corpus_id (for translating hits)
     reverse_map: dict[str, str] = {}
@@ -480,9 +562,9 @@ def _run_variant(
             return hits
         return [
             Hit(
-                memory_id=reverse_map.get(h["memory_id"], h["memory_id"]),
-                score=h["score"],
-                rank=h["rank"],
+                memory_id=reverse_map.get(h.memory_id, h.memory_id),
+                score=h.score,
+                rank=h.rank,
             )
             for h in hits
         ]
@@ -500,7 +582,7 @@ def _run_variant(
     def content_lookup(memory_id: str) -> str | None:
         store_id = forward_map.get(memory_id, memory_id)
         mem = store.find_memory(store_id)
-        return mem["content"] if mem else None
+        return mem.content if mem else None
 
     report = batch_eval(qa_pairs, wrapped_retrieve, content_lookup=content_lookup, k=k)
 
@@ -515,7 +597,7 @@ def _run_variant(
 
     _append_results(
         RESULTS_PATH,
-        model_id=provider.model_id(),
+        model_id=model_id,
         variant=variant_name,
         dataset_tag=dataset_tag,
         report=report,
@@ -536,7 +618,7 @@ def _run_variant(
             )
             _append_comparison_row(
                 RESULTS_PATH,
-                model_id=provider.model_id(),
+                model_id=model_id,
                 variant=variant_name,
                 family_report=FamilyReport(
                     family=family,
@@ -619,22 +701,28 @@ def main(argv: list[str] | None = None) -> int:
         print(msg)
         return 2
 
-    model_name, dim = _MODEL_REGISTRY[args.model]
+    model_id, registry_dim = _MODEL_REGISTRY[args.model]
+
     if args.model == "fake":
-        provider: EmbeddingProvider = FakeEmbedder(dim=dim)
+        provider: EmbeddingProvider = FakeEmbedder(dim=registry_dim)
     else:
+        preset = EmbeddingPreset(
+            model_id=model_id,
+            dim=registry_dim,
+            window_tokens=512,
+            query_prefix=_model_query_prefix(model_id),
+        )
         provider = SentenceTransformersProvider(  # pragma: no cover
-            model_name=model_name,
-            dim=dim,
-            cache_folder=ST_CACHE_DIR,
+            preset=preset,
+            cache_dir=ST_CACHE_DIR,
         )
 
     # --- construct store (shared across variants for fair comparison) ---------
-    store = MemoryStore(dim=dim)
+    store = MemoryStore(dim=registry_dim)
 
     try:
         # --- ingest corpus ---------------------------------------------------
-        id_map = _ingest_corpus(args.corpus, provider, store)
+        id_map = _ingest_corpus(args.corpus, provider, store, model_id=model_id)
 
         # --- load QA pairs ---------------------------------------------------
         qa_pairs = load_qa_pairs(args.dataset)
@@ -642,10 +730,15 @@ def main(argv: list[str] | None = None) -> int:
 
         # --- stratified comparison mode ---------------------------------------
         if args.stratify:
-            placement = _measure_placement(args.corpus, provider, dim)
+            placement = _measure_placement(
+                args.corpus,
+                provider,
+                registry_dim,
+                model_id=model_id,
+            )
             _append_comparison_section(
                 RESULTS_PATH,
-                model_id=provider.model_id(),
+                model_id=model_id,
                 dataset_tag=dataset_tag,
                 k=args.k,
                 placement=placement,
@@ -661,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
                         args.k,
                         id_map=id_map,
                         stratify=True,
+                        model_id=model_id,
                     )
             except ValueError as exc:
                 print(f"error: {exc}")
@@ -677,6 +771,7 @@ def main(argv: list[str] | None = None) -> int:
                 qa_pairs,
                 args.k,
                 id_map=id_map,
+                model_id=model_id,
             )
         except ValueError as exc:
             print(f"error: {exc}")
@@ -693,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
                     qa_pairs,
                     args.k,
                     id_map=id_map,
+                    model_id=model_id,
                 )
             except ValueError as exc:
                 print(f"error: {exc}")

@@ -18,18 +18,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from eval._store.types import Memory, Room
-from eval.embeddings import FakeEmbedder
+from eval._compat import async_run
+from eval.fake_embedder import FakeEmbedder
 from eval.layer3 import (
     CANDIDATE_EXPAND_FACTOR,
     FakeReranker,
     Layer3Retriever,
-    Reranker,
     SentenceTransformersReranker,
 )
 from eval.metrics import MetricReport, batch_eval
 from eval.qa_pairs import QAPair
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
+
+from tantu_core.ports import Reranker
+from tantu_core.types import Memory
 
 # ---------------------------------------------------------------------------
 # Runner integration — registry presence
@@ -65,12 +68,12 @@ class TestSentenceTransformersRerankerConstruction:
     def test_model_id_default(self) -> None:
         """Default model id is BAAI bge-reranker-base."""
         r = SentenceTransformersReranker()
-        assert "bge-reranker" in r.model_id()
+        assert "bge-reranker" in async_run(r.model_id())
 
     def test_custom_model_name(self) -> None:
         """Custom model name is stored."""
         r = SentenceTransformersReranker(model_name="custom/reranker")
-        assert r.model_id() == "custom/reranker"
+        assert async_run(r.model_id()) == "custom/reranker"
 
     def test_no_engine_after_construct(self) -> None:
         """No sentence-transformers engine is created at construction time."""
@@ -103,13 +106,13 @@ def _make_memory(
 ) -> Memory:
     """Build a Memory record for test insertion."""
     return Memory(
-        memory_id="",
-        room_id=room_id,
+        memory_id=idempotency_key,
+        project="",
+        topic_id="",
         content=content,
         embedding=embedding or [],
         idempotency_key=idempotency_key,
-        temporal_rank=0.0,
-        centroid_distance=0.0,
+        embedding_model_id="",
         importance=1.0,
         valid_from=_now(),
         valid_to=None,
@@ -117,6 +120,9 @@ def _make_memory(
         source_uri="test://fixture",
         span="0-0",
         observed_at=_now(),
+        category=None,
+        subcategory=None,
+        room_id=room_id,
     )
 
 
@@ -192,15 +198,17 @@ class TestFakeReranker:
             "Photosynthesis converts light energy",
         ]
 
-        scores1 = reranker.rerank(query, docs)
-        scores2 = reranker.rerank(query, docs)
+        scores1 = async_run(reranker.rerank(query, docs))
+        scores2 = async_run(reranker.rerank(query, docs))
 
         assert scores1 == scores2
 
     def test_score_range(self) -> None:
         """Scores are in [0, 1)."""
         reranker = FakeReranker()
-        scores = reranker.rerank("test query", ["doc one", "doc two", "doc three"])
+        scores = async_run(
+            reranker.rerank("test query", ["doc one", "doc two", "doc three"])
+        )
 
         assert len(scores) == 3
         for s in scores:
@@ -213,13 +221,15 @@ class TestFakeReranker:
         pairs with overwhelming probability.
         """
         reranker = FakeReranker()
-        scores = reranker.rerank(
-            "unique query",
-            [
-                "first document content",
-                "second document content",
-                "third document content",
-            ],
+        scores = async_run(
+            reranker.rerank(
+                "unique query",
+                [
+                    "first document content",
+                    "second document content",
+                    "third document content",
+                ],
+            )
         )
 
         assert len(set(scores)) == 3, (
@@ -228,7 +238,7 @@ class TestFakeReranker:
 
     def test_model_id(self) -> None:
         """model_id returns the fake identifier."""
-        assert FakeReranker().model_id() == "fake-reranker"
+        assert async_run(FakeReranker().model_id()) == "fake-reranker"
 
     def test_conforms_to_protocol(self) -> None:
         """FakeReranker satisfies the Reranker protocol."""
@@ -238,7 +248,7 @@ class TestFakeReranker:
         """Output list length matches input doc list length."""
         reranker = FakeReranker()
         docs = ["a", "b", "c", "d", "e"]
-        scores = reranker.rerank("query", docs)
+        scores = async_run(reranker.rerank("query", docs))
         assert len(scores) == 5
 
 
@@ -270,11 +280,11 @@ class TestRerankNoInjection:
         # Get base candidates
         base = Layer2Retriever(provider, populated_store, k=10)
         base_hits = base(pair, k=10)
-        base_ids = {h["memory_id"] for h in base_hits}
+        base_ids = {h.memory_id for h in base_hits}
 
         # Get layer3 results
         layer3_hits = retriever(pair)
-        layer3_ids = {h["memory_id"] for h in layer3_hits}
+        layer3_ids = {h.memory_id for h in layer3_hits}
 
         # All layer3 ids must be in base candidate set
         assert layer3_ids.issubset(base_ids), (
@@ -304,10 +314,8 @@ class TestRerankNoInjection:
         from eval.layer2 import Layer2Retriever
 
         base = Layer2Retriever(provider, populated_store, k=3 * CANDIDATE_EXPAND_FACTOR)
-        expanded_ids = {
-            h["memory_id"] for h in base(pair, k=3 * CANDIDATE_EXPAND_FACTOR)
-        }
-        hit_ids = {h["memory_id"] for h in hits}
+        expanded_ids = {h.memory_id for h in base(pair, k=3 * CANDIDATE_EXPAND_FACTOR)}
+        hit_ids = {h.memory_id for h in hits}
         assert hit_ids.issubset(expanded_ids)
 
 
@@ -339,9 +347,9 @@ class TestDeterministicRetrieval:
 
         assert len(hits1) == len(hits2)
         for h1, h2 in zip(hits1, hits2):
-            assert h1["memory_id"] == h2["memory_id"]
-            assert h1["score"] == h2["score"]
-            assert h1["rank"] == h2["rank"]
+            assert h1.memory_id == h2.memory_id
+            assert h1.score == h2.score
+            assert h1.rank == h2.rank
 
     def test_reranker_score_determinism(
         self, populated_store: MemoryStore, provider: FakeEmbedder
@@ -354,8 +362,8 @@ class TestDeterministicRetrieval:
             "The endoplasmic reticulum processes and packages proteins",
         ]
 
-        scores1 = reranker.rerank(query, docs)
-        scores2 = reranker.rerank(query, docs)
+        scores1 = async_run(reranker.rerank(query, docs))
+        scores2 = async_run(reranker.rerank(query, docs))
 
         assert scores1 == scores2
 
@@ -416,9 +424,9 @@ class TestRetrievalCallableProtocol:
         hits = retriever(pair)
         assert isinstance(hits, list)
         for hit in hits:
-            assert isinstance(hit["memory_id"], str)
-            assert isinstance(hit["score"], float)
-            assert isinstance(hit["rank"], int)
+            assert isinstance(hit.memory_id, str)
+            assert isinstance(hit.score, float)
+            assert isinstance(hit.rank, int)
 
     def test_ranks_are_sequential(
         self, populated_store: MemoryStore, provider: FakeEmbedder
@@ -436,7 +444,7 @@ class TestRetrievalCallableProtocol:
 
         hits = retriever(pair)
         expected_ranks = list(range(1, len(hits) + 1))
-        assert [h["rank"] for h in hits] == expected_ranks
+        assert [h.rank for h in hits] == expected_ranks
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +502,7 @@ class TestBatchEvalIntegration:
 
         def lookup(mid: str) -> str | None:
             mem = populated_store.find_memory(mid)
-            return mem["content"] if mem else None
+            return mem.content if mem else None
 
         report = batch_eval([pair], retriever, content_lookup=lookup, k=3)
         assert isinstance(report, MetricReport)
@@ -545,11 +553,9 @@ class TestRoomScopedSearch:
 
         hits = retriever(pair)
         for hit in hits:
-            found = store.find_memory(hit["memory_id"])
+            found = store.find_memory(hit.memory_id)
             assert found is not None
-            assert found["room_id"] == "roomalpha", (
-                f"scope leak: got {found['room_id']}"
-            )
+            assert found.room_id == "roomalpha", f"scope leak: got {found.room_id}"
 
     def test_per_call_scope_override(
         self, store: MemoryStore, provider: FakeEmbedder
@@ -586,9 +592,9 @@ class TestRoomScopedSearch:
 
         hits = retriever(pair, scope={"room_id": "roomyzzy"})
         for hit in hits:
-            found = store.find_memory(hit["memory_id"])
+            found = store.find_memory(hit.memory_id)
             assert found is not None
-            assert found["room_id"] == "roomyzzy"
+            assert found.room_id == "roomyzzy"
 
 
 # ---------------------------------------------------------------------------

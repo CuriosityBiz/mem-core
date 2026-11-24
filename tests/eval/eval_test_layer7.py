@@ -31,6 +31,7 @@ on disjoint coordinate blocks (cross-room cosine exactly 0.0);
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import random
@@ -39,21 +40,23 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from eval._store.types import Hit, Memory, Room, Scope, normalize_embedding
-from eval.embeddings import FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.layer4 import Layer4Retriever, PlacementConfig
 from eval.layer5 import Layer5Retriever
 from eval.layer6 import Layer6Retriever
 from eval.layer7 import (
     Layer7Retriever,
-    PriorBreakdown,
+    TrajectoryBreakdown,
     TrajectoryConfig,
 )
 from eval.metrics import MetricReport, batch_eval
 from eval.qa_pairs import QAPair
-from eval.store import MemoryStore
+from eval.room import Room, normalize_embedding
+from eval.spatial_store import MemoryStore
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+
+from tantu_core.types import Hit, Memory, Scope
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -78,17 +81,16 @@ def _make_memory(
     idempotency_key: str,
     *,
     embedding: list[float],
-    centroid_distance: float = 0.0,
 ) -> Memory:
     """Build a Memory record for test insertion."""
     return Memory(
-        memory_id="",
-        room_id=room_id,
+        memory_id=idempotency_key,
+        project="test",
+        topic_id="test-topic",
         content=content,
         embedding=embedding,
         idempotency_key=idempotency_key,
-        temporal_rank=0.0,
-        centroid_distance=centroid_distance,
+        embedding_model_id="fake",
         importance=1.0,
         valid_from=_now(),
         valid_to=None,
@@ -96,6 +98,7 @@ def _make_memory(
         source_uri="test://fixture",
         span="0-0",
         observed_at=_now(),
+        room_id=room_id,
     )
 
 
@@ -144,7 +147,7 @@ def _blend(
     provider: FakeEmbedder, weights_texts: list[tuple[float, str]]
 ) -> list[float]:
     """Weighted blend of FakeEmbedder vectors, L2-normalized."""
-    dim = provider.dim()
+    dim = provider.dim
     acc = [0.0] * dim
     for weight, text in weights_texts:
         vec = provider.embed([text])[0]
@@ -203,9 +206,9 @@ def _rooms_in_hit_order(store: MemoryStore, hits: list[Hit]) -> list[str]:
     """Room id of each hit (store metadata only)."""
     rooms: list[str] = []
     for hit in hits:
-        mem = store.find_memory(hit["memory_id"])
+        mem = store.find_memory(hit.memory_id)
         assert mem is not None
-        rooms.append(mem["room_id"])
+        rooms.append(mem.room_id)
     return rooms
 
 
@@ -243,7 +246,7 @@ def small_provider() -> FakeEmbedder:
 
 
 # ---------------------------------------------------------------------------
-# TrajectoryConfig / PriorBreakdown
+# TrajectoryConfig / TrajectoryBreakdown
 # ---------------------------------------------------------------------------
 
 
@@ -261,21 +264,21 @@ class TestTrajectoryConfig:
         assert cfg.prior_weight == 0.7
 
 
-class TestPriorBreakdown:
-    """PriorBreakdown structure."""
+class TestTrajectoryBreakdown:
+    """TrajectoryBreakdown structure."""
 
     def test_breakdown_fields(self) -> None:
-        """PriorBreakdown has all required fields."""
-        breakdown: PriorBreakdown = {
-            "base_score": 0.8,
-            "prior_probability": 0.5,
-            "boost": 0.15,
-            "total": 0.95,
-        }
-        assert breakdown["base_score"] == pytest.approx(0.8)
-        assert breakdown["prior_probability"] == pytest.approx(0.5)
-        assert breakdown["boost"] == pytest.approx(0.15)
-        assert breakdown["total"] == pytest.approx(0.95)
+        """TrajectoryBreakdown has all required fields."""
+        breakdown = TrajectoryBreakdown(
+            base_score=0.8,
+            prior_probability=0.5,
+            boost=0.15,
+            total=0.95,
+        )
+        assert breakdown.base_score == pytest.approx(0.8)
+        assert breakdown.prior_probability == pytest.approx(0.5)
+        assert breakdown.boost == pytest.approx(0.15)
+        assert breakdown.total == pytest.approx(0.95)
 
 
 # ---------------------------------------------------------------------------
@@ -427,11 +430,11 @@ def _assert_matches_layer6(
     """
     l7_hits = retriever(pair)
     l6_hits = standalone(pair)
-    assert [h["memory_id"] for h in l7_hits] == [h["memory_id"] for h in l6_hits]
-    assert [h["rank"] for h in l7_hits] == [h["rank"] for h in l6_hits]
+    assert [h.memory_id for h in l7_hits] == [h.memory_id for h in l6_hits]
+    assert [h.rank for h in l7_hits] == [h.rank for h in l6_hits]
     for a, b in zip(l7_hits, l6_hits):
-        assert a["score"] == pytest.approx(b["score"], abs=1e-6)
-    assert retriever.last_priors == {}
+        assert a.score == pytest.approx(b.score, abs=1e-6)
+    assert retriever.last_trajectory == {}
 
 
 class TestEmptyTrajectoryIdentity:
@@ -621,16 +624,16 @@ class TestWarmTrajectory:
         expected_probability = 2 / 3
         expected_boost = 0.3 * expected_probability
         for hit in hits:
-            breakdown = retriever.last_priors.get(hit["memory_id"])
+            breakdown = retriever.last_trajectory.get(hit.memory_id)
             assert breakdown is not None, "every hit must carry a breakdown"
-            assert breakdown["prior_probability"] == pytest.approx(
+            assert breakdown.prior_probability == pytest.approx(
                 expected_probability, abs=1e-12
             )
-            assert breakdown["boost"] == pytest.approx(expected_boost, abs=1e-12)
-            assert breakdown["total"] == pytest.approx(
-                breakdown["base_score"] + breakdown["boost"], abs=1e-12
+            assert breakdown.boost == pytest.approx(expected_boost, abs=1e-12)
+            assert breakdown.total == pytest.approx(
+                breakdown.base_score + breakdown.boost, abs=1e-12
             )
-            assert hit["score"] == pytest.approx(breakdown["total"], abs=1e-12)
+            assert hit.score == pytest.approx(breakdown.total, abs=1e-12)
 
     def test_zero_probability_room_unboosted(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -658,13 +661,11 @@ class TestWarmTrajectory:
         assert set(_rooms_in_hit_order(small_store, hits)) == {"alpha"}
 
         for hit in hits:
-            breakdown = retriever.last_priors[hit["memory_id"]]
-            assert breakdown["prior_probability"] == 0.0
-            assert breakdown["boost"] == 0.0
-            assert breakdown["total"] == pytest.approx(
-                breakdown["base_score"], abs=1e-12
-            )
-            assert hit["score"] == pytest.approx(breakdown["base_score"], abs=1e-9)
+            breakdown = retriever.last_trajectory[hit.memory_id]
+            assert breakdown.prior_probability == 0.0
+            assert breakdown.boost == 0.0
+            assert breakdown.total == pytest.approx(breakdown.base_score, abs=1e-12)
+            assert hit.score == pytest.approx(breakdown.base_score, abs=1e-9)
 
     def test_no_new_hits_introduced(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -682,8 +683,8 @@ class TestWarmTrajectory:
         pair = _pair("alpha storage protocol notes")
         hits = retriever(pair)
         base_hits = retriever.base(pair, k=5)
-        base_ids = {h["memory_id"] for h in base_hits}
-        assert {h["memory_id"] for h in hits} <= base_ids
+        base_ids = {h.memory_id for h in base_hits}
+        assert {h.memory_id for h in hits} <= base_ids
 
     def test_ranks_sequential_descending(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -699,11 +700,11 @@ class TestWarmTrajectory:
         )
         hits = retriever(_pair("alpha storage protocol notes"))
 
-        assert [h["rank"] for h in hits] == list(range(1, len(hits) + 1))
-        scores = [h["score"] for h in hits]
+        assert [h.rank for h in hits] == list(range(1, len(hits) + 1))
+        scores = [h.score for h in hits]
         assert scores == sorted(scores, reverse=True)
 
-    def test_last_priors_cleared_per_call(
+    def test_last_trajectory_cleared_per_call(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
     ) -> None:
         """A warm call overwrites, an empty- store call clears."""
@@ -718,14 +719,14 @@ class TestWarmTrajectory:
 
         pair = _pair("alpha storage protocol notes")
         retriever(pair)
-        assert retriever.last_priors
+        assert retriever.last_trajectory
 
         empty_pair = _pair("totally unrelated probe text")
         # Scope to a nonexistent room: base returns nothing, prior
         # record must be cleared even though the walk state is warm.
         scope_ghost: Scope = {"room_id": "ghost"}
         retriever(empty_pair, scope=scope_ghost)
-        assert retriever.last_priors == {}
+        assert retriever.last_trajectory == {}
 
 
 # ---------------------------------------------------------------------------
@@ -753,18 +754,18 @@ class TestScopeSafety:
 
         hits = retriever(pair, scope=scope)
         base_hits = retriever.base(pair, k=5, scope=scope)
-        base_ids = {h["memory_id"] for h in base_hits}
+        base_ids = {h.memory_id for h in base_hits}
 
-        assert {h["memory_id"] for h in hits} <= base_ids
+        assert {h.memory_id for h in hits} <= base_ids
         for hit in hits:
-            mem = small_store.find_memory(hit["memory_id"])
+            mem = small_store.find_memory(hit.memory_id)
             assert mem is not None
-            assert mem["room_id"] == "alpha"
-            breakdown = retriever.last_priors[hit["memory_id"]]
-            assert breakdown["total"] == pytest.approx(
-                breakdown["base_score"] + breakdown["boost"], abs=1e-12
+            assert mem.room_id == "alpha"
+            breakdown = retriever.last_trajectory[hit.memory_id]
+            assert breakdown.total == pytest.approx(
+                breakdown.base_score + breakdown.boost, abs=1e-12
             )
-        assert [h["rank"] for h in hits] == list(range(1, len(hits) + 1))
+        assert [h.rank for h in hits] == list(range(1, len(hits) + 1))
 
 
 # ---------------------------------------------------------------------------
@@ -798,23 +799,24 @@ class TestDeterminism:
 
         first = retriever(pair)
         priors_first = {
-            mem_id: dict(bd) for mem_id, bd in retriever.last_priors.items()
+            mem_id: dataclasses.asdict(bd)
+            for mem_id, bd in retriever.last_trajectory.items()
         }
         second = retriever(pair)
 
-        assert [h["memory_id"] for h in first] == [h["memory_id"] for h in second]
-        assert [h["rank"] for h in first] == [h["rank"] for h in second]
+        assert [h.memory_id for h in first] == [h.memory_id for h in second]
+        assert [h.rank for h in first] == [h.rank for h in second]
         for a, b in zip(first, second):
-            assert a["score"] == pytest.approx(b["score"], abs=1e-6)
-        assert set(priors_first) == set(retriever.last_priors)
+            assert a.score == pytest.approx(b.score, abs=1e-6)
+        assert set(priors_first) == set(retriever.last_trajectory)
         for mem_id, bd in priors_first.items():
             # Prior math is clock-free and exact.
             assert (
-                retriever.last_priors[mem_id]["prior_probability"]
+                retriever.last_trajectory[mem_id].prior_probability
                 == (bd["prior_probability"])
             )
-            assert retriever.last_priors[mem_id]["boost"] == bd["boost"]
-            assert retriever.last_priors[mem_id]["total"] == pytest.approx(
+            assert retriever.last_trajectory[mem_id].boost == bd["boost"]
+            assert retriever.last_trajectory[mem_id].total == pytest.approx(
                 bd["total"], abs=1e-6
             )
 
@@ -827,19 +829,17 @@ class TestDeterminism:
 
         hits_one = retriever1(pair)
         hits_two = retriever2(pair)
-        assert [h["memory_id"] for h in hits_one] == [h["memory_id"] for h in hits_two]
-        assert [h["rank"] for h in hits_one] == [h["rank"] for h in hits_two]
+        assert [h.memory_id for h in hits_one] == [h.memory_id for h in hits_two]
+        assert [h.rank for h in hits_one] == [h.rank for h in hits_two]
         for a, b in zip(hits_one, hits_two):
-            assert a["score"] == pytest.approx(b["score"], abs=1e-6)
-        assert set(retriever1.last_priors) == set(retriever2.last_priors)
-        for mem_id in retriever1.last_priors:
-            assert (
-                retriever1.last_priors[mem_id]["prior_probability"]
-                == (retriever2.last_priors[mem_id]["prior_probability"])
+            assert a.score == pytest.approx(b.score, abs=1e-6)
+        assert set(retriever1.last_trajectory) == set(retriever2.last_trajectory)
+        for mem_id in retriever1.last_trajectory:
+            assert retriever1.last_trajectory[mem_id].prior_probability == (
+                retriever2.last_trajectory[mem_id].prior_probability
             )
-            assert (
-                retriever1.last_priors[mem_id]["boost"]
-                == (retriever2.last_priors[mem_id]["boost"])
+            assert retriever1.last_trajectory[mem_id].boost == (
+                retriever2.last_trajectory[mem_id].boost
             )
 
     @settings(
@@ -878,10 +878,10 @@ class TestDeterminism:
         second = retriever(_pair(question))
         # Ids and ranks exact; scores within tolerance (the wrapped
         # Layer 5 reads the wall clock for recency).
-        assert [h["memory_id"] for h in first] == [h["memory_id"] for h in second]
-        assert [h["rank"] for h in first] == [h["rank"] for h in second]
+        assert [h.memory_id for h in first] == [h.memory_id for h in second]
+        assert [h.rank for h in first] == [h.rank for h in second]
         for a, b in zip(first, second):
-            assert a["score"] == pytest.approx(b["score"], abs=1e-6)
+            assert a.score == pytest.approx(b.score, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -890,24 +890,24 @@ class TestDeterminism:
 
 
 class TestEmptyCases:
-    """Empty seeds -> base result unchanged, last_priors empty."""
+    """Empty seeds -> base result unchanged, last_trajectory empty."""
 
     def test_empty_store(self, store: MemoryStore, provider: FakeEmbedder) -> None:
-        """Empty store -> empty list, empty last_priors."""
+        """Empty store -> empty list, empty last_trajectory."""
         retriever = Layer7Retriever(provider, store, trajectory=["alpha", "beta"])
         hits = retriever(_pair("anything at all"))
         assert hits == []
-        assert retriever.last_priors == {}
+        assert retriever.last_trajectory == {}
 
     def test_scope_unknown_room(
         self, store: MemoryStore, provider: FakeEmbedder
     ) -> None:
-        """Scoped call on a nonexistent room -> empty, empty last_priors."""
+        """Scoped call on a nonexistent room -> empty, empty last_trajectory."""
         retriever = Layer7Retriever(provider, store, k=5, trajectory=["alpha", "beta"])
         scope: Scope = {"room_id": "ghost"}
         hits = retriever(_pair("anything at all"), scope=scope)
         assert hits == []
-        assert retriever.last_priors == {}
+        assert retriever.last_trajectory == {}
 
 
 # ---------------------------------------------------------------------------
@@ -931,9 +931,9 @@ class TestRetrievalCallableProtocol:
         hits = retriever(_pair("cell biology", "biology"))
         assert isinstance(hits, list)
         for hit in hits:
-            assert isinstance(hit["memory_id"], str)
-            assert isinstance(hit["score"], float)
-            assert isinstance(hit["rank"], int)
+            assert isinstance(hit.memory_id, str)
+            assert isinstance(hit.score, float)
+            assert isinstance(hit.rank, int)
 
 
 class TestProperties:
@@ -1035,7 +1035,13 @@ class TestKOverride:
                 "Photosynthesis converts light energy to chemical energy",
             ],
         )
-        retriever = Layer7Retriever(provider, store, k=1, trajectory=["eval", "eval"])
+        retriever = Layer7Retriever(
+            provider,
+            store,
+            k=1,
+            placement_config=_FORCED_RETENTION,
+            trajectory=["eval", "eval"],
+        )
         hits = retriever(
             _pair("The mitochondria is the powerhouse of the cell", "mitochondria")
         )
@@ -1051,7 +1057,13 @@ class TestKOverride:
                 "Photosynthesis converts light energy to chemical energy",
             ],
         )
-        retriever = Layer7Retriever(provider, store, k=1, trajectory=["eval", "eval"])
+        retriever = Layer7Retriever(
+            provider,
+            store,
+            k=1,
+            placement_config=_FORCED_RETENTION,
+            trajectory=["eval", "eval"],
+        )
         hits = retriever(
             _pair("The mitochondria is the powerhouse of the cell", "mitochondria"),
             k=5,
