@@ -2,7 +2,7 @@
 
 **Date:** 2026-11-08 · **DRAFT — not yet ACTIVE.** Addresses [issue #3](https://github.com/nkanish2002/tantu/issues/3) (Design Questions). Companion: [design.md](../design.md) (v0.1 hybrid baseline), [PLAN.md](../../PLAN.md), Phase 1 plan ([2026-10-20-phase1.md](2026-10-20-phase1.md)).
 
-**Status of this document:** research-backed proposal awaiting maintainer approval. Nothing below is started. **This plan becomes executable by `/seg` only after approval**: re-point `docs/plan/ACTIVE.md` at this file (per AGENT.md plan rules), then run segments as `/seg 2.1` … `/seg 2.9`, or `/seg-run 2` for the whole list. Until it is ACTIVE, `/seg` keeps executing the Phase 1 plan.
+**Status of this document:** research-backed proposal awaiting maintainer approval. Nothing below is started. **This plan becomes executable by `/seg` only after approval**: re-point `docs/plan/ACTIVE.md` at this file (per AGENT.md plan rules), then run segments as `/seg 2.1` … `/seg 2.13`, or `/seg-run 2` for the whole list. Until it is ACTIVE, `/seg` keeps executing the Phase 1 plan.
 
 ---
 
@@ -119,83 +119,99 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 
 ## 5. Build segments (`/seg`-executable, eval-gated)
 
-**Segment ids and ordering.** Segments carry the phase prefix `2.` and run in numeric order — `/seg 2.1` … `/seg 2.9`, or `/seg-run 2` for the whole list. `/seg-run` stops at any red gate after 2 fix rounds, any unmet precondition marker, plan drift, or low context budget (per AGENT.md); the Work status tracker makes a stopped run resumable. The three eval segments (2.3, 2.6, 2.9) are **stage gates**: a red stage gate stops the run — the next stage's precondition is unmet.
+**Segment ids and ordering.** Segments carry the phase prefix `2.` and run in numeric order — `/seg 2.1` … `/seg 2.13`, or `/seg-run 2` for the whole list. `/seg-run` stops at any red gate after 2 fix rounds, any unmet precondition marker, plan drift, or low context budget (per AGENT.md); the Work status tracker makes a stopped run resumable. The three eval segments (2.6, 2.10, 2.13) are **stage gates**: a red stage gate stops the run — the next stage's precondition is unmet.
 
-**Worker context budget (Phase 1 conventions carry over).** `segment-scout`/`segment-worker` run Qwen3.6-35B locally (128k window): ≤2 substantive files per segment (≤4 ceiling for contract-wide changes only), files lean (<400 lines target, split before 600), scout output is a compressed map, no segment requires reading beyond the grounding blocks it names. Mis-scoped segment → STOP and report, never stretch.
+**Worker context budget (Phase 1 conventions, sized for Qwen3.6-35B @ 128k).** Each segment names **≤2 substantive files** (≤4 ceiling only where marked *contract-wide*), files lean (<400 lines target, split before 600), the scout report is a compressed map, and no segment requires reading beyond the grounding blocks it names. **Sizing was checked against the actual repo** — the big files are `exchange.py` (836 lines), `relational_store.py` (742), `ports.py` (498), `storer.py` (503); segments touching these are split accordingly (e.g. the `valid_from` rename spans `types.py` + `relational_store.py` + `exchange.py` and is therefore its own *contract-wide* segment, not folded into the migration). Mis-scoped segment → STOP and report, never stretch.
 
 **Landing protocol.** Same shape as Phase 1: open phase branch `feat/phase2` (cut from the landed Phase 1 branch) when segment 2.1 starts; every `/seg` run branches off it and merges back `--no-ff` (`<SEG>: <summary>` merge titles); the phase lands on `main` as one PR at phase close — never per-segment merges to main. Reviewer PASS on the segment's Verify gate — not self-assessment — defines done.
 
-**Protocol constraints (eval segments 2.3/2.6/2.9).** MemDelta: one embedding model pinned per comparison, stratify by answer-model family, write-path cost per variant. Hygiene: frozen judge prompt, verified gold answers, multi-run variance, full-context baseline. RESULTS.md append-only; thresholds and gates declared before the first run — they are, below.
+**Protocol constraints (eval segments 2.6/2.10/2.13).** MemDelta: one embedding model pinned per comparison, stratify by answer-model family, write-path cost per variant. Hygiene: frozen judge prompt, verified gold answers, multi-run variance, full-context baseline. RESULTS.md append-only; thresholds and gates declared before the first run — they are, below.
 
 **Preconditions.**
 
 - `*(depends: 1.28)*` — every segment requires the Phase 1 eval-on-src migration landed (eval slices run against `tantu_core` ports, not the old eval store).
-- `*(needs LLM judge)*` — eval segments 2.3/2.6/2.9 require a judge-model decision (pin recorded in RESULTS.md before the first run); until then they hold.
-- Segments 2.1–2.2 and 2.4–2.5 gate on deterministic fixtures only.
+- `*(needs LLM judge)*` — eval segments 2.6/2.10/2.13 require a judge-model decision (pin recorded in RESULTS.md before the first run); until then they hold.
+- All non-eval segments gate on deterministic fixtures only.
 
 ### Stage T — Time (pure SQL, no LLM anywhere)
 
-**2.1 Temporal migration** `*(depends: 1.28)*`
-**Files:** `src/tantu_core/storage/migrations/<next>_temporal.sql`, `src/tantu_core/types.py` (rename `valid_from`/`valid_to` → `event_from`/`event_to`; add `expired_at`; default `event_from` to `NULL` — **never** write time; add `occurrences` table per §4.5).
-**Verify:** migration idempotent + re-run safe; a fixture pre-phase store migrates with `event_from` backfilled **NULL** (issue #3 gap 4: unknown is unknown); idempotent duplicate insert still a no-op; mypy strict + ruff + coverage ≥80.
-**Notes:** the NULL-backfill decision is a plan-level review point — if maintainers overrule, change it here before 2.1 runs, never in the segment.
+**2.1 Temporal schema migration** `*(depends: 1.28)*`
+**Files:** `src/tantu_core/storage/migrations/<next>_temporal.sql`, `src/tantu_core/storage/relational_store.py` (row mapping for the renames + new columns: `valid_from`/`valid_to` → `event_from`/`event_to`; add `expired_at`; default `event_from` `NULL` — **never** write time).
+**Verify:** migration idempotent + re-run safe; fixture pre-phase store migrates with `event_from` backfilled **NULL** (issue #3 gap 4: unknown is unknown); idempotent duplicate insert still a no-op; mypy strict + ruff + coverage ≥80.
+**Notes:** `types.py`/`exchange.py` keep the old field names talking to the store through the row mapping until 2.2 renames them — two small segments instead of one contract-wide sweep.
 
-**2.2 `as_of` / `as_known_at` recall** `*(depends: 2.1)*`
-**Files:** `src/tantu_core/search.py`, `src/tantu_cli/cli.py` + `src/tantu_cli/mcp.py` (optional temporal args threaded to recall).
+**2.2 Validity rename, contract-wide** `*(depends: 2.1)*` *contract-wide (≤4 files)*
+**Files:** `src/tantu_core/types.py`, `src/tantu_core/exchange.py`, `src/tantu_core/storage/relational_store.py` (row mapping now maps to renamed dataclass fields).
+**Verify:** grep-proof — `rg -n 'valid_from|valid_to' src/` returns zero hits after the segment (eval/ is replaced by 1.28); exchange NDJSON round-trip fixture carries `event_from`/`event_to`/`expired_at`; mypy strict.
+
+**2.3 Occurrences table** `*(depends: 2.2)*`
+**Files:** `src/tantu_core/storage/migrations/<next>_occurrences.sql`, `src/tantu_core/storage/relational_store.py` (occurrence insert on save; per §4.5).
+**Verify:** duplicate-content save = one memory row + two occurrence rows `(memory_id, project, source_uri, observed_at)`; export/import preserves occurrences; migration idempotent.
+
+**2.4 `as_of` / `as_known_at` recall** `*(depends: 2.2)*`
+**Files:** `src/tantu_core/search.py`, `src/tantu_core/types.py` (temporal args on the recall query + predicate strings on the explanation record).
 **Verify:** `as_of` applies `event_from <= t AND (event_to IS NULL OR t < event_to)`; `as_known_at` adds the transaction-time predicate on `created_at`/`expired_at`; explanation records carry the applied predicates verbatim; deterministic fixtures (fact true in window A, superseded at B: as_of before/during/after returns the right rows; NULL `event_from` never time-filtered out); absent temporal args = current behavior bit-identical; mypy strict.
 **Notes:** `as_of` is a scope filter, never a re-ranker — the fused order is untouched.
 
-**2.3 Stage gate T — temporal eval slice** `*(needs LLM judge)*` `*(depends: 2.2)*`
-**Files:** `eval/` slice harness — LongMemEval temporal-reasoning + knowledge-update categories ported onto `tantu_core`.
+**2.5 Temporal args on CLI + MCP** `*(depends: 2.4)*`
+**Files:** `src/tantu_cli/cli.py`, `src/tantu_cli/mcp.py` (mechanical threading of the optional temporal args; no core logic).
+**Verify:** `tantu recall --as-of <ts>` and the MCP tool parameter reach the recall port unchanged; help text updated; no behavior change when args absent.
+
+**2.6 Stage gate T — temporal eval slice** `*(needs LLM judge)*` `*(depends: 2.5)*`
+**Files:** `eval/` slice harness (new files only) — LongMemEval temporal-reasoning + knowledge-update categories ported onto `tantu_core`, runner pattern carried from 1.28.
 **Verify:** hybrid baseline vs +`as_of` semantics, same embedding model, same token budget, multi-run variance; result appended to `eval/RESULTS.md`.
 **Gate:** temporal slice improves ≥10pp over the hybrid baseline → Stage D proceeds. Fail → time layers stay schema-only (provenance remains useful), `/seg-run 2` stops, cut decision recorded like Phase 0's.
 
 ### Stage D — Dependencies + status (one traversal, no LLM)
 
-**2.4 Claim tables + strand vocabulary** `*(depends: 2.3 gate PASS)*`
-**Files:** `src/tantu_core/storage/migrations/<next>_claims.sql`, `src/tantu_core/types.py` + `src/tantu_core/storer.py` (claim projection at write per §4.2; strand `link_status`/`confidence`).
-**Verify:** every save produces ≥1 claim with traceable `claim_support`; fixtures per claim_type (session statement → `observation`; imported doc → `reported_claim`); a `contradicted` claim still recalls, flagged — verification never filters retrieval; migration idempotent.
+**2.7 Claim schema + strand vocabulary** `*(depends: 2.6 gate PASS)*`
+**Files:** `src/tantu_core/storage/migrations/<next>_claims.sql` (claims, claim_support tables per §4.2; strand `link_status`/`confidence` columns per §4.3).
+**Verify:** migration idempotent; schema matches §4.2 sketch; `rg`-proofed enum values for `claim_type`/`verification`/`link_status`; no storage-layer logic beyond the tables.
 
-**2.5 Revalidation traversal** `*(depends: 2.4)*`
-**Files:** `src/tantu_core/revalidation.py` (bounded BFS over `derived_from`/`requires`/`supports` from a changed claim → `verification = 'needs_revalidation'`).
+**2.8 Claim projection at write** `*(depends: 2.7)*`
+**Files:** `src/tantu_core/storer.py`, `src/tantu_core/types.py` (claim records; deterministic claim_type from provenance per §4.2).
+**Verify:** every save produces ≥1 claim with traceable `claim_support`; fixtures per claim_type (session statement → `observation`; imported doc → `reported_claim`); a `contradicted` claim still recalls, flagged — verification never filters retrieval; write path still zero LLM calls (asserted by test).
+
+**2.9 Revalidation traversal** `*(depends: 2.8)*`
+**Files:** `src/tantu_core/revalidation.py` (new; bounded BFS over `derived_from`/`requires`/`supports` from a changed claim → `verification = 'needs_revalidation'`).
 **Verify:** fixture chains — A→B→C: change A, B and C flagged; independent-support case: B retains `supported` when another `supports` edge survives (the selective-retention case Cascade Memory's reviewers demanded); nothing deleted, no values recomputed; bounded BFS, no recursion-depth hazards; explanation records surface the flag.
 
-**2.6 Stage gate D — update/abstention eval slice** `*(needs LLM judge)*` `*(depends: 2.5)*`
-**Files:** `eval/` slice harness — knowledge-update + abstention categories.
-**Verify:** baseline vs +claims/traversal, same protocol as 2.3; abstention measured as correctly-declined unsupported answers; appended to RESULTS.md.
+**2.10 Stage gate D — update/abstention eval slice** `*(needs LLM judge)*` `*(depends: 2.9)*`
+**Files:** `eval/` slice harness (new files) — knowledge-update + abstention categories; runner carried from 2.6.
+**Verify:** baseline vs +claims/traversal, same protocol as 2.6; abstention measured as correctly-declined unsupported answers; appended to RESULTS.md.
 **Gate:** update/abstention slice improves ≥10pp over baseline → Stage M proceeds. Fail → schema + traversal stay (zero write-path cost), Stage M is cut, run stops, recorded.
 
 ### Stage M — Miner (LLM, offline, proposals only)
 
-**2.7 Miner port + no-op adapter** `*(depends: 2.6 gate PASS)*`
-**Files:** `src/tantu_core/ports.py` (`Miner` contract per §4.6), `src/tantu_core/miner/noop.py`.
+**2.11 Miner port + no-op adapter** `*(depends: 2.10 gate PASS)*`
+**Files:** `src/tantu_core/ports.py` (`Miner` contract per §4.6), `src/tantu_core/miner/noop.py` (new).
 **Verify:** no-op miner changes nothing (bit-identical store state); proposal rows record `proposed_by` + confidence; cost-accounting hooks present; mypy strict.
 
-**2.8 Extraction adapter (local model)** `*(depends: 2.7)*`
-**Files:** `src/tantu_core/miner/extract.py` — event-time resolution; strand/contradiction proposals with **bounded candidate sets** (Graphiti #1728 is the cautionary tale); derived-conclusion claims with support links.
-**Verify:** no proposal ever mutates a verbatim memory or a `verified` strand; write-path latency unchanged (miner is async by construction); proposal-precision fixtures on labeled pairs (threshold set in a first calibration run, recorded in RESULTS.md before gate 2.9).
+**2.12 Extraction adapter (local model)** `*(depends: 2.11)*`
+**Files:** `src/tantu_core/miner/extract.py` (new; event-time resolution; strand/contradiction proposals with **bounded candidate sets** — Graphiti #1728 is the cautionary tale; derived-conclusion claims with support links).
+**Verify:** no proposal ever mutates a verbatim memory or a `verified` strand; write-path latency unchanged (miner is async by construction); proposal-precision fixtures on labeled pairs (threshold set in a first calibration run, recorded in RESULTS.md before gate 2.13).
 
-**2.9 Stage gate M — full reasoning eval** `*(needs LLM judge)*` `*(depends: 2.8)*`
+**2.13 Stage gate M — full reasoning eval** `*(needs LLM judge)*` `*(depends: 2.12)*`
 **Files:** `eval/` — miner enabled vs disabled across all slices; cost reported (tokens, runtime per write).
 **Gate:** net improvement across slices with no slice regressing ≥5pp → miner ships **default-off, opt-in**. Fail → miner stays experimental; phase closes with T+D.
 
 ### Deferred — Stage S (skills)
 
-Skill records (prerequisites, steps, outcomes, failure conditions, versions, execution evidence — issue #3 gap 9) are **not in this plan**. They depend on gates 2.3+2.6 proving out; a skill is a claim with procedural content, and building it before revalidation works would stack speculation on unverified dependency tracking.
+Skill records (prerequisites, steps, outcomes, failure conditions, versions, execution evidence — issue #3 gap 9) are **not in this plan**. They depend on gates 2.6+2.10 proving out; a skill is a claim with procedural content, and building it before revalidation works would stack speculation on unverified dependency tracking.
 
 ## 6. Risks
 
 1. **Extraction noise poisons the graph** (Graphiti #1666/#1728 precedent). Mitigation: proposals-only, bounded search, default-off miner, review UI later.
-2. **Claim layer doubles the store** without measured gain. Mitigation: 2.4's deterministic claim projection is cheap; stage gates can cut further miner investment while keeping schema.
+2. **Claim layer doubles the store** without measured gain. Mitigation: 2.8's deterministic claim projection is cheap; stage gates can cut further miner investment while keeping schema.
 3. **Eval slices too small for 10pp resolution.** Mitigation: combine LongMemEval slices + own dataset; multi-run variance reported; thresholds revisited only by a recorded decision in RESULTS.md, never post-hoc.
 4. **Backfill ambiguity** on existing stores (what did `valid_from` mean?). Mitigation: NULL backfill + one-time report of affected row counts; the user can bulk-assign via miner later.
-5. **This phase recreates Phase 0's over-build.** Mitigation: three of five stages contain zero LLM work; every stage has a killable gate; skills deferred.
+3. **This phase recreates Phase 0's over-build.** Mitigation: 10 of 13 segments contain zero LLM work; every stage has a killable gate; skills deferred.
 
 ## 7. What approval of this plan means
 
 - Re-point `docs/plan/ACTIVE.md` at this file; `/seg 2.1` becomes runnable (after Phase 1's 1.28 lands — see preconditions §5).
 - Open `feat/phase2` cut from the landed Phase 1 branch at segment 2.1.
-- Stage order is time-first, miner-last; a red stage gate (2.3 / 2.6 / 2.9) stops `/seg-run 2` — the next stage's precondition is unmet.
+- Stage order is time-first, miner-last; a red stage gate (2.6 / 2.10 / 2.13) stops `/seg-run 2` — the next stage's precondition is unmet.
 - Each stage's gate result is recorded in `eval/RESULTS.md` before the next stage's gate runs.
 - Anything failing a gate stays schema-only or is cut — cut decisions recorded like Phase 0's.
 
