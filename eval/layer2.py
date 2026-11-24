@@ -17,15 +17,17 @@ RRF formula:
 
     score(d) = Σ  1 / (rrf_k + rank_in_list)     for each list containing d
 
-No tantu_core imports — standalone eval module.
+Consumes tantu_core ports: ``EmbeddingProvider`` +
+:class:`tantu_core.storage.RelationalStore` + ``RRFFusionPolicy``.
 """
 
 from __future__ import annotations
 
-from eval._store.types import Hit, Scope, normalize_embedding
-from eval.embeddings import EmbeddingProvider
+from eval._compat import _sync_call
 from eval.qa_pairs import QAPair
-from eval.store import MemoryStore
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.storage.relational_store import RelationalStore
+from tantu_core.types import Hit, Scope
 
 __all__ = ["Layer2Retriever", "rrf_fuse"]
 
@@ -52,8 +54,9 @@ has a realistic chance of appearing in the fused top-k.  With multiplier
 2 and top-k=10 we fetch 20 from each list.
 """
 
+
 # ---------------------------------------------------------------------------
-# Pure RRF fusion
+# Pure RRF fusion (sync — no tantu_core dependency)
 # ---------------------------------------------------------------------------
 
 
@@ -95,7 +98,7 @@ def rrf_fuse(
 
     for lst in lists:
         for rank_idx, hit in enumerate(lst):
-            rid = hit["memory_id"]
+            rid = hit.memory_id
             rank = rank_idx + 1  # 1-based
             contribution = 1.0 / (k + rank)
 
@@ -130,23 +133,22 @@ class Layer2Retriever:
     directly into :func:`~eval.metrics.batch_eval`.
 
     Args:
-        provider: Embedding model (``FastEmbedProvider`` or
-            ``FakeEmbedder``).
+        provider: Embedding model.
         store: Open memory store.
         k: Default number of results (final fused top-k).
-        scope: Optional room-level scoping.  Applied to every query
+        scope: Optional project/topic scoping.  Applied to every query
             unless overridden per-call.
     """
 
     _provider: EmbeddingProvider
-    _store: MemoryStore
+    _store: RelationalStore
     _k: int
     _scope: Scope | None
 
     def __init__(
         self,
         provider: EmbeddingProvider,
-        store: MemoryStore,
+        store: RelationalStore,
         *,
         k: int = 10,
         scope: Scope | None = None,
@@ -185,21 +187,21 @@ class Layer2Retriever:
         query_text = pair["question"]
 
         # Number of results to fetch from each sub-list.
-        # Fetch more than top_k so the union has enough candidates.
         n = top_k * SUB_LIST_N_MULTIPLIER
 
         # --- vector search -------------------------------------------------
-        query_emb = self._provider.embed_query([query_text])[0]
-        normalized = normalize_embedding(query_emb)
+        query_emb = _sync_call(self._provider.embed_query, [query_text])[0]
 
-        vec_hits = self._store.search_vectors(
-            normalized,
+        vec_hits = _sync_call(
+            self._store.search_vectors,
+            query_emb,
             k=n,
             scope=effective_scope,
         )
 
         # --- lexical search ------------------------------------------------
-        lex_hits = self._store.search_lexical(
+        lex_hits = _sync_call(
+            self._store.search_lexical,
             query_text,
             k=n,
             scope=effective_scope,
@@ -215,11 +217,22 @@ class Layer2Retriever:
         return self._provider
 
     @property
-    def store(self) -> MemoryStore:
+    def store(self) -> RelationalStore:
         """The memory store in use."""
         return self._store
 
     @property
     def model_id(self) -> str:
         """The model id of the current provider (MemDelta: one model pinned)."""
-        return self._provider.model_id()
+        import asyncio
+
+        from eval._compat import async_run
+
+        mid = self._provider.model_id
+        if asyncio.iscoroutine(mid):
+            return async_run(mid)
+        if callable(mid):
+            mid = mid()
+            if asyncio.iscoroutine(mid):
+                return async_run(mid)
+        return str(mid)

@@ -20,7 +20,7 @@ The FTS5 lexical side is pinned per Section 7 gate 1 — lexical rows are
 the fixed reference; only the vector backend varies.
 
 Offline only: the measured path uses the deterministic
-:class:`~eval.embeddings.FakeEmbedder` — no network, no fastembed.
+:class:`~eval.fake_embedder.FakeEmbedder` — no network, no fastembed.
 
 Usage::
 
@@ -41,10 +41,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from eval._store.types import EMBEDDING_DIM, Hit, Memory, Room, Scope
-from eval.embeddings import EmbeddingProvider, FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.metrics import DEFAULT_K, recall_at_k
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.types import Hit, Memory, Scope
+
+# -- Thresholds: pinned before the first measured run ----------------------
+
+DIM = 384
 
 # -- Thresholds: pinned before the first measured run ----------------------
 
@@ -167,35 +173,38 @@ def build_fixture(
     with store.tx():
         for size in room_sizes:
             room_id = f"bench-{size}"
-            room: Room = {
-                "room_id": room_id,
-                "name": f"Bench room {size}",
-                "centroid": None,
-                "entry_memory_id": None,
-                "visit_count": 0,
-                "last_visited": None,
-            }
+            room = Room(
+                room_id=room_id,
+                name=f"Bench room {size}",
+                centroid=None,
+                entry_memory_id=None,
+                visit_count=0,
+                last_visited=None,
+            )
             store.upsert_room(room)
             contents: list[str] = []
             ids: list[str] = []
             for idx in range(size):
                 content = _make_content(room_id, idx)
-                mem: Memory = {
-                    "memory_id": "",
-                    "room_id": room_id,
-                    "content": content,
-                    "embedding": provider.embed([content])[0],
-                    "idempotency_key": f"bench:{room_id}:{idx}",
-                    "temporal_rank": 0.0,
-                    "centroid_distance": 0.0,
-                    "importance": 1.0,
-                    "valid_from": now,
-                    "valid_to": None,
-                    "created_at": now,
-                    "source_uri": None,
-                    "span": "0-0",
-                    "observed_at": now,
-                }
+                mem = Memory(
+                    memory_id=f"bench:{room_id}:{idx}",
+                    project="",
+                    topic_id="",
+                    content=content,
+                    embedding=provider.embed([content])[0],
+                    idempotency_key=f"bench:{room_id}:{idx}",
+                    embedding_model_id="",
+                    importance=1.0,
+                    valid_from=now,
+                    valid_to=None,
+                    created_at=now,
+                    source_uri=None,
+                    span="0-0",
+                    observed_at=now,
+                    category=None,
+                    subcategory=None,
+                    room_id=room_id,
+                )
                 ids.append(store.append_memory(mem))
                 contents.append(content)
             rooms[size] = RoomFixture(
@@ -318,8 +327,8 @@ def bench_room(
         recalls["exact_scan"].append(recall_at_k(exact_hits, relevant, k=k))
         recalls["lexical"].append(recall_at_k(lex_hits, relevant, k=k))
         agreements.append(
-            [h["memory_id"] for h in vec0_hits][:k]
-            == [h["memory_id"] for h in exact_hits][:k]
+            [h.memory_id for h in vec0_hits][:k]
+            == [h.memory_id for h in exact_hits][:k]
         )
 
     n = len(recalls["vec0"])
@@ -488,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("sizes, queries-per-room, repeats and k must be >= 1")
 
-    provider: EmbeddingProvider = FakeEmbedder(dim=EMBEDDING_DIM)
+    provider: EmbeddingProvider = FakeEmbedder(dim=DIM)
     store = MemoryStore()
     try:
         write_preamble(args.results)  # thresholds on record BEFORE any run

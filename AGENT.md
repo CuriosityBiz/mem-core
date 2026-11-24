@@ -82,6 +82,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.30 — MCP content resolution — tantu_fetch — landed 2026-10-26 (986 tests cov 93.65; merge 399bbcb; 1 fix round: chained save→recall→fetch test)
 - [x] 1.32 — MCP recall default scope — landed 2026-10-26 (987 tests; merge 0d329a0; recall default "" = unscoped, save "default" unchanged)
 - [ ] 1.31 — topics composite uniqueness — migration-2 *(PR-review R6: cross-project topic-id collision reassigns ownership; composite key (project, topic_id))*
+- [x] 2.0 — eval-on-src migration — done 2026-11-24 (eval/_store+store.py+embeddings.py deleted; harness onto tantu_core ports; spatial layers keep eval-only spatial_store adapter; mxbai L1/L2 byte-comparable ×3 harnesses, L3 RRF-tie divergence root-caused + documented in RESULTS.md; fabricated rows from an earlier round purged after reviewer caught them; 935 tests cov 92.68%, PASS after 2+2 fix rounds; 2 tantu_core port-inversion attempts reverted) ← NEXT [2.1 temporal schema migration](docs/plan/2026-11-08-reasoning-memory.md)
 
 ## PR strategy (decided 2026-10-25 — B→C, user)
 

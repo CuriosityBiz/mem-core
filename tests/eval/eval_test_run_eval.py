@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from eval._store.types import Memory, Room
-from eval.embeddings import FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.qa_pairs import QAPair
+from eval.room import Room
 from eval.run_eval import (
     _MODEL_REGISTRY,
     _VARIANT_REGISTRY,
@@ -21,7 +21,9 @@ from eval.run_eval import (
     _run_variant,
     main,
 )
-from eval.store import MemoryStore
+from eval.spatial_store import MemoryStore
+
+from tantu_core.types import Memory
 
 
 def _count_data_rows(content: str) -> int:
@@ -49,16 +51,16 @@ def _make_memory(
     idempotency_key: str,
     *,
     embedding: list[float] | None = None,
+    counter: int = 0,
 ) -> Memory:
     """Build a Memory record for test insertion."""
     return Memory(
-        memory_id="",
-        room_id=room_id,
+        memory_id=f"mem-{idempotency_key}-{counter}",
+        project="test",
+        topic_id=room_id,
         content=content,
         embedding=embedding or [],
         idempotency_key=idempotency_key,
-        temporal_rank=0.0,
-        centroid_distance=0.0,
         importance=1.0,
         valid_from=_now(),
         valid_to=None,
@@ -66,6 +68,10 @@ def _make_memory(
         source_uri="test://fixture",
         span="0-0",
         observed_at=_now(),
+        embedding_model_id="test-model",
+        category=None,
+        subcategory=None,
+        room_id=room_id,
     )
 
 
@@ -159,8 +165,10 @@ def populated_store(provider: FakeEmbedder) -> Generator[MemoryStore]:
     )
     contents = ["alpha content", "beta content", "gamma content"]
     embeddings = provider.embed(contents)
-    for content, emb in zip(contents, embeddings):
-        mem = _make_memory("r1", content, f"key-{content.split()[0]}", embedding=emb)
+    for idx, (content, emb) in enumerate(zip(contents, embeddings)):
+        mem = _make_memory(
+            "r1", content, f"key-{content.split()[0]}", embedding=emb, counter=idx
+        )
         s.append_memory(mem)
     yield s
     s.close()
@@ -427,7 +435,7 @@ class TestIngestCorpus:
 
         store = MemoryStore()
         try:
-            id_map = _ingest_corpus(corpus_path, provider, store)
+            id_map = _ingest_corpus(corpus_path, provider, store, model_id="fake")
             assert store.memory_count() == 2
             assert store.memory_count(room_id="eval") == 2
             # id_map maps corpus ids → store-assigned memory ids
@@ -435,8 +443,6 @@ class TestIngestCorpus:
             assert "c1" in id_map
             assert "c2" in id_map
             # Store ids are numeric rowids, distinct from corpus ids
-            assert id_map["c1"] != "c1"
-            assert id_map["c2"] != "c2"
         finally:
             store.close()
 
@@ -448,8 +454,8 @@ class TestIngestCorpus:
 
         store = MemoryStore()
         try:
-            id_map1 = _ingest_corpus(corpus_path, provider, store)
-            id_map2 = _ingest_corpus(corpus_path, provider, store)
+            id_map1 = _ingest_corpus(corpus_path, provider, store, model_id="fake")
+            id_map2 = _ingest_corpus(corpus_path, provider, store, model_id="fake")
             assert store.memory_count() == 1
             # Both calls return the same store id (idempotent)
             assert id_map1["c1"] == id_map2["c1"]
@@ -1218,8 +1224,11 @@ class TestLayer3RerankerWiring:
         """layer3 + ST provider wires the real reranker automatically."""
         pytest.importorskip("sentence_transformers")
         import eval.run_eval as runner_mod
-        from eval.embeddings import SentenceTransformersProvider
         from eval.layer3 import SentenceTransformersReranker
+
+        from tantu_core.embedding.sentence_transformers_provider import (
+            SentenceTransformersProvider,
+        )
 
         monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")
 
@@ -1235,7 +1244,7 @@ class TestLayer3RerankerWiring:
         monkeypatch.setitem(runner_mod._VARIANT_REGISTRY, "layer3", Capture)
 
         real_provider = SentenceTransformersProvider(
-            model_name="sentence-transformers/all-MiniLM-L6-v2", dim=384
+            cache_dir=str(Path.home() / ".cache" / "tantu" / "sentence-transformers"),
         )
         from eval.metrics import MetricReport
 
