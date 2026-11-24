@@ -1,8 +1,8 @@
 # Phase 2 proposal — Reasoning / time / context-aware memory
 
-**Date:** 2026-11-08 · **DRAFT — not yet ACTIVE.** Addresses [issue #3](https://github.com/nkanish2002/tantu/issues/3) (Design Questions). Companion: [design.md](../design.md) (v0.1 hybrid baseline), [PLAN.md](../../PLAN.md), Phase 1 plan ([2026-10-20-phase1.md](2026-10-20-phase1.md)).
+**Date:** 2026-11-08 · **ACTIVE plan** (adopted 2026-11-08; supersedes the Phase 1 plan as ACTIVE — Phase 1's open segment 1.28 is carried here as segment 2.0). Addresses [issue #3](https://github.com/nkanish2002/tantu/issues/3) (Design Questions). Companion: [design.md](../design.md) (v0.1 hybrid baseline), [PLAN.md](../../PLAN.md), Phase 1 plan ([2026-10-20-phase1.md](2026-10-20-phase1.md)).
 
-**Status of this document:** research-backed proposal awaiting maintainer approval. Nothing below is started. **This plan becomes executable by `/seg` only after approval**: re-point `docs/plan/ACTIVE.md` at this file (per AGENT.md plan rules), then run segments as `/seg 2.1` … `/seg 2.13`, or `/seg-run 2` for the whole list. Until it is ACTIVE, `/seg` keeps executing the Phase 1 plan.
+**Status:** APPROVED by maintainer — this is the ACTIVE plan; `docs/plan/ACTIVE.md` points here. Run segments as `/seg 2.0` … `/seg 2.13`, or `/seg-run 2` for the whole list in order. The Phase 1 plan remains at [2026-10-20-phase1.md](2026-10-20-phase1.md) as a historical record.
 
 ---
 
@@ -119,7 +119,7 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 
 ## 5. Build segments (`/seg`-executable, eval-gated)
 
-**Segment ids and ordering.** Segments carry the phase prefix `2.` and run in numeric order — `/seg 2.1` … `/seg 2.13`, or `/seg-run 2` for the whole list. `/seg-run` stops at any red gate after 2 fix rounds, any unmet precondition marker, plan drift, or low context budget (per AGENT.md); the Work status tracker makes a stopped run resumable. The three eval segments (2.6, 2.10, 2.13) are **stage gates**: a red stage gate stops the run — the next stage's precondition is unmet.
+**Segment ids and ordering.** Segments carry the phase prefix `2.` and run in numeric order — `/seg 2.0` … `/seg 2.13`, or `/seg-run 2` for the whole list. `/seg-run` stops at any red gate after 2 fix rounds, any unmet precondition marker, plan drift, or low context budget (per AGENT.md); the Work status tracker makes a stopped run resumable. The three eval segments (2.6, 2.10, 2.13) are **stage gates**: a red stage gate stops the run — the next stage's precondition is unmet.
 
 **Worker context budget (Phase 1 conventions, sized for Qwen3.6-35B @ 128k).** Each segment names **≤2 substantive files** (≤4 ceiling only where marked *contract-wide*), files lean (<400 lines target, split before 600), the scout report is a compressed map, and no segment requires reading beyond the grounding blocks it names. **Sizing was checked against the actual repo** — the big files are `exchange.py` (836 lines), `relational_store.py` (742), `ports.py` (498), `storer.py` (503); segments touching these are split accordingly (e.g. the `valid_from` rename spans `types.py` + `relational_store.py` + `exchange.py` and is therefore its own *contract-wide* segment, not folded into the migration). Mis-scoped segment → STOP and report, never stretch.
 
@@ -129,13 +129,19 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 
 **Preconditions.**
 
-- `*(depends: 1.28)*` — every segment requires the Phase 1 eval-on-src migration landed (eval slices run against `tantu_core` ports, not the old eval store).
+- `*(depends: 1.28)*` — superseded by segment 2.0, which carries Phase 1's 1.28 (eval-on-src migration) into this plan; all eval slices run against `tantu_core` ports, not the old eval store.
 - `*(needs LLM judge)*` — eval segments 2.6/2.10/2.13 require a judge-model decision (pin recorded in RESULTS.md before the first run); until then they hold.
 - All non-eval segments gate on deterministic fixtures only.
 
+### Stage 0 — inherited from Phase 1
+
+**2.0 Eval-on-src migration** *(carries Phase 1 segment 1.28 verbatim; the eval PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* `← FIRST SEGMENT TO RUN`
+**Files/Verify:** as specified in [2026-10-20-phase1.md](2026-10-20-phase1.md) segment 1.28.
+**Notes:** this segment is the precondition for every 2.x eval slice; carrying it here lets the Phase 2 plan take over ACTIVE.md without stranding 1.28 in a superseded plan.
+
 ### Stage T — Time (pure SQL, no LLM anywhere)
 
-**2.1 Temporal schema migration** `*(depends: 1.28)*`
+**2.1 Temporal schema migration** `*(depends: 2.0)*`
 **Files:** `src/tantu_core/storage/migrations/<next>_temporal.sql`, `src/tantu_core/storage/relational_store.py` (row mapping for the renames + new columns: `valid_from`/`valid_to` → `event_from`/`event_to`; add `expired_at`; default `event_from` `NULL` — **never** write time).
 **Verify:** migration idempotent + re-run safe; fixture pre-phase store migrates with `event_from` backfilled **NULL** (issue #3 gap 4: unknown is unknown); idempotent duplicate insert still a no-op; mypy strict + ruff + coverage ≥80.
 **Notes:** `types.py`/`exchange.py` keep the old field names talking to the store through the row mapping until 2.2 renames them — two small segments instead of one contract-wide sweep.
@@ -207,10 +213,10 @@ Skill records (prerequisites, steps, outcomes, failure conditions, versions, exe
 4. **Backfill ambiguity** on existing stores (what did `valid_from` mean?). Mitigation: NULL backfill + one-time report of affected row counts; the user can bulk-assign via miner later.
 3. **This phase recreates Phase 0's over-build.** Mitigation: 10 of 13 segments contain zero LLM work; every stage has a killable gate; skills deferred.
 
-## 7. What approval of this plan means
+## 7. Activation (done)
 
-- Re-point `docs/plan/ACTIVE.md` at this file; `/seg 2.1` becomes runnable (after Phase 1's 1.28 lands — see preconditions §5).
-- Open `feat/phase2` cut from the landed Phase 1 branch at segment 2.1.
+- `docs/plan/ACTIVE.md` re-pointed to this file (2026-11-08); `/seg 2.0` is the first runnable segment.
+- Open `feat/phase2` cut from `main` at segment 2.0 (2.0 is this phase's inherited first segment; the Phase 1 branch already landed via PR #2).
 - Stage order is time-first, miner-last; a red stage gate (2.6 / 2.10 / 2.13) stops `/seg-run 2` — the next stage's precondition is unmet.
 - Each stage's gate result is recorded in `eval/RESULTS.md` before the next stage's gate runs.
 - Anything failing a gate stays schema-only or is cut — cut decisions recorded like Phase 0's.
