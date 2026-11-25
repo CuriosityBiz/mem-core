@@ -116,6 +116,11 @@ class ExplanationRecord:
         lexical_ranks: Map of memory_id → best lexical rank
             (1-based, missing = not retrieved).
         fused_order: List of memory_ids in fused (RRF) descending order.
+        event_time_predicate: Temporal predicate string applied by
+            ``as_of`` (None when ``as_of`` was not provided).
+        transaction_time_predicate: Temporal predicate string applied
+            by ``as_known_at`` (None when ``as_known_at`` was not
+            provided).
     """
 
     embedder_id: str
@@ -124,6 +129,8 @@ class ExplanationRecord:
     vector_ranks: dict[str, int]
     lexical_ranks: dict[str, int]
     fused_order: list[str]
+    event_time_predicate: str | None = None
+    transaction_time_predicate: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
