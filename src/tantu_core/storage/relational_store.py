@@ -263,9 +263,9 @@ class RelationalStore:
                 memory_id, project, topic_id, content,
                 embedding, idempotency_key, embedding_model_id,
                 source_uri, span, observed_at,
-                importance, valid_from, valid_to,
-                created_at, category, sub_category, room_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                importance, event_from, event_to,
+                created_at, category, sub_category, room_id, expired_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(idempotency_key) DO NOTHING
             """,
             (
@@ -280,12 +280,13 @@ class RelationalStore:
                 memory.span,
                 memory.observed_at,
                 memory.importance,
-                memory.valid_from,
-                memory.valid_to,
+                None,  # event_from — always NULL, never write time (spec §2.1)
+                memory.valid_to,  # event_to — preserve Memory.valid_to value
                 memory.created_at,
                 memory.category,
                 memory.subcategory,
                 memory.room_id,
+                None,  # expired_at — new column, NULL for all rows at this stage
             ),
         )
 
@@ -406,8 +407,8 @@ class RelationalStore:
             """\
             SELECT memory_id, project, topic_id, content, embedding,
                    idempotency_key, embedding_model_id, source_uri,
-                   span, observed_at, importance, valid_from, valid_to,
-                   created_at, category, sub_category, room_id
+                   span, observed_at, importance, event_from, event_to,
+                   created_at, category, sub_category, room_id, expired_at
             FROM memories
             WHERE memory_id = ?
             """,
@@ -432,8 +433,8 @@ class RelationalStore:
             span=row[8],
             observed_at=row[9],
             importance=row[10],
-            valid_from=row[11],
-            valid_to=row[12],
+            valid_from=row[11] if row[11] is not None else "",  # event_from → str
+            valid_to=row[12],  # event_to
             created_at=row[13],
             category=row[14],
             subcategory=row[15],
@@ -587,8 +588,8 @@ class RelationalStore:
             """\
             SELECT memory_id, project, topic_id, content, embedding,
                    idempotency_key, embedding_model_id, source_uri,
-                   span, observed_at, importance, valid_from, valid_to,
-                   created_at, category, sub_category, room_id
+                   span, observed_at, importance, event_from, event_to,
+                   created_at, category, sub_category, room_id, expired_at
             FROM memories
             """
         ).fetchall()
@@ -610,8 +611,9 @@ class RelationalStore:
                     span=row[8],
                     observed_at=row[9],
                     importance=row[10],
-                    valid_from=row[11],
-                    valid_to=row[12],
+                    # event_from → str: DB NULL maps to ''
+                    valid_from=(row[11] if row[11] is not None else ""),
+                    valid_to=row[12],  # event_to
                     created_at=row[13],
                     category=row[14],
                     subcategory=row[15],

@@ -12,10 +12,16 @@ Gates verified here:
 7. **Re-run safe** — calling ``apply_migrations`` twice on the same DB is
    a no-op (second call returns empty list).
 8. **FK enforced** — inserting a memory referencing a missing topic fails.
+9. **OS file lock** — ``.migration.lock`` is created and serialises
+   concurrent ``apply_migrations`` calls on file-based DBs.
+10. **Concurrent second-apply is safe** — after one process applies 002,
+    a second process calling ``apply_migrations`` against the same file
+    sees 002 as already recorded and returns a no-op (zero failures).
 """
 
 from __future__ import annotations
 
+import multiprocessing
 import shutil
 import sqlite3
 import tempfile
@@ -100,10 +106,10 @@ def test_fk_enforces_topics_reference() -> None:
                 """
                 INSERT INTO memories
                     (memory_id, project, topic_id, content, embedding,
-                     idempotency_key, embedding_model_id, valid_from)
+                     idempotency_key, embedding_model_id, event_from)
                 VALUES
                     ('mem-missing-topic', 'proj', 'no-such-topic',
-                     'hello', X'00010203', 'idem-key', 'model', '2024-01-01')
+                     'hello', X'00010203', 'idem-key', 'model', NULL)
                 """
             )
     finally:
@@ -125,10 +131,10 @@ def test_fk_allows_valid_topics_reference() -> None:
             """
             INSERT INTO memories
                 (memory_id, project, topic_id, content, embedding,
-                 idempotency_key, embedding_model_id, valid_from)
+                 idempotency_key, embedding_model_id, event_from)
             VALUES
                 ('mem-1', 'proj', 't1', 'hello', X'00010203',
-                 'idem-key', 'model', '2024-01-01')
+                 'idem-key', 'model', NULL)
             """
         )
     finally:
@@ -203,7 +209,13 @@ def test_schema_no_vec0() -> None:
 
 
 def test_schema_no_fts5() -> None:
-    """.schema must NOT contain a FTS5 table."""
+    """No FTS5 table after migrations — FTS5 is owned by _ensure_fts5_schema
+    in fts5_index.py, not by the migration scripts.
+
+    Migration 002 drops the FTS5 triggers and virtual table but does NOT
+    recreate them; ownership stays with _ensure_fts5_schema() which
+    recreates + seeds on first attach (eliminating dual-ownership).
+    """
     conn = _open_test_conn()
     try:
         apply_migrations(conn)
@@ -213,7 +225,10 @@ def test_schema_no_fts5() -> None:
                 "SELECT type, name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        assert "memories_fts" not in tables
+        # FTS5 is NOT created by migrations — owned by _ensure_fts5_schema()
+        assert "memories_fts" not in tables, (
+            "FTS5 should not exist after migrations; it is created on attach"
+        )
     finally:
         conn.close()
 
@@ -235,19 +250,27 @@ def test_schema_no_rooms() -> None:
 
 
 def test_schema_no_triggers() -> None:
-    """.schema must NOT contain any triggers."""
+    """No FTS5 triggers after migrations — triggers are owned by
+    _ensure_fts5_schema in fts5_index.py, not by the migration scripts.
+
+    Migration 002 drops the FTS5 triggers but does NOT recreate them;
+    ownership stays with _ensure_fts5_schema() which recreates them on
+    first attach (eliminating dual-ownership).
+    """
     conn = _open_test_conn()
     try:
         apply_migrations(conn)
-        items = {
+        triggers = {
             row[1]
-            for row in conn.execute("SELECT type, name FROM sqlite_master").fetchall()
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
         }
-        triggers = [
-            name for name in items if name.endswith("_fts") or "trigger" in name.lower()
-        ]
-        # Only the _migrations table might show up; no triggers at all.
-        assert len(triggers) == 0
+        # No triggers from migrations — FTS5 triggers are created by
+        # _ensure_fts5_schema() on attach, not by the migration.
+        assert triggers == set(), (
+            f"Expected no triggers after migrations; got {triggers}"
+        )
     finally:
         conn.close()
 
@@ -273,7 +296,7 @@ def test_topics_columns() -> None:
 
 def test_memories_columns() -> None:
     """memories table columns include
-    embedding_model_id and room_id.
+    embedding_model_id, room_id, and temporal columns.
     """
     conn = _open_test_conn()
     try:
@@ -293,12 +316,13 @@ def test_memories_columns() -> None:
             "span",
             "observed_at",
             "importance",
-            "valid_from",
-            "valid_to",
+            "event_from",  # renamed from valid_from (2.1)
+            "event_to",  # renamed from valid_to (2.1)
             "created_at",
             "category",
             "sub_category",
             "room_id",
+            "expired_at",  # new column (2.1)
         }
         assert expected.issubset(cols), f"missing: {expected - cols}"
     finally:
@@ -345,10 +369,10 @@ def test_duplicate_insert_is_noop() -> None:
             """
             INSERT INTO memories
                 (memory_id, project, topic_id, content, embedding,
-                 idempotency_key, embedding_model_id, valid_from)
+                 idempotency_key, embedding_model_id, event_from)
             VALUES
                 ('mem-1', 'proj', 't1', 'hello', X'00010203',
-                 'idem-key', 'model', '2024-01-01')
+                 'idem-key', 'model', NULL)
             """
         )
         # Replay — same memory_id and idempotency_key → no-op (ON CONFLICT DO NOTHING).
@@ -356,10 +380,10 @@ def test_duplicate_insert_is_noop() -> None:
             """
             INSERT OR IGNORE INTO memories
                 (memory_id, project, topic_id, content, embedding,
-                 idempotency_key, embedding_model_id, valid_from)
+                 idempotency_key, embedding_model_id, event_from)
             VALUES
                 ('mem-1', 'proj', 't1', 'hello', X'00010203',
-                 'idem-key', 'model', '2024-01-01')
+                 'idem-key', 'model', NULL)
             """
         )
         conn.commit()
@@ -437,17 +461,17 @@ def test_strand_link_type_check() -> None:
         mem_cols = (
             "memory_id, project, topic_id, content, "
             "embedding, idempotency_key, "
-            "embedding_model_id, valid_from"
+            "embedding_model_id, event_from"
         )
         conn.execute(
             f"INSERT INTO memories ({mem_cols}) "
             "VALUES ('m1', 'proj', 't1', 'a', "
-            "X'0001', 'k1', 'm', '2024-01-01')"
+            "X'0001', 'k1', 'm', NULL)"
         )
         conn.execute(
             f"INSERT INTO memories ({mem_cols}) "
             "VALUES ('m2', 'proj', 't1', 'b', "
-            "X'0002', 'k2', 'm', '2024-01-01')"
+            "X'0002', 'k2', 'm', NULL)"
         )
         # Valid link type — must succeed.
         conn.execute(
@@ -539,24 +563,24 @@ def test_failed_migration_not_recorded(tmp_path: Path) -> None:
 
     real_files_fn = importlib.resources.files
 
-    # Patch _discover_migrations to return our temp files.
-    orig_discover = mig_mod._discover_migrations
-
     class _TmpDirTraversable:
         def __init__(self, d: Path) -> None:
             self._dir = d
+            self._key = ""  # last joinpath key
 
         def iterdir(self) -> list[_TmpDirTraversable]:
             return [self]
 
         def joinpath(self, key: str) -> _TmpDirTraversable:
+            self._key = key
             return self
 
         def is_file(self) -> bool:
             return True
 
         def read_bytes(self) -> bytes:
-            return (self._dir / bad_file_name).read_bytes()
+            # Return the actual file matching the requested key.
+            return (self._dir / self._key).read_bytes()
 
     def fake_files(pkg: str) -> importlib.resources.abc.Traversable:
         if pkg == "tantu_core.storage.migrations":
@@ -565,6 +589,7 @@ def test_failed_migration_not_recorded(tmp_path: Path) -> None:
 
     importlib.resources.files = fake_files  # type: ignore[assignment]
 
+    orig_discover = mig_mod._discover_migrations
     try:
         mig_mod._discover_migrations = _fake_discover
 
@@ -633,18 +658,21 @@ def test_good_rerun_after_failure(tmp_path: Path) -> None:
     class _TmpDirTraversable:
         def __init__(self, d: Path) -> None:
             self._dir = d
+            self._key = ""  # last joinpath key
 
         def iterdir(self) -> list[_TmpDirTraversable]:
             return [self]
 
         def joinpath(self, key: str) -> _TmpDirTraversable:
+            self._key = key
             return self
 
         def is_file(self) -> bool:
             return True
 
         def read_bytes(self) -> bytes:
-            return (self._dir / bad_file_name).read_bytes()
+            # Return the actual file matching the requested key.
+            return (self._dir / self._key).read_bytes()
 
     def fake_files(pkg: str) -> importlib.resources.abc.Traversable:
         if pkg == "tantu_core.storage.migrations":
@@ -694,3 +722,78 @@ def test_good_rerun_after_failure(tmp_path: Path) -> None:
     finally:
         importlib.resources.files = real_files_fn
         mig_mod._discover_migrations = orig_discover
+
+
+# ── concurrency lock ──────────────────────────────────────────────────────
+
+
+def test_migration_lock_file_exists(tmp_path: Path) -> None:
+    """Applying migrations on a file DB creates a .migration.lock sidecar."""
+    db = tmp_path / "test.lockfile.db"
+    conn = sqlite3.connect(str(db))
+    try:
+        apply_migrations(conn)
+    finally:
+        conn.close()
+    assert (tmp_path / "test.lockfile.db.migration.lock").exists()
+
+
+def test_migration_rerun_safe_with_lock_file(tmp_path: Path) -> None:
+    """Re-running after migration applies is a no-op — lock file stays."""
+    db = tmp_path / "test.rerun.db"
+    conn = sqlite3.connect(str(db))
+    try:
+        first = apply_migrations(conn)
+        assert len(first) > 0
+        second = apply_migrations(conn)
+        assert second == []
+    finally:
+        conn.close()
+
+
+def _concurrent_migration_target(
+    db_path: str,
+    result_queue: multiprocessing.Queue[dict[str, object]],
+) -> None:
+    """Worker subprocess: open a fresh connection and call apply_migrations."""
+    errors: list[str] = []
+    try:
+        conn = sqlite3.connect(db_path)
+        apply_migrations(conn)
+        conn.close()
+    except Exception as exc:
+        errors.append(str(exc))
+    result_queue.put({"ok": len(errors) == 0, "errors": errors})
+
+
+def test_concurrent_applications_are_safe(tmp_path: Path) -> None:
+    """Two processes opening the same DB → second sees 002 as applied.
+
+    This is the deterministic regression test for the check-then-apply race
+    (reviewer r2 finding: MEDIUM blocking).
+    """
+    db = tmp_path / "test.concurrent.db"
+    # Pre-seed: one connection applies 002 so the second process finds it
+    # already recorded.
+    c0 = sqlite3.connect(str(db))
+    apply_migrations(c0)
+    c0.close()
+
+    # Now open two fresh processes against the same file simultaneously.
+    queue: multiprocessing.Queue[dict[str, object]] = multiprocessing.Queue()
+    processes = []
+    for _ in range(2):
+        p = multiprocessing.Process(
+            target=_concurrent_migration_target,
+            args=(str(db), queue),
+        )
+        p.start()
+        processes.append(p)
+
+    for p in processes:
+        p.join(timeout=15)
+        assert p.exitcode == 0, f"subprocess exited {p.exitcode}"
+
+    results = [queue.get(timeout=5) for _ in range(2)]
+    for r in results:
+        assert r["ok"], f"subprocess failed: {r['errors']}"

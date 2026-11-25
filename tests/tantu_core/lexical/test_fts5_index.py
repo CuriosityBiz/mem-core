@@ -281,10 +281,16 @@ class TestSeedOnCreate:
         try:
             writer_conn.execute("BEGIN IMMEDIATE")  # hold the write lock
             writer_conn.execute(
-                "INSERT INTO memories (memory_id, project, topic_id, content, "
-                "embedding, idempotency_key, embedding_model_id, created_at, "
-                "valid_from, span) VALUES ('m2', 'proj', 't1', 'background insert', "
-                "zeroblob(1536), 'ik2', 'fake', 'now', 'now', '0-0')"
+                "INSERT INTO memories ("
+                "memory_id, project, topic_id, content, "
+                "embedding, idempotency_key, embedding_model_id, "
+                "source_uri, span, observed_at, importance, "
+                "event_from, event_to, created_at, "
+                "category, sub_category, room_id, expired_at) "
+                "VALUES ('m2', 'proj', 't1', 'background insert', "
+                "zeroblob(1536), 'ik2', 'fake', NULL, NULL, "
+                "NULL, 1.0, NULL, '2025-01-01T00:00:00+00:00', "
+                "'now', NULL, NULL, '', NULL)"
             )
             idx2 = FTS5Index(db_path)
             try:
