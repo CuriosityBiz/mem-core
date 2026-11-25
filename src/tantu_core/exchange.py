@@ -98,6 +98,7 @@ class ExchangeStore(Protocol):
         list_memories: Return all memories.
         list_topics: Return all topics.
         list_strands: Return all strands.
+        list_occurrences: Return all occurrences.
         counts: Row counts for memories/topics/strands.
     """
 
@@ -144,6 +145,21 @@ class ExchangeStore(Protocol):
 
     async def list_strands(self) -> list[tuple[str, str, str, float]]:
         """Return all strands."""
+        ...
+
+    def list_occurrences(self) -> list[tuple[str, str, str | None, str | None]]:
+        """Return all occurrences as 4-tuples:
+        ``(memory_id, project, source_uri, observed_at)``."""
+        ...
+
+    async def add_occurrence(
+        self,
+        memory_id: str,
+        project: str,
+        source_uri: str | None,
+        observed_at: str | None,
+    ) -> None:
+        """Insert an occurrence with idempotent guard."""
         ...
 
     def counts(self) -> dict[str, int]:
@@ -328,6 +344,26 @@ class MemoryData:
     embedding: list[float] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OccurrenceData:
+    """Export/import record for an occurrence entry.
+
+    Records a (memory_id, project, source_uri, observed_at) tuple
+    — one row per observation of deduplicated content.
+
+    Attributes:
+        memory_id: Content-derived sha256 hex digest (FK → memories).
+        project: Project scope of this observation.
+        source_uri: Source of this observation (nullable).
+        observed_at: When first observed (nullable, ISO-8601).
+    """
+
+    memory_id: str
+    project: str
+    source_uri: str | None
+    observed_at: str | None
+
+
 # ---------------------------------------------------------------------------
 # Sorting key helper
 # ---------------------------------------------------------------------------
@@ -351,6 +387,8 @@ def _sort_key(record: dict[str, Any]) -> tuple[str, ...]:
         return (record_type, record.get("key", ""))
     if record_type == "strand":
         return (record_type, record.get("from", ""), record.get("to", ""))
+    if record_type == "occurrence":
+        return (record_type, record.get("memory_id", ""), record.get("project", ""))
     return (record_type, "")
 
 
@@ -370,7 +408,7 @@ def export(
     Serialises all topics, memories, and strands into a single byte
     buffer: one JSON header line followed by sorted NDJSON records.
 
-    Header fields:
+    # Header fields:
         - ``format``: Always ``"tantu-export/1"``.
         - ``tantu_version``: Package version from tantu_core.__version__.
         - ``exported_at``: ISO-8601 UTC timestamp (auto-generated if None).
@@ -379,7 +417,7 @@ def export(
           the active config preset when the store is empty.  ``window``
           is not stored per memory, so it always comes from the active
           config preset.
-        - ``counts``: Row counts for memories and strands.
+        - ``counts``: Row counts for memories, strands, and occurrences.
 
     Memory lines omit ``embedding`` by default; include with
     ``with_vectors=True``.
@@ -410,12 +448,15 @@ def export(
     if exported_at is None:
         exported_at = datetime.now(UTC).isoformat()
 
-    # Fetch all data from store (bulk readers — sanctioned per 1.17).
+    # Fetch all data from store (bulk readers — sanctioned per 1.17/2.3).
     topics: list[tuple[str, str, str, str | None, str | None]] = asyncio_run(
         store.list_topics()
     )
     memories: list[Memory] = asyncio_run(store.list_memories())
     strands: list[tuple[str, str, str, float]] = asyncio_run(store.list_strands())
+    occurrences: list[tuple[str, str, str | None, str | None]] = (
+        store.list_occurrences()
+    )
 
     # Header model/dim describe the STORE's embeddings, never the active
     # config preset: a store re-embedded under a different model must
@@ -460,6 +501,7 @@ def export(
         "counts": {
             "memories": len(memories),
             "strands": len(strands),
+            "occurrences": len(occurrences),
         },
     }
 
@@ -510,6 +552,18 @@ def export(
             from_=source_id, to=target_id, strand_type=link_type, weight=weight
         )
         d = strand.to_dict()
+        records.append(d)
+
+    # Occurrences — (memory_id, project, source_uri, observed_at).
+    for memory_id, project, source_uri, observed_at in occurrences:
+        occ_data = OccurrenceData(
+            memory_id=memory_id,
+            project=project,
+            source_uri=source_uri,
+            observed_at=observed_at,
+        )
+        d = dataclasses.asdict(occ_data)
+        d["type"] = "occurrence"
         records.append(d)
 
     # Sort records by (type, sort_key).
@@ -652,10 +706,12 @@ def import_(
     topic_records = [r for r in records if r.get("type") == "topic"]
     memory_records = [r for r in records if r.get("type") == "memory"]
     strand_records = [r for r in records if r.get("type") == "strand"]
+    occurrence_records = [r for r in records if r.get("type") == "occurrence"]
 
     # Count totals before import (for return value).
     n_topics = len(topic_records)
     n_strands = len(strand_records)
+    n_occurrences = len(occurrence_records)
 
     # Untrusted-input key validation BEFORE any store mutation: every
     # memory key must equal sha256(content), recomputed with the exact
@@ -766,6 +822,21 @@ def import_(
             )
         )
 
+    # Import occurrences (INSERT OR IGNORE via unique index).
+    for rec in occurrence_records:
+        memory_id = rec.get("memory_id", "")
+        project = rec.get("project", "")
+        source_uri = rec.get("source_uri")
+        observed_at = rec.get("observed_at")
+        asyncio_run(
+            store.add_occurrence(
+                memory_id=memory_id,
+                project=project,
+                source_uri=source_uri,
+                observed_at=observed_at,
+            )
+        )
+
     # Imported memories are NOT indexed into vec0 — this flow never
     # wires a VectorIndex, so the vector search leg is blind until the
     # next re-embed run indexes the stored embeddings.  Surfacing that
@@ -776,6 +847,7 @@ def import_(
         "memories": n_memories,
         "memories_skipped": n_memories_skipped,
         "strands": n_strands,
+        "occurrences": n_occurrences,
         "vector_leg_blind": 1,
     }
 

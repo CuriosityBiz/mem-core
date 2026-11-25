@@ -797,3 +797,271 @@ def test_concurrent_applications_are_safe(tmp_path: Path) -> None:
     results = [queue.get(timeout=5) for _ in range(2)]
     for r in results:
         assert r["ok"], f"subprocess failed: {r['errors']}"
+
+
+# ── Migration 2.3: occurrences table ──────────────────────────────────────
+
+
+def test_occurrences_table_exists() -> None:
+    """Migration 003 creates the occurrences table."""
+    conn = _open_test_conn()
+    try:
+        apply_migrations(conn)
+        tables = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "occurrences" in tables
+    finally:
+        conn.close()
+
+
+def test_occurrences_columns() -> None:
+    """occurrences table has the expected columns."""
+    conn = _open_test_conn()
+    try:
+        apply_migrations(conn)
+        cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(occurrences)").fetchall()
+        }
+        expected = {"memory_id", "project", "source_uri", "observed_at"}
+        assert expected.issubset(cols), f"missing: {expected - cols}"
+    finally:
+        conn.close()
+
+
+def test_occurrences_fk_to_memories() -> None:
+    """occurrences.memory_id has FK → memories(memory_id)."""
+    conn = _open_test_conn()
+    try:
+        apply_migrations(conn)
+        # Insert a memory.
+        conn.execute(
+            "INSERT INTO topics (topic_id, project, name) VALUES ('t1', 'p', 'T')"
+        )
+        conn.execute(
+            """
+            INSERT INTO memories
+                (memory_id, project, topic_id, content, embedding,
+                 idempotency_key, embedding_model_id, event_from)
+            VALUES
+                ('mem-1', 'p', 't1', 'hello', X'0001',
+                 'idem-1', 'model', NULL)
+            """
+        )
+        # FK violation: memory_id not in memories.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO occurrences (memory_id, project)
+                VALUES ('nonexistent', 'p')
+                """
+            )
+    finally:
+        conn.close()
+
+
+def test_occurrences_unique_index_coalesce_nulls() -> None:
+    """UNIQUE index with COALESCE makes NULL source_uri/observed_at idempotent.
+
+    Same memory_id + project + NULL source_uri + NULL observed_at
+    must be a no-op (no duplicate rows).
+    """
+    conn = _open_test_conn()
+    try:
+        apply_migrations(conn)
+        conn.execute(
+            "INSERT INTO topics (topic_id, project, name) VALUES ('t1', 'p', 'T')"
+        )
+        conn.execute(
+            """
+            INSERT INTO memories
+                (memory_id, project, topic_id, content, embedding,
+                 idempotency_key, embedding_model_id, event_from)
+            VALUES
+                ('mem-1', 'p', 't1', 'hello', X'0001', 'idem-1', 'model', NULL)
+            """
+        )
+        # First occurrence: NULLs.
+        conn.execute(
+            "INSERT INTO occurrences (memory_id, project, source_uri, observed_at)"
+            " VALUES ('mem-1', 'p', NULL, NULL)"
+        )
+        # Replay: same NULLs → no-op.
+        conn.execute(
+            "INSERT OR IGNORE INTO occurrences"
+            " (memory_id, project, source_uri, observed_at)"
+            " VALUES ('mem-1', 'p', NULL, NULL)"
+        )
+        conn.commit()
+        count = conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]
+        assert count == 1
+    finally:
+        conn.close()
+
+
+def test_occurrences_different_source_uri_distinct() -> None:
+    """Same memory_id + project but different source_uri → distinct rows."""
+    conn = _open_test_conn()
+    try:
+        apply_migrations(conn)
+        conn.execute(
+            "INSERT INTO topics (topic_id, project, name) VALUES ('t1', 'p', 'T')"
+        )
+        conn.execute(
+            """
+            INSERT INTO memories
+                (memory_id, project, topic_id, content, embedding,
+                 idempotency_key, embedding_model_id, event_from)
+            VALUES
+                ('mem-1', 'p', 't1', 'hello', X'0001', 'idem-1', 'model', NULL)
+            """
+        )
+        conn.execute(
+            "INSERT INTO occurrences (memory_id, project, source_uri, observed_at)"
+            " VALUES ('mem-1', 'p', 'uri-a', '2024-01-01')"
+        )
+        conn.execute(
+            "INSERT INTO occurrences (memory_id, project, source_uri, observed_at)"
+            " VALUES ('mem-1', 'p', 'uri-b', '2024-02-01')"
+        )
+        count = conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]
+        assert count == 2
+    finally:
+        conn.close()
+
+
+def test_occurrences_no_time_default() -> None:
+    """occurrences table has no DEFAULT for observed_at (no auto-write)."""
+    conn = _open_test_conn()
+    try:
+        apply_migrations(conn)
+        cols = conn.execute("PRAGMA table_info(occurrences)").fetchall()
+        col_map = {c[1]: c for c in cols}
+        assert "observed_at" in col_map
+        # dflt_value at index 4 must be None
+        assert col_map["observed_at"][4] is None, (
+            "observed_at must not have a DEFAULT value"
+        )
+    finally:
+        conn.close()
+
+
+def test_migrations_order_001_002_003() -> None:
+    """Ledger ordering: 001 < 002 < 003 in _migrations table."""
+    conn = _open_test_conn()
+    try:
+        apply_migrations(conn)
+        rows = conn.execute("SELECT file_name FROM _migrations ORDER BY id").fetchall()
+        filenames = [r[0] for r in rows]
+        assert "001_init.sql" in filenames
+        assert "002_temporal.sql" in filenames
+        assert "003_occurrences.sql" in filenames
+        idx_001 = filenames.index("001_init.sql")
+        idx_002 = filenames.index("002_temporal.sql")
+        idx_003 = filenames.index("003_occurrences.sql")
+        assert idx_001 < idx_002 < idx_003
+    finally:
+        conn.close()
+
+
+def test_occurrences_pre_phase_fixture() -> None:
+    """Pre-2.3 fixture: DB with only 001+002, then 003 applies on open.
+
+    Simulates opening an existing DB built with migrations 001+002 only,
+    then adding 003. The occurrences table must not exist until 003 runs,
+    and must exist after.
+    """
+    import importlib.resources as ir
+    from importlib.resources.abc import Traversable
+
+    import tantu_core.storage.migrations as mig_mod
+    from tantu_core.storage.migrations import apply_migrations
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+    _orig_files = ir.files
+
+    real_dir = (
+        Path(__file__).resolve().parent.parent.parent.parent
+        / "src"
+        / "tantu_core"
+        / "storage"
+        / "migrations"
+    )
+
+    class _Only001002(Traversable):
+        def __init__(self) -> None:
+            self._key = ""
+
+        def iterdir(self) -> list[Traversable]:  # type: ignore[return]
+            return [self]
+
+        def joinpath(self, key: str) -> Traversable:
+            self._key = key
+            return self
+
+        def is_file(self) -> bool:
+            return True
+
+        def is_dir(self) -> bool:
+            return False
+
+        @property
+        def name(self) -> str:
+            return self._key
+
+        def open(self, mode="r", **kwargs) -> any:  # type: ignore[return]
+            return (real_dir / self._key).open(mode, **kwargs)
+
+        def read_bytes(self) -> bytes:
+            return (real_dir / self._key).read_bytes()
+
+    orig = ir.files
+    orig_discover = mig_mod._discover_migrations
+    try:
+        _trav = _Only001002()
+        ir.files = lambda pkg: (
+            _trav if pkg == "tantu_core.storage.migrations" else orig(pkg)
+        )
+        mig_mod._discover_migrations = lambda: ["001_init.sql", "002_temporal.sql"]
+
+        apply_migrations(conn)
+        migrated = set(
+            row[0]
+            for row in conn.execute("SELECT file_name FROM _migrations").fetchall()
+        )
+        assert "003_occurrences.sql" not in migrated
+
+        # occurrences table must NOT exist yet.
+        tables = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "occurrences" not in tables
+
+        # Restore patches so the second apply_migrations discovers real files.
+        ir.files = orig  # type: ignore[assignment]
+        mig_mod._discover_migrations = orig_discover
+
+        # Second apply → 003 runs.
+        executed = apply_migrations(conn)
+        assert "003_occurrences.sql" in executed
+
+        # occurrences table must exist now.
+        tables = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "occurrences" in tables
+    finally:
+        ir.files = orig  # type: ignore[assignment]
+        mig_mod._discover_migrations = orig_discover
+        conn.close()
