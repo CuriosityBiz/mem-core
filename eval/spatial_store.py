@@ -70,8 +70,8 @@ class Memory:
     temporal_rank: float = 0.0
     centroid_distance: float = 0.0
     importance: float = 0.0
-    valid_from: str | None = None
-    valid_to: str | None = None
+    event_from: str | None = None
+    event_to: str | None = None
     created_at: str | None = None
     source_uri: str | None = None
     span: str | None = None
@@ -132,8 +132,8 @@ CREATE TABLE IF NOT EXISTS memories (
     importance         REAL    NOT NULL DEFAULT 0.0,
     temporal_rank      REAL    NOT NULL DEFAULT 0.0,
     centroid_distance  REAL    NOT NULL DEFAULT 0.0,
-    valid_from         TEXT    NOT NULL,
-    valid_to           TEXT,
+    event_from         TEXT,
+    event_to           TEXT,
     created_at         TEXT    NOT NULL DEFAULT (datetime('now')),
     category           TEXT,
     sub_category       TEXT
@@ -263,7 +263,7 @@ class MemoryStore:
             "INSERT INTO memories (memory_id, project, topic_id, room_id, "
             "content, embedding, idempotency_key, embedding_model_id, source_uri, "
             "span, observed_at, importance, temporal_rank, centroid_distance, "
-            "valid_from, valid_to, created_at, category, sub_category) "
+            "event_from, event_to, created_at, category, sub_category) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(idempotency_key) DO NOTHING",
             (
@@ -281,8 +281,8 @@ class MemoryStore:
                 getattr(memory, "importance", 0.0),
                 getattr(memory, "temporal_rank", 0.0),
                 getattr(memory, "centroid_distance", 0.0),
-                getattr(memory, "valid_from", None) or datetime.now(UTC).isoformat(),
-                getattr(memory, "valid_to", None),
+                None,  # event_from — never write time
+                getattr(memory, "event_to", None),
                 getattr(memory, "created_at", None) or datetime.now(UTC).isoformat(),
                 None,
                 None,
@@ -325,8 +325,8 @@ class MemoryStore:
         """Look up a single memory by id."""
         row = self._conn.execute(
             "SELECT rowid, room_id, content, embedding, idempotency_key, "
-            "temporal_rank, centroid_distance, importance, valid_from, "
-            "valid_to, created_at, source_uri, span, observed_at "
+            "temporal_rank, centroid_distance, importance, event_from, "
+            "event_to, created_at, source_uri, span, observed_at "
             "FROM memories WHERE memory_id = ?",
             (memory_id,),
         ).fetchone()
@@ -343,8 +343,8 @@ class MemoryStore:
             temporal_rank=row[5],
             centroid_distance=row[6],
             importance=row[7],
-            valid_from=row[8],
-            valid_to=row[9],
+            event_from=row[8],
+            event_to=row[9],
             created_at=row[10],
             source_uri=row[11],
             span=row[12],

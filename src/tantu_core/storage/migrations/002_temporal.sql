@@ -1,10 +1,10 @@
--- Migration 002 — Temporal schema: rename valid_from/to → event_from/event_to,
+-- Migration 002 — Temporal schema: rename event_from/to from valid_from/to,
 --               add expired_at, make event_from NULL-able.
 --
 -- Spec:
---   * valid_from  → event_from   (NULL-able; existing rows backfilled NULL)
---   * valid_to    → event_to    (nullable, values preserved)
---   * expired_at  → new column  (NULL for all existing rows)
+--   * event_from ← valid_from  (renamed to NULL-able; existing rows backfilled NULL)
+--   * event_to   ← valid_to   (renamed, nullable, values preserved)
+--   * expired_at ← new column (NULL for all existing rows)
 --
 -- FTS5 ownership design: This migration drops FTS5 triggers and the
 -- memories_fts virtual table but does NOT recreate them.  Ownership

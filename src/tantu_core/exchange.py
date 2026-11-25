@@ -22,7 +22,8 @@ Memory line:
     {"type": "memory", "key": "<sha256 hex>", "content": "...",
      "provenance": {"source_uri": "...", "span": "...",
                     "observed_at": "..."},
-     "valid_from": "...", "valid_to": "..."|null,
+     "event_from": "...", "event_to": "..."|null,
+     "expired_at": "..."|null,  # deprecated: will be removed in a future format version
      "topic": "topic_id_string", "importance": 1.0,
      "project": "project_name"}
     + optional "embedding": [float, ...] when with_vectors=True.
@@ -306,8 +307,9 @@ class MemoryData:
         key: Content-derived sha256 hex digest (memory_id / idempotency_key).
         content: Verbatim memory content (source of truth).
         provenance: Dict with source_uri, span, observed_at.
-        valid_from: When this memory became valid (ISO-8601).
-        valid_to: Optional end of validity (None = still valid).
+        event_from: When this event occurred (ISO-8601, None = unknown).
+        event_to: Optional end of event (None = open-ended).
+        expired_at: Optional expiration timestamp (None = not expired).
         topic: Topic id this memory belongs to.
         importance: Numeric importance score (default 1.0).
         project: Project scope for the memory.
@@ -317,8 +319,9 @@ class MemoryData:
     key: str
     content: str
     provenance: dict[str, str | None]
-    valid_from: str
-    valid_to: str | None
+    event_from: str | None
+    event_to: str | None
+    expired_at: str | None
     topic: str
     importance: float
     project: str
@@ -487,8 +490,9 @@ def export(
             key=mem.memory_id,
             content=mem.content,
             provenance=provenance,
-            valid_from=mem.valid_from,
-            valid_to=mem.valid_to,
+            event_from=mem.event_from,
+            event_to=mem.event_to,
+            expired_at=mem.expired_at,
             topic=mem.topic_id,
             importance=mem.importance,
             project=mem.project,
@@ -694,8 +698,9 @@ def import_(
         key = rec.get("key", "")
         content = rec.get("content", "")
         provenance = rec.get("provenance", {})
-        valid_from = rec.get("valid_from", "")
-        valid_to = rec.get("valid_to")
+        event_from = rec.get("event_from") or rec.get("valid_from", "") or None
+        event_to = rec.get("event_to") or rec.get("valid_to")
+        expired_at = rec.get("expired_at")
         importance = rec.get("importance", 1.0)
         project = rec.get("project", "default")
         embedding_raw = rec.get("embedding")
@@ -727,8 +732,9 @@ def import_(
             idempotency_key=key,
             embedding_model_id=model_id,
             importance=importance,
-            valid_from=valid_from,
-            valid_to=valid_to,
+            event_from=event_from,
+            event_to=event_to,
+            expired_at=expired_at,
             source_uri=source_uri,
             span=span,
             observed_at=observed_at,

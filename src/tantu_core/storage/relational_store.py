@@ -280,13 +280,13 @@ class RelationalStore:
                 memory.span,
                 memory.observed_at,
                 memory.importance,
-                None,  # event_from — always NULL, never write time (spec §2.1)
-                memory.valid_to,  # event_to — preserve Memory.valid_to value
+                memory.event_from,
+                memory.event_to,  # event_to — pass memory's value
                 memory.created_at,
                 memory.category,
                 memory.subcategory,
                 memory.room_id,
-                None,  # expired_at — new column, NULL for all rows at this stage
+                memory.expired_at,  # expired_at — pass memory's value
             ),
         )
 
@@ -433,12 +433,13 @@ class RelationalStore:
             span=row[8],
             observed_at=row[9],
             importance=row[10],
-            valid_from=row[11] if row[11] is not None else "",  # event_from → str
-            valid_to=row[12],  # event_to
+            event_from=row[11] if row[11] is not None else None,  # DB NULL → None
+            event_to=row[12],  # event_to
             created_at=row[13],
             category=row[14],
             subcategory=row[15],
             room_id=row[16],
+            expired_at=row[17] if row[17] is not None else None,
         )
 
     # -- Port: upsert_room -----------------------------------------------
@@ -611,13 +612,14 @@ class RelationalStore:
                     span=row[8],
                     observed_at=row[9],
                     importance=row[10],
-                    # event_from → str: DB NULL maps to ''
-                    valid_from=(row[11] if row[11] is not None else ""),
-                    valid_to=row[12],  # event_to
+                    # event_from — DB NULL → None
+                    event_from=(row[11] if row[11] is not None else None),
+                    event_to=row[12],  # event_to
                     created_at=row[13],
                     category=row[14],
                     subcategory=row[15],
                     room_id=row[16],
+                    expired_at=row[17] if row[17] is not None else None,
                 )
             )
         return result
