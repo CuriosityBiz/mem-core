@@ -972,7 +972,14 @@ class TestMemoryRoundTrip:
             store.close()
 
     def test_valid_from_valid_to_round_trip(self) -> None:
-        """valid_from and valid_to round-trip correctly."""
+        """valid_to round-trips correctly; valid_from maps NULL→'' after 2.1.
+
+        After migration 2.1, the DB column event_from is always NULL
+        (spec: never write time).  Memory.valid_from (Python-side str)
+        receives a mapped value: DB NULL → "" (empty string, signifying
+        "unknown" — see rel_store.py row mapping).  This is the minimal
+        honest mapping consistent with Memory.valid_from: str (non-optional).
+        """
         store = _make_store(":memory:")
         try:
             asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
@@ -980,13 +987,17 @@ class TestMemoryRoundTrip:
                 memory_id="mem-valid",
                 topic_id="t1",
                 idempotency_key="idem-valid",
-                valid_from="2024-01-01T00:00:00+00:00",
+                valid_from="2024-01-01T00:00:00+00:00",  # stored in Memory object
                 valid_to="2024-12-31T23:59:59+00:00",
             )
             asyncio.run(store.append(mem))
             found = asyncio.run(store.find_memory("mem-valid"))
             assert found is not None
-            assert found.valid_from == "2024-01-01T00:00:00+00:00"
+            # event_from is NULL in DB → mapped to "" in Python
+            assert found.valid_from == "", (
+                f"expected '' (NULL event_from mapped to str), got {found.valid_from!r}"
+            )
+            # event_to preserves Memory.valid_to value
             assert found.valid_to == "2024-12-31T23:59:59+00:00"
         finally:
             store.close()
@@ -1020,3 +1031,533 @@ class TestMemoryRoundTrip:
                 assert abs(s - e) < 1e-6, f"embedding[{i}] mismatch: {s} != {e}"
         finally:
             store.close()
+
+
+# ---------------------------------------------------------------------------
+# Temporal migration (2.1) — pre-phase, idempotency, re-run safety
+# ---------------------------------------------------------------------------
+
+
+class TestTemporalMigration:
+    """Validate migration 2.1 behavior: pre-phase, backfill, idempotency."""
+
+    def test_pre_phase_fixture_migrates_event_from_null_backfill(self) -> None:
+        """Pre-2.1 DB (valid_from col) → apply_migrations → event_from NULL.
+
+        Simulates opening an existing DB built with only migration 001:
+        1. Create DB, apply 001, record 001 in _migrations (skip 002).
+        2. Insert rows using old column names (valid_from has a value).
+        3. Call apply_migrations again — 002 runs.
+        4. Verify: event_from exists, all rows have NULL event_from,
+           expired_at exists (NULL), columns renamed.
+        """
+        import importlib.resources as ir
+        import sqlite3 as sqlite3_mod
+        from importlib.resources.abc import Traversable
+
+        import tantu_core.storage.migrations as mig_mod
+        from tantu_core.storage.migrations import apply_migrations
+
+        conn = sqlite3_mod.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        _orig_files = ir.files  # capture before any patching
+
+        class _Only001(Traversable):
+            def iterdir(self) -> list[Traversable]:  # type: ignore[return]
+                return [self]
+
+            def joinpath(self, key: str) -> Traversable:
+                return self
+
+            def is_file(self) -> bool:
+                return True
+
+            def is_dir(self) -> bool:
+                return False
+
+            @property
+            def name(self) -> str:
+                return "001_init.sql"
+
+            def open(self, *a, **k):
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .open(*a, **k)
+                )
+
+            def read_bytes(self) -> bytes:
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .read_bytes()
+                )
+
+        orig = ir.files
+        orig_discover = mig_mod._discover_migrations
+        try:
+            ir.files = lambda pkg: (  # type: ignore[assignment]
+                _Only001() if pkg == "tantu_core.storage.migrations" else orig(pkg)
+            )
+            mig_mod._discover_migrations = lambda: ["001_init.sql"]
+
+            apply_migrations(conn)
+            # 001 recorded, 002 skipped.
+            migrated = set(
+                row[0]
+                for row in conn.execute("SELECT file_name FROM _migrations").fetchall()
+            )
+            assert "001_init.sql" in migrated
+            assert "002_temporal.sql" not in migrated
+
+            # Restore patches so the second apply_migrations discovers
+            # the real migration files (both 001 and 002).
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+
+            # Insert a row using old column names (valid_from has a value).
+            conn.execute(
+                "INSERT INTO topics "
+                "(topic_id, project, name) "
+                "VALUES ('t1', 'proj', 'Test')"
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('pre-mem', 'proj', 't1', 'old data', X'00010203',
+                     'pre-key', 'model', '2023-06-15T00:00:00+00:00', '2024-06-15')
+                """
+            )
+            conn.commit()
+
+            # Now apply migrations again — 002 runs.
+            executed = apply_migrations(conn)
+            assert "002_temporal.sql" in executed, "002 must have been applied"
+
+            # Verify: event_from exists (renamed from valid_from).
+            cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            assert "event_from" in cols, "event_from column must exist"
+            assert "valid_from" not in cols, "valid_from should be renamed away"
+            assert "event_to" in cols, "event_to column must exist"
+            assert "expired_at" in cols, "expired_at column must exist"
+
+            # Verify: old row's event_from is NULL (backfill unknown).
+            row = conn.execute(
+                "SELECT event_from, event_to, expired_at "
+                "FROM memories WHERE memory_id = ?",
+                ("pre-mem",),
+            ).fetchone()
+            assert row is not None
+            assert row[0] is None, f"event_from should be NULL, got {row[0]!r}"
+            assert row[1] == "2024-06-15", (
+                f"event_to should preserve old valid_to, got {row[1]!r}"
+            )
+            assert row[2] is None, f"expired_at should be NULL, got {row[2]!r}"
+        finally:
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+            conn.close()
+
+    def test_idempotent_dup_insert_after_migration(self) -> None:
+        """ON CONFLICT(idempotency_key) still a no-op after migration 2.1."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-idem-2",
+                topic_id="t1",
+                idempotency_key="idem-replay-2",
+                content="replay test",
+            )
+            first = asyncio.run(store.append(mem))
+            assert first == "mem-idem-2"
+            # Replay — same memory, should be no-op.
+            second = asyncio.run(store.append(mem))
+            assert second == "mem-idem-2"
+            # Only one row.
+            count = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_rerun_safe_after_002(self, tmp_path: Path) -> None:
+        """Re-opening after 002 is applied: no error, no double effects."""
+        db_path = str(tmp_path) + "/tantu.db"
+        store = _make_store(db_path)
+        try:
+            # Store construction already runs apply_migrations, including 002.
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-rerun", topic_id="t1", idempotency_key="idem-rerun"
+            )
+            asyncio.run(store.append(mem))
+            count1 = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            assert count1 == 1
+
+            # Re-open the same file-based DB (triggers migration runner again).
+            store2 = _make_store(db_path)
+            try:
+                count2 = store2._conn.execute(
+                    "SELECT COUNT(*) FROM memories"
+                ).fetchone()[0]
+                assert count2 == 1, "no double rows from re-run"
+            finally:
+                store2.close()
+        finally:
+            store.close()
+
+    def test_event_from_always_null_in_db(self) -> None:
+        """New inserts write NULL for event_from (not Memory.valid_from time)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-null", topic_id="t1", idempotency_key="idem-null"
+            )
+            asyncio.run(store.append(mem))
+            # DB should have NULL event_from.
+            row = store._conn.execute(
+                "SELECT event_from, expired_at FROM memories WHERE memory_id = ?",
+                ("mem-null",),
+            ).fetchone()
+            assert row is not None
+            assert row[0] is None, f"event_from should be NULL in DB, got {row[0]!r}"
+            assert row[1] is None, f"expired_at should be NULL, got {row[1]!r}"
+            # Memory.valid_from on the Python side has the default timestamp.
+            found = asyncio.run(store.find_memory("mem-null"))
+            assert found is not None
+            assert found.valid_from == "", (
+                f"read back: event_from NULL → '', got {found.valid_from!r}"
+            )
+        finally:
+            store.close()
+
+    def test_expired_at_null_for_all_rows(self) -> None:
+        """expired_at is NULL for every row (new column, not used yet)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            for i in range(3):
+                mem = _make_memory(
+                    memory_id=f"mem-exp-{i}",
+                    topic_id="t1",
+                    idempotency_key=f"idem-exp-{i}",
+                )
+                asyncio.run(store.append(mem))
+            # All rows should have NULL expired_at.
+            rows = store._conn.execute(
+                "SELECT expired_at FROM memories ORDER BY memory_id"
+            ).fetchall()
+            assert len(rows) == 3
+            for row in rows:
+                assert row[0] is None, f"expired_at should be NULL, got {row[0]!r}"
+        finally:
+            store.close()
+
+    def test_strands_survive_migration_with_fk_off(
+        self,
+    ) -> None:
+        """Strands referencing pre-2.1 memories survive the table rebuild.
+
+        Verifies the FK-off rebuild pattern: a pre-phase DB with strands
+        rows (which reference memories by FK) must survive migration 002
+        without raising FOREIGN KEY constraint errors.  After migration,
+        the strands data must be intact and readable.
+        """
+        import importlib.resources as ir
+        from importlib.resources.abc import Traversable
+
+        import tantu_core.storage.migrations as mig_mod
+        from tantu_core.storage.migrations import apply_migrations
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        _orig_files = ir.files
+
+        class _Only001(Traversable):
+            def iterdir(self) -> list[Traversable]:  # type: ignore[return]
+                return [self]
+
+            def joinpath(self, key: str) -> Traversable:
+                return self
+
+            def is_file(self) -> bool:
+                return True
+
+            def is_dir(self) -> bool:
+                return False
+
+            @property
+            def name(self) -> str:
+                return "001_init.sql"
+
+            def open(self, *a, **k):
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .open(*a, **k)
+                )
+
+            def read_bytes(self) -> bytes:
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .read_bytes()
+                )
+
+        orig = ir.files
+        orig_discover = mig_mod._discover_migrations
+        try:
+            ir.files = lambda pkg: (  # type: ignore[assignment]
+                _Only001() if pkg == "tantu_core.storage.migrations" else orig(pkg)
+            )
+            mig_mod._discover_migrations = lambda: ["001_init.sql"]
+
+            apply_migrations(conn)
+            migrated = {
+                row[0]
+                for row in conn.execute("SELECT file_name FROM _migrations").fetchall()
+            }
+            assert "001_init.sql" in migrated
+            assert "002_temporal.sql" not in migrated
+
+            # Restore patches for second migration run
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+
+            # Insert topic + memories + strands (pre-2.1 schema with FK refs)
+            conn.execute(
+                "INSERT INTO topics (topic_id, project, name) "
+                "VALUES ('t1', 'proj', 'Test')"
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('pre-mem-1', 'proj', 't1', 'content one', X'00010203',
+                     'pre-key-1', 'model', '2023-01-01T00:00:00Z', NULL)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('pre-mem-2', 'proj', 't1', 'content two', X'04050607',
+                     'pre-key-2', 'model', '2023-06-01T00:00:00Z', '2024-06-01')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO strands (strand_id, source_id, target_id, link_type, weight)
+                VALUES ('strand-1', 'pre-mem-1', 'pre-mem-2', 'near', 1.0)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO strands (strand_id, source_id, target_id, link_type, weight)
+                VALUES ('strand-2', 'pre-mem-2', 'pre-mem-1', 'caused', 0.8)
+                """
+            )
+            conn.commit()
+
+            # Verify strands exist before migration
+            pre_strands = conn.execute(
+                "SELECT strand_id, source_id, target_id FROM strands"
+            ).fetchall()
+            assert len(pre_strands) == 2, (
+                f"expected 2 strands pre-migration, got {len(pre_strands)}"
+            )
+
+            # Run migration 002 — must NOT raise FK error
+            executed = apply_migrations(conn)
+            assert "002_temporal.sql" in executed, "002 must have been applied"
+
+            # Verify strands survived the rebuild
+            post_strands = conn.execute(
+                "SELECT strand_id, source_id, target_id, link_type, weight "
+                "FROM strands ORDER BY strand_id"
+            ).fetchall()
+            assert len(post_strands) == 2, (
+                f"expected 2 strands post-migration, got {len(post_strands)}"
+            )
+            assert post_strands[0][0] == "strand-1"
+            assert post_strands[0][1] == "pre-mem-1"
+            assert post_strands[0][2] == "pre-mem-2"
+            assert post_strands[1][0] == "strand-2"
+            assert post_strands[1][1] == "pre-mem-2"
+            assert post_strands[1][2] == "pre-mem-1"
+
+            # Verify memories are readable (column names are new)
+            mem_rows = conn.execute(
+                "SELECT memory_id, event_from, event_to FROM memories"
+            ).fetchall()
+            assert len(mem_rows) == 2
+            assert mem_rows[0][0] == "pre-mem-1"
+            assert mem_rows[0][1] is None  # event_from = NULL
+            assert mem_rows[0][2] is None  # event_to = NULL
+            assert mem_rows[1][0] == "pre-mem-2"
+            assert mem_rows[1][2] == "2024-06-01"  # event_to preserves valid_to
+        finally:
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+            conn.close()
+
+    def test_fts5_repopulated_after_migration(
+        self,
+    ) -> None:
+        """FTS5 index is repopulated with rebuilt rows after migration.
+
+        Verifies the FTS5 ownership design: migration 002 drops the FTS5
+        table but does NOT recreate it.  On next connect, _ensure_fts5_schema
+        creates the FTS5 table and seeds it with ALL existing rows from
+        memories.  Pre-migration FTS hits must be re-findable.
+        """
+        import importlib.resources as ir
+        from importlib.resources.abc import Traversable
+
+        import tantu_core.storage.migrations as mig_mod
+        from tantu_core.lexical.fts5_index import _ensure_fts5_schema
+        from tantu_core.storage.migrations import apply_migrations
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        _orig_files = ir.files
+
+        class _Only001(Traversable):
+            def iterdir(self) -> list[Traversable]:  # type: ignore[return]
+                return [self]
+
+            def joinpath(self, key: str) -> Traversable:
+                return self
+
+            def is_file(self) -> bool:
+                return True
+
+            def is_dir(self) -> bool:
+                return False
+
+            @property
+            def name(self) -> str:
+                return "001_init.sql"
+
+            def open(self, *a, **k):
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .open(*a, **k)
+                )
+
+            def read_bytes(self) -> bytes:
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .read_bytes()
+                )
+
+        orig = ir.files
+        orig_discover = mig_mod._discover_migrations
+        try:
+            ir.files = lambda pkg: (  # type: ignore[assignment]
+                _Only001() if pkg == "tantu_core.storage.migrations" else orig(pkg)
+            )
+            mig_mod._discover_migrations = lambda: ["001_init.sql"]
+
+            apply_migrations(conn)
+            migrated = {
+                row[0]
+                for row in conn.execute("SELECT file_name FROM _migrations").fetchall()
+            }
+            assert "001_init.sql" in migrated
+            assert "002_temporal.sql" not in migrated
+
+            # Restore patches
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+
+            # Insert topic + memories (pre-2.1)
+            conn.execute(
+                "INSERT INTO topics (topic_id, project, name) "
+                "VALUES ('t1', 'proj', 'Test')"
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('fts-mem-1', 'proj', 't1', 'hello world', X'00010203',
+                     'fts-key-1', 'model', '2023-01-01T00:00:00Z', NULL)
+                """
+            )
+            conn.commit()
+
+            # Build FTS5 on pre-migration data (simulating existing FTS)
+            _ensure_fts5_schema(conn)
+            pre_hits = conn.execute(
+                """
+                SELECT m.memory_id
+                FROM memories_fts fts
+                JOIN memories m ON m.rowid = fts.rowid
+                WHERE memories_fts MATCH 'hello'
+                """
+            ).fetchall()
+            assert len(pre_hits) == 1, (
+                f"expected 1 pre-migration FTS hit for 'hello', got {len(pre_hits)}"
+            )
+            assert pre_hits[0][0] == "fts-mem-1"
+
+            # Run migration 002 — drops FTS5, rebuilds memories
+            executed = apply_migrations(conn)
+            assert "002_temporal.sql" in executed
+
+            # Verify FTS5 was dropped by migration
+            fts_exists = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type='table' AND name='memories_fts'"
+            ).fetchone()[0]
+            assert fts_exists == 0, "FTS5 table should be gone after migration 002"
+
+            # Rebuild FTS5 (simulating next attach — _ensure_fts5_schema)
+            _ensure_fts5_schema(conn)
+
+            # Verify FTS5 was recreated and seeded
+            post_hits = conn.execute(
+                """
+                SELECT m.memory_id
+                FROM memories_fts fts
+                JOIN memories m ON m.rowid = fts.rowid
+                WHERE memories_fts MATCH 'hello'
+                """
+            ).fetchall()
+            assert len(post_hits) == 1, (
+                f"expected 1 post-migration FTS hit for 'hello', got {len(post_hits)}"
+            )
+            assert post_hits[0][0] == "fts-mem-1"
+
+            # Also verify 'world' is findable
+            world_hits = conn.execute(
+                """
+                SELECT m.memory_id
+                FROM memories_fts fts
+                JOIN memories m ON m.rowid = fts.rowid
+                WHERE memories_fts MATCH 'world'
+                """
+            ).fetchall()
+            assert len(world_hits) == 1
+            assert world_hits[0][0] == "fts-mem-1"
+        finally:
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+            conn.close()

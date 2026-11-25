@@ -29,7 +29,9 @@ Public API
 
 from __future__ import annotations
 
+import fcntl
 import importlib.resources
+import os
 import sqlite3
 from importlib.resources.abc import Traversable
 from typing import Final
@@ -84,11 +86,26 @@ def _ensure_migrations_table(conn: sqlite3.Connection) -> None:
 # ── public ────────────────────────────────────────────────────────────────
 
 
+def _get_db_path(conn: sqlite3.Connection) -> str | None:
+    """Return the file path of the connection's database, or None."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        # row = (seq, db-name, path) — path is None for :memory:
+        return row[2] if row and row[2] else None
+    except sqlite3.Error:
+        return None
+
+
 def apply_migrations(conn: sqlite3.Connection) -> list[str]:
     """Run all outstanding migrations and return their file names.
 
     Applies the three storage pragmas before executing any SQL.  Only runs
     migrations whose file name is not yet recorded in ``_migrations``.
+
+    Concurrency safety: an OS file lock (fcntl.flock) serialises concurrent
+    processes opening the same database file — preventing a check-then-apply
+    race where two processes both discover a migration unapplied and the
+    loser re-executes it against an already-migrated schema.
 
     Args:
         conn: Open SQLite connection (any database — file or ``:memory:``).
@@ -100,47 +117,65 @@ def apply_migrations(conn: sqlite3.Connection) -> list[str]:
     Raises:
         sqlite3.Error: If any migration fails to execute.
     """
-    # ── set storage conveniences (pragmas) ──────────────────────────────
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
+    # ── acquire OS-level serialization lock (file DBs only) ─────────────
+    db_path = _get_db_path(conn)
+    lock_fd: int | None = None
+    if db_path:
+        lock_path = db_path + ".migration.lock"
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-    # ── ensure sidecar table exists ─────────────────────────────────────
-    _ensure_migrations_table(conn)
+    try:
+        # ── set storage conveniences (pragmas) ──────────────────────────
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
 
-    # ── discover and run ────────────────────────────────────────────────
-    migrations = _discover_migrations()
-    applied_files = set(
-        row[0]
-        for row in conn.execute(f"SELECT file_name FROM {_MIGRATIONS_TABLE}").fetchall()
-    )
-    executed: list[str] = []
+        # ── ensure sidecar table exists ────────────────────────────────
+        _ensure_migrations_table(conn)
 
-    for file_name in migrations:
-        if file_name in applied_files:
-            continue
-
-        # Read migration SQL from package resources.
-        raw: bytes = (
-            importlib.resources.files("tantu_core.storage.migrations")
-            .joinpath(file_name)
-            .read_bytes()
+        # ── discover and run ───────────────────────────────────────────
+        migrations = _discover_migrations()
+        applied_files = set(
+            row[0]
+            for row in conn.execute(
+                f"SELECT file_name FROM {_MIGRATIONS_TABLE}"
+            ).fetchall()
         )
-        sql: str = raw.decode("utf-8")
+        executed: list[str] = []
 
-        # Execute migration SQL first.  ``executescript`` auto-commits
-        # anything pending, so a failed migration cannot be undone —
-        # but we only record the migration *after* a successful script,
-        # ensuring a failure is never recorded as applied.
-        conn.executescript(sql)
+        for file_name in migrations:
+            if file_name in applied_files:
+                continue
 
-        # Record the migration only if the script succeeded.
-        conn.execute(
-            f"INSERT OR IGNORE INTO {_MIGRATIONS_TABLE} (file_name) VALUES (?)",
-            (file_name,),
-        )
-        conn.commit()
-        executed.append(file_name)
-        applied_files.add(file_name)
+            # Read migration SQL from package resources.
+            raw: bytes = (
+                importlib.resources.files("tantu_core.storage.migrations")
+                .joinpath(file_name)
+                .read_bytes()
+            )
+            sql: str = raw.decode("utf-8")
 
-    return executed
+            # Execute migration SQL first.  ``executescript`` auto-commits
+            # anything pending, so a failed migration cannot be undone —
+            # but we only record the migration *after* a successful script,
+            # ensuring a failure is never recorded as applied.
+            conn.executescript(sql)
+
+            # Record the migration only if the script succeeded.
+            conn.execute(
+                f"INSERT OR IGNORE INTO {_MIGRATIONS_TABLE} (file_name) VALUES (?)",
+                (file_name,),
+            )
+            conn.commit()
+            executed.append(file_name)
+            applied_files.add(file_name)
+
+        return executed
+    finally:
+        # ── release lock (non-blocking: best-effort) ───────────────────
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)

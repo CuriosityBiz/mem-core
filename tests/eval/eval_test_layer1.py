@@ -38,11 +38,11 @@ _IMPORTANT_COLS = """\
     memory_id, project, topic_id, content,
     embedding, idempotency_key, embedding_model_id,
     source_uri, span, observed_at,
-    importance, valid_from, valid_to,
-    created_at, category, sub_category, room_id
+    importance, event_from, event_to,
+    created_at, category, sub_category, room_id, expired_at
 """
 
-_IMPORTANT_VALUES = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+_IMPORTANT_VALUES = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
 
 
 def _insert_memory(
@@ -74,12 +74,13 @@ def _insert_memory(
             "0-0",  # span
             now,  # observed_at
             1.0,  # importance
-            now,  # valid_from
-            "",  # valid_to
+            None,  # event_from — always NULL (spec §2.1)
+            "",  # event_to
             now,  # created_at
             "",  # category
             "",  # sub_category
             room_id,  # room_id
+            None,  # expired_at — new column, always NULL
         ),
     )
 
