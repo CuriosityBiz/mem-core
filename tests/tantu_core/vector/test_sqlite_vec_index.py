@@ -82,7 +82,7 @@ def _make_memory(
         embedding=embedding or [0.1] * _DIM,
         idempotency_key=idempotency_key,
         embedding_model_id="fake-0",
-        valid_from=datetime.now(UTC).isoformat(),
+        event_from=datetime.now(UTC).isoformat(),
         created_at=datetime.now(UTC).isoformat(),
     )
 

@@ -467,8 +467,9 @@ class TestKeyValidation:
             "key": key,
             "content": content,
             "provenance": {"source_uri": None, "span": None, "observed_at": None},
-            "valid_from": "2024-01-01T00:00:00+00:00",
-            "valid_to": None,
+            "event_from": "2024-01-01T00:00:00+00:00",
+            "event_to": None,
+            "expired_at": None,
             "topic": "t9",
             "importance": 1.0,
             "project": "p",
@@ -565,6 +566,63 @@ class TestStrandWeightRoundTrip:
 # ---------------------------------------------------------------------------
 # Running-loop guard
 # ---------------------------------------------------------------------------
+
+
+class TestLegacyKeyImport:
+    """Back-compat: old NDJSON files with valid_from/valid_to still import."""
+
+    def test_legacy_valid_from_valid_to_keys_import(self) -> None:
+        """File with legacy valid_from/valid_to keys imports correctly."""
+        header = {
+            "format": "tantu-export/1",
+            "embedding": {
+                "model_id": _PRESET.model_id,
+                "dim": _PRESET.dim,
+                "window": _PRESET.window_tokens,
+            },
+            "counts": {"memories": 1, "strands": 0},
+        }
+        topic = {
+            "type": "topic",
+            "topic_id": "t9",
+            "name": "Legacy Topic",
+            "project": "p",
+        }
+        memory_line = {
+            "type": "memory",
+            "key": "5842e8c261c6f246f2e1819da7ff4a214ba86853f4a7a42f26d7eddd48d2b98d",
+            "content": "legacy content",
+            "provenance": {
+                "source_uri": "file:///legacy",
+                "span": "0-0",
+                "observed_at": None,
+            },
+            "valid_from": "2023-06-01T00:00:00+00:00",  # legacy key
+            "valid_to": "2024-06-01",
+            "topic": "t9",
+            "importance": 1.0,
+            "project": "p",
+        }
+        blob = (
+            "\n".join(
+                json.dumps(obj, separators=(",", ":"))
+                for obj in (header, topic, memory_line)
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        dst = RelationalStore(":memory:")
+        result = import_(blob, dst, require_matching_model=False)
+        assert result["memories"] == 1
+        found = asyncio.run(
+            dst.find_memory(
+                "5842e8c261c6f246f2e1819da7ff4a214ba86853f4a7a42f26d7eddd48d2b98d"
+            )
+        )
+        assert found is not None
+        # Legacy valid_from → new event_from
+        assert found.event_from == "2023-06-01T00:00:00+00:00"
+        assert found.event_to == "2024-06-01"
 
 
 class TestRunningLoopGuard:
@@ -863,8 +921,9 @@ class TestDataclasses:
                 "span": None,
                 "observed_at": None,
             },
-            valid_from="2024-01-01",
-            valid_to=None,
+            event_from="2024-01-01",
+            event_to=None,
+            expired_at=None,
             topic="t1",
             importance=1.0,
             project="proj",

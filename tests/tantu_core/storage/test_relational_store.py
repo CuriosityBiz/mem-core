@@ -62,8 +62,9 @@ def _make_memory(
     room_id: str = "",
     source_uri: str | None = None,
     span: str | None = None,
-    valid_from: str | None = None,
-    valid_to: str | None = None,
+    event_from: str | None = None,
+    event_to: str | None = None,
+    expired_at: str | None = None,
 ) -> Memory:
     """Build a deterministic Memory record for testing."""
     return Memory(
@@ -75,8 +76,9 @@ def _make_memory(
         idempotency_key=idempotency_key,
         embedding_model_id=embedding_model_id,
         importance=importance,
-        valid_from=valid_from if valid_from is not None else _utc_now_iso(),
-        valid_to=valid_to,
+        event_from=event_from,
+        event_to=event_to,
+        expired_at=expired_at,
         created_at=_utc_now_iso(),
         category=category,
         subcategory=subcategory,
@@ -971,14 +973,11 @@ class TestMemoryRoundTrip:
         finally:
             store.close()
 
-    def test_valid_from_valid_to_round_trip(self) -> None:
-        """valid_to round-trips correctly; valid_from maps NULL→'' after 2.1.
+    def test_event_from_event_to_round_trip(self) -> None:
+        """Memory carries event_from/event_to; store persists both.
 
-        After migration 2.1, the DB column event_from is always NULL
-        (spec: never write time).  Memory.valid_from (Python-side str)
-        receives a mapped value: DB NULL → "" (empty string, signifying
-        "unknown" — see rel_store.py row mapping).  This is the minimal
-        honest mapping consistent with Memory.valid_from: str (non-optional).
+        event_from: stored value round-trips (DB NULL → Python None when None).
+        event_to: memory carries value → round-trip preserves it.
         """
         store = _make_store(":memory:")
         try:
@@ -987,18 +986,19 @@ class TestMemoryRoundTrip:
                 memory_id="mem-valid",
                 topic_id="t1",
                 idempotency_key="idem-valid",
-                valid_from="2024-01-01T00:00:00+00:00",  # stored in Memory object
-                valid_to="2024-12-31T23:59:59+00:00",
+                event_from="2024-01-01T00:00:00+00:00",
+                event_to="2024-12-31T23:59:59+00:00",
+                expired_at=None,
             )
             asyncio.run(store.append(mem))
             found = asyncio.run(store.find_memory("mem-valid"))
             assert found is not None
-            # event_from is NULL in DB → mapped to "" in Python
-            assert found.valid_from == "", (
-                f"expected '' (NULL event_from mapped to str), got {found.valid_from!r}"
-            )
-            # event_to preserves Memory.valid_to value
-            assert found.valid_to == "2024-12-31T23:59:59+00:00"
+            # event_from round-trips the stored value
+            assert found.event_from == "2024-01-01T00:00:00+00:00"
+            # event_to round-trips
+            assert found.event_to == "2024-12-31T23:59:59+00:00"
+            # expired_at round-trips
+            assert found.expired_at is None
         finally:
             store.close()
 
@@ -1213,7 +1213,7 @@ class TestTemporalMigration:
             store.close()
 
     def test_event_from_always_null_in_db(self) -> None:
-        """New inserts write NULL for event_from (not Memory.valid_from time)."""
+        """Default insert (event_from=None) writes NULL; explicit value persists."""
         store = _make_store(":memory:")
         try:
             asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
@@ -1221,25 +1221,28 @@ class TestTemporalMigration:
                 memory_id="mem-null", topic_id="t1", idempotency_key="idem-null"
             )
             asyncio.run(store.append(mem))
-            # DB should have NULL event_from.
+            # event_from=None → DB NULL.  event_to=None → DB NULL.
             row = store._conn.execute(
-                "SELECT event_from, expired_at FROM memories WHERE memory_id = ?",
+                "SELECT event_from, event_to, expired_at "
+                "FROM memories WHERE memory_id = ?",
                 ("mem-null",),
             ).fetchone()
             assert row is not None
             assert row[0] is None, f"event_from should be NULL in DB, got {row[0]!r}"
-            assert row[1] is None, f"expired_at should be NULL, got {row[1]!r}"
-            # Memory.valid_from on the Python side has the default timestamp.
+            assert row[1] is None, f"event_to should be NULL in DB, got {row[1]!r}"
+            assert row[2] is None, f"expired_at should be NULL in DB, got {row[2]!r}"
+            # round-trip: None stays None (DB NULL → Python None).
             found = asyncio.run(store.find_memory("mem-null"))
             assert found is not None
-            assert found.valid_from == "", (
-                f"read back: event_from NULL → '', got {found.valid_from!r}"
+            assert found.event_from is None, (
+                f"event_from should be None, got {found.event_from!r}"
             )
+            assert found.expired_at is None
         finally:
             store.close()
 
     def test_expired_at_null_for_all_rows(self) -> None:
-        """expired_at is NULL for every row (new column, not used yet)."""
+        """expired_at is NULL for every row (new column, default None)."""
         store = _make_store(":memory:")
         try:
             asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
@@ -1257,6 +1260,11 @@ class TestTemporalMigration:
             assert len(rows) == 3
             for row in rows:
                 assert row[0] is None, f"expired_at should be NULL, got {row[0]!r}"
+            # Python-side round-trip: event_from is None (DB NULL → None).
+            found0 = asyncio.run(store.find_memory("mem-exp-0"))
+            assert found0 is not None
+            assert found0.event_from is None
+            assert found0.expired_at is None
         finally:
             store.close()
 

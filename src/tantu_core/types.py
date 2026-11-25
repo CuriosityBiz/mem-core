@@ -49,8 +49,9 @@ class Memory:
         embedding: Dense vector (length = model dimension).
         idempotency_key: Content-derived hash for idempotent appends.
         importance: Numeric importance score (default 1.0).
-        valid_from: When this memory became valid (ISO-8601).
-        valid_to: Optional end of validity (None = still valid).
+        event_from: When this event occurred (ISO-8601, None = unknown).
+        event_to: Optional end of event (None = open-ended).
+        expired_at: Optional expiration timestamp (None = not expired).
         created_at: When the record was first stored (ISO-8601).
         source_uri: Provenance — source location.
         span: Provenance — position within source.
@@ -69,8 +70,9 @@ class Memory:
     idempotency_key: str
     embedding_model_id: str
     importance: float = 1.0
-    valid_from: str = field(default_factory=lambda: _utc_now_iso())
-    valid_to: str | None = None
+    event_from: str | None = None
+    event_to: str | None = None
+    expired_at: str | None = None
     created_at: str = field(default_factory=lambda: _utc_now_iso())
     source_uri: str | None = None
     span: str | None = None
