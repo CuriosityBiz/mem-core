@@ -62,6 +62,7 @@ def _make_memory(
     room_id: str = "",
     source_uri: str | None = None,
     span: str | None = None,
+    observed_at: str | None = None,
     event_from: str | None = None,
     event_to: str | None = None,
     expired_at: str | None = None,
@@ -85,6 +86,7 @@ def _make_memory(
         room_id=room_id,
         source_uri=source_uri,
         span=span,
+        observed_at=observed_at,
     )
 
 
@@ -1569,3 +1571,203 @@ class TestTemporalMigration:
             ir.files = orig  # type: ignore[assignment]
             mig_mod._discover_migrations = orig_discover
             conn.close()
+
+
+# ── Occurrences (2.3) ─────────────────────────────────────────────────────
+
+
+class TestOccurrences:
+    """RelationalStore _append tracks occurrences per append."""
+
+    def test_gate_first_save_one_occurrence(self) -> None:
+        """First save of a memory inserts exactly 1 occurrence row."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-1",
+                topic_id="t1",
+                idempotency_key="idem-occ-1",
+                source_uri="file://a.txt",
+            )
+            asyncio.run(store.append(mem))
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+            row = store._conn.execute(
+                "SELECT memory_id, project, source_uri, observed_at FROM occurrences"
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "mem-occ-1"
+            assert row[1] == "proj"
+            assert row[2] == "file://a.txt"
+            assert row[3] is None
+        finally:
+            store.close()
+
+    def test_gate_different_source_two_occurrences(self) -> None:
+        """Same content, different source_uri → 1 memory + 2 occurrences.
+
+        Gate fixture: save same content twice with different source_uri
+        → 1 memories row + 2 occurrences rows with correct columns.
+        """
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem_a = _make_memory(
+                memory_id="mem-occ-2",
+                topic_id="t1",
+                idempotency_key="idem-occ-2",
+                source_uri="file://a.txt",
+            )
+            mem_b = _make_memory(
+                memory_id="mem-occ-2",
+                topic_id="t1",
+                idempotency_key="idem-occ-2",
+                source_uri="file://b.txt",
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            mem_count = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[
+                0
+            ]
+            occ_count = store._conn.execute(
+                "SELECT COUNT(*) FROM occurrences"
+            ).fetchone()[0]
+            assert mem_count == 1
+            assert occ_count == 2
+            # Both source_uris present.
+            uris = {
+                row[0]
+                for row in store._conn.execute(
+                    "SELECT source_uri FROM occurrences"
+                ).fetchall()
+            }
+            assert uris == {"file://a.txt", "file://b.txt"}
+        finally:
+            store.close()
+
+    def test_gate_replay_same_observed_at_no_dup(self) -> None:
+        """Replay with same observed_at → still 2 occurrences (no-op)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-3",
+                topic_id="t1",
+                idempotency_key="idem-occ-3",
+                source_uri="file://a.txt",
+            )
+            asyncio.run(store.append(mem))
+            asyncio.run(store.append(mem))  # identical replay
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_null_source_uri_null_observed_at_no_dup(self) -> None:
+        """NULL observed_at + NULL source_uri replay → no dup (COALESCE path)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-4",
+                topic_id="t1",
+                idempotency_key="idem-occ-4",
+                source_uri=None,
+            )
+            asyncio.run(store.append(mem))
+            asyncio.run(store.append(mem))  # same None source, same None observed_at
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_different_project_same_memory_id(self) -> None:
+        """Same memory_id, different project → distinct occurrences."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj-a", "Test Topic"))
+            mem_a = _make_memory(
+                memory_id="mem-occ-5",
+                project="proj-a",
+                topic_id="t1",
+                idempotency_key="idem-occ-5",
+            )
+            mem_b = _make_memory(
+                memory_id="mem-occ-5",
+                project="proj-b",
+                topic_id="t1",
+                idempotency_key="idem-occ-5",
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 2
+        finally:
+            store.close()
+
+    def test_add_occurrence_method_idempotent(self) -> None:
+        """Direct add_occurrence respects INSERT OR IGNORE."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "p", "Test"))
+            # Create the memory first (FK prerequisite).
+            mem = _make_memory(
+                memory_id="mem-x", topic_id="t1", idempotency_key="idem-x"
+            )
+            asyncio.run(store.append(mem))
+            # Clear existing occurrence (added by _append) to test pure idempotency.
+            store._conn.execute("DELETE FROM occurrences")
+            asyncio.run(
+                store.add_occurrence(
+                    memory_id="mem-x",
+                    project="p",
+                    source_uri="u1",
+                    observed_at="2024-01-01",
+                )
+            )
+            asyncio.run(
+                store.add_occurrence(
+                    memory_id="mem-x",
+                    project="p",
+                    source_uri="u1",
+                    observed_at="2024-01-01",
+                )
+            )
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_list_occurrences(self) -> None:
+        """list_occurrences returns all occurrence tuples."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-6",
+                topic_id="t1",
+                idempotency_key="idem-occ-6",
+                source_uri="file://test.txt",
+                observed_at="2024-06-01T00:00:00",
+            )
+            asyncio.run(store.append(mem))
+            occs = store.list_occurrences()
+            assert len(occs) == 1
+            occ = occs[0]
+            assert occ[0] == "mem-occ-6"
+            assert occ[1] == "proj"
+            assert occ[2] == "file://test.txt"
+            assert occ[3] == "2024-06-01T00:00:00"
+        finally:
+            store.close()
