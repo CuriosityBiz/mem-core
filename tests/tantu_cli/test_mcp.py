@@ -23,6 +23,7 @@ from fastmcp.client.transports import FastMCPTransport
 
 from tantu_cli.mcp import mcp
 from tantu_core.config import get_settings
+from tantu_core.storage.relational_store import RelationalStore
 
 # ---------------------------------------------------------------------------
 # Fixture: tmp_path for database files
@@ -661,6 +662,97 @@ def test_recall_unscoped_default(tmp_db: Path) -> None:
             assert alpha_id not in beta_text, (
                 f"Explicit project=beta incorrectly matched alpha memory"
                 f" in: {beta_text}"
+            )
+
+    asyncio.run(_check())
+
+
+# ---------------------------------------------------------------------------
+# Temporal recall — as_of / as_known_at threading
+# ---------------------------------------------------------------------------
+
+
+def test_recall_as_of(tmp_db: Path) -> None:
+    """tantu_recall with as_of reaches the recall port: the temporal
+    predicate is present in the output and filtering applies."""
+
+    async def _check() -> None:
+        content = "You need to use an API key in the Authorization header."
+        async with Client(FastMCPTransport(mcp)) as client:
+            # Save
+            save_result = await client.call_tool(
+                "tantu_save",
+                {
+                    "content": content,
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "project": "test",
+                },
+            )
+            assert save_result.is_error is False, save_result.content
+            mem_id = save_result.content[0].text.strip()
+
+            # Patch the memory's event window via direct SQL (fixture isolation).
+            store = RelationalStore(str(tmp_db))
+            try:
+                store._conn.execute(
+                    "UPDATE memories SET event_from = ?, event_to = ?"
+                    " WHERE memory_id = ?",
+                    ("2024-01-01T00:00:00+00:00", "2024-06-01T00:00:00+00:00", mem_id),
+                )
+                store._conn.commit()
+            finally:
+                store.close()
+
+            # Recall with as_of inside the window → hit + predicate line.
+            inside = await client.call_tool(
+                "tantu_recall",
+                {
+                    "query": "authorization",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "as_of": "2024-03-01T00:00:00+00:00",
+                },
+            )
+            assert inside.is_error is False, inside.content
+            inside_text = inside.content[0].text
+            assert mem_id in inside_text, f"expected hit inside window: {inside_text}"
+            assert (
+                "event_time_predicate: as_of=2024-03-01T00:00:00+00:00" in inside_text
+            ), f"predicate missing: {inside_text}"
+
+            # Recall with as_of outside the window → filtered out.
+            outside = await client.call_tool(
+                "tantu_recall",
+                {
+                    "query": "authorization",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                    "as_of": "2024-09-01T00:00:00+00:00",
+                },
+            )
+            assert outside.is_error is False, outside.content
+            outside_text = outside.content[0].text
+            assert mem_id not in outside_text, (
+                f"expected patched memory filtered out: {outside_text}"
+            )
+
+            # No temporal args → memory still recalls (no behavior change).
+            plain = await client.call_tool(
+                "tantu_recall",
+                {
+                    "query": "authorization",
+                    "db": str(tmp_db),
+                    "provider": "fake",
+                },
+            )
+            assert plain.is_error is False, plain.content
+            plain_text = plain.content[0].text
+            assert mem_id in plain_text, (
+                f"plain recall lost memory after temporal calls: {plain_text}"
+            )
+            assert "predicate" not in plain_text, (
+                f"plain recall must not emit predicate lines: {plain_text}"
             )
 
     asyncio.run(_check())

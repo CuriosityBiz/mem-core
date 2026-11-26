@@ -69,6 +69,8 @@ async def tantu_recall(
     provider: str = "config",
     project: str = "",
     k: int | None = None,
+    as_of: str | None = None,
+    as_known_at: str | None = None,
 ) -> str:
     """Search the tantu memory store for relevant memories.
 
@@ -82,6 +84,10 @@ async def tantu_recall(
         project: Project scope for search filtering. Default ""
             (global/unscoped — searches all projects).
         k: Number of results to return (default from config).
+        as_of: Event-time filter — keep memories whose event window
+            (event_from/event_to) contains this ISO-8601 timestamp.
+        as_known_at: Transaction-time filter — keep memories known at
+            this ISO-8601 timestamp (created_at/expired_at).
     """
     try:
         if not query.strip():
@@ -99,7 +105,9 @@ async def tantu_recall(
                 embedder_id=await provider_instance.model_id(),
                 scope=scope,
             )
-            hits, _ = await search.search(query, k=k, scope=scope)
+            hits, explanation = await search.search(
+                query, k=k, scope=scope, as_of=as_of, as_known_at=as_known_at
+            )
 
             if not hits:
                 return "No hits"
@@ -107,6 +115,15 @@ async def tantu_recall(
             lines = []
             for i, hit in enumerate(hits, start=1):
                 lines.append(f"{i}. {hit.memory_id} score={hit.score:.4f}")
+            if explanation.event_time_predicate:
+                lines.append(
+                    f"event_time_predicate: {explanation.event_time_predicate}"
+                )
+            if explanation.transaction_time_predicate:
+                lines.append(
+                    f"transaction_time_predicate: "
+                    f"{explanation.transaction_time_predicate}"
+                )
             return "\n".join(lines)
         finally:
             if vec_idx is not None:

@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from tantu_cli import app
 from tantu_cli.cli import _build_provider
+from tantu_core.storage.relational_store import RelationalStore
 
 runner = CliRunner()
 
@@ -78,6 +79,14 @@ def test_help_recall() -> None:
     result = runner.invoke(app, ["recall", "--help"])
     assert result.exit_code == 0
     assert "Search the tantu" in result.stdout
+
+
+def test_recall_as_of_help() -> None:
+    """recall --help lists the temporal options --as-of and --as-known-at."""
+    result = runner.invoke(app, ["recall", "--help"])
+    assert result.exit_code == 0
+    assert "--as-of" in result.stdout
+    assert "--as-known-at" in result.stdout
 
 
 def test_help_status() -> None:
@@ -378,3 +387,96 @@ def test_build_provider_rejects_unknown() -> None:
     the same check the CLI commands apply, now covering every entrypoint."""
     with pytest.raises(ValueError, match="Unknown provider: 'bogus'"):
         _build_provider("bogus")
+
+
+# ---------------------------------------------------------------------------
+# Temporal recall e2e — as-of / as-known-at threading
+# ---------------------------------------------------------------------------
+
+
+def test_recall_as_of(tmp_path: Path, transcript_file: Path) -> None:
+    """--as-of reaches the recall port: result set differs inside vs outside
+    the memory's event window, and the predicate is echoed with --explain."""
+    db_path = tmp_path / "tantu.db"
+
+    ingest = runner.invoke(
+        app,
+        [
+            "ingest",
+            str(transcript_file),
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--project",
+            "test",
+        ],
+    )
+    assert ingest.exit_code == 0, f"ingest failed: {ingest.stdout}\n{ingest.stderr}"
+
+    # Baseline recall (no temporal args) — grab the top hit's memory id.
+    base = runner.invoke(
+        app,
+        ["recall", "authenticate", "--db", str(db_path), "--provider", "fake"],
+    )
+    assert base.exit_code == 0, f"baseline recall failed: {base.stdout}"
+    hits = [ln for ln in base.stdout.strip().splitlines() if "score=" in ln]
+    assert hits, f"baseline recall returned no hits: {base.stdout}"
+    mem_id = hits[0].split(". ", 1)[1].split(" score=", 1)[0]
+
+    # Patch the memory's event window via direct SQL (fixture isolation).
+    store = RelationalStore(str(db_path))
+    try:
+        store._conn.execute(
+            "UPDATE memories SET event_from = ?, event_to = ? WHERE memory_id = ?",
+            ("2024-01-01T00:00:00+00:00", "2024-06-01T00:00:00+00:00", mem_id),
+        )
+        store._conn.commit()
+    finally:
+        store.close()
+
+    # Inside the window: as_of=2024-03-01 keeps the memory.
+    inside = runner.invoke(
+        app,
+        [
+            "recall",
+            "authenticate",
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--as-of",
+            "2024-03-01T00:00:00+00:00",
+            "--explain",
+        ],
+    )
+    assert inside.exit_code == 0, f"inside recall failed: {inside.stdout}"
+    assert mem_id in inside.stdout, f"expected hit inside window: {inside.stdout}"
+    assert "event_time_predicate: as_of=2024-03-01T00:00:00+00:00" in inside.stdout
+
+    # Outside the window: as_of=2024-09-01 drops the memory.
+    outside = runner.invoke(
+        app,
+        [
+            "recall",
+            "authenticate",
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--as-of",
+            "2024-09-01T00:00:00+00:00",
+        ],
+    )
+    assert outside.exit_code == 0, f"outside recall failed: {outside.stdout}"
+    assert mem_id not in outside.stdout, (
+        f"expected patched memory filtered out: {outside.stdout}"
+    )
+
+    # No temporal args → same result set as baseline (no behavior change).
+    after = runner.invoke(
+        app,
+        ["recall", "authenticate", "--db", str(db_path), "--provider", "fake"],
+    )
+    assert after.exit_code == 0
+    assert [ln for ln in after.stdout.splitlines() if "score=" in ln] == hits
