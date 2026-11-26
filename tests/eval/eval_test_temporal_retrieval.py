@@ -30,17 +30,18 @@ def test_longmemeval_labels_use_session_and_turn(tmp_path: Path) -> None:
         "question_type": "knowledge-update",
         "question_id": "sample",
         "question": "What changed?",
-        "haystack_session_ids": ["answer", "filler"],
-        "haystack_dates": ["2023/05/20 (Sat) 02:21"] * 2,
+        "haystack_session_ids": ["answer", "filler", "filler"],
+        "haystack_dates": ["2023/05/20 (Sat) 02:21"] * 3,
         "haystack_sessions": [
             [{"content": "Unmarked"}, {"content": "Gold", "has_answer": True}],
             [{"content": "Out of scope", "has_answer": True}],
+            [{"content": "Repeat"}],
         ],
         "answer_session_ids": ["answer"],
     }
     path = _write(tmp_path / "lme.json", [row, {**row, "question_id": "other_abs"}])
     (history,) = longmemeval(path)
-    assert history.questions[0].gold == ("answer:2",)
+    assert history.questions[0].gold == ("1/answer:2",)
     assert history.evidence[0].observed_at == "2023-05-20T02:21:00"
     assert history.evidence[0].event_from is None
 

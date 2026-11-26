@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -14,7 +15,7 @@ from statistics import mean
 from tempfile import TemporaryDirectory
 
 from eval.metrics import tokens_loaded
-from eval.temporal_datasets import LOADERS
+from eval.temporal_datasets import LOADERS, longmemeval
 from eval.temporal_fixtures import EARLY, FIXTURES, Evidence, History, Question
 from tantu_core.embedding.fake_provider import FakeEmbedder
 from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
@@ -107,6 +108,7 @@ async def evaluate(
     memory: MemoryFactory = baseline_memory,
     modes: dict[str, Retrieve],
     budget: int,
+    progress: bool = False,
 ) -> dict[str, object]:
     """Run every mode against the same fresh, isolated index for each history."""
     model = await provider.model_id()
@@ -117,6 +119,8 @@ async def evaluate(
     for history in histories:
         history_count += 1
         unscored_questions += history.unscored_questions
+        if progress and (history_count == 1 or history_count % 10 == 0):
+            print(f"Processing history {history_count}", file=sys.stderr, flush=True)
         if not history.questions:
             continue
         with (
@@ -203,12 +207,21 @@ def main() -> None:
     parser.add_argument(
         "--max-histories", type=int, help="Use the first N dataset histories"
     )
+    parser.add_argument("--max-per-category", type=int, help="LongMemEval pilot only")
+    parser.add_argument(
+        "--progress", action="store_true", help="Log progress to stderr"
+    )
     parser.add_argument("--model", choices=("fake", "minilm"), default="fake")
     args = parser.parse_args()
     if (args.input is None) != (args.dataset == "fixtures"):
         parser.error("--input is required exactly when using a public dataset")
     if args.max_histories is not None and args.max_histories < 1:
         parser.error("--max-histories must be positive")
+
+    if args.max_per_category is not None and (
+        args.max_per_category < 1 or args.dataset != "longmemeval"
+    ):
+        parser.error("--max-per-category requires a positive LongMemEval limit")
 
     provider: EmbeddingProvider
     if args.model == "minilm":
@@ -221,13 +234,21 @@ def main() -> None:
     histories: Iterable[History]
     if args.dataset == "fixtures":
         histories = FIXTURES
+    elif args.dataset == "longmemeval":
+        histories = longmemeval(args.input, max_per_category=args.max_per_category)
     else:
         histories = LOADERS[args.dataset](args.input)
     if args.max_histories is not None:
         histories = islice(histories, args.max_histories)
     budget = FIXTURE_BUDGET if args.dataset == "fixtures" else PUBLIC_BUDGET
     report = asyncio.run(
-        evaluate(histories, provider, modes={"hybrid": hybrid}, budget=budget)
+        evaluate(
+            histories,
+            provider,
+            modes={"hybrid": hybrid},
+            budget=budget,
+            progress=args.progress,
+        )
     )
     print(json.dumps({"dataset": args.dataset, **report}, indent=2))
 

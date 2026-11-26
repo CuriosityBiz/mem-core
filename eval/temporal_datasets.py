@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -33,26 +34,33 @@ def _read(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def longmemeval(path: Path) -> Iterator[History]:
+def longmemeval(
+    path: Path, *, max_per_category: int | None = None
+) -> Iterator[History]:
     """Use official evidence turns in the LongMemEval-S temporal/update slices."""
+    counts: Counter[str] = Counter()
     for row in _read(path):
         category = row["question_type"]
         question_id = row["question_id"]
         if category not in LONGMEM_TYPES or question_id.endswith("_abs"):
             continue
+        if max_per_category is not None and counts[category] >= max_per_category:
+            continue
+        counts[category] += 1
         evidence: list[Evidence] = []
         gold = []
         answer_sessions = set(row["answer_session_ids"])
         flagged_sessions = set()
-        for sid, day, turns in zip(
+        sessions = zip(
             row["haystack_session_ids"],
             row["haystack_dates"],
             row["haystack_sessions"],
             strict=True,
-        ):
+        )
+        for position, (sid, day, turns) in enumerate(sessions, 1):
             observed = datetime.strptime(day, "%Y/%m/%d (%a) %H:%M").isoformat()
             for index, turn in enumerate(turns, 1):
-                item_id = f"{sid}:{index}"
+                item_id = f"{position}/{sid}:{index}"
                 evidence.append(
                     Evidence(item_id, turn["content"], observed_at=observed)
                 )
