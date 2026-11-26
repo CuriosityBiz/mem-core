@@ -1,0 +1,236 @@
+"""Run judge-free evidence retrieval with Tantu's production hybrid search."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from itertools import islice
+from pathlib import Path
+from statistics import mean
+from tempfile import TemporaryDirectory
+
+from eval.metrics import tokens_loaded
+from eval.temporal_datasets import LOADERS
+from eval.temporal_fixtures import EARLY, FIXTURES, Evidence, History, Question
+from tantu_core.embedding.fake_provider import FakeEmbedder
+from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
+from tantu_core.lexical.fts5_index import FTS5Index
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.search import LocalSearch
+from tantu_core.storage.relational_store import RelationalStore
+from tantu_core.types import Memory
+from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+
+TOP_K = 3
+FIXTURE_BUDGET = 128
+PUBLIC_BUDGET = 4096
+RRF_K = 61
+PROJECT = "temporal-eval"
+MemoryFactory = Callable[[Evidence, list[float], str], Memory]
+Retrieve = Callable[[LocalSearch, Question], Awaitable[list[str]]]
+
+
+@dataclass(frozen=True)
+class Score:
+    """Evidence metrics and IDs for one question at the configured budget."""
+
+    question_id: str
+    category: str
+    gold: tuple[str, ...]
+    retrieved: list[str]
+    context: list[str]
+    missing: list[str]
+    out_of_window: list[str]
+    recall: float
+    reciprocal_rank: float
+    tokens: int
+
+
+def score(
+    question: Question, ranked: list[str], costs: dict[str, int], budget: int
+) -> Score:
+    """Score the ranked prefix fitting the token budget, without skipping hits."""
+    context = []
+    used = 0
+    for result in ranked[:TOP_K]:
+        if used + costs[result] > budget:
+            break
+        context.append(result)
+        used += costs[result]
+    gold = set(question.gold)
+    found = gold.intersection(context)
+    return Score(
+        question.id,
+        question.category,
+        question.gold,
+        ranked,
+        context,
+        sorted(gold - found),
+        [item for item in context if item in question.excluded],
+        len(found) / len(gold),
+        next((1 / rank for rank, item in enumerate(context, 1) if item in gold), 0.0),
+        used,
+    )
+
+
+def baseline_memory(item: Evidence, vector: list[float], model: str) -> Memory:
+    """Build a memory using main's validity fields."""
+    return Memory(
+        memory_id=item.id,
+        project=PROJECT,
+        topic_id=PROJECT,
+        content=item.text,
+        embedding=vector,
+        embedding_model_id=model,
+        idempotency_key=item.id,
+        valid_from=item.event_from or EARLY,
+        valid_to=item.event_to,
+        created_at=item.created_at,
+        observed_at=item.observed_at,
+    )
+
+
+async def hybrid(search: LocalSearch, question: Question) -> list[str]:
+    """Call the native hybrid path with temporal arguments omitted."""
+    hits, _ = await search.search(question.text, k=TOP_K)
+    return [hit.memory_id for hit in hits]
+
+
+async def evaluate(
+    histories: Iterable[History],
+    provider: EmbeddingProvider,
+    *,
+    memory: MemoryFactory = baseline_memory,
+    modes: dict[str, Retrieve],
+    budget: int,
+) -> dict[str, object]:
+    """Run every mode against the same fresh, isolated index for each history."""
+    model = await provider.model_id()
+    dim = await provider.dim()
+    runs: dict[str, list[Score]] = {mode: [] for mode in modes}
+    history_count = 0
+    unscored_questions = 0
+    for history in histories:
+        history_count += 1
+        unscored_questions += history.unscored_questions
+        if not history.questions:
+            continue
+        with (
+            TemporaryDirectory(prefix="tantu-temporal-") as directory,
+            ExitStack() as cleanup,
+        ):
+            path = str(Path(directory) / "memory.db")
+            RelationalStore(path).close()
+            vector = SqliteVecIndex(path, dim=dim)
+            cleanup.callback(vector.close)
+            lexical = FTS5Index(path)
+            cleanup.callback(lexical.close)
+            store = RelationalStore(path, vector_index=vector, lexical_index=lexical)
+            cleanup.callback(store.close)
+
+            await store.upsert_topic(PROJECT, PROJECT, name=PROJECT)
+            costs = {}
+            # Bound the embedding batch and release vectors between batches.
+            for start in range(0, len(history.evidence), 32):
+                batch = history.evidence[start : start + 32]
+                embeddings = await provider.embed([item.text for item in batch])
+                with store.tx():
+                    for item, embedding in zip(batch, embeddings, strict=True):
+                        await store.append(memory(item, embedding, model))
+                        costs[item.id] = tokens_loaded([item.text])
+                for item, embedding in zip(batch, embeddings, strict=True):
+                    await vector.index_memory(
+                        item.id, embedding, project=PROJECT, topic_id=PROJECT
+                    )
+
+            search = LocalSearch(
+                provider,
+                store,
+                RRFFusionPolicy(rrf_k=RRF_K, embedder_id=model),
+                rrf_k=RRF_K,
+                top_k=TOP_K,
+            )
+            for question in history.questions:
+                for mode, retrieve in modes.items():
+                    ranked = await retrieve(search, question)
+                    runs[mode].append(score(question, ranked, costs, budget))
+
+    return {
+        "histories": history_count,
+        "unscored_questions": unscored_questions,
+        "model": model,
+        "dimension": dim,
+        "top_k": TOP_K,
+        "token_budget": budget,
+        "runs": {mode: _report(rows) for mode, rows in runs.items()},
+    }
+
+
+def _report(rows: list[Score]) -> dict[str, object]:
+    if not rows:
+        raise ValueError("Input contains no eligible evidence-labeled questions.")
+    groups = {
+        group: [row for row in rows if row.category == group]
+        for group in sorted({row.category for row in rows})
+    }
+    return {
+        "overall": _summary(rows),
+        "categories": {group: _summary(items) for group, items in groups.items()},
+        "questions": [asdict(row) for row in rows],
+    }
+
+
+def _summary(rows: list[Score]) -> dict[str, float]:
+    return {
+        "questions": len(rows),
+        "recall": mean(row.recall for row in rows),
+        "mrr": mean(row.reciprocal_rank for row in rows),
+        "mean_tokens": mean(row.tokens for row in rows),
+    }
+
+
+def main() -> None:
+    """Run fixture or opt-in local public-data evidence evaluation."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", choices=("fixtures", *LOADERS), default="fixtures")
+    parser.add_argument(
+        "--input", type=Path, help="Local official dataset file or directory"
+    )
+    parser.add_argument(
+        "--max-histories", type=int, help="Use the first N dataset histories"
+    )
+    parser.add_argument("--model", choices=("fake", "minilm"), default="fake")
+    args = parser.parse_args()
+    if (args.input is None) != (args.dataset == "fixtures"):
+        parser.error("--input is required exactly when using a public dataset")
+    if args.max_histories is not None and args.max_histories < 1:
+        parser.error("--max-histories must be positive")
+
+    provider: EmbeddingProvider
+    if args.model == "minilm":
+        from tantu_core.config import get_settings
+        from tantu_core.embedding.factory import build_embedding_provider
+
+        provider = build_embedding_provider(get_settings().presets["minilm"])
+    else:
+        provider = FakeEmbedder()
+    histories: Iterable[History]
+    if args.dataset == "fixtures":
+        histories = FIXTURES
+    else:
+        histories = LOADERS[args.dataset](args.input)
+    if args.max_histories is not None:
+        histories = islice(histories, args.max_histories)
+    budget = FIXTURE_BUDGET if args.dataset == "fixtures" else PUBLIC_BUDGET
+    report = asyncio.run(
+        evaluate(histories, provider, modes={"hybrid": hybrid}, budget=budget)
+    )
+    print(json.dumps({"dataset": args.dataset, **report}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
