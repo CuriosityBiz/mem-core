@@ -12,7 +12,7 @@ on:
         description: Local MiniLM embeddings or deterministic fake vectors
         type: choice
         options: [minilm, fake]
-        default: minilm
+        default: fake
   push:
     branches: [codex/temporal-retrieval-baseline, codex/phase2-temporal-retrieval]
     paths:
@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: temporal-benchmark-${{ github.ref }}-${{ inputs.scope || 'pilot' }}
+  group: temporal-benchmark-${{ github.ref }}-${{ inputs.scope || 'pilot' }}-${{ inputs.model || 'fake' }}
   cancel-in-progress: true
 
 jobs:
@@ -78,7 +78,7 @@ jobs:
     env:
       DATASET: ${{ matrix.dataset }}
       BENCHMARK_SCOPE: ${{ inputs.scope || 'pilot' }}
-      MODEL: ${{ inputs.model || 'minilm' }}
+      MODEL: ${{ inputs.model || 'fake' }}
       OMP_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       MODEL_REVISION: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
