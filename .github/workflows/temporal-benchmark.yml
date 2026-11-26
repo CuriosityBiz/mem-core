@@ -1,0 +1,187 @@
+name: Temporal benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Pilot subsets or all supported examples
+        type: choice
+        options: [pilot, full]
+        default: pilot
+      model:
+        description: Local MiniLM embeddings or deterministic fake vectors
+        type: choice
+        options: [minilm, fake]
+        default: minilm
+  push:
+    branches: [codex/temporal-retrieval-baseline, codex/phase2-temporal-retrieval]
+    paths:
+      - '.github/workflows/temporal-benchmark.yml'
+      - 'eval/temporal_*.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: temporal-benchmark-${{ github.ref }}-${{ inputs.scope || 'pilot' }}
+  cancel-in-progress: true
+
+jobs:
+  fixtures:
+    name: Temporal fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14'
+      - name: Install fixture dependencies
+        run: |
+          skip=(--no-install-package torch --no-install-package sentence-transformers)
+          while IFS= read -r package; do
+            skip+=(--no-install-package "$package")
+          done < <(sed -nE 's/^name = "((cuda-|nvidia-)[^"]+|triton)"$/\1/p' uv.lock | sort -u)
+          uv sync --locked --no-dev "${skip[@]}"
+      - name: Score fixtures on the checked-out revision
+        run: |
+          if test -f eval/temporal_phase2.py; then
+            uv run --no-sync python -m eval.temporal_phase2 > fixtures.json
+          else
+            uv run --no-sync python -m eval.temporal_retrieval > fixtures.json
+          fi
+          jq '{model, top_k, token_budget, runs: (.runs | map_values(.overall))}' fixtures.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: temporal-fixtures
+          path: fixtures.json
+          if-no-files-found: error
+          retention-days: 14
+
+  public-data:
+    name: ${{ matrix.dataset }} (${{ inputs.scope || 'pilot' }})
+    # The Phase 2 push measures only the fixtures. Its public timestamps do
+    # not label event validity or Tantu's ingestion and expiration times.
+    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'codex/temporal-retrieval-baseline'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.scope == 'full' && 120 || 25 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [longmemeval, locomo, beam, memops]
+    env:
+      DATASET: ${{ matrix.dataset }}
+      BENCHMARK_SCOPE: ${{ inputs.scope || 'pilot' }}
+      MODEL: ${{ inputs.model || 'minilm' }}
+      TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+      DYNACONF_CACHE_DIR: ${{ runner.temp }}/models
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      MODEL_REVISION: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14'
+      - name: Install CPU benchmark dependencies
+        run: |
+          skip=(--no-install-package torch)
+          while IFS= read -r package; do
+            skip+=(--no-install-package "$package")
+          done < <(sed -nE 's/^name = "((cuda-|nvidia-)[^"]+|triton)"$/\1/p' uv.lock | sort -u)
+          if [[ "$MODEL" == fake ]]; then skip+=(--no-install-package sentence-transformers); fi
+          uv sync --locked --no-dev "${skip[@]}"
+          if [[ "$MODEL" == minilm ]]; then
+            uv pip install --no-deps --index https://download.pytorch.org/whl/cpu 'torch==2.14.1+cpu'
+          fi
+      - name: Download the pinned local embedding model
+        if: env.MODEL == 'minilm'
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os
+          from pathlib import Path
+          from huggingface_hub import snapshot_download
+
+          model = "sentence-transformers/all-MiniLM-L6-v2"
+          revision = os.environ["MODEL_REVISION"]
+          snapshot = Path(snapshot_download(
+              model, revision=revision, cache_dir=os.environ["DYNACONF_CACHE_DIR"],
+              allow_patterns=["*.json", "*.txt", "model.safetensors"],
+              ignore_patterns=["onnx/*", "openvino/*"],
+          ))
+          ref = snapshot.parent.parent / "refs" / "main"
+          ref.parent.mkdir(exist_ok=True)
+          ref.write_text(revision)
+          PY
+      - name: Download the pinned dataset
+        id: data
+        run: |
+          root="$RUNNER_TEMP/temporal-data"
+          mkdir -p "$root"
+          fetch() { curl -fsSL --retry 4 --retry-all-errors --max-time 240 "$1" -o "$2"; }
+          case "$DATASET" in
+            longmemeval)
+              input="$root/longmemeval_s_cleaned.json"
+              fetch "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json" "$input"
+              echo "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442  $input" | sha256sum --check
+              ;;
+            locomo)
+              input="$root/locomo10.json"
+              fetch "https://raw.githubusercontent.com/snap-research/locomo/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/data/locomo10.json" "$input"
+              ;;
+            beam)
+              input="$root/100K"
+              export -f fetch
+              export BEAM_INPUT="$input"
+              n=20
+              if [[ "$BENCHMARK_SCOPE" == pilot ]]; then n=2; fi
+              seq "$n" | xargs -P 8 -I '{}' bash -euc '
+                dir="$BEAM_INPUT/$1"
+                url="https://raw.githubusercontent.com/mohammadtavakoli78/BEAM/b2da22eac88bb0874c64665f13457eb99835774a/chats/100K/$1"
+                mkdir -p "$dir/probing_questions"
+                fetch "$url/chat.json" "$dir/chat.json"
+                fetch "$url/probing_questions/probing_questions.json" "$dir/probing_questions/probing_questions.json"
+              ' bash '{}'
+              ;;
+            memops)
+              fetch "https://codeload.github.com/MemTensor/MemOps/tar.gz/312af65e2c7b6d1b70f062ffa8b4cde32aaf6f35" "$root/memops.tar.gz"
+              tar -xzf "$root/memops.tar.gz" -C "$root" --strip-components=1 \
+                'MemOps-312af65e2c7b6d1b70f062ffa8b4cde32aaf6f35/generated_result/4-inject_evidence_with_distractors'
+              input="$root/generated_result/4-inject_evidence_with_distractors"
+              ;;
+          esac
+          echo "input=$input" >> "$GITHUB_OUTPUT"
+      - name: Score labeled evidence
+        env:
+          DATA_INPUT: ${{ steps.data.outputs.input }}
+          HF_HUB_OFFLINE: '1'
+        run: |
+          args=()
+          if [[ "$BENCHMARK_SCOPE" == pilot ]]; then
+            case "$DATASET" in
+              longmemeval) args+=(--max-per-category 3) ;;
+              locomo|beam) args+=(--max-histories 2) ;;
+              memops) args+=(--max-histories 6) ;;
+            esac
+          fi
+          uv run --no-sync python -m eval.temporal_retrieval --dataset "$DATASET" \
+            --input "$DATA_INPUT" --model "$MODEL" --progress "${args[@]}" > report.json
+          jq -c --arg scope "$BENCHMARK_SCOPE" --arg revision "$MODEL_REVISION" \
+            '. + {scope: $scope} + (if .model == "fake" then {} else {model_revision: $revision} end)' \
+            report.json > "$DATASET.json"
+          jq '{dataset, scope, model, histories, unscored_questions, top_k, token_budget,
+               runs: (.runs | map_values({overall, categories}))}' "$DATASET.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: temporal-${{ matrix.dataset }}-${{ inputs.scope || 'pilot' }}
+          path: ${{ matrix.dataset }}.json
+          if-no-files-found: error
+          retention-days: 14
