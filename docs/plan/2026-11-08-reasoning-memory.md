@@ -163,7 +163,12 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 **Files:** `src/tantu_cli/cli.py`, `src/tantu_cli/mcp.py` (mechanical threading of the optional temporal args; no core logic).
 **Verify:** `tantu recall --as-of <ts>` and the MCP tool parameter reach the recall port unchanged; help text updated; no behavior change when args absent.
 
-**2.6 Stage gate T — temporal eval slice** `*(needs LLM judge)*` `*(depends: 2.5)*`
+**2.5.1 LongMemEval adapter + judge tooling** `*(depends: 2.5)*`
+**Files:** `eval/adapter_longmemeval.py`, `eval/judge.py` (both new), `eval/run_eval.py` (as_of variant flag — mechanical edit), `eval/RESULTS.md` (decision + pin, append-only). Eval-only; no `src/` changes.
+**Verify:** adapter loads `eval/data/longmemeval/longmemeval_s_cleaned.json`, ingests each question's haystack sessions onto a `tantu_core` store, maps questions to `QAPair` (question_type → ability_tag, question_date → as_of source, answer_session_ids → gold chunk ids); `run_eval` supports the +`as_of` variant on the slice (hybrid vs +as_of, fake-embedder smoke only — real runs belong to 2.6); judge runner with frozen prompt template, model-configurable, deterministic fake judge in tests, no network in the offline default; **judge-model decision recorded in RESULTS.md before any slice run** — default: 2.6 scored mechanically (gold-session recall@k/MRR), judge pinned `glm-5.3` for the generation-style slices (2.10/2.13); full suite green; no LLM call in the test suite.
+**Notes:** satisfies the `*(needs LLM judge)*` precondition of 2.6/2.10/2.13 — once this lands, the decision + pin are recorded in RESULTS.md and the tag's dependency is met; worker sizing = 2 substantive new files + 1 mechanical edit + docs append (within ceiling). The dataset is in-repo (download-once invariant already honored).
+
+**2.6 Stage gate T — temporal eval slice** `*(needs LLM judge)*` `*(depends: 2.5.1)*`
 **Files:** `eval/` slice harness (new files only) — LongMemEval temporal-reasoning + knowledge-update categories ported onto `tantu_core`, runner pattern carried from 1.28.
 **Verify:** hybrid baseline vs +`as_of` semantics, same embedding model, same token budget, multi-run variance; result appended to `eval/RESULTS.md`.
 **Gate:** temporal slice improves ≥10pp over the hybrid baseline → Stage D proceeds. Fail → time layers stay schema-only (provenance remains useful), `/seg-run 2` stops, cut decision recorded like Phase 0's.
