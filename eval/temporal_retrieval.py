@@ -28,12 +28,21 @@ from tantu_core.types import Memory
 from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
 
 TOP_K = 3
+SCORECARD_CUTOFFS = (3, 5, 10)
+SCORECARD_DEPTH = max(SCORECARD_CUTOFFS)
 FIXTURE_BUDGET = 128
 PUBLIC_BUDGET = 4096
 RRF_K = 61
 PROJECT = "temporal-eval"
+EVIDENCE_UNITS = {
+    "fixtures": "memory record",
+    "longmemeval": "dialogue turn",
+    "locomo": "dialogue turn",
+    "beam": "chat message",
+    "memops": "injected dialogue turn with labeled provenance",
+}
 MemoryFactory = Callable[[Evidence, list[float], str], Memory]
-Retrieve = Callable[[LocalSearch, Question], Awaitable[list[str]]]
+Retrieve = Callable[[LocalSearch, Question, int], Awaitable[list[str]]]
 
 
 @dataclass(frozen=True)
@@ -53,12 +62,17 @@ class Score:
 
 
 def score(
-    question: Question, ranked: list[str], costs: dict[str, int], budget: int
+    question: Question,
+    ranked: list[str],
+    costs: dict[str, int],
+    budget: int,
+    *,
+    k: int = TOP_K,
 ) -> Score:
     """Score the ranked prefix fitting the token budget, without skipping hits."""
     context = []
     used = 0
-    for result in ranked[:TOP_K]:
+    for result in ranked[:k]:
         if used + costs[result] > budget:
             break
         context.append(result)
@@ -96,9 +110,7 @@ def baseline_memory(item: Evidence, vector: list[float], model: str) -> Memory:
     )
 
 
-async def hybrid(
-    search: LocalSearch, question: Question, *, k: int = TOP_K
-) -> list[str]:
+async def hybrid(search: LocalSearch, question: Question, k: int = TOP_K) -> list[str]:
     """Call the native hybrid path with temporal arguments omitted."""
     hits, _ = await search.search(question.text, k=k)
     return [hit.memory_id for hit in hits]
@@ -112,6 +124,7 @@ async def evaluate(
     modes: dict[str, Retrieve],
     budget: int,
     progress: bool = False,
+    evidence_unit: str = EVIDENCE_UNITS["fixtures"],
     reference_cutoff: int | None = None,
 ) -> dict[str, object]:
     """Run every mode against the same fresh, isolated index for each history."""
@@ -119,6 +132,7 @@ async def evaluate(
     dim = await provider.dim()
     encoder = get_encoding("cl100k_base")
     runs: dict[str, list[Score]] = {mode: [] for mode in modes}
+    scorecard: dict[str, list[Score]] = {mode: [] for mode in modes}
     raw_reference: dict[str, list[tuple[bool, bool]]] = {}
     history_count = 0
     unscored_questions = 0
@@ -166,8 +180,12 @@ async def evaluate(
             )
             for question in history.questions:
                 for mode, retrieve in modes.items():
-                    ranked = await retrieve(search, question)
+                    ranked = await retrieve(search, question, TOP_K)
                     runs[mode].append(score(question, ranked, costs, budget))
+                    ranked_top10 = await retrieve(search, question, SCORECARD_DEPTH)
+                    scorecard[mode].append(
+                        score(question, ranked_top10, costs, budget, k=SCORECARD_DEPTH)
+                    )
                 if reference_cutoff is not None:
                     raw = set(await hybrid(search, question, k=reference_cutoff))
                     gold = set(question.gold)
@@ -182,7 +200,17 @@ async def evaluate(
         "dimension": dim,
         "top_k": TOP_K,
         "token_budget": budget,
-        "runs": {mode: _report(rows) for mode, rows in runs.items()},
+        "evidence_unit": evidence_unit,
+        "scorecard_policy": {
+            "ranking_depth": SCORECARD_DEPTH,
+            "cutoffs": SCORECARD_CUTOFFS,
+            "context": "Longest ranked prefix fitting the literal cl100k_base budget",
+            "averaging": "Per-question macro average over resolved evidence labels",
+        },
+        "runs": {
+            mode: {**_report(rows), "scorecard": _report_scorecard(scorecard[mode])}
+            for mode, rows in runs.items()
+        },
     }
     if reference_cutoff is not None:
 
@@ -217,6 +245,35 @@ def _report(rows: list[Score]) -> dict[str, object]:
         "overall": _summary(rows),
         "categories": {group: _summary(items) for group, items in groups.items()},
         "questions": [asdict(row) for row in rows],
+    }
+
+
+def _report_scorecard(rows: list[Score]) -> dict[str, object]:
+    groups = {
+        group: [row for row in rows if row.category == group]
+        for group in sorted({row.category for row in rows})
+    }
+    return {
+        "overall": {k: scorecard_at_k(rows, k) for k in SCORECARD_CUTOFFS},
+        "categories": {
+            group: {k: scorecard_at_k(items, k) for k in SCORECARD_CUTOFFS}
+            for group, items in groups.items()
+        },
+        "questions": [asdict(row) for row in rows],
+    }
+
+
+def scorecard_at_k(rows: list[Score], k: int) -> dict[str, float]:
+    """Summarize retrieval at a cutoff of the same budgeted ranking."""
+    fractions = []
+    for row in rows:
+        gold = set(row.gold)
+        fractions.append(len(gold.intersection(row.context[:k])) / len(gold))
+    return {
+        "questions": len(fractions),
+        "hit": mean(value > 0 for value in fractions),
+        "recall": mean(fractions),
+        "all_evidence": mean(value == 1 for value in fractions),
     }
 
 
@@ -289,6 +346,7 @@ def main() -> None:
             modes={"hybrid": hybrid},
             budget=budget,
             progress=args.progress,
+            evidence_unit=EVIDENCE_UNITS[args.dataset],
             reference_cutoff=args.reference_cutoff,
         )
     )

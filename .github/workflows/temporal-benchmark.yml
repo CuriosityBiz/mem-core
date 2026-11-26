@@ -54,7 +54,8 @@ jobs:
           else
             uv run --no-sync python -m eval.temporal_retrieval > fixtures.json
           fi
-          jq '{model, top_k, token_budget, runs: (.runs | map_values(.overall))}' fixtures.json \
+          jq '{model, token_budget, evidence_unit, scorecard_policy,
+               runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall}))}' fixtures.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
@@ -178,8 +179,9 @@ jobs:
           jq -c --arg scope "$BENCHMARK_SCOPE" --arg revision "$MODEL_REVISION" \
             '. + {scope: $scope} + (if .model == "fake" then {} else {model_revision: $revision} end)' \
             report.json > "$DATASET.json"
-          jq '{dataset, scope, model, histories, unscored_questions, top_k, token_budget,
-               runs: (.runs | map_values({overall, categories}))}' "$DATASET.json" \
+          jq '{dataset, scope, model, histories, unscored_questions, evidence_unit,
+               token_budget, scorecard_policy,
+               runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall}))}' "$DATASET.json" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

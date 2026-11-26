@@ -5,7 +5,7 @@ from pathlib import Path
 
 from eval.temporal_datasets import beam, locomo, longmemeval, memops
 from eval.temporal_fixtures import Question
-from eval.temporal_retrieval import score
+from eval.temporal_retrieval import score, scorecard_at_k
 
 
 def _write(path: Path, data: object) -> Path:
@@ -22,6 +22,33 @@ def test_score_uses_budgeted_prefix() -> None:
     assert result.missing == ["c"]
     assert result.out_of_window == ["x"]
     assert (result.recall, result.reciprocal_rank, result.tokens) == (0.5, 0.5, 5)
+
+
+def test_scorecard_cutoffs_share_one_budgeted_ranking() -> None:
+    """Hit, fractional recall and all evidence use different denominators."""
+    costs = {letter: 1 for letter in "abcde"}
+    q1 = Question("q1", "event", "Question?", ("a", "d"))
+    q2 = Question("q2", "event", "Question?", ("e",))
+    rows = [
+        score(q1, list("abcde"), costs, 4, k=10),
+        score(q2, list("abcde"), costs, 4, k=10),
+    ]
+    assert scorecard_at_k(rows, 3) == {
+        "questions": 2,
+        "hit": 0.5,
+        "recall": 0.25,
+        "all_evidence": 0,
+    }
+    assert (
+        scorecard_at_k(rows, 5)
+        == scorecard_at_k(rows, 10)
+        == {
+            "questions": 2,
+            "hit": 0.5,
+            "recall": 0.5,
+            "all_evidence": 0.5,
+        }
+    )
 
 
 def test_longmemeval_labels_use_session_and_turn(tmp_path: Path) -> None:
