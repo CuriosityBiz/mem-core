@@ -23,7 +23,9 @@ explicit `as_of` and `as_known_at` timestamps to native search.
 
 The shared scores use budgeted prefixes of a native top-10 ranking.
 Hit, fractional recall and all-evidence coincide because every fixture has one
-gold ID. The wider search makes the archived record available to the filter.
+gold ID. The archived record is eligible at the older cutoff. The native
+top-3 search misses it, while the wider candidate pool makes it available
+to the filter.
 The recent control's gold record is rank 7 and outside the token budget in
 both wide searches. This measures fixture retrieval. Stage T remains unmeasured.
 
