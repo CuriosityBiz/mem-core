@@ -11,9 +11,8 @@ import subprocess
 import sys
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from urllib.error import URLError
 from urllib.request import urlopen
 
 DATASETS = ("longmemeval", "locomo", "beam", "memops")
@@ -45,6 +44,18 @@ TOKENIZER_URL = (
 TOKENIZER_SHA = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
 MODEL_ID = "sentence-transformers/all-MiniLM-L6-v2"
 MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+MODEL_FILES = (
+    "1_Pooling/config.json",
+    "config.json",
+    "config_sentence_transformers.json",
+    "model.safetensors",
+    "modules.json",
+    "sentence_bert_config.json",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.txt",
+)
 
 
 def _valid(path: Path, digest: str | None) -> bool:
@@ -105,44 +116,66 @@ def acquire(dataset: str, root: Path, scope: str, offline: bool) -> Path:
             )
         return dest
     dest = root / "memops/generated_result" / MEMOPS_DIR
-    if len(list(dest.glob("*.json"))) == MEMOPS_FILES:
+    cached = list(dest.glob("*.json"))
+    if len(cached) == MEMOPS_FILES and all(_valid(path, None) for path in cached):
         return dest
     archive = _fetch(MEMOPS_URL, root / "memops-312af65.tar.gz", offline)
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, "r:gz") as bundle:
-        for member in bundle:
-            parts = Path(member.name).parts
-            if (
-                len(parts) == 4
-                and parts[1:3] == ("generated_result", MEMOPS_DIR)
-                and member.isfile()
-                and parts[-1].endswith(".json")
-            ):
-                source = bundle.extractfile(member)
-                assert source is not None
-                with source, (dest / parts[-1]).open("wb") as target:
-                    shutil.copyfileobj(source, target)
-    if len(list(dest.glob("*.json"))) != MEMOPS_FILES:
-        raise ValueError("The pinned MemOps archive did not contain 403 histories")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent) as directory:
+        staged = Path(directory)
+        with tarfile.open(archive, "r:gz") as bundle:
+            for member in bundle:
+                parts = PurePosixPath(member.name).parts
+                if (
+                    len(parts) == 4
+                    and parts[1:3] == ("generated_result", MEMOPS_DIR)
+                    and member.isfile()
+                    and parts[-1].endswith(".json")
+                    and member.size > 0
+                    and Path(parts[-1]).name == parts[-1]
+                    and ":" not in parts[-1]
+                ):
+                    source = bundle.extractfile(member)
+                    assert source is not None
+                    with source, (staged / parts[-1]).open("xb") as target:
+                        shutil.copyfileobj(source, target)
+        histories = list(staged.iterdir())
+        if len(histories) != MEMOPS_FILES:
+            raise ValueError("The pinned MemOps archive did not contain 403 histories")
+        names = {path.name for path in histories}
+        if any(path.name not in names for path in cached):
+            raise ValueError(
+                f"Unexpected MemOps files in {dest}; use a clean data path"
+            )
+        dest.mkdir(exist_ok=True)
+        for history in histories:
+            history.replace(dest / history.name)
     return dest
 
 
-def _prepare_minilm(cache: Path, offline: bool) -> None:
+def prepare_minilm(cache: Path, *, offline: bool) -> Path:
+    """Resolve the benchmark revision without modifying the cache's main ref."""
+    model_dir = f"models--{MODEL_ID.replace('/', '--')}"
+    snapshot = cache / model_dir / "snapshots" / MODEL_REVISION
+    if all(_valid(snapshot / name, None) for name in MODEL_FILES):
+        return snapshot.resolve()
+    if offline or os.environ.get("HF_HUB_OFFLINE", "").upper() in {
+        "1",
+        "ON",
+        "YES",
+        "TRUE",
+    }:
+        raise FileNotFoundError(f"Missing or incomplete MiniLM snapshot: {snapshot}")
     from huggingface_hub import snapshot_download
 
-    snapshot = Path(
+    return Path(
         snapshot_download(
             MODEL_ID,
             revision=MODEL_REVISION,
             cache_dir=cache,
-            local_files_only=offline,
-            allow_patterns=["*.json", "*.txt", "model.safetensors"],
-            ignore_patterns=["onnx/*", "openvino/*"],
+            allow_patterns=list(MODEL_FILES),
         )
-    )
-    ref = snapshot.parent.parent / "refs/main"
-    ref.parent.mkdir(parents=True, exist_ok=True)
-    ref.write_text(MODEL_REVISION, encoding="ascii")
+    ).resolve()
 
 
 def main() -> None:
@@ -163,7 +196,7 @@ def main() -> None:
     ).resolve()
     env = os.environ.copy()
     tokenizer = Path(env.setdefault("TIKTOKEN_CACHE_DIR", str(root / "tokenizer")))
-    models = Path(env.setdefault("DYNACONF_CACHE_DIR", str(root / "models")))
+    env.setdefault("DYNACONF_CACHE_DIR", str(root / "models"))
     env.setdefault("OMP_NUM_THREADS", "2")
     env.setdefault("MKL_NUM_THREADS", "2")
     datasets = (args.dataset,) if args.dataset else DATASETS
@@ -173,10 +206,9 @@ def main() -> None:
         }
         token_key = hashlib.sha1(TOKENIZER_URL.encode()).hexdigest()
         _fetch(TOKENIZER_URL, tokenizer / token_key, args.offline, TOKENIZER_SHA)
-        if args.model == "minilm":
-            _prepare_minilm(models, args.offline)
+        if args.offline:
             env["HF_HUB_OFFLINE"] = "1"
-    except (OSError, URLError, ValueError) as error:
+    except (OSError, ValueError, tarfile.TarError) as error:
         parser.exit(1, f"Pinned benchmark input unavailable: {error}\n")
 
     output.mkdir(parents=True, exist_ok=True)
@@ -215,8 +247,6 @@ def main() -> None:
                 subprocess.run(command, env=env, stdout=stream, check=True)
             report = json.loads(temporary.read_text(encoding="utf-8"))
             report["scope"] = args.scope
-            if args.model == "minilm":
-                report["model_revision"] = MODEL_REVISION
             temporary.write_text(
                 json.dumps(report, separators=(",", ":")), encoding="utf-8"
             )

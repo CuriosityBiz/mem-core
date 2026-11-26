@@ -346,6 +346,20 @@ def _summary(rows: list[Score]) -> dict[str, float]:
     }
 
 
+def minilm_provider() -> EmbeddingProvider:
+    """Load the pinned benchmark snapshot through the production embedder."""
+    from eval.run_temporal_benchmarks import prepare_minilm
+    from tantu_core.config import get_settings
+    from tantu_core.embedding.factory import build_embedding_provider
+
+    settings = get_settings()
+    snapshot = prepare_minilm(settings.cache_dir_path, offline=False)
+    preset = settings.get_preset("minilm").model_copy(
+        update={"model_id": str(snapshot)}
+    )
+    return build_embedding_provider(preset)
+
+
 def main() -> None:
     """Run fixture or opt-in local public-data evidence evaluation."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -389,14 +403,10 @@ def main() -> None:
     if args.reference_cutoff is not None and args.dataset != "longmemeval":
         parser.error("--reference-cutoff is only supported for LongMemEval")
 
-    provider: EmbeddingProvider
-    if args.model == "minilm":
-        from tantu_core.config import get_settings
-        from tantu_core.embedding.factory import build_embedding_provider
-
-        provider = build_embedding_provider(get_settings().presets["minilm"])
-    else:
-        provider = FakeEmbedder()
+    try:
+        provider = minilm_provider() if args.model == "minilm" else FakeEmbedder()
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Pinned MiniLM input unavailable: {error}\n")
     histories: Iterable[History]
     if args.dataset == "fixtures":
         histories = FIXTURES
@@ -419,6 +429,10 @@ def main() -> None:
             latency_repeats=args.latency_repeats,
         )
     )
+    if args.model == "minilm":
+        from eval.run_temporal_benchmarks import MODEL_ID, MODEL_REVISION
+
+        report.update(model=MODEL_ID, model_revision=MODEL_REVISION)
     print(json.dumps({"dataset": args.dataset, **report}, indent=2))
 
 

@@ -44,13 +44,14 @@ same Python entry point acquires inputs for the hosted matrix.
 | Knowledge time | The result uses only records known at the cutoff, preventing hindsight from later corrections. |
 | Crowded history | Eligible older evidence should remain reachable when newer candidates dominate. |
 | Public evidence retrieval | The result should contain the labeled sources the answer needs. |
-| Retrieved, gold and full answer arms | Better answers with gold or full context point to missing retrieved evidence, while persistent misses point to generation. |
+| Retrieved, gold and full answer arms | Gold and full-history controls help diagnose whether failures persist when the answerer receives stronger evidence. |
 | MemOps provenance and native traces | Evidence retrieval should find the supporting turns, while the separate native grader checks the operation binds to the right target and state. |
 | Warm query timing | Repeated warm calls should quantify interactive wait and preserve the ranked output. |
 
 Prospective coverage for parallel edits would check what was known before,
 during and after the conflict, and require incompatible same-target claims
-to surface until an authoritative resolution. [DinoMem S1, S2 and S6](https://github.com/Dinomem/dinomem-bench/blob/main/DESIGN.md#4-scenarios).
+to surface until an authoritative resolution. Math and parallel-edit scenarios
+are outside these runs. [DinoMem S1, S2 and S6](https://github.com/Dinomem/dinomem-bench/blob/main/DESIGN.md#4-scenarios).
 
 ## Public inputs
 

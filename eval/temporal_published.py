@@ -13,10 +13,15 @@ from pathlib import Path
 from statistics import mean
 from typing import Any, cast
 
+from eval.run_temporal_benchmarks import MODEL_ID, MODEL_REVISION
 from eval.temporal_fixtures import Evidence, History, Question
-from eval.temporal_retrieval import LATENCY_K, PUBLIC_BUDGET, evaluate, hybrid
-from tantu_core.config import get_settings
-from tantu_core.embedding.factory import build_embedding_provider
+from eval.temporal_retrieval import (
+    LATENCY_K,
+    PUBLIC_BUDGET,
+    evaluate,
+    hybrid,
+    minilm_provider,
+)
 
 # The vendor preregistration uses raw distinct record prefix metrics.
 UNITS = {"beam": "chat message", "locomo": "dialogue turn", "longmemeval": "session"}
@@ -214,7 +219,10 @@ def main() -> None:
     histories, skips = paired_histories(
         loaders[args.dataset](args.input), reference, args.max_per_category
     )
-    provider = build_embedding_provider(get_settings().get_preset("minilm"))
+    try:
+        provider = minilm_provider()
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Pinned MiniLM input unavailable: {error}\n")
     report = asyncio.run(
         evaluate(
             histories,
@@ -231,7 +239,8 @@ def main() -> None:
     comparison = _comparison(histories, reference, pass_rows[0]["questions"])
     result = {
         "dataset": args.dataset,
-        "model": report["model"],
+        "model": MODEL_ID,
+        "model_revision": MODEL_REVISION,
         "unit": UNITS[args.dataset],
         "reference_sha256": hashlib.sha256(data).hexdigest(),
         "reference_row_count": len(source),
