@@ -18,7 +18,7 @@ ui/               frontend for the Tauri app
 eval/             evaluation harness and benchmark data tooling
 docs/             design.md (active design), stack/PARKED; archive/ for superseded drafts
 docs/plan/       dated execution plans + ACTIVE.md symlink (created with the first implementation plan)
-.pi/              project-local agents and prompts (segment scout/worker/reviewer, /seg)
+.pi/              project-local agents (segment scout/worker/reviewer); //seg, //seg-run prompts are global (~/.pi/agent/prompts/)
 ```
 
 ## Plan folder
