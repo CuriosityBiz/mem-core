@@ -288,6 +288,21 @@ This applies the [published all@5 cutoff](https://github.com/xiaowu0162/LongMemE
 to the same labeled turns without a context cap. The full release and
 session-level figures use different samples or retrieval units.
 
+### One-command MiniLM scorecard pilot
+
+The macOS warm-cache command completed all four reports. The
+[Ubuntu MiniLM scorecard run](https://github.com/Bowenislandsong/memAI/actions/runs/45876976213)
+includes repeat query timings for all four. The [Ubuntu workflow using the
+final one-command downloader](https://github.com/Bowenislandsong/memAI/actions/runs/45878358689)
+passed with the default deterministic pilot.
+
+| Local MiniLM pilot | Scored | Hit / fractional recall / all @3 | @5 | @10 |
+|---|---:|---:|---:|---:|
+| LongMemEval-S | 6 | 83.33% / 61.11% / 33.33% | 83.33% / 75.00% / 66.67% | 100.00% / 88.89% / 83.33% |
+| LoCoMo-10 | 63 | 41.27% / 41.27% / 41.27% | 57.14% / 57.14% / 57.14% | 73.02% / 73.02% / 73.02% |
+| BEAM 100K | 16 | 75.00% / 41.15% / 12.50% | 75.00% / 47.40% / 25.00% | 75.00% / 52.08% / 31.25% |
+| MemOps longitudinal | 30 | 56.67% / 18.53% / 0.00% | 76.67% / 32.90% / 10.00% | 93.33% / 48.52% / 16.67% |
+
 ## Reproduction platforms
 
 The full unit suite passed on macOS with Python 3.14. GitHub Actions verified
