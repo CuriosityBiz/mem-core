@@ -1,6 +1,7 @@
 """Hand-labeled synthetic histories for temporal retrieval."""
 
 from dataclasses import dataclass
+from typing import Any
 
 ARCHIVE = "2024-12-01T00:00:00Z"
 EARLY = "2025-01-01T00:00:00Z"
@@ -23,6 +24,16 @@ class Evidence:
 
 
 @dataclass(frozen=True)
+class AnswerReference:
+    """Gold QA material used only by the opt-in grader."""
+
+    answer: object
+    rubric: object | None = None
+    question_date: str | None = None
+    source: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
 class Question:
     """Query, gold document IDs, and optional explicit time cutoffs."""
 
@@ -33,6 +44,7 @@ class Question:
     as_of: str | None = None
     as_known_at: str | None = None
     excluded: tuple[str, ...] = ()
+    reference: AnswerReference | None = None
 
 
 @dataclass(frozen=True)

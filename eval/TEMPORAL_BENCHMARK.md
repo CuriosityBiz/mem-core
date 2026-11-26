@@ -93,3 +93,69 @@ limits are three histories per LongMemEval category, two each for LoCoMo and
 BEAM, and six for MemOps. Full runs remove these limits. The jobs report progress
 and upload only evidence IDs, scores and run metadata. The workflow uses public
 downloads and CPU-local embeddings.
+
+### Hosted MiniLM pilot
+
+All four public jobs and the fixture job passed in the [fork's hosted pilot](https://github.com/Bowenislandsong/memAI/actions/runs/45874144929).
+The parallel workflow finished in 3 minutes 56 seconds. MiniLM was pinned to
+Hugging Face revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`.
+
+| Input | Histories | Questions scored | Unresolved | Recall@3 | MRR |
+|---|---:|---:|---:|---:|---:|
+| LongMemEval-S cleaned pilot | 6 | 6 | 0 | 61.11% | 0.639 |
+| LoCoMo-10 pilot | 2 | 63 | 0 | 47.62% | 0.320 |
+| BEAM 100K pilot | 2 | 16 | 0 | 29.69% | 0.427 |
+| MemOps longitudinal pilot | 6 | 30 | 0 | 12.64% | 0.283 |
+
+A separate GitHub Actions push verified the [Phase 2 fixture off/on run](https://github.com/Bowenislandsong/memAI/actions/runs/45874233523).
+The artifacts contain per-question retrieval and exclusions. The workflow
+retains each artifact for 14 days.
+
+## Opt-in answer evaluation
+
+Generate a retrieval JSON report first. Use the same official input path to
+reconstruct the answer contexts. For example, with an already running
+OpenAI-compatible chat endpoint and models you choose:
+
+```sh
+uv run python -m eval.temporal_retrieval --dataset longmemeval \
+  --input eval/data/longmemeval_s_cleaned.json --model minilm \
+  --max-per-category 3 > eval/data/longmemeval-retrieval.json
+
+uv run python -m eval.temporal_qa --dataset longmemeval \
+  --input eval/data/longmemeval_s_cleaned.json \
+  --retrieval eval/data/longmemeval-retrieval.json \
+  --base-url http://127.0.0.1:13305/v1 --answer-model "$ANSWER_MODEL" \
+  --judge-model "$JUDGE_MODEL" --limit 6 --context-window 131072 \
+  > eval/data/longmemeval-qa.json
+```
+
+Use the other dataset names and paths in the public inputs table. Set
+`--judge-base-url` when the judge uses a separate endpoint. The optional
+`TANTU_BENCH_ANSWER_KEY` and `TANTU_BENCH_JUDGE_KEY` environment variables
+configure authentication for each endpoint. Omitting the judge leaves
+model-graded answers unscored. Use `--generate-only` to skip optional grading
+explicitly. `--limit` defaults to five questions. Use `--category` to select
+one category from the retrieval report.
+
+The same answer model, prompt format, temperature and output limit apply to
+each question's retrieved, gold, and full-history arms. The retrieved arm uses
+the exact IDs that fit in the retrieval report. The gold arm uses all labeled
+messages when they fit the same evidence budget. Full history uses the complete
+conversation when it fits the configured model window. The runner skips arms
+that exceed those limits and reports the reason. It estimates model prompt
+length with `cl100k_base` and a small margin for message framing. Configure a
+window suitable for the endpoint's tokenizer. The report includes score deltas
+on the questions scored in both arms.
+
+| Dataset | Grading and export |
+|---|---|
+| LongMemEval | The local binary judge follows the release's temporal and knowledge-update rules. `--official-output-dir` writes per-arm `question_id`/ `hypothesis` JSONL for the [official judge entry point](https://github.com/xiaowu0162/LongMemEval/blob/main/src/evaluation/evaluate_qa.py). |
+| LoCoMo | Uses the [released temporal QA metric](https://github.com/snap-research/locomo/blob/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/task_eval/evaluation.py), Porter-stemmed token F1. Invoke the QA command with `uv run --with nltk==3.9.1 python` to install the optional stemmer for this run. |
+| BEAM | The local judge grades published rubric items and averages coverage. The [authors' evaluation](https://github.com/mohammadtavakoli78/BEAM/tree/b2da22eac88bb0874c64665f13457eb99835774a/src/evaluation) uses task-specific scoring. |
+| MemOps | The local answer judge grades the response against the published rubric. `--official-output-dir` plus `--memops-evidence-dir` (the authors' `generated_result/2-evidence_conversation`) exports structured answers and gold operations for the separate [official operation evaluator](https://github.com/MemTensor/MemOps/blob/312af65e2c7b6d1b70f062ffa8b4cde32aaf6f35/5.5-evaluate_operation_metrics.py). Run its `--input-file` separately for each exported arm and supply the same clean evidence directory with `--evidence-dir`. |
+
+The QA runner was verified offline with a mock backend and actual records from
+all four releases. Model-backed QA and the official MemOps operation diagnostics
+need a configured backend. Default GitHub Actions jobs exercise evidence
+retrieval only.

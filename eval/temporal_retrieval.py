@@ -96,9 +96,11 @@ def baseline_memory(item: Evidence, vector: list[float], model: str) -> Memory:
     )
 
 
-async def hybrid(search: LocalSearch, question: Question) -> list[str]:
+async def hybrid(
+    search: LocalSearch, question: Question, *, k: int = TOP_K
+) -> list[str]:
     """Call the native hybrid path with temporal arguments omitted."""
-    hits, _ = await search.search(question.text, k=TOP_K)
+    hits, _ = await search.search(question.text, k=k)
     return [hit.memory_id for hit in hits]
 
 
@@ -110,12 +112,14 @@ async def evaluate(
     modes: dict[str, Retrieve],
     budget: int,
     progress: bool = False,
+    reference_cutoff: int | None = None,
 ) -> dict[str, object]:
     """Run every mode against the same fresh, isolated index for each history."""
     model = await provider.model_id()
     dim = await provider.dim()
     encoder = get_encoding("cl100k_base")
     runs: dict[str, list[Score]] = {mode: [] for mode in modes}
+    raw_reference: dict[str, list[tuple[bool, bool]]] = {}
     history_count = 0
     unscored_questions = 0
     for history in histories:
@@ -164,8 +168,14 @@ async def evaluate(
                 for mode, retrieve in modes.items():
                     ranked = await retrieve(search, question)
                     runs[mode].append(score(question, ranked, costs, budget))
+                if reference_cutoff is not None:
+                    raw = set(await hybrid(search, question, k=reference_cutoff))
+                    gold = set(question.gold)
+                    raw_reference.setdefault(question.category, []).append(
+                        (bool(raw & gold), gold.issubset(raw))
+                    )
 
-    return {
+    report: dict[str, object] = {
         "histories": history_count,
         "unscored_questions": unscored_questions,
         "model": model,
@@ -174,6 +184,26 @@ async def evaluate(
         "token_budget": budget,
         "runs": {mode: _report(rows) for mode, rows in runs.items()},
     }
+    if reference_cutoff is not None:
+
+        def summarize_raw(values: list[tuple[bool, bool]]) -> dict[str, float]:
+            return {
+                "questions": len(values),
+                f"recall_any@{reference_cutoff}": mean(
+                    any_hit for any_hit, _ in values
+                ),
+                f"recall_all@{reference_cutoff}": mean(
+                    all_hit for _, all_hit in values
+                ),
+            }
+
+        report["longmemeval_raw_turn_recall"] = {
+            "overall": summarize_raw(
+                [pair for rows in raw_reference.values() for pair in rows]
+            ),
+            "categories": {k: summarize_raw(v) for k, v in raw_reference.items()},
+        }
+    return report
 
 
 def _report(rows: list[Score]) -> dict[str, object]:
@@ -211,6 +241,12 @@ def main() -> None:
     )
     parser.add_argument("--max-per-category", type=int, help="LongMemEval pilot only")
     parser.add_argument(
+        "--reference-cutoff",
+        type=int,
+        choices=(5, 10),
+        help="Also score unbudgeted LongMemEval turn any/all recall at this cutoff",
+    )
+    parser.add_argument(
         "--progress", action="store_true", help="Log progress to stderr"
     )
     parser.add_argument("--model", choices=("fake", "minilm"), default="fake")
@@ -224,6 +260,9 @@ def main() -> None:
         args.max_per_category < 1 or args.dataset != "longmemeval"
     ):
         parser.error("--max-per-category requires a positive LongMemEval limit")
+
+    if args.reference_cutoff is not None and args.dataset != "longmemeval":
+        parser.error("--reference-cutoff is only supported for LongMemEval")
 
     provider: EmbeddingProvider
     if args.model == "minilm":
@@ -250,6 +289,7 @@ def main() -> None:
             modes={"hybrid": hybrid},
             budget=budget,
             progress=args.progress,
+            reference_cutoff=args.reference_cutoff,
         )
     )
     print(json.dumps({"dataset": args.dataset, **report}, indent=2))

@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from eval.temporal_fixtures import Evidence, History, Question
+from eval.temporal_fixtures import AnswerReference, Evidence, History, Question
 
 LONGMEM_TYPES = {"temporal-reasoning", "knowledge-update"}
 BEAM_TYPES = {
@@ -73,6 +73,9 @@ def longmemeval(
             category,
             row["question"],
             tuple(gold) if flagged_sessions == answer_sessions else (),
+            reference=AnswerReference(
+                row.get("answer"), question_date=row.get("question_date")
+            ),
         )
         yield _history(evidence, [question])
 
@@ -101,6 +104,7 @@ def locomo(path: Path) -> Iterator[History]:
                     for item in re.split(r"[\s;,]+", label.strip())
                     if item
                 ),
+                reference=AnswerReference(probe.get("answer")),
             )
             for i, probe in enumerate(row["qa"], 1)
             if probe["category"] == 2
@@ -139,6 +143,10 @@ def beam(path: Path) -> Iterator[History]:
                         category,
                         probe["question"],
                         gold,
+                        reference=AnswerReference(
+                            probe.get("answer", probe.get("ideal_answer")),
+                            probe.get("rubric"),
+                        ),
                     )
                 )
         yield _history(evidence, questions)
@@ -184,6 +192,16 @@ def memops(path: Path) -> Iterator[History]:
                     probe["evaluation_category"],
                     probe["question"],
                     tuple(dict.fromkeys(gold)),
+                    reference=AnswerReference(
+                        probe.get("expected_answer"),
+                        probe.get("judge_rubric"),
+                        source={
+                            **probe,
+                            "source_file": file.name,
+                            "operation_type": row.get("operation_type"),
+                            "target_fact": row.get("target_fact"),
+                        },
+                    ),
                 )
             )
         yield _history(evidence, questions)
