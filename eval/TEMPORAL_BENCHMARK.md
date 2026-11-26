@@ -27,15 +27,15 @@ releases.
 
 | Dataset | Download and license | Evidence measured |
 |---|---|---|
-| LongMemEval-S cleaned | [Official release at `98d7416`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/blob/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json), MIT. SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`. [Benchmark and format](https://github.com/xiaowu0162/LongMemEval). | Non-abstention temporal reasoning and knowledge update. Turn flags within published answer sessions identify gold; repeated filler session IDs gain a position prefix. |
+| LongMemEval-S cleaned | [Official release at `98d7416`](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/blob/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json), MIT. SHA-256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`. [Benchmark and format](https://github.com/xiaowu0162/LongMemEval). | Non-abstention temporal reasoning and knowledge update. Turn flags within published answer sessions identify gold. Repeated filler session IDs gain a position prefix. |
 | LoCoMo-10 | [Official `locomo10.json` at `3eb6f2c`](https://github.com/snap-research/locomo/blob/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/data/locomo10.json), [CC BY-NC 4.0](https://github.com/snap-research/locomo/blob/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/LICENSE.txt). [Paper](https://aclanthology.org/2024.acl-long.747/). | Temporal category (2), using labeled dialogue turns. |
 | BEAM 100K | [Official `chats/100K` at `b2da22e`](https://github.com/mohammadtavakoli78/BEAM/tree/b2da22eac88bb0874c64665f13457eb99835774a/chats/100K), [CC BY-SA 4.0](https://huggingface.co/datasets/Mohammadta/BEAM). [Paper](https://arxiv.org/abs/2510.27246). | Temporal reasoning, knowledge update, event ordering and contradiction resolution, using `source_chat_ids` mapped to message IDs. Only each conversation's `chat.json` and `probing_questions/probing_questions.json` are needed. |
 | MemOps longitudinal | [Official injected histories at `312af65`](https://github.com/MemTensor/MemOps/tree/312af65e2c7b6d1b70f062ffa8b4cde32aaf6f35/generated_result/4-inject_evidence_with_distractors), [release repository license (MIT)](https://github.com/MemTensor/MemOps/blob/312af65e2c7b6d1b70f062ffa8b4cde32aaf6f35/LICENSE). The authors also acknowledge UltraChat as carrier text. [Paper](https://arxiv.org/abs/2607.12893). | Turn provenance coverage for all six longitudinal probe categories. Gold quotes must resolve once within the marked injected carrier segment. |
 
 Pass `--model minilm` to select the existing local sentence-transformers preset
 (`sentence-transformers/all-MiniLM-L6-v2`). The provider can truncate embedding
-inputs at its model window; full evidence text is still indexed by FTS5 and used
-for context accounting. The default fake provider exercises the pipeline and
+inputs at its model window. FTS5 indexes the full text, and token accounting
+uses that same full text. The default fake provider exercises the pipeline and
 permits comparison to the fixture baseline.
 
 ```sh
@@ -47,8 +47,8 @@ uv run python -m eval.temporal_retrieval --dataset memops --input eval/data/4-in
 
 Choose `--max-per-category 3` for LongMemEval or `--max-histories N` for a
 bounded pilot. Session dates are observation metadata. The public runs leave
-the time filters off because publication timestamps do not label fact validity
-or when Tantu gained or expired a memory.
+the time filters off because these timestamps carry observation metadata alone.
+The fixtures supply explicit validity and system-knowledge timestamps.
 
 ## Measured baseline with deterministic vectors
 
@@ -61,7 +61,7 @@ or when Tantu gained or expired a memory.
 | MemOps all longitudinal histories | 403 | 1,998 | 8 | 12.19% | 0.211 | 343 |
 
 Each public row covers the full named slice. The unresolved column counts
-selected questions whose complete gold evidence could not be mapped. It excludes
+selected questions with incomplete evidence mappings. It excludes
 questions filtered out by category or abstention. On LongMemEval, temporal
 reasoning scored 43.68% (107 questions), and knowledge update scored 40.71%
 (70 questions). The fixture groups scored 100% (event time), 100% (knowledge
@@ -99,6 +99,15 @@ limits are three histories per LongMemEval category, two each for LoCoMo and
 BEAM, and six for MemOps. Full runs remove these limits. The jobs report progress
 and upload only evidence IDs, scores and run metadata. The workflow uses public
 downloads and CPU-local embeddings.
+
+### Hosted full deterministic run
+
+The [full GitHub Actions run](https://github.com/Bowenislandsong/memAI/actions/runs/45875425938)
+passed all five jobs in 3 minutes 3 seconds. It covered all 2,652 resolved
+public questions across the named slices, plus the seven fixtures. Hosted and
+local evidence recall, MRR, and exclusion counts matched on every dataset.
+One LoCoMo query returned a different distractor across the two environments.
+Its evidence score was unchanged.
 
 ### Hosted MiniLM pilot
 
