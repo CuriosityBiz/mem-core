@@ -14,7 +14,8 @@ from pathlib import Path
 from statistics import mean
 from tempfile import TemporaryDirectory
 
-from eval.metrics import tokens_loaded
+from tiktoken import get_encoding
+
 from eval.temporal_datasets import LOADERS, longmemeval
 from eval.temporal_fixtures import EARLY, FIXTURES, Evidence, History, Question
 from tantu_core.embedding.fake_provider import FakeEmbedder
@@ -113,6 +114,7 @@ async def evaluate(
     """Run every mode against the same fresh, isolated index for each history."""
     model = await provider.model_id()
     dim = await provider.dim()
+    encoder = get_encoding("cl100k_base")
     runs: dict[str, list[Score]] = {mode: [] for mode in modes}
     history_count = 0
     unscored_questions = 0
@@ -145,7 +147,7 @@ async def evaluate(
                 with store.tx():
                     for item, embedding in zip(batch, embeddings, strict=True):
                         await store.append(memory(item, embedding, model))
-                        costs[item.id] = tokens_loaded([item.text])
+                        costs[item.id] = len(encoder.encode_ordinary(item.text))
                 for item, embedding in zip(batch, embeddings, strict=True):
                     await vector.index_memory(
                         item.id, embedding, project=PROJECT, topic_id=PROJECT

@@ -31,8 +31,6 @@ jobs:
     name: Temporal fixtures
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,6 +46,8 @@ jobs:
           done < <(sed -nE 's/^name = "((cuda-|nvidia-)[^"]+|triton)"$/\1/p' uv.lock | sort -u)
           uv sync --locked --no-dev "${skip[@]}"
       - name: Score fixtures on the checked-out revision
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
         run: |
           if test -f eval/temporal_phase2.py; then
             uv run --no-sync python -m eval.temporal_phase2 > fixtures.json
@@ -78,8 +78,6 @@ jobs:
       DATASET: ${{ matrix.dataset }}
       BENCHMARK_SCOPE: ${{ inputs.scope || 'pilot' }}
       MODEL: ${{ inputs.model || 'minilm' }}
-      TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
-      DYNACONF_CACHE_DIR: ${{ runner.temp }}/models
       OMP_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
       MODEL_REVISION: 1110a243fdf4706b3f48f1d95db1a4f5529b4d41
@@ -103,6 +101,8 @@ jobs:
           fi
       - name: Download the pinned local embedding model
         if: env.MODEL == 'minilm'
+        env:
+          DYNACONF_CACHE_DIR: ${{ runner.temp }}/models
         run: |
           uv run --no-sync python - <<'PY'
           import os
@@ -161,6 +161,8 @@ jobs:
       - name: Score labeled evidence
         env:
           DATA_INPUT: ${{ steps.data.outputs.input }}
+          DYNACONF_CACHE_DIR: ${{ runner.temp }}/models
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
           HF_HUB_OFFLINE: '1'
         run: |
           args=()
