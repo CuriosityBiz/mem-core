@@ -21,6 +21,17 @@ no gate, metrics additionally stratified per ``answer_model_family``
 placement write-cost measurement (layer-4 ``place_all`` measured on a
 fresh store fed the same corpus).
 
+Core variants (segment 2.5.1): ``--variant hybrid --variant +as-of``
+run on a ``tantu_core`` ``LocalSearch`` built from the corpus
+(records may carry an ``event_from`` ISO field) — ``hybrid`` is the
+no-temporal-filter baseline, ``+as-of`` applies the per-question
+``as_of`` from the ``--as-of`` sidecar (fake-embedder smoke support;
+real slice runs belong to segment 2.6)::
+
+    python -m eval.run_eval --model fake --variant hybrid \
+        --variant +as-of --as-of data/as_of.json \
+        --dataset data/qa.json --corpus data/corpus.json
+
 Embedding model: pass one of :data:`_MODEL_REGISTRY`'s short names via
 ``--model``.  When ``--model`` is omitted the pinned default
 :data:`DEFAULT_MODEL` is used.  The pin (and its evidence — the real
@@ -39,7 +50,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -47,6 +60,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, overload
 
+from eval.adapter_longmemeval import append_records, open_lmes_store
 from eval.fake_embedder import FakeEmbedder
 from eval.layer1 import Layer1Retriever, _sync_call
 from eval.layer2 import Layer2Retriever
@@ -60,10 +74,14 @@ from eval.qa_pairs import QAPair, load_qa_pairs
 from eval.room import Room
 from eval.spatial_store import MemoryStore
 from tantu_core.config import EmbeddingPreset
+from tantu_core.embedding.fake_provider import FakeEmbedder as CoreFakeEmbedder
 from tantu_core.embedding.sentence_transformers_provider import (
     SentenceTransformersProvider,
 )
+from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
 from tantu_core.ports import EmbeddingProvider
+from tantu_core.search import LocalSearch
+from tantu_core.storage.relational_store import RelationalStore
 from tantu_core.types import Hit, Memory
 
 # ---------------------------------------------------------------------------
@@ -206,6 +224,33 @@ _VARIANT_REGISTRY: dict[str, type] = {
 
 Values must be retriever classes accepting ``(provider, store, *, k, scope)``
 and conforming to :class:`~eval.metrics.RetrievalCallable`.
+
+Two pseudo-variants bypass the registry and run on a ``tantu_core``
+``LocalSearch`` (see :data:`_CORE_VARIANTS`): the ``hybrid`` baseline
+and the ``+as-of`` temporal variant (segment 2.5.1 — smoke support;
+real slice runs belong to 2.6).
+"""
+
+# ---------------------------------------------------------------------------
+# Core variants — tantu_core LocalSearch (hybrid / +as-of)
+# ---------------------------------------------------------------------------
+
+_CORE_VARIANTS: dict[str, str] = {
+    "hybrid": (
+        "tantu_core LocalSearch — vector+FTS legs, RRF fusion, no temporal filter"
+    ),
+    "+as-of": (
+        "same store and fusion as hybrid, plus the per-question as_of "
+        "temporal filter (requires --as-of sidecar)"
+    ),
+}
+"""Registry-exempt variants built flag-wise (segment 2.5.1).
+
+The sync spatial layers (1-7) cannot take ``as_of`` — the temporal
+gate lives in ``tantu_core.search.LocalSearch``.  These variants build
+a fresh ``RelationalStore`` + ``LocalSearch`` from the corpus (with
+optional ``event_from`` fields) instead of running a registry class
+on the eval ``MemoryStore``.
 """
 
 # ---------------------------------------------------------------------------
@@ -412,6 +457,228 @@ def _measure_placement(
         )
     finally:
         placement_store.close()
+
+
+# ---------------------------------------------------------------------------
+# Core variants — corpus ingestion onto tantu_core + LocalSearch
+# ---------------------------------------------------------------------------
+
+
+def _load_as_of_sidecar(path: Path, qa_pairs: list[QAPair]) -> dict[str, str]:
+    """Load the ``as_of`` sidecar and join it to *qa_pairs* by question.
+
+    The sidecar is a JSON array of ISO strings **index-aligned** with
+    the QA pairs array (``QAPair`` carries no question id).  Returns a
+    question-text → ``as_of`` map; duplicate question texts are an
+    error (the join would be ambiguous).
+
+    Raises:
+        ValueError: On a non-array sidecar, length mismatch,
+            non-string entries, or duplicate question texts.
+    """
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise ValueError("as_of sidecar must be a JSON array of ISO strings")
+    if len(entries) != len(qa_pairs):
+        raise ValueError(
+            f"as_of sidecar has {len(entries)} entries for {len(qa_pairs)} "
+            "QA pairs — sidecar must be index-aligned with the dataset"
+        )
+    as_of_map: dict[str, str] = {}
+    for pair, entry in zip(qa_pairs, entries):
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("as_of sidecar entries must be non-empty ISO strings")
+        if pair["question"] in as_of_map:
+            raise ValueError(
+                "duplicate question text in dataset — as_of sidecar join is ambiguous"
+            )
+        as_of_map[pair["question"]] = entry.strip()
+    return as_of_map
+
+
+def _ingest_corpus_core(
+    corpus_path: Path,
+    provider: EmbeddingProvider,
+    db_path: Path,
+    *,
+    dim: int,
+    model_id: str,
+) -> tuple[RelationalStore, dict[str, str]]:
+    """Ingest the corpus onto a wired ``tantu_core`` store (segment 2.5.1).
+
+    Same record schema as :func:`_ingest_corpus` (``{id, content}``)
+    plus an optional ``event_from`` ISO field per record — the
+    +``as_of`` variant filters on it (records without it have NULL
+    ``event_from`` and are never filtered by the temporal gate).
+    Uses :func:`eval.adapter_longmemeval.open_lmes_store` wiring and
+    :func:`eval.adapter_longmemeval.append_records` (RelationalStore →
+    SqliteVecIndex → FTS5, direct ``Memory`` appends — the Storer
+    never sets ``event_from``).
+
+    Returns:
+        ``(store, id_map)`` — the wired ``RelationalStore`` (caller
+        closes it) and the corpus-id → memory-id map.
+    """
+    records = json.loads(corpus_path.read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError("corpus file must contain a JSON array")
+    store, vector_index = open_lmes_store(
+        db_path, dim=dim, project="eval", topic_id="corpus"
+    )
+    id_map = append_records(
+        store,
+        vector_index,
+        provider,
+        records,
+        id_prefix="corpus:",
+        project="eval",
+        topic_id="corpus",
+        model_id=model_id,
+    )
+    return store, id_map
+
+
+def _run_core_variant(
+    search: LocalSearch,
+    store: RelationalStore,
+    qa_pairs: list[QAPair],
+    k: int,
+    id_map: dict[str, str],
+    variant_name: str,
+    dataset_tag: str,
+    model_id: str,
+    as_of_map: dict[str, str] | None,
+) -> MetricReport:
+    """Run one core variant (``hybrid`` / ``+as-of``) through LocalSearch.
+
+    Mirrors :func:`_run_variant`'s contract (translate hits via the
+    reverse id_map, count tokens via ``content_lookup``, append a
+    RESULTS.md row) but retrieves through async ``LocalSearch.search``
+    bridged sync via ``eval.layer1._sync_call`` — with the per-question
+    ``as_of`` when *as_of_map* is provided.
+    """
+    reverse_map = {v: key for key, v in id_map.items()}
+
+    def wrapped_retrieve(pair: QAPair) -> list[Hit]:
+        as_of = as_of_map.get(pair["question"]) if as_of_map is not None else None
+        hits, _ = _sync_call(search.search, pair["question"], k=k, as_of=as_of)
+        return [
+            Hit(
+                memory_id=reverse_map.get(h.memory_id, h.memory_id),
+                score=h.score,
+                rank=h.rank,
+            )
+            for h in hits
+        ]
+
+    def content_lookup(memory_id: str) -> str | None:
+        mem = _sync_call(store.find_memory, id_map.get(memory_id, memory_id))
+        return mem.content if mem else None
+
+    report = batch_eval(qa_pairs, wrapped_retrieve, content_lookup=content_lookup, k=k)
+
+    timings = report.timings
+    mean_latency = sum(t.total for t in timings) / len(timings) if timings else 0.0
+
+    _append_results(
+        RESULTS_PATH,
+        model_id=model_id,
+        variant=variant_name,
+        dataset_tag=dataset_tag,
+        report=report,
+        mean_latency=mean_latency,
+    )
+    print(f"variant={variant_name} recall@{k}={report.recall:.4f} mrr={report.mrr:.4f}")
+    return report
+
+
+def _run_core_variants(
+    args: argparse.Namespace,
+    provider: EmbeddingProvider,
+    model_id: str,
+    dim: int,
+) -> int:
+    """Run the core-variant flow: ``hybrid`` baseline vs ``+as-of``.
+
+    Builds a throwaway file-backed ``tantu_core`` store from the
+    corpus, then runs each named core variant (``hybrid`` first, then
+    ``+as-of`` per ``--variant`` order) and applies the same gate as
+    the layer flow when two variants are named.
+    """
+    if any(v not in _CORE_VARIANTS for v in args.variant):
+        print(
+            "error: core variants (hybrid, +as-of) cannot be mixed with "
+            "layer variants in one run"
+        )
+        return 2
+    if args.stratify:
+        print("error: --stratify is not supported with core variants")
+        return 2
+    if "+as-of" in args.variant and args.as_of is None:
+        print("error: variant '+as-of' requires --as-of (sidecar JSON)")
+        return 2
+
+    # LocalSearch needs the async tantu_core provider protocol; the
+    # eval FakeEmbedder is sync.  Swap it for the tantu_core fake
+    # (same deterministic MD5-seeded unit vectors).
+    if model_id == "fake":
+        provider = CoreFakeEmbedder(dim=dim)
+
+    qa_pairs = load_qa_pairs(args.dataset)
+    try:
+        as_of_map = (
+            _load_as_of_sidecar(args.as_of, qa_pairs)
+            if args.as_of is not None
+            else None
+        )
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    tmp_dir = tempfile.mkdtemp(prefix="tantu_eval_core_")
+    store: RelationalStore | None = None
+    try:
+        store, id_map = _ingest_corpus_core(
+            args.corpus,
+            provider,
+            Path(tmp_dir) / "core.db",
+            dim=dim,
+            model_id=model_id,
+        )
+        search = LocalSearch(
+            provider,
+            store,
+            RRFFusionPolicy(),
+            embedder_id=model_id,
+            top_k=args.k,
+        )
+        dataset_tag = args.dataset.stem
+        reports = [
+            _run_core_variant(
+                search,
+                store,
+                qa_pairs,
+                args.k,
+                id_map,
+                variant_name,
+                dataset_tag,
+                model_id,
+                as_of_map if variant_name == "+as-of" else None,
+            )
+            for variant_name in args.variant
+        ]
+
+        if len(reports) == 2:
+            if reports[1].recall >= reports[0].recall:
+                print("gate: PASS (new >= baseline)")
+                return 0
+            print("gate: FAIL (new < baseline)")
+            return 1
+        return 0
+    finally:
+        if store is not None:
+            store.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -681,6 +948,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to corpus JSON file (array of {id, content} records)",
     )
     parser.add_argument(
+        "--as-of",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the as_of sidecar JSON (array of ISO strings "
+            "index-aligned with the dataset). Required by the '+as-of' "
+            "variant; ignored otherwise."
+        ),
+    )
+    parser.add_argument(
         "--stratify",
         action="store_true",
         help=(
@@ -716,6 +993,14 @@ def main(argv: list[str] | None = None) -> int:
             preset=preset,
             cache_dir=ST_CACHE_DIR,
         )
+
+    if args.as_of is not None and not any(v in _CORE_VARIANTS for v in args.variant):
+        print("error: --as-of is only used by the '+as-of' variant")
+        return 2
+
+    # --- core variants (tantu_core LocalSearch; +as_of temporal) ----------
+    if any(v in _CORE_VARIANTS for v in args.variant):
+        return _run_core_variants(args, provider, model_id, registry_dim)
 
     # --- construct store (shared across variants for fair comparison) ---------
     store = MemoryStore(dim=registry_dim)
