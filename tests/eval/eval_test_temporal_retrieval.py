@@ -5,7 +5,7 @@ from pathlib import Path
 
 from eval.temporal_datasets import beam, locomo, longmemeval, memops
 from eval.temporal_fixtures import Question
-from eval.temporal_retrieval import score, scorecard_at_k
+from eval.temporal_retrieval import score, scorecard_at_k, summarize_latency
 
 
 def _write(path: Path, data: object) -> Path:
@@ -49,6 +49,12 @@ def test_scorecard_cutoffs_share_one_budgeted_ranking() -> None:
             "all_evidence": 0.5,
         }
     )
+
+
+def test_latency_percentiles() -> None:
+    """Report the median and nearest-rank p95 in milliseconds."""
+    report = summarize_latency([float(n) for n in reversed(range(1, 21))])
+    assert report == {"n": 20, "p50_ms": 10.5, "p95_ms": 19}
 
 
 def test_longmemeval_labels_use_session_and_turn(tmp_path: Path) -> None:

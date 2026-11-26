@@ -5,14 +5,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import platform
 import sys
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from itertools import islice
+from math import ceil
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 from tiktoken import get_encoding
 
@@ -30,6 +34,7 @@ from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
 TOP_K = 3
 SCORECARD_CUTOFFS = (3, 5, 10)
 SCORECARD_DEPTH = max(SCORECARD_CUTOFFS)
+LATENCY_K = 5
 FIXTURE_BUDGET = 128
 PUBLIC_BUDGET = 4096
 RRF_K = 61
@@ -59,6 +64,14 @@ class Score:
     recall: float
     reciprocal_rank: float
     tokens: int
+
+
+@dataclass(frozen=True)
+class TimedQuery:
+    """One warmed search call and its native ranked IDs."""
+
+    elapsed_ms: float
+    ranked: list[str]
 
 
 def score(
@@ -126,6 +139,7 @@ async def evaluate(
     progress: bool = False,
     evidence_unit: str = EVIDENCE_UNITS["fixtures"],
     reference_cutoff: int | None = None,
+    latency_repeats: int = 0,
 ) -> dict[str, object]:
     """Run every mode against the same fresh, isolated index for each history."""
     model = await provider.model_id()
@@ -133,6 +147,9 @@ async def evaluate(
     encoder = get_encoding("cl100k_base")
     runs: dict[str, list[Score]] = {mode: [] for mode in modes}
     scorecard: dict[str, list[Score]] = {mode: [] for mode in modes}
+    timed: dict[str, list[dict[str, TimedQuery]]] = {
+        mode: [{} for _ in range(latency_repeats)] for mode in modes
+    }
     raw_reference: dict[str, list[tuple[bool, bool]]] = {}
     history_count = 0
     unscored_questions = 0
@@ -193,6 +210,16 @@ async def evaluate(
                         (bool(raw & gold), gold.issubset(raw))
                     )
 
+            # Both retrieval paths have already run on this history. Time
+            # complete query calls after warmup, outside scoring and writes.
+            for mode, retrieve in modes.items():
+                for pass_rows in timed[mode]:
+                    for question in history.questions:
+                        query_started = perf_counter()
+                        ranked = await retrieve(search, question, LATENCY_K)
+                        elapsed_ms = (perf_counter() - query_started) * 1000
+                        pass_rows[question.id] = TimedQuery(elapsed_ms, ranked)
+
     report: dict[str, object] = {
         "histories": history_count,
         "unscored_questions": unscored_questions,
@@ -231,7 +258,40 @@ async def evaluate(
             ),
             "categories": {k: summarize_raw(v) for k, v in raw_reference.items()},
         }
+    if latency_repeats:
+        report["latency"] = {
+            "k": LATENCY_K,
+            "runner": platform.platform(),
+            "architecture": platform.machine(),
+            "logical_cpus": os.process_cpu_count(),
+            "omp_num_threads": os.getenv("OMP_NUM_THREADS"),
+            "mkl_num_threads": os.getenv("MKL_NUM_THREADS"),
+            "scope": "Warm complete search call, including query embedding",
+            "p95": "nearest rank",
+            "modes": {
+                mode: [
+                    {
+                        **summarize_latency(
+                            [row.elapsed_ms for row in samples.values()]
+                        ),
+                        "questions": {qid: asdict(row) for qid, row in samples.items()},
+                    }
+                    for samples in passes
+                ]
+                for mode, passes in timed.items()
+            },
+        }
     return report
+
+
+def summarize_latency(samples: list[float]) -> dict[str, float]:
+    """Summarize a nonempty per-query pass in milliseconds."""
+    ordered = sorted(samples)
+    return {
+        "n": len(ordered),
+        "p50_ms": median(ordered),
+        "p95_ms": ordered[ceil(0.95 * len(ordered)) - 1],
+    }
 
 
 def _report(rows: list[Score]) -> dict[str, object]:
@@ -306,8 +366,16 @@ def main() -> None:
     parser.add_argument(
         "--progress", action="store_true", help="Log progress to stderr"
     )
+    parser.add_argument(
+        "--latency-repeats",
+        type=int,
+        default=0,
+        help="Number of warm query-only passes at native k=5",
+    )
     parser.add_argument("--model", choices=("fake", "minilm"), default="fake")
     args = parser.parse_args()
+    if args.latency_repeats < 0:
+        parser.error("--latency-repeats must be non-negative")
     if (args.input is None) != (args.dataset == "fixtures"):
         parser.error("--input is required exactly when using a public dataset")
     if args.max_histories is not None and args.max_histories < 1:
@@ -348,6 +416,7 @@ def main() -> None:
             progress=args.progress,
             evidence_unit=EVIDENCE_UNITS[args.dataset],
             reference_cutoff=args.reference_cutoff,
+            latency_repeats=args.latency_repeats,
         )
     )
     print(json.dumps({"dataset": args.dataset, **report}, indent=2))

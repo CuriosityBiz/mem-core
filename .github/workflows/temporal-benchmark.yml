@@ -167,6 +167,7 @@ jobs:
           HF_HUB_OFFLINE: '1'
         run: |
           args=()
+          if [[ "$MODEL" == minilm ]]; then args+=(--latency-repeats 2); fi
           if [[ "$BENCHMARK_SCOPE" == pilot ]]; then
             case "$DATASET" in
               longmemeval) args+=(--max-per-category 3) ;;
@@ -181,7 +182,8 @@ jobs:
             report.json > "$DATASET.json"
           jq '{dataset, scope, model, histories, unscored_questions, evidence_unit,
                token_budget, scorecard_policy,
-               runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall}))}' "$DATASET.json" \
+               runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall})),
+               latency: (.latency | if . then .modes |= map_values(map(del(.questions))) else null end)}' "$DATASET.json" \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
