@@ -1,5 +1,10 @@
 <!-- bench-vector: thresholds pinned before first measured run -->
 
+## Temporal evidence retrieval
+
+See [the temporal benchmark](TEMPORAL_BENCHMARK.md) for the fixture baseline,
+four public-data retrieval runs, and the opt-in answer evaluation.
+
 ## Vector gate-2 benchmark (segment 0.15)
 
 Thresholds — constants in `eval/bench_vector.py`, pinned **before**

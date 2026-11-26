@@ -85,8 +85,14 @@ and judge and multi-run variance.
 
 ## GitHub Actions
 
-Run **Temporal benchmark** manually after the workflow is present on the
-repository's default branch. Choose `pilot` or `full` and `minilm` or `fake`.
+Run **Temporal benchmark** with `pilot` or `full` and `minilm` or `fake`.
+The workflow UI can expose manual dispatch after integration into the default
+branch. The fork also accepted a dispatch to the existing benchmark branch:
+
+```sh
+gh workflow run temporal-benchmark.yml -R Bowenislandsong/memAI \
+  --ref codex/temporal-retrieval-baseline -f scope=full -f model=fake
+```
 A push to the dedicated baseline branch runs the MiniLM pilot and fixtures.
 The Phase 2 comparison branch push runs its fixture off/on pair. Public pilot
 limits are three histories per LongMemEval category, two each for LoCoMo and
@@ -110,6 +116,26 @@ Hugging Face revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`.
 A separate GitHub Actions push verified the [Phase 2 fixture off/on run](https://github.com/Bowenislandsong/memAI/actions/runs/45874233523).
 The artifacts contain per-question retrieval and exclusions. The workflow
 retains each artifact for 14 days.
+
+### Full local MiniLM runs and LongMemEval reference metric
+
+| Completed local MiniLM slice | Histories | Scored | Unresolved | Recall@3 | MRR |
+|---|---:|---:|---:|---:|---:|
+| LoCoMo-10 temporal | 10 | 320 | 1 | 38.72% | 0.297 |
+| BEAM 100K selected categories | 20 | 157 | 3 | 45.88% | 0.642 |
+
+BEAM event-ordering evidence recall was 3.21% on 37 resolved questions.
+LongMemEval and MemOps MiniLM are reported as hosted pilots. Their six-history
+scoring steps took 3:27 and 3:23 respectively. A linear projection for the
+403-history MemOps slice exceeds the hosted full-job cap of two hours. The
+full deterministic runs cover both corpora.
+
+An extra local MiniLM run over the same six LongMemEval pilot questions gave
+raw turn any@5 of 83.33% (5/6) and all@5 of 66.67% (4/6). Use
+`--model minilm --max-per-category 3 --reference-cutoff 5` to reproduce.
+This applies the [published all@5 cutoff](https://github.com/xiaowu0162/LongMemEval/blob/main/src/evaluation/print_retrieval_metrics.py)
+to the same labeled turns without a context cap. The full release and
+session-level figures use different samples or retrieval units.
 
 ## Opt-in answer evaluation
 
