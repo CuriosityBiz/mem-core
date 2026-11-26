@@ -173,6 +173,11 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 **Verify:** hybrid baseline vs +`as_of` semantics, same embedding model, same token budget, multi-run variance; result appended to `eval/RESULTS.md`.
 **Gate:** temporal slice improves ≥10pp over the hybrid baseline → Stage D proceeds. Fail → time layers stay schema-only (provenance remains useful), `/seg-run 2` stops, cut decision recorded like Phase 0's.
 
+**2.6.1 Eval embedding persistence + throughput** `*(depends: 2.6)*`
+**Files:** `eval/run_lmes_temporal.py`, `eval/runner_core.py` (edits to 2.6's own new files), `eval/RESULTS.md` (protocol note, append-only). Eval-only; no `src/` changes.
+**Verify:** the ingested slice store persists to a cache path (keyed by engine + model id + corpus fingerprint) and is reused across runner invocations — a second invocation performs ZERO embedding calls (verified by server-request count, not wall clock); corpus/model change invalidates the cache and rebuilds; batch-size and HTTP-timeout guards hold for the longest sessions (max ≈ 20k tokens per session); fake-embedder smoke green; full suite green; RESULTS.md records the persistence design plus one-time vs cached timings from a real lemonade-embed invocation.
+**Notes:** motivated by 2.6's real run — the slice corpus is ~23.7M tokens (9,086 sessions, mean ≈ 2.6k tokens); single-stream GGUF prefill at ~6–10k tok/s makes first ingestion ≈ 40–70 min. 2.6 already landed embed-once-within-a-run; this segment amortizes ingestion ACROSS invocations (re-runs, reviewer reproductions, later slices). Out of scope, parked not absorbed: parallel HTTP prefill requests (`src/` provider change), turn-level chunking (contradicts the recorded session-level chunking decision). Not a stage gate — runs regardless of 2.6's gate outcome; Stage D remains gated on 2.6 alone.
+
 ### Stage D — Dependencies + status (one traversal, no LLM)
 
 **2.7 Claim schema + strand vocabulary** `*(depends: 2.6 gate PASS)*`
