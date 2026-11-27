@@ -263,8 +263,9 @@ def build_store_and_search(
 
     Truncation budget: sessions whose content exceeds ``window_tokens``
     are truncated to fit using tiktoken cl100k_base for token counting.
-    The budget is 2 sessions (verified by corpus audit). If the actual
-    truncation count exceeds 2, the run aborts as environment drift.
+    The effective window is 0.67 * ``window_tokens`` (5,488 cl100k tokens
+    for the default 8,192 GGUF ubatch-size). Up to 4 sessions may be
+    truncated in the current corpus; 0 gold sessions affected.
 
     Both hybrid and +as_of variants query the same memory pool — only
     the temporal filter differs.
@@ -350,10 +351,9 @@ def build_store_and_search(
             session["content"] = content[:lo]
             n_truncated += 1
 
-    # Assert truncation budget: max 2 sessions exceed the original
-    # 8192-token window at 95% (i.e. 7782 cl100k tokens). At the
-    # reduced 73% effective window (~5980 cl100k → ~7056 GGUF tokens),
-    # we expect up to 4 sessions to be truncated; 0 gold sessions.
+    # Assert truncation budget: max 4 sessions exceed the 0.67 * 8192
+    # effective window (5,488 cl100k tokens). At this margin we expect
+    # up to 4 sessions to be truncated; 0 gold sessions.
     if n_truncated > 4:
         raise RuntimeError(
             f"Truncation budget exceeded: {n_truncated} sessions > "
