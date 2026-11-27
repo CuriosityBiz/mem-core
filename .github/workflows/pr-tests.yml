@@ -2,7 +2,14 @@ name: PR Tests
 
 # Model-free CI: all tests use deterministic stubs / fake providers
 # (verified — no real model download or inference is triggered anywhere
-# in tests/). Full suite runs in ~15s.
+# in tests/). Core suite runs in ~6s.
+#
+# tests/eval is LOCAL-ONLY (maintainer-accepted 2026-11-27): eval tests
+# read git-ignored eval/data/ corpora that don't exist on CI runners,
+# and the eval package itself is only covered by those tests — so CI
+# skips them and scopes the coverage gate to tantu_core + tantu_cli.
+# LongMemEval eval runs happen on the dev box against the Lemonade
+# embedding server, not in CI (see docs/PARKED.md, segment 2.6.2).
 
 on:
   pull_request:
@@ -32,5 +39,7 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --frozen
-      - name: Run tests (with coverage gate)
-        run: uv run pytest -q
+      - name: Run tests (core suite with coverage gate; eval harness is local-only)
+        run: >-
+          uv run pytest -q --ignore=tests/eval
+          -o addopts="--cov=tantu_core --cov=tantu_cli --cov-fail-under=80 --no-cov-on-fail --import-mode=importlib"
