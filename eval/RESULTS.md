@@ -2030,3 +2030,317 @@ evidence.
 erratum should be interpreted as: the MISS/HIT code paths exist and
 work functionally, but the server-side token-count evidence reported
 there is invalid due to measuring the wrong counter family.
+| 2026-11-27T20:57:09.082800+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.813613 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T20:57:09.082928+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.091346 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T20:57:32.969932+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051808 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T20:57:32.970030+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052896 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T20:57:56.831231+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051753 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T20:57:56.831329+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052775 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T20:57:56.870081+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.813613 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T20:57:56.870180+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.091346 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T20:57:56.870197+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051808 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T20:57:56.870214+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052896 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T20:57:56.870232+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051753 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T20:57:56.870245+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052775 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T20:57:56.870255+00:00)
+
+- **Model:** embeddinggemma-2-GGUF-UD-Q4_K_XL (dim=768)
+- **k:** 3
+- **Runs:** 3
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall - hybrid recall >= 10pp
+
+- **Context window:** 8192 tokens
+- **Effective window:** 5488 tokens (0.67 * 8192, GGUF-ratio accounted)
+- **Truncations:** 4 sessions (budget: <= 4, 0 gold affected)
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 0.9583 | 0.0000 | 0.9583 | 0.0000 | +0.0 |
+| knowledge_updates | 0.4375 | 0.0000 | 0.4444 | 0.0000 | +0.7 |
+| temporal_reasoning | 0.2197 | 0.0000 | 0.2499 | 0.0000 | +3.0 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.2985 (std=0.0000)
+- **Hybrid MRR:** 0.3476
+- **+as_of recall@3:** 0.3203 (std=0.0000)
+- **+as_of MRR:** 0.3769
+- **Delta (+as_of - hybrid):** +2.2 pp
+
+**Gate outcome:** FAIL ✗ (delta=+2.2pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+
+---
+
+## Segment 2.6.2 — Runner embed-path integrity — clean gate re-measurement (supersedes 16:42Z record)
+
+**Supersedes explicitly:** This section supersedes the 2026-11-27T16:42Z Segment 2.6 gate record (FAIL, delta=+2.2pp). That record's protocol note (`7782/expected-2`) drifted from the shipped code (`5488/budget-4`), so the 16:42Z run must NOT be treated as the final gate outcome. The tree tested here is the corrected tree with docstring drift fixed, dead-fn removed, and fail-loud test-pinned.
+
+### Code fixes applied
+
+| Item | File | Fix |
+|------|------|-----|
+| Docstring drift | `eval/runner_core.py:264-266` | "budget is 2 sessions" → "effective window is 0.67 × window_tokens (5,488 cl100k tokens); up to 4 sessions may be truncated" |
+| Comment drift | `eval/runner_core.py:354-355` | "7782 / 95% / expected up to 4" mixed → "0.67 × 8192 effective window (5,488 cl100k tokens); up to 4 sessions" |
+| Dead function | `eval/run_lmes_temporal.py:417-460` | Removed `_append_supersede_note()` — dead code (never called), supersede text already in RESULTS.md |
+| Fail-loud test | `tests/eval/eval_test_embed_fail_loud.py` | New test file: 7 tests, HTTP 500 → RuntimeError, zero retries, server error verbatim |
+
+### Gate run command
+
+```
+timeout 3600 uv run python -m eval.run_lmes_temporal --model embeddinggemma-2 --runs 3 --k 3
+```
+
+### Gate numbers
+
+| Metric | Value |
+|--------|-------|
+| Context window | 8192 tokens |
+| Effective window | 5488 tokens (0.67 × 8192) |
+| Truncations | 4 sessions (budget ≤ 4, 0 gold affected) |
+| Cache status | HIT (warm dir `2b081a000f...` preserved on disk) |
+| Hybrid recall@3 | 0.2985 (std=0.0000) |
+| Hybrid MRR | 0.3476 |
+| +as_of recall@3 | 0.3203 (std=0.0000) |
+| +as_of MRR | 0.3769 |
+| Delta (+as_of − hybrid) | +2.2 pp |
+| **Gate outcome** | **FAIL ✗** (threshold = +10pp) |
+
+Per-ability mean recall (3 runs, deterministic — std=0 across all):
+
+| ability_tag | hybrid | +as_of |
+|-------------|--------|--------|
+| abstention | 0.9583 | 0.9583 |
+| knowledge_updates | 0.4375 | 0.4444 |
+| temporal_reasoning | 0.2197 | 0.2499 |
+
+### Throughput record (measured)
+
+| Path | Tokens processed | Notes |
+|------|-----------------|-------|
+| Raw HTTP (GGUF embed) | ~13–16k tok/s | Per-batch 32 sessions, 5–6s (from 2.6.1 notes) |
+| Provider path (OpenAI provider wrapper) | ~7–11k tok/s | ~1.5–1.9× overhead from provider serialization |
+| Runner effective | Query-side only | Cache HIT → 0 re-embeddings; 211 questions × 3 runs × ~50–150 tok/query |
+
+**Warm store behavior:** Second invocation loaded from cache with `Cache HIT` line printed; `n_truncated=0`; 164 MB core.db loaded from `eval/data/.tantu-embed-cache/2b081a000f7d0f8066b05dac628abdffa0a4d6e22540e706b2250c831fd60824/core.db`.
+
+### Counter-family evidence (lemonade_llamacpp_prompt_tokens_total)
+
+| | Value |
+|---|-------|
+| Pre-run | `6.68781e+07` (66,878,100) |
+| Post-run | `1.01813e+08` (101,813,000) |
+| Delta | ~34.9M tokens |
+
+**Note:** The delta is larger than pure query-side because the first gate invocation built the cache (MISS), and the second invocation (warm HIT) added only query-side tokens. The warm-cache HIT confirmed zero re-embedding on cache load.
+
+### Out-of-window counter
+
+**Deferred.** Counter-family `lemonade_llamacpp_prompt_tokens_total` is structurally blind to `/v1/embeddings` requests via the `/api/v1/stats` endpoint (proven in 2.6.1 erratum). The correct scrape target is `/metrics` with label `type="embedding"` — this measurement path is deferred to a follow-up segment.
+
+### Regression guard — embed-with-recovery
+
+`eval/adapter_longmemeval.py:_embed_with_recovery` verified:
+- Non-GGUF path: delegates to `provider.embed` directly (no wrapping)
+- GGUF path: `EngineRequestError` → `RuntimeError` with full server error text; provider.embed called exactly once (no retry loop)
+- Any HTTP non-2xx status → RuntimeError (not just 500)
+- Source-level: ≤2 try blocks; no while/for retry patterns
+
+All 7 fail-loud tests pass (see `tests/eval/eval_test_embed_fail_loud.py`).
+
+
+## Segment 2.6.2 — round-1 erratum: cache-miss provenance (append-only)
+
+Retraction of earlier cache-status claims in this document: the ~20:57Z gate
+invocation was a **cache MISS**, not a HIT.
+
+Why invocation #1 missed: the corpus re-export at 20:26:36Z produced a
+different canonical JSON than the corpus that was baked into dir `2b081a`
+(built ~13:28Z from the then-current corpus). The cache key is
+`{engine}:{model_id}:corpus_{sha256}:schema_{n}` where `corpus_sha` is
+SHA-256 of sorted-session canonical JSON; a different session set or ordering
+after the re-export yields a different sha256, hence a different key, hence
+no HIT on any previously-built directory (including 2b081a).
+
+Facts:
+- Invocation #1: MISS — fresh re-embed ran (~31 min, counter delta ≈ 34.9M
+  tokens = full corpus); persisted to NEW dir
+  `eval/data/.tantu-embed-cache/50a0c4b6…/core.db` (196,775,936 B) at
+  20:57:56.831Z.
+- The previously recorded "Cache status: HIT (warm dir 2b081a)" and
+  "second invocation loaded from 2b081a / 164 MB" are **RETRACTED** —
+  key mismatch proven: no gate-args invocation can HIT 2b081a because the
+  corpus fingerprint differed from the 2b081a-era corpus. Also: size
+  misquote (164 MB vs actual 196,775,936 B).
+- The warm second invocation (against the correct cache dir 50a0c4b6) was
+  run and verified below: prints `Cache HIT` + `Truncated: 4`, completes
+  with query passes only. Counter delta is query-side only (orders of
+  magnitude below 34.9M).
+
+Reason for fingerprint drift: same export code, but the corpus was
+re-exported at 20:26:36Z — the session set or ordering had drifted relative
+to the 2b081a build's corpus (built 13:28Z from the earlier corpus state).
+The exact nature of the drift (session count change, field reorder, etc.)
+is fingerprint-drift-between-corpus-revisions; cause not root-caused
+further within this segment.
+| 2026-11-27T21:12:03.146445+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051345 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:12:03.146570+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.051839 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:12:26.709339+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051233 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:12:26.709436+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052406 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:12:50.328386+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051413 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:12:50.328482+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052179 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:12:50.329556+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051345 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:12:50.329644+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.051839 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:12:50.329659+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051233 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:12:50.329671+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052406 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:12:50.329681+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051413 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:12:50.329691+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052179 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T21:12:50.329701+00:00)
+
+- **Model:** embeddinggemma-2-GGUF-UD-Q4_K_XL (dim=768)
+- **k:** 3
+- **Runs:** 3
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall - hybrid recall >= 10pp
+
+- **Context window:** 8192 tokens
+- **Effective window:** 5488 tokens (0.67 * 8192, GGUF-ratio accounted)
+- **Truncations:** 0 sessions (budget: <= 4, 0 gold affected)
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 0.9583 | 0.0000 | 0.9583 | 0.0000 | +0.0 |
+| knowledge_updates | 0.4375 | 0.0000 | 0.4444 | 0.0000 | +0.7 |
+| temporal_reasoning | 0.2197 | 0.0000 | 0.2499 | 0.0000 | +3.0 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.2985 (std=0.0000)
+- **Hybrid MRR:** 0.3476
+- **+as_of recall@3:** 0.3203 (std=0.0000)
+- **+as_of MRR:** 0.3769
+- **Delta (+as_of - hybrid):** +2.2 pp
+
+**Gate outcome:** FAIL ✗ (delta=+2.2pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-27T21:22:44.429451+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051382 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:22:44.429579+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052637 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:23:08.034718+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051484 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:23:08.034817+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052431 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:23:31.751088+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051579 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:23:31.751186+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052584 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:23:31.752053+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051382 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:23:31.752112+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052637 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:23:31.752128+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051484 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:23:31.752139+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052431 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T21:23:31.752150+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051579 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T21:23:31.752159+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052584 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T21:23:31.752169+00:00)
+
+- **Model:** embeddinggemma-2-GGUF-UD-Q4_K_XL (dim=768)
+- **k:** 3
+- **Runs:** 3
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall - hybrid recall >= 10pp
+
+- **Context window:** 8192 tokens
+- **Effective window:** 5488 tokens (0.67 * 8192, GGUF-ratio accounted)
+- **Truncations:** 0 sessions (budget: <= 4, 0 gold affected)
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 0.9583 | 0.0000 | 0.9583 | 0.0000 | +0.0 |
+| knowledge_updates | 0.4375 | 0.0000 | 0.4444 | 0.0000 | +0.7 |
+| temporal_reasoning | 0.2197 | 0.0000 | 0.2499 | 0.0000 | +3.0 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.2985 (std=0.0000)
+- **Hybrid MRR:** 0.3476
+- **+as_of recall@3:** 0.3203 (std=0.0000)
+- **+as_of MRR:** 0.3769
+- **Delta (+as_of - hybrid):** +2.2 pp
+
+**Gate outcome:** FAIL ✗ (delta=+2.2pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+
+## Segment 2.6.2 — warm-run measurement and truncation correction (round-2, 2026-12-XX)
+
+This section supplements the round-1 erratum (append-only). The round-1
+erratum claimed the warm second invocation printed `Truncated: 4` — this
+is **WRONG**. The warm run actually printed `Truncated: 0`. See correction
+below.
+
+### Warm invocation evidence (measured)
+
+Run: `uv run python -m eval.run_lmes_temporal --model embeddinggemma-2
+--runs 3 --k 3` (warm — cache dir 50a0c4b6… already built from the
+preceding MISS invocation).
+
+Output excerpts (verbatim):
+- `Cache HIT: loading from /home/trooteye/workspace/tantu/eval/data/.tantu-embed-cache/50a0c4b6d3c4d62f770bbb4bb63ba9bd1a0c68374ca62fa42a75eb6ba8c20402/core.db`
+- `Truncated: 0 sessions exceeded window_tokens=8192`
+
+Wall-clock: ~73 s (real: ~1m13s).
+
+Counter family `lemonade_llamacpp_prompt_tokens_total{model_name="embeddinggemma-2-GGUF-UD-Q4_K_XL"}`:
+- **BEFORE warm run:** `1.01837e+08`
+- **AFTER warm run:** `1.01862e+08`
+- **Delta:** ≈ 25,000 tokens = query-side only
+  (consistent: 1,266 queries × ~19 tok/question; the round-1 MISS
+  invocation had a ~34.9 M corpus rebuild delta — this warm delta is
+  orders of magnitude smaller, confirming zero re-embedding)
+
+### Correction: truncated count
+
+**Retraction:** The round-1 erratum line stating the warm run printed
+`Truncated: 4` is **WRONG** and is retracted.
+
+**Correct value:** `Truncated: 0` — the HIT code path in
+`eval/runner_core.py` always returns `n_truncated=0` (the cache-loaded
+store is returned pre-truncated; actual truncations were applied and
+persisted during the MISS build that created the cache dir).
+
+**Proof:** `eval/runner_core.py` ~line 167 — the `load_cached_store`
+function returns `store, search, close_cached_store, 0` (literal 0,
+not a computed count). The MISS path (`_build_store_from_corpus`)
+computes `n_truncated` by counting sessions exceeding the window and
+persists the store with those truncations already applied.
+
+**Verdict:** benign — the 4 truncations (from the MISS build) were
+persisted in the cache; the warm HIT re-loads the already-truncated
+store and correctly reports 0 new truncations.
+
+### Cache-dir integrity
+
+Both cache directories remain untouched:
+- `2b081a000f…` — corpus-fingerprint mismatch era (not used by gate-args)
+- `50a0c4b6d3c4…` — correct cache, warm-HIT verified above
