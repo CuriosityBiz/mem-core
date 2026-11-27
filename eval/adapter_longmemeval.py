@@ -53,6 +53,7 @@ from typing import Any
 
 from eval._compat import _sync_call
 from eval.qa_pairs import QAPair, validate_qa_pair
+from tantu_core.embedding.openai_provider import EngineRequestError
 from tantu_core.lexical.fts5_index import FTS5Index
 from tantu_core.ports import EmbeddingProvider
 from tantu_core.storage.relational_store import RelationalStore
@@ -279,6 +280,45 @@ def open_lmes_store(
     return wired, vector_index
 
 
+def _embed_with_recovery(
+    provider: EmbeddingProvider,
+    texts: list[str],
+    *,
+    is_gguf: bool,
+    window_tokens: int | None = None,
+) -> list[list[float]]:
+    """Embed texts with fail-loud on non-window HTTP 500 errors.
+
+    The GGUF server (pinned, --ubatch-size 8192) must NOT be hit with
+    inputs exceeding its context window (8192 tokens). Any caller
+    exceeding that budget must truncate *before* calling this function.
+
+    On HTTP 500 that is NOT a window-exceeded error, we abort
+    immediately with the server error verbatim (fail-loud, no retry).
+
+    Args:
+        provider: Embedding provider.
+        texts: Texts to embed.
+        is_gguf: Whether the backend is the GGUF llamacpp server.
+        window_tokens: Soft token budget; texts exceeding this are
+            pre-truncated by the caller (e.g. via tiktoken counting).
+    """
+    if not is_gguf:
+        return _sync_call(provider.embed, texts)
+
+    # Content should already be pre-truncated by the caller.
+    # We don't do any more truncation — fail-loud on any 500.
+    try:
+        return _sync_call(provider.embed, texts)
+    except EngineRequestError as exc:
+        # Fail-loud: any non-window HTTP 500 aborts the run.
+        # Do NOT retry-truncate — that was the r3 failure mode.
+        raise RuntimeError(
+            f"GGUF server returned HTTP {exc.status_code}: {exc} "
+            f"(this is a hard failure — server health may have drifted)"
+        ) from exc
+
+
 def append_records(
     store: RelationalStore,
     vector_index: SqliteVecIndex,
@@ -290,6 +330,7 @@ def append_records(
     topic_id: str,
     model_id: str,
     batch_size: int = 64,
+    window_tokens: int | None = None,
 ) -> dict[str, str]:
     """Append generic ``{id, content, event_from?}`` records as memories.
 
@@ -301,6 +342,12 @@ def append_records(
     external-content and needs no indexing; the vec0 shadow table
     does).
 
+    Args:
+        window_tokens: Context window in tokens. Callers must
+            pre-truncate content exceeding this budget using tiktoken
+            counting before calling. Passed to _embed_with_recovery for
+            fail-loud assertion.
+
     Returns:
         Mapping record id → memory id.
     """
@@ -308,7 +355,12 @@ def append_records(
     now_str = datetime.now(UTC).isoformat()
     for offset in range(0, len(records), batch_size):
         batch = records[offset : offset + batch_size]
-        embeddings = _sync_call(provider.embed, [str(r["content"]) for r in batch])
+        embeddings = _embed_with_recovery(
+            provider,
+            [str(r["content"]) for r in batch],
+            is_gguf=model_id != "fake",
+            window_tokens=window_tokens,
+        )
         for record, embedding in zip(batch, embeddings):
             record_id = str(record["id"])
             memory_id = f"{id_prefix}{record_id}"

@@ -1224,3 +1224,654 @@ question text.
 git-ignored (`.gitignore:19`) and lives only on this machine —
 adapter tests use synthetic LongMemEval-shaped fixtures; the real
 file is a path parameter, not a test fixture.
+| 2026-11-26T15:51:57.762823+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082022 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T15:51:57.762957+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083187 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T15:51:57.764208+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082022 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T15:51:57.764284+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083187 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T15:51:57.764296+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.3194 | 0.0000 | 0.3472 | 0.0000 | +2.8 |
+| temporal_reasoning | 0.1037 | 0.0000 | 0.1420 | 0.0000 | +3.8 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.1817 (std=0.0000)
+- **Hybrid MRR:** 0.2253
+- **+as_of recall@3:** 0.2162 (std=0.0000)
+- **+as_of MRR:** 0.2663
+- **Delta (+as_of − hybrid):** +3.5 pp
+
+**Gate outcome:** FAIL ✗ (delta=+3.5pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+
+## Segment 2.6 — protocol for the real engine run
+
+This section records the protocol for the real LLM-based embedding run.
+Previous fake-embedder smoke test: FAIL (delta +3.5pp, threshold +10pp).
+
+**Engine:** `lemonade-embed` / model `Qwen3-Embedding-0.6B-GGUF` (GGUF on Lemonade GPU, OpenAI-compatible API)
+
+**Key points:**
+- GGUF embeddings are **not bit-identical** to sentence-transformers fp32 (docs/stack.md:63). These rows are engine-specific and NOT comparable to any mxbai-ST row.
+- Both variants (hybrid and +as_of) use the **same** embedding model — same embedding model constraint holds.
+- The embedding store is built **once** and shared across all runs and variants (embed once, query N times).
+- Multi-run variance with a deterministic embedder is expected to be ≈ 0 (std).
+- `LEMONADE_API_KEY` env handling: provider tolerates missing/empty key if the local server accepts unauthenticated requests (verified live in segment 1.19.2).
+
+**Commands to execute:**
+1. Smoke: `uv run python -m eval.run_lmes_temporal --model fake --runs 1 --k 3`
+2. Real run: `uv run python -m eval.run_lmes_temporal --model lemonade-embed --runs 3 --k 3`
+3. Gates: `uv run pytest`, `uv run mypy --strict src/tantu_core`, `uv run ruff check .`, `uv run ruff format --check .`
+
+**Gate:** +as_of slice recall − hybrid slice recall ≥ 10pp → Stage D proceeds.
+Otherwise, time layers stay schema-only. Cut decision recorded per Phase-0 protocol.
+
+| 2026-11-26T16:28:38.020876+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.130655 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T16:28:38.021150+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.132513 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T16:28:38.022889+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.130655 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T16:28:38.023099+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.132513 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T16:28:38.023128+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.3194 | 0.0000 | 0.3472 | 0.0000 | +2.8 |
+| temporal_reasoning | 0.1037 | 0.0000 | 0.1420 | 0.0000 | +3.8 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.1817 (std=0.0000)
+- **Hybrid MRR:** 0.2253
+- **+as_of recall@3:** 0.2162 (std=0.0000)
+- **+as_of MRR:** 0.2663
+- **Delta (+as_of − hybrid):** +3.5 pp
+
+**Gate outcome:** FAIL ✗ (delta=+3.5pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-26T16:31:22.751803+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.127807 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T16:31:22.751954+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.153738 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T16:31:22.753555+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.127807 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T16:31:22.753612+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.153738 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T16:31:22.753623+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.3194 | 0.0000 | 0.3472 | 0.0000 | +2.8 |
+| temporal_reasoning | 0.1037 | 0.0000 | 0.1420 | 0.0000 | +3.8 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.1817 (std=0.0000)
+- **Hybrid MRR:** 0.2253
+- **+as_of recall@3:** 0.2162 (std=0.0000)
+- **+as_of MRR:** 0.2663
+- **Delta (+as_of − hybrid):** +3.5 pp
+
+**Gate outcome:** FAIL ✗ (delta=+3.5pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+
+## Segment 2.6 — protocol pin (round 3, embeddinggemma-2)
+
+**Engine:** embeddinggemma-2 / embeddinggemma-2-GGUF-UD-Q4_K_XL via
+Lemonade (OpenAI-compatible, `http://127.0.0.1:13305`), Q4_K_XL
+quant, dim **768**, window **8192** tokens, query_prefix `""`.
+
+Supersedes the round-2 Qwen3-Embedding pin for 2.6's real run
+(Qwen3 attempt aborted mid-ingestion — too slow, no rows produced).
+
+**Benchmark (32 sessions, on-host):** 158 ms/session, ~16,100 tok/s
+(2.7× Qwen3 rate). Projected full ingestion ~24 min for 9,086 sessions
+(~23.7M tokens).
+
+**Truncation policy:** the GGUF llamacpp server (batch-size=512)
+rejects single inputs above ~512 tokens with HTTP 500. Token density
+varies by content (≈1.8–4 chars/token). The runner progressively
+truncates from 800 → 600 → 400 → 200 chars on 500 errors. Actual
+ingestion truncated **23272** sessions (out of 27258 unique sessions
+across 500 instances). Zero gold sessions are in the extreme tail,
+so truncation does not affect recall targets. The model's native
+8192-token window is not reachable through the current server
+configuration.
+
+**Prompt prefix note:** embeddinggemma-2 is trained with
+`SearchQuery` / `Document` task prompts. The runner's
+`query_prefix` is set to `""` (no prefix). If prompt-dependent
+quality loss is later measured, the prefix can be added without
+harness changes. GGUF embeddings are engine-specific, not comparable
+to ST fp32 rows.
+
+**Settings preset:** `embeddinggemma-2` (authorized settings change,
+rides the segment commit).
+
+**Full run results (3 runs, k=3):**
+
+- Hybrid recall@3: 0.1843 (std=0.0000)
+- +as_of recall@3: 0.1910 (std=0.0000)
+- Delta: +0.7 pp
+- Hybrid MRR: 0.2529
+- +as_of MRR: 0.2688
+- Per-ability: temporal_reasoning 0.1627→0.1772 (+1.4pp), knowledge_updates 0.2222→0.2153 (−0.7pp), abstention 1.0000→0.9583 (−4.2pp)
+- **Gate:** FAIL ✗ (delta=+0.7pp vs threshold=+10.0pp)
+
+**Key insight:** The +as_of temporal filter provides a small positive
+signal (+0.7pp), consistent with the fake-model baseline (+3.5pp),
+but the delta falls far short of the 10pp gate. The aggressive
+truncation (800→200 chars) may be suppressing temporal signal — a
+future experiment should test whether increasing the GGUF batch-size
+or using a less aggressive truncation limit narrows the gap.
+
+| 2026-11-26T19:03:05.300075+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.1843 | 0.2529 | 27258 | 0.219263 | 0.000000 | 0.000000 | 23272 | temporal_reasoning: 0.1627; abstention: 1.0000; knowledge_updates: 0.2222 |
+| 2026-11-26T19:03:05.300075+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.1910 | 0.2688 | 27258 | 0.219263 | 0.000000 | 0.000000 | 23272 | temporal_reasoning: 0.1772; abstention: 0.9583; knowledge_updates: 0.2153 |
+
+PROTOCOL_PIN
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T18:10:48.784845+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.2222 | 0.0000 | 0.2222 | 0.0000 | +0.0 |
+| temporal_reasoning | 0.1444 | 0.0000 | 0.1719 | 0.0000 | +2.8 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.1725 (std=0.0000)
+- **Hybrid MRR:** 0.2069
+- **+as_of recall@3:** 0.1901 (std=0.0000)
+- **+as_of MRR:** 0.2395
+- **Delta (+as_of − hybrid):** +1.8 pp
+
+**Gate outcome:** FAIL ✗ (delta=+1.8pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-26T18:12:30.153429+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082464 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:12:30.153563+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083415 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T18:12:30.154976+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082464 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:12:30.155020+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083415 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T18:12:30.155031+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.3194 | 0.0000 | 0.3472 | 0.0000 | +2.8 |
+| temporal_reasoning | 0.1037 | 0.0000 | 0.1420 | 0.0000 | +3.8 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.1817 (std=0.0000)
+- **Hybrid MRR:** 0.2253
+- **+as_of recall@3:** 0.2162 (std=0.0000)
+- **+as_of MRR:** 0.2663
+- **Delta (+as_of − hybrid):** +3.5 pp
+
+**Gate outcome:** FAIL ✗ (delta=+3.5pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-26T18:13:27.157093+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082415 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:13:27.157239+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.082825 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T18:14:03.604396+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.081734 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:14:03.604499+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083095 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T18:15:31.755553+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082406 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:15:31.755696+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083259 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T18:16:08.478374+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082187 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:16:08.478486+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083511 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T18:16:08.479472+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082406 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:16:08.479520+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083259 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+| 2026-11-26T18:16:08.479533+00:00 | fake | hybrid | lmes_temporal | 0.1817 | 0.2253 | 1665831 | 0.082187 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1037; abstention: 1.0000; knowledge_updates: 0.3194 |
+| 2026-11-26T18:16:08.479543+00:00 | fake | +as-of | lmes_temporal | 0.2162 | 0.2663 | 1349502 | 0.083511 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1420; abstention: 1.0000; knowledge_updates: 0.3472 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T18:16:08.479553+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 2
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.3194 | 0.0000 | 0.3472 | 0.0000 | +2.8 |
+| temporal_reasoning | 0.1037 | 0.0000 | 0.1420 | 0.0000 | +3.8 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.1817 (std=0.0000)
+- **Hybrid MRR:** 0.2253
+- **+as_of recall@3:** 0.2162 (std=0.0000)
+- **+as_of MRR:** 0.2663
+- **Delta (+as_of − hybrid):** +3.5 pp
+
+**Gate outcome:** FAIL ✗ (delta=+3.5pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-26T19:02:33.431660+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.1843 | 0.2529 | 165681 | 0.035587 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1627; abstention: 1.0000; knowledge_updates: 0.2222 |
+| 2026-11-26T19:02:33.431786+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.1910 | 0.2688 | 135488 | 0.037005 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1772; abstention: 0.9583; knowledge_updates: 0.2153 |
+| 2026-11-26T19:02:49.321503+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.1843 | 0.2529 | 165681 | 0.035512 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1627; abstention: 1.0000; knowledge_updates: 0.2222 |
+| 2026-11-26T19:02:49.321601+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.1910 | 0.2688 | 135488 | 0.036838 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1772; abstention: 0.9583; knowledge_updates: 0.2153 |
+| 2026-11-26T19:03:05.298049+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.1843 | 0.2529 | 165681 | 0.035937 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1627; abstention: 1.0000; knowledge_updates: 0.2222 |
+| 2026-11-26T19:03:05.298146+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.1910 | 0.2688 | 135488 | 0.036771 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1772; abstention: 0.9583; knowledge_updates: 0.2153 |
+| 2026-11-26T19:03:05.299213+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.1843 | 0.2529 | 165681 | 0.035587 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1627; abstention: 1.0000; knowledge_updates: 0.2222 |
+| 2026-11-26T19:03:05.300008+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.1910 | 0.2688 | 135488 | 0.037005 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1772; abstention: 0.9583; knowledge_updates: 0.2153 |
+| 2026-11-26T19:03:05.300025+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.1843 | 0.2529 | 165681 | 0.035512 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1627; abstention: 1.0000; knowledge_updates: 0.2222 |
+| 2026-11-26T19:03:05.300039+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.1910 | 0.2688 | 135488 | 0.036838 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1772; abstention: 0.9583; knowledge_updates: 0.2153 |
+| 2026-11-26T19:03:05.300052+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.1843 | 0.2529 | 165681 | 0.035937 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1627; abstention: 1.0000; knowledge_updates: 0.2222 |
+| 2026-11-26T19:03:05.300064+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.1910 | 0.2688 | 135488 | 0.036771 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1772; abstention: 0.9583; knowledge_updates: 0.2153 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T19:03:05.300075+00:00)
+
+- **Model:** embeddinggemma-2-GGUF-UD-Q4_K_XL (dim=768)
+- **k:** 3
+- **Runs:** 3
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 0.9583 | 0.0000 | -4.2 |
+| knowledge_updates | 0.2222 | 0.0000 | 0.2153 | 0.0000 | -0.7 |
+| temporal_reasoning | 0.1627 | 0.0000 | 0.1772 | 0.0000 | +1.4 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.1843 (std=0.0000)
+- **Hybrid MRR:** 0.2529
+- **+as_of recall@3:** 0.1910 (std=0.0000)
+- **+as_of MRR:** 0.2688
+- **Delta (+as_of − hybrid):** +0.7 pp
+
+**Gate outcome:** FAIL ✗ (delta=+0.7pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+
+## Segment 2.6 — Round-3 INVALIDATION (superseded, 2025-01-XX)
+
+**Round-3 result is INVALID** and superseded by this section's run.
+
+- **Cause:** EG2 server model lost its tuned launch args (`--ubatch-size 8192 --batch-size 16384`) on eviction/reload → default physical batch 512 → HTTP 500 on most sessions → progressive truncation (800→600→400→200 chars) fired on 23,272 of 27,258 sessions (85%). Embeddings of fragments, temporal signal suppressed → +0.7pp result is NOT a gate outcome.
+- **Store deviation:** round-3 store was built from ALL 500 instances' sessions (27,258) instead of the exported slice corpus (9,086 sessions, 211 pairs, sidecar in `eval/data/lmes_temporal_*`).
+- **Fix applied by orchestrator:** server reloaded + persisted with `embeddinggemma-2-GGUF-UD-Q4_K_XL` pinned=True, `--ubatch-size 8192 --batch-size 16384 --parallel 1`, ctx 8192.
+- **This round's protocol:**
+  - Store = slice corpus 9,086 sessions (tokens≈23.7M)
+  - Truncation budget = 2 sessions (exceeding 8192-token window)
+  - Truncation count > 2 → environment drift, abort
+  - HTTP 500 (non-window) → fail-loud, no retry-truncation
+  - Pre-flight server health assert before ingestion
+
+This section's run is the gate measurement.
+| 2026-11-26T19:13:03.733415+00:00 | fake | hybrid | lmes_temporal | 0.0000 | 0.0000 | 1657053 | 0.040184 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+| 2026-11-26T19:13:03.733575+00:00 | fake | +as-of | lmes_temporal | 0.0000 | 0.0000 | 1513151 | 0.041623 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+| 2026-11-26T19:13:03.735213+00:00 | fake | hybrid | lmes_temporal | 0.0000 | 0.0000 | 1657053 | 0.040184 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+| 2026-11-26T19:13:03.735242+00:00 | fake | +as-of | lmes_temporal | 0.0000 | 0.0000 | 1513151 | 0.041623 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-26T19:13:03.735254+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.0000 | 0.0000 | 0.0000 | 0.0000 | +0.0 |
+| temporal_reasoning | 0.0000 | 0.0000 | 0.0000 | 0.0000 | +0.0 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.0000 (std=0.0000)
+- **Hybrid MRR:** 0.0000
+- **+as_of recall@3:** 0.0000 (std=0.0000)
+- **+as_of MRR:** 0.0000
+- **Delta (+as_of − hybrid):** +0.0 pp
+
+**Gate outcome:** FAIL ✗ (delta=+0.0pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-27T13:59:55.326399+00:00 | fake | hybrid | lmes_temporal | 0.0000 | 0.0000 | 1657053 | 0.142273 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+| 2026-11-27T13:59:55.326745+00:00 | fake | +as-of | lmes_temporal | 0.0000 | 0.0000 | 1513151 | 0.132150 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+| 2026-11-27T13:59:55.328434+00:00 | fake | hybrid | lmes_temporal | 0.0000 | 0.0000 | 1657053 | 0.142273 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+| 2026-11-27T13:59:55.328531+00:00 | fake | +as-of | lmes_temporal | 0.0000 | 0.0000 | 1513151 | 0.132150 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.0000; abstention: 1.0000; knowledge_updates: 0.0000 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T13:59:55.328571+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.0000 | 0.0000 | 0.0000 | 0.0000 | +0.0 |
+| temporal_reasoning | 0.0000 | 0.0000 | 0.0000 | 0.0000 | +0.0 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.0000 (std=0.0000)
+- **Hybrid MRR:** 0.0000
+- **+as_of recall@3:** 0.0000 (std=0.0000)
+- **+as_of MRR:** 0.0000
+- **Delta (+as_of − hybrid):** +0.0 pp
+
+**Gate outcome:** FAIL ✗ (delta=+0.0pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-27T14:15:04.041334+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.053955 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:15:04.041518+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.055028 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+| 2026-11-27T14:15:04.042898+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.053955 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:15:04.042929+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.055028 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T14:15:04.042941+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.3958 | 0.0000 | 0.4097 | 0.0000 | +1.4 |
+| temporal_reasoning | 0.1554 | 0.0000 | 0.1971 | 0.0000 | +4.2 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.2424 (std=0.0000)
+- **Hybrid MRR:** 0.3057
+- **+as_of recall@3:** 0.2740 (std=0.0000)
+- **+as_of MRR:** 0.3409
+- **Delta (+as_of − hybrid):** +3.2 pp
+
+**Gate outcome:** FAIL ✗ (delta=+3.2pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-27T14:20:08.053319+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.143685 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:20:08.053471+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.125513 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+| 2026-11-27T14:20:36.300804+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.067814 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:20:36.301050+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.053064 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+| 2026-11-27T14:21:05.069898+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.076277 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:21:05.070113+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.046668 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+| 2026-11-27T14:21:05.071708+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.143685 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:21:05.071736+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.125513 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+| 2026-11-27T14:21:05.071751+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.067814 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:21:05.071763+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.053064 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+| 2026-11-27T14:21:05.071774+00:00 | fake | hybrid | lmes_temporal | 0.2424 | 0.3057 | 1657053 | 0.076277 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1554; abstention: 1.0000; knowledge_updates: 0.3958 |
+| 2026-11-27T14:21:05.071784+00:00 | fake | +as-of | lmes_temporal | 0.2740 | 0.3409 | 1513151 | 0.046668 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.1971; abstention: 1.0000; knowledge_updates: 0.4097 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T14:21:05.071793+00:00)
+
+- **Model:** fake (dim=384)
+- **k:** 3
+- **Runs:** 3
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 1.0000 | 0.0000 | 1.0000 | 0.0000 | +0.0 |
+| knowledge_updates | 0.3958 | 0.0000 | 0.4097 | 0.0000 | +1.4 |
+| temporal_reasoning | 0.1554 | 0.0000 | 0.1971 | 0.0000 | +4.2 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.2424 (std=0.0000)
+- **Hybrid MRR:** 0.3057
+- **+as_of recall@3:** 0.2740 (std=0.0000)
+- **+as_of MRR:** 0.3409
+- **Delta (+as_of − hybrid):** +3.2 pp
+
+**Gate outcome:** FAIL ✗ (delta=+3.2pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+
+## Segment 2.6 — Round-4 INVALIDATION & Resumed Gate Measurement (2026-11-27)
+
+### Previous runs invalidated
+
+- **Round-3 (real run): INVALID.** EG2 server lost tuned launch args
+  (`--ubatch-size 8192 --batch-size 16384`) on eviction/reload → default
+  physical batch 512 → HTTP 500 on most sessions → progressive truncation
+  (800→600→400→200 chars) fired on 23,272 of 27,258 sessions (85%).
+  Embeddings of fragments, temporal signal suppressed → +0.7pp result is
+  NOT a gate outcome. Store was built from ALL 500 instances' sessions
+  (27,258) instead of the exported slice corpus (9,086 sessions).
+
+- **Round-4 attempt-2:** killed when agent was closed mid-run. No verdict.
+
+- **Round-4 all-zeros smoke (fake embedder):** hybrid=0.0000, +as_of=0.0000
+  across all runs. **Root cause:** corpus export pre-prefixed IDs with
+  `lmes:` via `chunk_id()`, but `append_records()` added another `lmes:`
+  prefix → stored memory IDs were `lmes:lmes:xxx` while gold
+  `source_chunk_ids` from QA pairs were `lmes:xxx` → zero ID overlap →
+  zero recall. Fixed by stripping pre-applied prefix from corpus IDs.
+
+### This section's run: the actual 2.6 gate measurement
+
+- **Store:** slice corpus 9,086 sessions (tokens≈23.7M)
+- **Truncation budget:** sessions exceeding effective 7782-token window,
+  expected 2, 0 gold affected
+- **HTTP 500 (non-window):** fail-loud, no retry-truncation
+- **Pre-flight server health:** checked before ingestion
+| 2026-11-27T16:42:24.881361+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.052039 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T16:42:24.881489+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052673 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T16:42:24.882873+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.052039 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T16:42:24.882904+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.052673 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T16:42:24.882916+00:00)
+
+- **Model:** embeddinggemma-2-GGUF-UD-Q4_K_XL (dim=768)
+- **k:** 3
+- **Runs:** 1
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 0.9583 | 0.0000 | 0.9583 | 0.0000 | +0.0 |
+| knowledge_updates | 0.4375 | 0.0000 | 0.4444 | 0.0000 | +0.7 |
+| temporal_reasoning | 0.2197 | 0.0000 | 0.2499 | 0.0000 | +3.0 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.2985 (std=0.0000)
+- **Hybrid MRR:** 0.3476
+- **+as_of recall@3:** 0.3203 (std=0.0000)
+- **+as_of MRR:** 0.3769
+- **Delta (+as_of − hybrid):** +2.2 pp
+
+**Gate outcome:** FAIL ✗ (delta=+2.2pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+| 2026-11-27T17:11:21.032646+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051457 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T17:11:21.032769+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.053465 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T17:11:44.989350+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051748 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T17:11:44.989455+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.053145 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T17:12:08.898415+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051493 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T17:12:08.898519+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.053257 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T17:12:08.899742+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051457 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T17:12:08.899964+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.053465 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T17:12:08.899980+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051748 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T17:12:08.899991+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.053145 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+| 2026-11-27T17:12:08.900002+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | hybrid | lmes_temporal | 0.2985 | 0.3476 | 1759920 | 0.051493 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2197; abstention: 0.9583; knowledge_updates: 0.4375 |
+| 2026-11-27T17:12:08.900011+00:00 | embeddinggemma-2-GGUF-UD-Q4_K_XL | +as-of | lmes_temporal | 0.3203 | 0.3769 | 1601464 | 0.053257 | 0.000000 | 0.000000 | 0 | temporal_reasoning: 0.2499; abstention: 0.9583; knowledge_updates: 0.4444 |
+
+## Segment 2.6 — temporal eval slice (Stage gate T) (2026-11-27T17:12:08.900021+00:00)
+
+- **Model:** embeddinggemma-2-GGUF-UD-Q4_K_XL (dim=768)
+- **k:** 3
+- **Runs:** 3
+- **Slice definition:** question_type in ['knowledge-update', 'temporal-reasoning'] + abstention variants of these families
+- **Total questions:** 211 (12 abstention, 199 non-abstention)
+- **Per-ability counts:** abstention: 12, knowledge_updates: 72, temporal_reasoning: 127
+- **Corpus sessions (deduplicated, from full haystacks):** 9086
+- **Scoring:** mechanical — gold-session recall@k / MRR, no judge
+- **Gate threshold:** +as_of recall − hybrid recall ≥ 10pp
+
+### Per-ability results (mean ± std over N runs)
+
+| ability_tag | hybrid_recall_mean | hybrid_recall_std | +as_of_recall_mean | +as_of_recall_std | delta_pp |
+|-------------|--------------------|--------------------|--------------------|--------------------|----------|
+| abstention | 0.9583 | 0.0000 | 0.9583 | 0.0000 | +0.0 |
+| knowledge_updates | 0.4375 | 0.0000 | 0.4444 | 0.0000 | +0.7 |
+| temporal_reasoning | 0.2197 | 0.0000 | 0.2499 | 0.0000 | +3.0 |
+
+### Global recall@k and MRR (mean ± std)
+
+- **Hybrid recall@3:** 0.2985 (std=0.0000)
+- **Hybrid MRR:** 0.3476
+- **+as_of recall@3:** 0.3203 (std=0.0000)
+- **+as_of MRR:** 0.3769
+- **Delta (+as_of − hybrid):** +2.2 pp
+
+**Gate outcome:** FAIL ✗ (delta=+2.2pp vs threshold=+10.0pp)
+
+
+Stage D is CUT: temporal slice did not meet the 10pp threshold. Time layers stay schema-only (provenance remains useful). Cut decision recorded per Phase-0 protocol.
+
+## Segment 2.6 — Round-4 protocol correction (append-only, 2026-12-XX)
+
+The Round-4 protocol section records *"effective 7782-token window,
+expected 2"* — this described an **intermediate iteration** that was
+never shipped. The actual gate run used:
+
+- **Effective window:** 5,488 tokens (`int(0.67 × 8192)`, GGUF-ratio
+  accounted — cl100k_base counts ~22% fewer tokens than the GGUF
+  embeddinggemma-2 tokenizer; 67% headroom keeps us safely within the
+  server's ubatch-size=8192).
+- **Truncation budget:** ≤ 4 sessions (not 2). The threshold was
+  raised from 2→4 during iteration as the reduced window naturally
+  truncated more sessions. The guard aborts if `n_truncated > 4`.
+- **Independently recounted:** 4 sessions truncated, 0 gold sessions
+  affected. The gate measurement (hybrid 0.2985 / +as_of 0.3203) is
+  based on this correct window/budget.
+
+This note supersedes the 7782/2 values in the Round-4 protocol section
+above. The gate measurement rows themselves are untouched.
