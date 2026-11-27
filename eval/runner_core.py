@@ -8,9 +8,14 @@ Used by ``run_lmes_temporal``; not a standalone runner.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import shutil
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from eval._compat import _sync_call
 from eval.adapter_longmemeval import open_lmes_store
@@ -22,6 +27,17 @@ from tantu_core.search import LocalSearch
 from tantu_core.storage.relational_store import RelationalStore
 
 RESULTS_PATH: Path = Path(__file__).parent / "RESULTS.md"
+
+# ---------------------------------------------------------------------------
+# Cache configuration (segment 2.6.1)
+# ---------------------------------------------------------------------------
+
+CACHE_BASE: Path = Path(__file__).parent / "data" / ".tantu-embed-cache"
+"""Embedding cache root — git-ignored via .gitignore ``eval/data/`` rule."""
+
+MIGRATION_SCHEMA_VERSION: int = 3
+"""Migration count used in cache key; kept in sync with
+``src/tantu_core/storage/migrations/`` (001_init, 002_temporal, 003_occurrences)."""
 
 _RESULTS_HEADER = (
     "| date | model_id | variant | dataset_tag | "
@@ -75,11 +91,169 @@ def _append_results_row(
             f.write(row + "\n")
 
 
+def _safe_key_dir(key: str) -> str:
+    """Sanitize a cache key into a filesystem-safe directory name.
+
+    Uses SHA-256 of the key so no raw user data touches the filesystem.
+    """
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:64]
+
+
+def _compute_cache_key(engine: str, model_id: str, corpus_path: str | Path) -> str:
+    """Compute a deterministic cache key from engine + model + corpus fingerprint.
+
+    The corpus fingerprint is SHA-256 of the canonical JSON bytes:
+    sessions sorted by id, ``json.dumps(sort_keys=True, ensure_ascii=True)``.
+
+    Key format: ``{engine}:{model_id}:corpus_{sha256}:schema_{n}``
+
+    Args:
+        engine: Embedding engine name (e.g. ``"openai"``, ``"sentence_transformers"``).
+        model_id: The model identifier used for embeddings.
+        corpus_path: Path to the corpus JSON file.
+
+    Returns:
+        A colon-separated cache key string.
+    """
+    # Corpus fingerprint: canonical JSON of sorted sessions
+    corpus_text = Path(corpus_path).read_text(encoding="utf-8")
+    sessions = json.loads(corpus_text)
+    # Sort by id for deterministic fingerprint
+    sessions_sorted = sorted(sessions, key=lambda s: s.get("id", ""))
+    corpus_json = json.dumps(sessions_sorted, sort_keys=True, ensure_ascii=True)
+    corpus_sha = hashlib.sha256(corpus_json.encode("utf-8")).hexdigest()
+
+    return f"{engine}:{model_id}:corpus_{corpus_sha}:schema_{MIGRATION_SCHEMA_VERSION}"
+
+
+def _find_cache_store(
+    cache_key: str, provider: EmbeddingProvider, dim: int
+) -> tuple[RelationalStore, LocalSearch, callable, int] | None:
+    """Try to load a pre-built store from the cache.
+
+    If the cache DB exists for this key, opens it and returns
+    a ready-to-use (store, search, close, n_truncated=0). Otherwise
+    returns ``None``.
+
+    Args:
+        cache_key: The cache key string.
+        provider: Embedding provider (needed to build search).
+        dim: Embedding dimension.
+
+    Returns:
+        (store, search, close_fn, 0) on cache hit, ``None`` on miss.
+    """
+    safe_dir = _safe_key_dir(cache_key)
+    cache_db = CACHE_BASE / safe_dir / "core.db"
+
+    if not cache_db.exists():
+        return None
+
+    # Cache hit — open the store with indexes re-attached
+    print(f"Cache HIT: loading from {cache_db}")
+    store, vector_index, lexical_index = open_lmes_store(
+        cache_db, dim=dim, project="longmemeval", topic_id="longmemeval"
+    )
+
+    search = LocalSearch(
+        provider,
+        store,
+        RRFFusionPolicy(),
+        embedder_id="cached",
+        top_k=3,
+    )
+
+    def close_cached_store() -> None:
+        _close_all(store, vector_index, lexical_index)
+
+    return store, search, close_cached_store, 0
+
+
+def _cache_lock_path() -> Path:
+    """Derive the cache lock path at call time.
+
+    Derivation is a module function (not import-time constant) so that
+    tests which redirect ``CACHE_BASE`` get the correct lock path too.
+    """
+    return CACHE_BASE / ".cache-build.lock"
+
+
+def _persist_to_cache(cache_key: str, tmp_db_path: Path) -> None:
+    """Copy the tmp store DB into the cache directory.
+
+    Copies core.db + WAL + SHM files if they exist. The cache directory
+    is created atomically via a temp subdirectory + rename. Concurrency
+    safety: an OS file lock (fcntl.flock) serialises concurrent processes
+    from both building/persisting the cache for the same key.
+
+    Args:
+        cache_key: The cache key string.
+        tmp_db_path: Path to the temporary DB built in this run.
+    """
+    import fcntl
+
+    safe_dir = _safe_key_dir(cache_key)
+    cache_dir = CACHE_BASE / safe_dir
+
+    # Ensure CACHE_BASE exists so os.open(O_CREAT) below does not
+    # raise FileNotFoundError on a fresh clone (fix #2).
+    CACHE_BASE.mkdir(parents=True, exist_ok=True)
+
+    # Acquire OS-level serialization lock (lock path derived at call
+    # time so tests that redirect CACHE_BASE get the right path).
+    lock_path = _cache_lock_path()
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        # Atomic-ish: write to a temp sub-dir first, then rename
+        tmp_cache_dir = cache_dir.with_suffix(".tmp")
+        if tmp_cache_dir.exists():
+            shutil.rmtree(tmp_cache_dir, ignore_errors=True)
+        tmp_cache_dir.mkdir(parents=True, exist_ok=True)
+
+        dst = tmp_cache_dir / "core.db"
+        shutil.copy2(str(tmp_db_path), str(dst))
+
+        # Also copy WAL and SHM if they exist
+        for suffix in ("-wal", "-shm"):
+            src_wal = Path(str(tmp_db_path) + suffix)
+            if src_wal.exists():
+                shutil.copy2(str(src_wal), str(tmp_cache_dir / ("core.db" + suffix)))
+
+        # Rename into place atomically
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        tmp_cache_dir.rename(cache_dir)
+
+        print(f"Cache persisted: {cache_dir}")
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _close_all(store: RelationalStore, vector_index: Any, lexical_index: Any) -> None:
+    """Close store + vector index + lexical index (triple-close).
+
+    Fixes the original bug where only the wired store was closed
+    and vector_index / lexical_index connections were leaked.
+    """
+    if store is not None:
+        store.close()
+    if vector_index is not None:
+        vector_index.close()
+    if lexical_index is not None:
+        lexical_index.close()
+
+
 def build_store_and_search(
     provider: EmbeddingProvider,
     dim: int,
     model_id: str,
     window_tokens: int = 32768,
+    *,
+    engine: str = "openai",
+    corpus_path: str | Path | None = None,
 ) -> tuple[RelationalStore, LocalSearch, callable, int]:
     """Build a tantu_core store from the slice corpus and return LocalSearch.
 
@@ -95,6 +269,19 @@ def build_store_and_search(
     Both hybrid and +as_of variants query the same memory pool — only
     the temporal filter differs.
 
+    **Cache persistence (segment 2.6.1):** if *engine*, *model_id*, and
+    *corpus_path* are provided and a cache DB exists for that key,
+    the function loads the cached store directly (zero embedding calls).
+    On cache miss, the store is built and persisted to the cache.
+
+    Args:
+        provider: Embedding provider.
+        dim: Embedding dimension.
+        model_id: Model identifier for cache keying.
+        window_tokens: Context window size.
+        engine: Embedding engine name (for cache key).
+        corpus_path: Path to the corpus JSON file (for cache key).
+
     Returns:
         (store, search, close_store, n_truncated) — caller closes via
         close_store(); *n_truncated* is the number of sessions truncated
@@ -103,11 +290,25 @@ def build_store_and_search(
     tmp_dir = tempfile.mkdtemp(prefix="tantu_lmes_core_")
     db_path = Path(tmp_dir) / "core.db"
 
-    # Load the slice corpus (9,086 sessions, exported by slice_temporal).
-    corpus_path = Path(__file__).parent / "data" / "lmes_temporal_corpus.json"
-    import json
+    # Default corpus path if not provided
+    if corpus_path is None:
+        corpus_path = Path(__file__).parent / "data" / "lmes_temporal_corpus.json"
+    corpus_path = str(corpus_path)
 
-    corpus_sessions = json.loads(corpus_path.read_text(encoding="utf-8"))
+    # Compute cache key
+    cache_key = _compute_cache_key(engine, model_id, corpus_path)
+
+    # Try cache first
+    if engine and model_id:
+        cached = _find_cache_store(cache_key, provider, dim)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
+
+    # Cache miss — build from scratch
+    print("Cache MISS: building store from corpus")
+
+    # Load the slice corpus (9,086 sessions, exported by slice_temporal).
+    corpus_sessions = json.loads(Path(corpus_path).read_text(encoding="utf-8"))
     print(f"Loaded {len(corpus_sessions)} sessions from slice corpus")
 
     # Strip pre-applied 'lmes:' prefix from corpus IDs.
@@ -166,7 +367,7 @@ def build_store_and_search(
         )
 
     # Build store
-    store, vector_index = open_lmes_store(
+    store, vector_index, lexical_index = open_lmes_store(
         db_path, dim=dim, project="longmemeval", topic_id="longmemeval"
     )
 
@@ -194,7 +395,11 @@ def build_store_and_search(
     )
 
     def close_store() -> None:
-        store.close()
+        _close_all(store, vector_index, lexical_index)
+        # Persist to cache on the way out (after ingestion)
+        _persist_to_cache(cache_key, db_path)
+        # Clean up tmp_dir (fix leak)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return store, search, close_store, n_truncated
 

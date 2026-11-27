@@ -522,7 +522,7 @@ def _ingest_corpus_core(
     records = json.loads(corpus_path.read_text(encoding="utf-8"))
     if not isinstance(records, list):
         raise ValueError("corpus file must contain a JSON array")
-    store, vector_index = open_lmes_store(
+    store, vector_index, _lexical_index = open_lmes_store(
         db_path, dim=dim, project="eval", topic_id="corpus"
     )
     id_map = append_records(

@@ -503,6 +503,21 @@ def run_lmes_temporal(
     provider = _build_provider(model_id, dim, is_fake, window_tokens)
     provider_id = "fake" if is_fake else model_id
 
+    # Determine engine from provider type (for cache keying)
+    engine = "openai"  # default engine for cache key
+    if is_fake:
+        engine = "fake"
+    else:
+        try:
+            from tantu_core.config import get_settings
+
+            preset_name = _MODEL_TO_PRESET.get(model_id, model_id)
+            settings = get_settings()
+            preset = settings.get_preset(preset_name)
+            engine = preset.engine
+        except Exception:
+            pass
+
     print(
         f"Building store and index from slice corpus (window={window_tokens} tokens)..."
     )
@@ -511,6 +526,8 @@ def run_lmes_temporal(
         dim,
         provider_id,
         window_tokens,
+        engine=engine,
+        corpus_path=CORPUS_FILE,
     )
 
     # Load slice files (shared across runs)

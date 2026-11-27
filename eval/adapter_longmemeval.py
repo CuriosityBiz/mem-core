@@ -249,7 +249,7 @@ def open_lmes_store(
     dim: int,
     project: str = "longmemeval",
     topic_id: str = "longmemeval",
-) -> tuple[RelationalStore, SqliteVecIndex]:
+) -> tuple[RelationalStore, SqliteVecIndex, FTS5Index]:
     """Wire a ``tantu_core`` store for LongMemEval ingestion.
 
     Recipe (mirrors ``tests/tantu_core/test_search.py``):
@@ -258,7 +258,12 @@ def open_lmes_store(
     ``SqliteVecIndex`` + ``FTS5Index`` attached to a second
     ``RelationalStore`` handle.
 
-    The caller owns closing the returned store (``store.close()``).
+    The caller owns closing the returned store (``store.close()``),
+    plus ``vector_index.close()`` and ``lexical_index.close()``.
+
+    Returns:
+        (store, vector_index, lexical_index) — triple return for
+        proper cleanup (segment 2.6.1).
     """
     store = RelationalStore(db_path)
     _sync_call(
@@ -277,7 +282,7 @@ def open_lmes_store(
         vector_index=vector_index,
         lexical_index=lexical_index,
     )
-    return wired, vector_index
+    return wired, vector_index, lexical_index
 
 
 def _embed_with_recovery(
@@ -442,6 +447,7 @@ class LongMemEvalAdapter:
         self,
         store: RelationalStore,
         vector_index: SqliteVecIndex,
+        lexical_index: FTS5Index,
         provider: EmbeddingProvider,
         *,
         project: str = "longmemeval",
@@ -449,12 +455,13 @@ class LongMemEvalAdapter:
         model_id: str = "fake",
         batch_size: int = 64,
     ) -> None:
-        """Bind adapter to a wired store, its vector index, and an embedder.
+        """Bind adapter to a wired store, its indexes, and an embedder.
 
         Args:
             store: Wired ``RelationalStore`` (see :func:`open_lmes_store`).
             vector_index: The store's ``SqliteVecIndex`` (append does
                 not index on its own).
+            lexical_index: The store's ``FTS5Index``.
             provider: Embedding provider (async tantu_core ports and
                 sync eval providers both work — sync bridged via
                 ``eval._compat``).
@@ -466,6 +473,7 @@ class LongMemEvalAdapter:
         """
         self._store = store
         self._vector_index = vector_index
+        self._lexical_index = lexical_index
         self._provider = provider
         self._project = project
         self._topic_id = topic_id
