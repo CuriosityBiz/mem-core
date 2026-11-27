@@ -7,6 +7,7 @@ and the version command.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -85,8 +86,12 @@ def test_recall_as_of_help() -> None:
     """recall --help lists the temporal options --as-of and --as-known-at."""
     result = runner.invoke(app, ["recall", "--help"])
     assert result.exit_code == 0
-    assert "--as-of" in result.stdout
-    assert "--as-known-at" in result.stdout
+    # CI runners color-force the rich console, which injects ANSI codes
+    # inside hyphenated option names (--as-of -> --as-\x1b[..m of). Strip
+    # ANSI so the assertion is render-stable across colored/plain consoles.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    assert "--as-of" in plain
+    assert "--as-known-at" in plain
 
 
 def test_help_status() -> None:
