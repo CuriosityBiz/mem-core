@@ -221,13 +221,13 @@ class TestLoadInstances:
 class TestIngest:
     """Ingestion onto a wired tantu_core RelationalStore."""
 
-    def _open_store(self, tmp_path: Path) -> tuple[object, object]:
+    def _open_store(self, tmp_path: Path) -> tuple[object, object, object]:
         return open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
 
     def test_ingest_appends_with_event_from(self, tmp_path: Path) -> None:
-        store, vec = self._open_store(tmp_path)
+        store, vec, lex = self._open_store(tmp_path)
         try:
-            adapter = LongMemEvalAdapter(store, vec, CoreFakeEmbedder(dim=_DIM))
+            adapter = LongMemEvalAdapter(store, vec, lex, CoreFakeEmbedder(dim=_DIM))
             parsed = adapter.ingest([_instance()])
 
             mem = _sync_call(store.find_memory, chunk_id("s2"))
@@ -237,7 +237,9 @@ class TestIngest:
             assert len(parsed) == 1
             assert parsed[0].qa_pair["source_chunk_ids"] == [chunk_id("s2")]
         finally:
-            store.close()  # type: ignore[attr-defined]
+            store.close()
+            vec.close()
+            lex.close()
 
     def test_ingest_dedupes_shared_sessions(self, tmp_path: Path) -> None:
         # Two questions sharing s1/s2/s3 — each unique session stored once.
@@ -262,9 +264,9 @@ class TestIngest:
             answer_sids=["s1"],
             **shared,
         )
-        store, vec = self._open_store(tmp_path)
+        store, vec, lex = self._open_store(tmp_path)
         try:
-            adapter = LongMemEvalAdapter(store, vec, CoreFakeEmbedder(dim=_DIM))
+            adapter = LongMemEvalAdapter(store, vec, lex, CoreFakeEmbedder(dim=_DIM))
             parsed = adapter.ingest([q1, q2])
             assert len(parsed) == 2
             for sid in ("s1", "s2", "s3"):
@@ -273,7 +275,9 @@ class TestIngest:
             adapter.ingest([q1])
             assert _sync_call(store.find_memory, chunk_id("s2")) is not None
         finally:
-            store.close()  # type: ignore[attr-defined]
+            store.close()
+            vec.close()
+            lex.close()
 
 
 class TestHybridVsAsOfSmoke:
@@ -282,9 +286,9 @@ class TestHybridVsAsOfSmoke:
     def test_as_of_drops_post_question_gold(self, tmp_path: Path) -> None:
         # Gold session s3 is dated AFTER question_date — hybrid finds it,
         # +as_of (question time) must not.
-        store, vec = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
+        store, vec, lex = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
         try:
-            adapter = LongMemEvalAdapter(store, vec, CoreFakeEmbedder(dim=_DIM))
+            adapter = LongMemEvalAdapter(store, vec, lex, CoreFakeEmbedder(dim=_DIM))
             parsed = adapter.ingest([_instance(answer_sids=["s3"])])
 
             search = LocalSearch(
@@ -313,6 +317,8 @@ class TestHybridVsAsOfSmoke:
             assert chunk_id("s1") in {h.memory_id for h in asof_hits}
         finally:
             store.close()
+            vec.close()
+            lex.close()
 
 
 class TestWriteFiles:
