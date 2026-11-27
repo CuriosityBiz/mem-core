@@ -41,6 +41,15 @@ presets:
     base_url: "http://127.0.0.1:13305"
     api_key_env: "LEMONADE_API_KEY"
     timeout: 60.0
+  embeddinggemma-2:
+    model_id: "embeddinggemma-2-GGUF-UD-Q4_K_XL"
+    dim: 768
+    window_tokens: 8192
+    query_prefix: ""
+    engine: "openai"
+    base_url: "http://127.0.0.1:13305"
+    api_key_env: "LEMONADE_API_KEY"
+    timeout: 60.0
 
 active_preset: "mxbai"   # which preset to use at runtime
 
