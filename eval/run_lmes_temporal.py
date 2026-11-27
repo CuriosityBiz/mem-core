@@ -414,36 +414,6 @@ def _preflight_server_check(model_id: str) -> None:
     )
 
 
-def _append_supersede_note(path: Path) -> None:
-    """Append the round-3 invalidation note to RESULTS.md (append-only)."""
-    note = (
-        "\n## Segment 2.6 — Round-3 INVALIDATION (superseded, 2025-01-XX)\n\n"
-        "**Round-3 result is INVALID** and superseded by this section's run.\n\n"
-        "- **Cause:** EG2 server model lost its tuned launch args "
-        "(`--ubatch-size 8192 --batch-size 16384`) on eviction/reload -> "
-        "default physical batch 512 -> HTTP 500 on most sessions -> "
-        "progressive truncation (800->600->400->200 chars) fired on "
-        "23,272 of 27,258 sessions (85%) -> embeddings of fragments, "
-        "temporal signal suppressed -> +0.7pp result is NOT a gate outcome.\n\n"
-        "- **Store deviation:** round-3 store was built from ALL 500 instances' "
-        "sessions (27,258) instead of the exported slice corpus (9,086 sessions, "
-        "211 pairs, sidecar in `eval/data/lmes_temporal_*`).\n\n"
-        "- **Fix applied by orchestrator:** server reloaded + persisted with "
-        "`embeddinggemma-2-GGUF-UD-Q4_K_XL` pinned=True, "
-        "`--ubatch-size 8192 --batch-size 16384 --parallel 1`, ctx 8192.\n\n"
-        "- **This round's protocol:**\n"
-        "  - Store = slice corpus 9,086 sessions (tokens≈23.7M)\n"
-        "  - Truncation budget = 2 sessions (exceeding 8192-token window)\n"
-        "  - Truncation count > 2 -> environment drift, abort\n"
-        "  - HTTP 500 (non-window) -> fail-loud, no retry-truncation\n"
-        "  - Pre-flight server health assert before ingestion\n\n"
-        "This section's run is the gate measurement.\n"
-    )
-
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(note)
-
-
 # ---------------------------------------------------------------------------
 # Main runner
 # ---------------------------------------------------------------------------
