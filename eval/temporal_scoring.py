@@ -1,7 +1,8 @@
-"""Run judge-free evidence retrieval with Tantu's production hybrid search."""
+"""Score evidence against native hybrid search on an isolated index per history."""
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
@@ -78,39 +79,28 @@ def score(
     )
 
 
-def baseline_memory(item: Evidence, vector: list[float], model: str) -> Memory:
-    """Build a memory with the Phase 2 temporal schema."""
-    return Memory(
-        memory_id=item.id,
-        project=PROJECT,
-        topic_id=PROJECT,
-        content=item.text,
-        embedding=vector,
-        embedding_model_id=model,
-        idempotency_key=item.id,
-        event_from=item.event_from,
-        event_to=item.event_to,
-        expired_at=item.expired_at,
-        created_at=item.created_at,
-        observed_at=item.observed_at,
-    )
-
-
 async def hybrid(search: LocalSearch, question: Question, k: int = TOP_K) -> list[str]:
     """Call the native hybrid path with temporal arguments omitted."""
     hits, _ = await search.search(question.text, k=k)
     return [hit.memory_id for hit in hits]
 
 
-async def evaluate(
+async def score_histories(
     histories: Iterable[History],
     provider: EmbeddingProvider,
     *,
-    memory: MemoryFactory = baseline_memory,
+    memory: MemoryFactory,
     modes: dict[str, Retrieve],
     budget: int,
+    progress: bool = False,
+    evidence_unit: str = "memory record",
+    after_history: Callable[[LocalSearch, History], Awaitable[None]] | None = None,
 ) -> dict[str, object]:
-    """Run every mode against the same fresh, isolated index for each history."""
+    """Score each mode on one fresh index per history.
+
+    Optional reference and timing measurements can use the warmed search object
+    in after_history, before the SQLite connections close.
+    """
     model = await provider.model_id()
     dim = await provider.dim()
     encoder = get_encoding("cl100k_base")
@@ -118,9 +108,12 @@ async def evaluate(
     scorecard: dict[str, list[Score]] = {mode: [] for mode in modes}
     history_count = 0
     unscored_questions = 0
+    questions_with_exclusions = 0
     for history in histories:
         history_count += 1
         unscored_questions += history.unscored_questions
+        if progress and (history_count == 1 or history_count % 10 == 0):
+            print(f"Processing history {history_count}", file=sys.stderr, flush=True)
         if not history.questions:
             continue
         with (
@@ -159,6 +152,7 @@ async def evaluate(
                 top_k=TOP_K,
             )
             for question in history.questions:
+                questions_with_exclusions += bool(question.excluded)
                 for mode, retrieve in modes.items():
                     ranked = await retrieve(search, question, TOP_K)
                     runs[mode].append(score(question, ranked, costs, budget))
@@ -167,14 +161,17 @@ async def evaluate(
                         score(question, ranked_top10, costs, budget, k=SCORECARD_DEPTH)
                     )
 
-    return {
+            if after_history is not None:
+                await after_history(search, history)
+
+    report: dict[str, object] = {
         "histories": history_count,
         "unscored_questions": unscored_questions,
         "model": model,
         "dimension": dim,
         "top_k": TOP_K,
         "token_budget": budget,
-        "evidence_unit": "memory record",
+        "evidence_unit": evidence_unit,
         "scorecard_policy": {
             "ranking_depth": SCORECARD_DEPTH,
             "cutoffs": SCORECARD_CUTOFFS,
@@ -186,6 +183,17 @@ async def evaluate(
             for mode, rows in runs.items()
         },
     }
+
+    if questions_with_exclusions:
+        report["labeled_window_diagnostic"] = {
+            "native_k": TOP_K,
+            "questions_with_exclusions": questions_with_exclusions,
+            "budgeted_out_of_window_hits": {
+                mode: sum(len(row.out_of_window) for row in rows)
+                for mode, rows in runs.items()
+            },
+        }
+    return report
 
 
 def _report(rows: list[Score]) -> dict[str, object]:

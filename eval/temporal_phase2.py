@@ -3,10 +3,35 @@
 import asyncio
 import json
 
-from eval.temporal_fixtures import FIXTURES, Question
-from eval.temporal_retrieval import FIXTURE_BUDGET, TOP_K, evaluate, hybrid
+from eval.temporal_fixtures import FIXTURES, Evidence, Question
+from eval.temporal_scoring import (
+    FIXTURE_BUDGET,
+    PROJECT,
+    TOP_K,
+    hybrid,
+    score_histories,
+)
 from tantu_core.embedding.fake_provider import FakeEmbedder
 from tantu_core.search import LocalSearch
+from tantu_core.types import Memory
+
+
+def phase2_memory(item: Evidence, vector: list[float], model: str) -> Memory:
+    """Build a memory with the Phase 2 temporal schema."""
+    return Memory(
+        memory_id=item.id,
+        project=PROJECT,
+        topic_id=PROJECT,
+        content=item.text,
+        embedding=vector,
+        embedding_model_id=model,
+        idempotency_key=item.id,
+        event_from=item.event_from,
+        event_to=item.event_to,
+        expired_at=item.expired_at,
+        created_at=item.created_at,
+        observed_at=item.observed_at,
+    )
 
 
 async def filtered(
@@ -25,9 +50,10 @@ async def filtered(
 def main() -> None:
     """Measure both modes over the same fixture indices."""
     report = asyncio.run(
-        evaluate(
+        score_histories(
             FIXTURES,
             FakeEmbedder(),
+            memory=phase2_memory,
             modes={"filters-off": hybrid, "filters-on": filtered},
             budget=FIXTURE_BUDGET,
         )

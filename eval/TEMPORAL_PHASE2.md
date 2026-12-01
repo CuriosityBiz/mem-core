@@ -27,11 +27,27 @@ gold ID. The archived record is eligible at the older cutoff. The native
 top-3 search misses it, while the wider candidate pool makes it available
 to the filter.
 The recent control's gold record is rank 7 and outside the token budget in
-both wide searches. This measures fixture retrieval. Stage T remains unmeasured.
+both wide searches.
 
-This PR carries only the shared fixture definitions and fixture scorer adapted
-to the Phase 2 schema. All public-data benchmarking lives in #6, which runs
-independently of this comparison. The [Linux fixture artifact](https://github.com/Bowenislandsong/memAI/actions/runs/45877368236)
-from the earlier hosted comparison matches this runner's local output.
+The fixture runner and the public baseline both import `score_histories` from
+`eval.temporal_scoring`. The scorer reports `labeled_window_diagnostic` when
+questions carry explicit exclusions. For each mode it counts labeled
+out-of-window hits in the budgeted native top-three contexts. The same record
+can count once for each question that excludes it. All seven fixtures have
+exclusions. The Phase 2 adapter preserves unknown event dates and passes
+transaction-time expiry separately. [Public baseline PR](https://github.com/nkanish2002/tantu/pull/6)
+
+The original fixture comparison ran on `9d464c7`. On macOS, the shared scorer
+reproduced every previously reported field, including the per-question
+rankings. A local integration with the Phase 2 history change at `59445c0`
+produced the same complete report, including the new counter.
+[Earlier Linux fixture run](https://github.com/Bowenislandsong/memAI/actions/runs/45877368236)
+
+The project evaluated Stage T on 211 LongMemEval questions. Across three
+runs, recall@3 rose from 0.2985 to 0.3203 with the event-time filter. The
++2.2 percentage point gain fell below the precommitted +10-point threshold,
+so the project cut Stage D. The seven fixtures above diagnose individual
+retrieval behaviors. [Stage T gate record](https://github.com/nkanish2002/tantu/blob/59445c038203eb8405180bc2e602fe670eaeba45/eval/RESULTS.md#L2260-L2293)
+
 The Phase 2 base imports `fcntl` during migration setup, which is unavailable
 on native Windows.
