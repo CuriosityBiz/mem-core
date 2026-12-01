@@ -15,15 +15,19 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 
+from tantu_cli.cli import _build_provider, _build_store
 from tantu_cli.mcp import mcp
 from tantu_core.config import get_settings
 from tantu_core.storage.relational_store import RelationalStore
+from tantu_core.types import Memory
 
 # ---------------------------------------------------------------------------
 # Fixture: tmp_path for database files
@@ -756,3 +760,221 @@ def test_recall_as_of(tmp_db: Path) -> None:
             )
 
     asyncio.run(_check())
+
+
+def test_history_recovers_original_outside_both_shortlists(tmp_db: Path) -> None:
+    async def check() -> None:
+        query = "deployment"
+        provider = _build_provider("fake")
+        (vector,) = await provider.embed_query([query])
+        store, vec_idx, lex_idx = _build_store(tmp_db, len(vector))
+        assert vec_idx is not None and lex_idx is not None
+        original_content = "deployment " + "original procedure " * 60
+        with closing(store), closing(vec_idx), closing(lex_idx):
+            await store.upsert_topic("topic", "project", "Topic")
+            for memory_id, content, embedding, event_from in (
+                ("original", original_content, [-x for x in vector], None),
+                (
+                    "newer",
+                    "deployment deployment deployment green",
+                    vector,
+                    "2026-07-01",
+                ),
+                ("decoy-1", "deployment decoy a a a", [1.0, *vector[1:]], "2026-07-02"),
+                ("decoy-2", "deployment decoy b b b", [1.0, *vector[1:]], "2026-07-03"),
+            ):
+                await store.append(
+                    Memory(
+                        memory_id,
+                        "project",
+                        "topic",
+                        content,
+                        embedding,
+                        memory_id,
+                        "fake",
+                        event_from=event_from,
+                    )
+                )
+                await vec_idx.index_memory(memory_id, embedding)
+            await store.add_strand("revision", "newer", "original", "supersedes")
+
+            for hits in (
+                await store.search_vectors(vector, k=4),
+                await store.search_lexical(query, k=4),
+            ):
+                assert len(hits) == 4
+                ids = [hit.memory_id for hit in hits]
+                assert ids[0] == "newer"
+                assert ids.index("original") >= 2  # recall with k=1 takes two per leg
+
+        async with Client(FastMCPTransport(mcp)) as client:
+            recall = await client.call_tool(
+                "tantu_recall",
+                {"query": query, "db": str(tmp_db), "provider": "fake", "k": 1},
+            )
+            assert "1. newer score=" in recall.content[0].text
+            assert "original" not in recall.content[0].text
+            fetch = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": "newer", "db": str(tmp_db), "history": True},
+            )
+            anchor, original = fetch.content[0].text.split("\n\n")
+            assert "memory_id: newer\nlink_type: self\ndirection: anchor" in anchor
+            assert original.startswith(
+                "memory_id: original\nlink_type: supersedes\ndirection: predecessor\n"
+                "strand_id: revision\nevent_from: null\nevent_to: null\ncreated_at: "
+            )
+            assert original.endswith(original_content)
+
+    asyncio.run(check())
+
+
+def test_history_cycle_dangling_and_chronological_order(tmp_db: Path) -> None:
+    async def check() -> None:
+        with closing(RelationalStore(str(tmp_db))) as store:
+            await store.upsert_topic("topic", "project", "Topic")
+            for memory_id, event_from, created_at in (
+                ("anchor", "2026-07-01T03:00:00+04:00", "2026-07-03"),
+                ("older", "2026-06-26", "2026-07-01"),
+                ("successor-a", "2026-07-01", "2026-07-01"),
+                ("successor-b", "2026-07-01", "2026-07-01"),
+                ("unrelated", None, "2026-07-02"),
+                ("successor-c", "2026-07-01", "2026-06-30"),
+            ):
+                await store.append(
+                    Memory(
+                        memory_id,
+                        "project",
+                        "topic",
+                        "x" * 2100,
+                        [1.0],
+                        memory_id,
+                        "fake",
+                        event_from=event_from,
+                        created_at=created_at,
+                    )
+                )
+            for strand, source, target in (
+                ("01-before", "anchor", "older"),
+                ("02-after", "successor-b", "anchor"),
+                ("03-after", "successor-a", "anchor"),
+                ("04-after", "successor-c", "successor-a"),
+                ("05-cycle", "older", "successor-b"),
+                ("06-duplicate", "anchor", "older"),
+            ):
+                await store.add_strand(strand, source, target, "supersedes")
+            await store.add_strand("ignored", "anchor", "unrelated", "near")
+
+        with closing(sqlite3.connect(tmp_db)) as conn, conn:
+            conn.execute(
+                "INSERT INTO strands(strand_id, source_id, target_id, link_type)"
+                " VALUES ('broken', 'older', 'missing', 'supersedes')"
+            )
+
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": "anchor", "db": str(tmp_db), "history": True},
+            )
+            output = result.content[0].text
+            assert [
+                line for line in output.splitlines() if line.startswith("memory_id:")
+            ] == [
+                f"memory_id: {memory_id}"
+                for memory_id in (
+                    "older",
+                    "anchor",
+                    "successor-c",
+                    "successor-a",
+                    "successor-b",
+                )
+            ]
+            assert "direction: successor\nstrand_id: 02-after" in output
+            assert (
+                "[dangling supersedes link: strand_id=broken, memory_id=missing]"
+                in output
+            )
+            assert (
+                output.count("[content truncated, use fetch_max_chars to adjust]") == 5
+            )
+            assert "x" * 2049 not in output
+            missing = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": "missing", "db": str(tmp_db), "history": True},
+            )
+            assert missing.content[0].text == "error: unknown memory id: missing"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("anchor_content_length", "extra_versions"), [(256, 0), (3000, 127)]
+)
+def test_history_budget_includes_anchor_and_markers(
+    tmp_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    anchor_content_length: int,
+    extra_versions: int,
+) -> None:
+    settings = get_settings()
+    settings = settings.model_copy(
+        update={
+            "retrieval": settings.retrieval.model_copy(
+                update={"fetch_max_chars": None, "fetch_history_max_chars": 2048}
+            )
+        }
+    )
+    monkeypatch.setattr("tantu_cli.mcp.get_settings", lambda: settings)
+
+    async def check() -> None:
+        with closing(RelationalStore(str(tmp_db))) as store:
+            await store.upsert_topic("topic", "project", "Topic")
+            for memory_id, content, date in (
+                ("older", "o" * 1800, "2026-07-01"),
+                ("anchor", "a" * anchor_content_length, None),
+            ):
+                await store.append(
+                    Memory(
+                        memory_id,
+                        "project",
+                        "topic",
+                        content,
+                        [1.0],
+                        memory_id,
+                        "fake",
+                        event_from=date,
+                    )
+                )
+            await store.add_strand("revision", "anchor", "older", "supersedes")
+            for version in range(extra_versions):
+                memory_id = f"version-{version}"
+                await store.append(
+                    Memory(
+                        memory_id,
+                        "project",
+                        "topic",
+                        "other version",
+                        [1.0],
+                        memory_id,
+                        "fake",
+                    )
+                )
+                await store.add_strand(memory_id, "anchor", memory_id, "supersedes")
+
+        async with Client(FastMCPTransport(mcp)) as client:
+            result = await client.call_tool(
+                "tantu_fetch",
+                {"memory_id": "anchor", "db": str(tmp_db), "history": True},
+            )
+            output = result.content[0].text
+            assert len(output) <= 2048
+            assert output.startswith(
+                "memory_id: anchor\nlink_type: self\ndirection: anchor"
+            )
+            assert "memory_id: older" not in output
+            assert output.endswith("[history truncated: response character limit]")
+            assert ("[history truncated: 128-entry limit]" in output) == bool(
+                extra_versions
+            )
+
+    asyncio.run(check())

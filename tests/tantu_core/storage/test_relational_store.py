@@ -19,6 +19,7 @@ Coverage target >= 80%.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import multiprocessing
 import sqlite3
@@ -1771,3 +1772,48 @@ class TestOccurrences:
             assert occ[3] == "2024-06-01T00:00:00"
         finally:
             store.close()
+
+
+@pytest.mark.parametrize("reverse_insertion", [False, True])
+def test_supersedes_history_uses_stable_breadth_first_cap(
+    reverse_insertion: bool,
+) -> None:
+    async def check(store: RelationalStore) -> None:
+        await store.upsert_topic("topic-1", "proj", "Topic")
+        memory_ids = ["anchor", "deep", *(f"branch-{i:03}" for i in range(129))]
+        for memory_id in memory_ids:
+            await store.append(_make_memory(memory_id, idempotency_key=memory_id))
+
+        edges = [
+            (f"edge-{i:03}", "anchor", f"branch-{i:03}")
+            if i % 2 == 0
+            else (f"edge-{i:03}", f"branch-{i:03}", "anchor")
+            for i in range(129)
+        ]
+        edges += [("early-deep", "branch-000", "deep"), ("self", "anchor", "anchor")]
+        for strand_id, source, target in (
+            reversed(edges) if reverse_insertion else edges
+        ):
+            await store.add_strand(strand_id, source, target, "supersedes")
+
+        strands = await store.find_strands_for("anchor", "supersedes")
+        assert strands == [*edges[:129], edges[-1]]
+        history = await store.find_supersedes_history("anchor")
+        assert history is not None and history.truncated
+        assert [entry.memory.memory_id for entry in history.entries] == [
+            "anchor",
+            *(f"branch-{i:03}" for i in range(127)),
+        ]
+
+        store._conn.execute(
+            "DELETE FROM strands WHERE strand_id >= 'edge-126' "
+            "AND strand_id <= 'edge-128'"
+        )
+        store._conn.commit()
+        history = await store.find_supersedes_history("anchor")
+        assert history is not None and not history.truncated
+        assert len(history.entries) == 128
+        assert history.entries[-1].memory.memory_id == "deep"
+
+    with contextlib.closing(RelationalStore()) as store:
+        asyncio.run(check(store))

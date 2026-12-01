@@ -18,8 +18,10 @@ import math
 import sqlite3
 import struct
 import typing
+from collections import deque
 from collections.abc import Generator
 from pathlib import Path
+from typing import Literal, NamedTuple
 
 import sqlite_vec  # type: ignore[import-untyped]
 
@@ -30,6 +32,30 @@ if typing.TYPE_CHECKING:
     from tantu_core.ports import LexicalIndex, VectorIndex
 
 _LOG = logging.getLogger(__name__)
+
+_HISTORY_MAX_ENTRIES = 128
+_FIND_STRANDS_FOR = """\
+SELECT strand_id, source_id, target_id FROM strands
+WHERE source_id = ? AND link_type = ?
+UNION ALL
+SELECT strand_id, source_id, target_id FROM strands
+WHERE target_id = ? AND link_type = ? AND source_id <> ?
+ORDER BY strand_id
+"""
+
+
+class HistoryEntry(NamedTuple):
+    memory: Memory
+    direction: Literal["anchor", "predecessor", "successor"]
+    strand_id: str | None
+
+
+class SupersedesHistory(NamedTuple):
+    entries: list[HistoryEntry]
+    dangling: list[tuple[str, str]]
+    dangling_count: int
+    truncated: bool
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -591,6 +617,67 @@ class RelationalStore:
         await asyncio.to_thread(
             self._add_strand, strand_id, source_id, target_id, link_type, weight
         )
+
+    async def find_strands_for(
+        self, memory_id: str, link_type: str
+    ) -> list[tuple[str, str, str]]:
+        """Return (strand_id, source_id, target_id) for typed incident strands."""
+        return await asyncio.to_thread(
+            lambda: list(self._find_strands_for(memory_id, link_type))
+        )
+
+    def _find_strands_for(
+        self, memory_id: str, link_type: str
+    ) -> Generator[tuple[str, str, str]]:
+        cursor = self._conn.execute(
+            _FIND_STRANDS_FOR, (memory_id, link_type, memory_id, link_type, memory_id)
+        )
+        with contextlib.closing(cursor):
+            yield from cursor
+
+    async def find_supersedes_history(self, memory_id: str) -> SupersedesHistory | None:
+        """Walk both directions in BFS order, taking incident edges by strand ID."""
+        return await asyncio.to_thread(self._find_supersedes_history, memory_id)
+
+    def _find_supersedes_history(self, memory_id: str) -> SupersedesHistory | None:
+        anchor = self._find_memory(memory_id)
+        if anchor is None:
+            return None
+        entries = [HistoryEntry(anchor, "anchor", None)]
+        dangling: list[tuple[str, str]] = []
+        dangling_count = 0
+        seen = {memory_id}
+        queue = deque([memory_id])
+        while queue:
+            current_id = queue.popleft()
+            with contextlib.closing(
+                self._find_strands_for(current_id, "supersedes")
+            ) as strands:
+                for strand_id, source_id, target_id in strands:
+                    outgoing = source_id == current_id
+                    neighbor_id = target_id if outgoing else source_id
+                    if neighbor_id in seen:
+                        continue
+                    memory = self._find_memory(neighbor_id)
+                    if memory is None:
+                        dangling_count += 1
+                        if len(dangling) < _HISTORY_MAX_ENTRIES:
+                            dangling.append((strand_id, neighbor_id))
+                    elif len(entries) == _HISTORY_MAX_ENTRIES:
+                        return SupersedesHistory(
+                            entries, dangling, dangling_count, True
+                        )
+                    else:
+                        entries.append(
+                            HistoryEntry(
+                                memory,
+                                "predecessor" if outgoing else "successor",
+                                strand_id,
+                            )
+                        )
+                        seen.add(neighbor_id)
+                        queue.append(neighbor_id)
+        return SupersedesHistory(entries, dangling, dangling_count, False)
 
     def _add_strand(
         self,

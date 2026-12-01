@@ -110,6 +110,15 @@ tantu mcp                # start the MCP server
 
 MCP tools: `tantu_status`, `tantu_recall`, `tantu_save`, `tantu_fetch` (live). Planned: `tantu_topics`, `tantu_export`.
 
+Pass `history: true` to `tantu_fetch` to follow `supersedes` links in both
+directions from a memory. The response includes the requested memory and lists
+versions in event-time order, with unknown dates last. The traversal takes up
+to 128 memories in breadth-first order, breaking ties by strand ID.
+`retrieval.fetch_max_chars` limits the content of each memory (2,048 characters
+by default). `retrieval.fetch_history_max_chars` limits the full history
+response to 16,384 characters by default, including metadata and markers.
+The response marks omitted history and dangling links.
+
 ## Phone access
 
 Phone apps cannot reach `localhost`. Connecting Tantu to Claude or ChatGPT on a phone requires a remote MCP endpoint over HTTPS with OAuth, exposed through a tunnel from an always-on machine. Anything returned by a recall leaves your machine and enters that conversation, so the remote endpoint is designed as a separate security zone: read-mostly tools, a project allowlist, and its own credentials. See [PLAN.md](PLAN.md), Phase 5.

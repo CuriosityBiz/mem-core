@@ -25,11 +25,14 @@ import multiprocessing
 import shutil
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from tantu_core.storage import migrations
 from tantu_core.storage.migrations import _MIGRATIONS_TABLE, apply_migrations
+from tantu_core.storage.relational_store import _FIND_STRANDS_FOR, RelationalStore
 
 # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -1065,3 +1068,63 @@ def test_occurrences_pre_phase_fixture() -> None:
         ir.files = orig  # type: ignore[assignment]
         mig_mod._discover_migrations = orig_discover
         conn.close()
+
+
+def test_strand_lookup_indexes_upgrade_existing_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "before-strand-indexes.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        discover = migrations._discover_migrations
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                migrations,
+                "_discover_migrations",
+                lambda: [name for name in discover() if name < "004"],
+            )
+            assert len(apply_migrations(conn)) == 3
+        assert [row[1] for row in conn.execute("PRAGMA index_list(strands)")] == [
+            "sqlite_autoindex_strands_1"
+        ]
+
+        with conn:
+            conn.execute(
+                "INSERT INTO topics (topic_id, project, name) VALUES ('t1', 'p', 'T')"
+            )
+            conn.executemany(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id)
+                VALUES (?, 'p', 't1', 'version', X'00000000', ?, 'fake')
+                """,
+                [("anchor", "anchor"), ("older", "older")],
+            )
+            conn.execute(
+                "INSERT INTO strands (strand_id, source_id, target_id, link_type)"
+                " VALUES ('revision', 'anchor', 'older', 'supersedes')"
+            )
+
+    with closing(RelationalStore(str(db_path))) as store:
+        assert list(store._find_strands_for("anchor", "supersedes")) == [
+            ("revision", "anchor", "older")
+        ]
+        assert list(store._find_strands_for("older", "supersedes")) == [
+            ("revision", "anchor", "older")
+        ]
+        plan = store._conn.execute(
+            "EXPLAIN QUERY PLAN " + _FIND_STRANDS_FOR,
+            ("anchor", "supersedes", "anchor", "supersedes", "anchor"),
+        )
+        details = [row[3] for row in plan]
+        for column in ("source", "target"):
+            assert any(
+                f"SEARCH strands USING COVERING INDEX idx_strands_{column}_type"
+                f" ({column}_id=? AND link_type=?)" in detail
+                for detail in details
+            ), details
+        assert all(
+            "SCAN strands" not in detail and "TEMP B-TREE" not in detail
+            for detail in details
+        ), details
+        assert apply_migrations(store._conn) == []

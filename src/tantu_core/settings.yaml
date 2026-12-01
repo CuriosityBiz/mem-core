@@ -74,7 +74,8 @@ fusion:
 # ---------------------------------------------------------------------------
 retrieval:
   k: 3                    # default number of results to return
-  fetch_max_chars: 2048    # max characters for tantu_fetch (None = no truncation)
+  fetch_max_chars: 2048    # content characters per memory (None = no per-memory limit)
+  fetch_history_max_chars: 16384  # total history characters including metadata and markers
 
 # ---------------------------------------------------------------------------
 # Write-path tuning
