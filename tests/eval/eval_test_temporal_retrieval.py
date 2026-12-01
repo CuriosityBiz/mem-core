@@ -1,11 +1,15 @@
 """Checks for temporal scores and the local public dataset adapters."""
 
+import asyncio
 import json
 from pathlib import Path
 
 from eval.temporal_datasets import beam, locomo, longmemeval, memops
-from eval.temporal_fixtures import Question
-from eval.temporal_retrieval import score, scorecard_at_k, summarize_latency
+from eval.temporal_fixtures import Evidence, History, Question
+from eval.temporal_retrieval import evaluate, hybrid, summarize_latency
+from eval.temporal_scoring import score, scorecard_at_k
+
+from tantu_core.embedding.fake_provider import FakeEmbedder
 
 
 def _write(path: Path, data: object) -> Path:
@@ -158,3 +162,27 @@ def test_memops_maps_quote_within_injected_segment(tmp_path: Path) -> None:
     _write(tmp_path / "sample.json", row)
     (history,) = memops(tmp_path)
     assert history.questions[0].gold == ("4:2",)
+
+
+def test_public_hooks_score_the_same_index() -> None:
+    """Reference recall and timed queries still use the scored history's live store."""
+    history = History(
+        (Evidence("gold", "The station is Elm Hall."),),
+        (Question("sample", "event", "Where is the station?", ("gold",)),),
+    )
+    report = asyncio.run(
+        evaluate(
+            [history],
+            FakeEmbedder(),
+            modes={"hybrid": hybrid},
+            budget=128,
+            reference_cutoff=5,
+            latency_repeats=2,
+        )
+    )
+    assert "labeled_window_diagnostic" not in report
+    assert report["longmemeval_raw_turn_recall"]["overall"]["recall_all@5"] == 1
+    scored = report["runs"]["hybrid"]["questions"][0]["context"]
+    assert scored == ["gold"]
+    for run in report["latency"]["modes"]["hybrid"]:
+        assert run["questions"]["sample"]["ranked"] == scored

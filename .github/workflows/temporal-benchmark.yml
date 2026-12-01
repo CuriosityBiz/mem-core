@@ -55,7 +55,7 @@ jobs:
           else
             uv run --no-sync python -m eval.temporal_retrieval > fixtures.json
           fi
-          jq '{model, token_budget, evidence_unit, scorecard_policy,
+          jq '{model, token_budget, evidence_unit, scorecard_policy, labeled_window_diagnostic,
                runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall}))}' fixtures.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

@@ -19,6 +19,38 @@ IDs recovered per question. MRR uses the rank of the first gold ID in the scored
 context. The JSON includes raw retrieval order, the context, missing labels, and
 labeled out-of-window hits for the fixtures.
 
+## Phase 2 integration
+
+The baseline and the native filter comparison import `eval.temporal_scoring`.
+It builds each history's index, runs each retrieval mode, and scores the native
+top three and the budgeted prefixes of the wider ranking. The public-data
+runner adds reference recall and warm timings while that same index is open.
+For questions with explicit exclusions, `labeled_window_diagnostic` reports
+how many labeled out-of-window records reached the budgeted native top three.
+
+Merge #5, then #7, then rebase #6. On the merged schema, replace
+`baseline_memory` with #7's `phase2_memory` and keep the public QA reference
+fields on the fixture types. The Phase 2 adapter preserves unknown event dates
+as `None` and carries transaction expiry in `expired_at`. Rerun both fixture
+entry points and the four public datasets before landing the rebase. The public
+scorecards live in this note. [Maintainer's sequencing and schema review](https://github.com/nkanish2002/tantu/pull/6#issuecomment-7225828858)
+
+The local rehearsal used #5 at `59445c0`, #7's Phase 2 adapter and the public
+loaders from this branch. Across all four datasets, the pinned MiniLM pilot
+reproduced the earlier macOS ranking and score rows for all 115 questions.
+Both warm top-five passes also reproduced all 115 rankings. Each fixture
+entry point reproduced its earlier per-question output. The new fixture
+counter totals nine labeled out-of-window hits with filters off and zero
+with filters on.
+
+The full deterministic Phase 2 run scored 2,652 questions. Each dataset
+reproduced the published Linux hit, fractional recall and all-evidence
+scores at 3, 5 and 10, plus native recall@3 and MRR. One question had a
+different ranking. For LoCoMo `conv-42:65`, both macOS schemas returned
+`D2:20` in third place, while Linux returned `D29:2`. The gold turn
+`D27:1` missed the native top three in both rankings. All three budgeted
+scorecard cutoffs agreed for that question.
+
 ## Run all four locally
 
 From the repository checkout, run:
@@ -147,10 +179,12 @@ provenance labels available for its six probe types.
 | BEAM 100K | ModelBrain self-reports 74.60% any@5 and 38.89% all@5 on 126 held-out questions. [Vendor report](https://modelbrain.net/benchmarks.html). BEAM's paper reports a 0.358 average answer score for LIGHT with Llama 4 Maverick on the 100K tier. [Table 1](https://arxiv.org/html/2510.27246v2) | The vendor uses binary any/all scores, a top-five cutoff, and its own split. The paper grades generated answers. |
 | MemOps | The paper reports 0.845 answer accuracy and 0.845 Operation F1 for session RAG with GPT-4.1-mini. [Table 3](https://arxiv.org/html/2607.12893v1) | Those are judged scores for reconstructed operations and answers. The Tantu row measures recovery of published evidence spans. |
 
-These references give scale and identify the protocols needed for a direct
-comparison. A cross-system ranking or the Phase 2 Stage T gate would require
-matched questions and controls. Stage T additionally requires a fixed answerer
-and judge and multi-run variance.
+Direct cross-system ranking comparisons require matched questions, evidence
+units and scoring rules. The upstream Stage T gate measured gold-session
+recall@3 mechanically on 211 LongMemEval questions across three runs. Adding
+`as_of` raised recall from 0.2985 to 0.3203. The 2.2 percentage point gain
+fell below the 10-point threshold, so the plan cut Stage D.
+[Final gate record](https://github.com/nkanish2002/tantu/blob/07d34dd/eval/RESULTS.md#L2258-L2293)
 
 ### Matched raw top-five comparison
 
