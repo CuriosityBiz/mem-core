@@ -51,6 +51,7 @@ Design source: design.md §3 (hybrid baseline), §5 (config object).
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from tantu_core.config import get_settings
@@ -59,6 +60,49 @@ from tantu_core.types import ExplanationRecord, Hit, Scope
 
 if TYPE_CHECKING:
     from tantu_core.ports import EmbeddingProvider
+
+
+# ---------------------------------------------------------------------------
+# Temporal argument helpers (Bug 1 fix: normalize + validate date-only args)
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_datetime(value: str) -> datetime:
+    """Parse an ISO-8601 string to a timezone-aware datetime.
+
+    Raises ValueError with a clear message on any unparseable input.
+    This is the single choke point for temporal-arg validation.
+    """
+    try:
+        dt = datetime.fromisoformat(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid ISO-8601 temporal argument: {value!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt
+
+
+def _normalize_temporal_arg(value: str) -> str:
+    """Normalize a temporal argument for correct comparison semantics.
+
+    A date-only input (e.g. ``"2024-06-01"``) is ambiguous: the caller
+    usually means the *entire day*, but strict lexicographic comparison
+    against full timestamps (``"2024-06-01T09:00:00+00:00"``) drops
+    same-day memories because ``"2024-06-01" < "2024-06-01T09:00"``.
+
+    This function parses the input and, for date-only values, extends
+    the range to end-of-day (``T23:59:59.999999+00:00``).  Full
+    timestamps are returned unchanged so existing behaviour is
+    preserved exactly.
+    """
+    dt = _parse_iso_datetime(value)
+    # Check if the input was a bare date (no time component).
+    # After parsing, if the original string has no 'T' and no 't',
+    # treat it as date-only.
+    if "T" not in value and "t" not in value:
+        # Extend to end-of-day so same-day events survive.
+        dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return dt.isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +307,14 @@ class LocalSearch:
             raise ValueError("as_of must be a non-empty ISO-8601 string or None")
         if as_known_at is not None and as_known_at == "":
             raise ValueError("as_known_at must be a non-empty ISO-8601 string or None")
+
+        # --- Normalize temporal arguments (single choke point) --------
+        # Date-only args must cover the entire day so same-day memories
+        # are included; strict parsing catches garbage input.
+        if as_of is not None:
+            as_of = _normalize_temporal_arg(as_of)
+        if as_known_at is not None:
+            as_known_at = _normalize_temporal_arg(as_known_at)
 
         has_temporal = as_of is not None or as_known_at is not None
 
