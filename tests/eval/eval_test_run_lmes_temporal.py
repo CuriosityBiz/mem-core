@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
+from unittest.mock import MagicMock
 
 # ---------------------------------------------------------------------------
 # Model registry
@@ -836,4 +838,144 @@ class TestConcurrentBuildGuard:
         assert "cache_key" in params
         assert "db_path_original" not in params, (
             "db_path_original should be removed from _find_cache_store"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Regression: Bug 3 — double-append fixed; _append_slice_section is sole owner
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _mock_results_path(tmpdir: Path) -> Path:
+    """Create a temporary RESULTS.md and patch RESULTS_PATH."""
+    results_file = tmpdir / "RESULTS.md"
+    results_file.write_text("", encoding="utf-8")
+
+    import eval.run_lmes_temporal as mod
+
+    original_path = mod.RESULTS_PATH
+    mod.RESULTS_PATH = results_file
+    try:
+        yield results_file
+    finally:
+        mod.RESULTS_PATH = original_path
+
+
+def test_single_run_produces_exactly_two_rows(tmp_path: Path) -> None:
+    """One run with 2 variants → exactly 2 rows in RESULTS.md.
+
+    Regression: before the fix, _execute_run called append_results_row
+    for each variant, then _append_slice_section called it again for
+    each variant, doubling rows to 4.
+
+    After fix: _append_slice_section is the sole owner, so 1 run x 2
+    variants = 2 rows.
+    """
+    with _mock_results_path(tmp_path) as results_file:
+        import eval.run_lmes_temporal as mod
+
+        class FakeReport:
+            def __init__(self) -> None:
+                self.recall = 0.5
+                self.mrr = 0.4
+                self.write_costs = {"hybrid": None, "+as-of": None}
+                self.tokens_loaded = 100
+                self.per_ability: dict[str, MagicMock] = {}
+
+        runs_data = [
+            {
+                "variants": [
+                    {
+                        "variant": "hybrid",
+                        "report": FakeReport(),
+                        "latency": 0.01,
+                    },
+                    {
+                        "variant": "+as-of",
+                        "report": FakeReport(),
+                        "latency": 0.01,
+                    },
+                ]
+            }
+        ]
+
+        mod._append_slice_section(
+            results_file,
+            model_id="fake",
+            dim=384,
+            k=3,
+            n_runs=1,
+            slice_size=10,
+            ability_counts={},
+            abstention_count=0,
+            corpus_session_count=5,
+            runs_data=runs_data,
+            gate_delta=5.0,
+            gate_met=False,
+            window_tokens=8192,
+            effective_window=5488,
+            truncation_count=0,
+        )
+
+        content = results_file.read_text(encoding="utf-8")
+        model_rows = [
+            line
+            for line in content.strip().split("\n")
+            if line.startswith("| ") and "fake" in line and "lmes_temporal" in line
+        ]
+        assert len(model_rows) == 2, (
+            f"Expected 2 rows (1 run x 2 variants), got {len(model_rows)}: {model_rows}"
+        )
+
+
+def test_three_runs_produce_six_rows(tmp_path: Path) -> None:
+    """Three runs with 2 variants → exactly 6 rows."""
+    with _mock_results_path(tmp_path) as results_file:
+        import eval.run_lmes_temporal as mod
+
+        class FakeReport:
+            def __init__(self) -> None:
+                self.recall = 0.5
+                self.mrr = 0.4
+                self.write_costs = {"hybrid": None, "+as-of": None}
+                self.tokens_loaded = 100
+                self.per_ability: dict[str, MagicMock] = {}
+
+        runs_data = [
+            {
+                "variants": [
+                    {"variant": "hybrid", "report": FakeReport(), "latency": 0.01},
+                    {"variant": "+as-of", "report": FakeReport(), "latency": 0.01},
+                ]
+            }
+            for _ in range(3)
+        ]
+
+        mod._append_slice_section(
+            results_file,
+            model_id="fake",
+            dim=384,
+            k=3,
+            n_runs=3,
+            slice_size=20,
+            ability_counts={},
+            abstention_count=0,
+            corpus_session_count=10,
+            runs_data=runs_data,
+            gate_delta=5.0,
+            gate_met=False,
+            window_tokens=8192,
+            effective_window=5488,
+            truncation_count=0,
+        )
+
+        content = results_file.read_text(encoding="utf-8")
+        model_rows = [
+            line
+            for line in content.strip().split("\n")
+            if line.startswith("| ") and "fake" in line and "lmes_temporal" in line
+        ]
+        assert len(model_rows) == 6, (
+            f"Expected 6 rows (3 runs x 2 variants), got {len(model_rows)}"
         )

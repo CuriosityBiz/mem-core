@@ -604,17 +604,6 @@ def _execute_run(
                 {"variant": variant_name, "report": report, "latency": latency}
             )
 
-        # Append per-run rows to RESULTS.md
-        for v in variants:
-            append_results_row(
-                RESULTS_PATH,
-                model_id=provider_id,
-                variant=v["variant"],
-                dataset_tag="lmes_temporal",
-                report=v["report"],
-                mean_latency=v["latency"],
-            )
-
         return {"variants": variants, "temp_dir": tmp_dir}
     except Exception:
         shutil.rmtree(tmp_dir, ignore_errors=True)

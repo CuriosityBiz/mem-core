@@ -1456,3 +1456,222 @@ class TestTemporalValidationError:
 
         with pytest.raises(ValueError, match="as_known_at"):
             asyncio.run(searcher.search("anything", k=3, as_known_at=""))
+
+
+# ---------------------------------------------------------------------------
+# Regression: Bug 1 — date-only temporal args must include the full day
+# ---------------------------------------------------------------------------
+
+
+def _patch_full_temporal(
+    store: RelationalStore,
+    memory_id: str,
+    event_from: str | None,
+    event_to: str | None,
+) -> None:
+    """Direct SQL UPDATE to patch event_from / event_to (preserves created_at)."""
+    store._conn.execute(
+        "UPDATE memories SET event_from = ?, event_to = ? WHERE memory_id = ?",
+        (event_from, event_to, memory_id),
+    )
+    store._conn.commit()
+
+
+class TestTemporalDateOnly:
+    """Date-only temporal arguments cover the entire day (Bug 1 regression).
+
+    A date-only arg like ``--as-of 2024-06-01`` was silently dropped for
+    same-day events because ``"2024-06-01" < "2024-06-01T09:00:00+00:00"``
+    in lexicographic comparison. The fix normalizes date-only args to
+    end-of-day (T23:59:59.999999+00:00) so the entire day is included.
+    """
+
+    def test_date_only_as_of_survives_same_day_09am(self, db_path: str) -> None:
+        """Memory with event window spanning the full day: kept at date-only as_of.
+
+        Event_from=09:00 but event_to=None (open-ended): should be kept
+        because the memory was active during the day and the date-only
+        as_of normalises to end-of-day, which is still < None (open-ended).
+        """
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="dateonly")
+
+        memories = ["same day morning event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="dateonly",
+            vec_idx=vec_idx,
+        )
+
+        _patch_full_temporal(
+            store,
+            ids[0],
+            "2024-06-01T09:00:00+00:00",
+            None,  # open-ended
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(searcher.search("morning", k=3, as_of="2024-06-01"))
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
+
+    def test_date_only_as_of_survives_same_day_11pm(self, db_path: str) -> None:
+        """Memory at 23:00 with open-ended window: kept at date-only as_of."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="dateonly")
+
+        memories = ["same day late night event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="dateonly",
+            vec_idx=vec_idx,
+        )
+
+        _patch_full_temporal(
+            store,
+            ids[0],
+            "2024-06-01T23:00:00+00:00",
+            None,  # open-ended
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(searcher.search("night", k=3, as_of="2024-06-01"))
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
+
+    def test_date_only_as_of_drops_next_day(self, db_path: str) -> None:
+        """Memory on the next day: dropped when --as-of is the prior date."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="dateonly")
+
+        memories = ["next day event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="dateonly",
+            vec_idx=vec_idx,
+        )
+
+        _patch_full_temporal(
+            store, ids[0], "2024-06-02T00:00:00+00:00", "2024-06-02T23:59:59+00:00"
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(searcher.search("next", k=3, as_of="2024-06-01"))
+        assert len(results) == 0
+
+
+class TestTemporalStrictParsing:
+    """Strict ISO-8601 parsing rejects garbage input (Bug 1 contiguity).
+
+    Unparseable strings ("banana", "   ") must raise ValueError with a
+    clear message. The choke point is in ``search()`` so CLI and MCP
+    both inherit it.
+    """
+
+    def test_invalid_as_of_raises_value_error(self, db_path: str) -> None:
+        """Non-ISO string raises ValueError with clear message."""
+        store, _ = _make_store_vec_lex(db_path, topic_id="strict")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        with pytest.raises(ValueError, match="Invalid ISO-8601"):
+            asyncio.run(searcher.search("anything", k=3, as_of="banana"))
+
+    def test_whitespace_only_as_of_raises_value_error(self, db_path: str) -> None:
+        """Whitespace-only string raises ValueError."""
+        store, _ = _make_store_vec_lex(db_path, topic_id="strict")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        with pytest.raises(ValueError, match="Invalid ISO-8601"):
+            asyncio.run(searcher.search("anything", k=3, as_of="   "))
+
+    def test_full_timestamp_behavior_unchanged(self, db_path: str) -> None:
+        """Full timestamps still use half-open window (no normalization)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="fullts")
+
+        memories = ["full timestamp test"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="fullts", vec_idx=vec_idx
+        )
+
+        _patch_full_temporal(
+            store, ids[0], "2024-06-01T00:00:00+00:00", "2024-06-01T00:00:00+00:00"
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        # As-of exactly at event_to → dropped (half-open, strict <).
+        results, _ = asyncio.run(
+            searcher.search("full", k=3, as_of="2024-06-01T00:00:00+00:00")
+        )
+        assert len(results) == 0
+
+    def test_full_timestamp_survives_in_window(self, db_path: str) -> None:
+        """Full timestamp in window: kept (no change from original behavior)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="fullts")
+
+        memories = ["full timestamp in window"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="fullts", vec_idx=vec_idx
+        )
+
+        _patch_full_temporal(
+            store, ids[0], "2024-06-01T00:00:00+00:00", "2024-06-02T00:00:00+00:00"
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(
+            searcher.search("window", k=3, as_of="2024-06-01T12:00:00+00:00")
+        )
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
