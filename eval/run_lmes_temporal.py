@@ -212,18 +212,11 @@ def _append_slice_section(
         effective_window: Effective truncation window (0.67 * window_tokens).
         truncation_count: Sessions truncated for exceeding the window.
     """
-    # First, append per-run rows
-    for rd in runs_data:
-        for variant_name in ("hybrid", "+as-of"):
-            run = next(r for r in rd["variants"] if r["variant"] == variant_name)
-            append_results_row(
-                path,
-                model_id=model_id,
-                variant=variant_name,
-                dataset_tag="lmes_temporal",
-                report=run["report"],
-                mean_latency=run["latency"],
-            )
+    # Row appending moved into the caller loop for per-run durability.
+    # _append_slice_section writes ONLY the section header, summary metrics,
+    # and gate-outcome lines — rows are now emitted per-(run, variant) in
+    # the caller loop inside run_lmes_temporal (each variant's row lands on
+    # disk immediately, before the next run starts).
 
     # Now append the section header + summary
     header = (
@@ -515,6 +508,7 @@ def run_lmes_temporal(
             as_of_map=as_of_map,
             k=k,
             provider_id=provider_id,
+            results_path=RESULTS_PATH,
         )
         runs_data.append(run_result)
         print()
@@ -576,10 +570,15 @@ def _execute_run(
     as_of_map: dict[str, str],
     k: int,
     provider_id: str,
+    results_path: Path | None = None,
 ) -> dict:
     """Execute a single hybrid vs +as_of run.
 
     Uses the pre-built store/search — does NOT embed or build the index.
+
+    Args:
+        results_path: If provided, appends a RESULTS row for each variant
+            immediately after that variant completes (per-run durability).
 
     Returns a dict with 'variants' list and 'temp_dir' for cleanup.
     """
@@ -600,6 +599,17 @@ def _execute_run(
                 variant_name=variant_name,
                 as_of_map=as_of_map if variant_name == "+as-of" else None,
             )
+            # Per-(run, variant) incremental write for durability:
+            # row lands on disk immediately, before next run starts.
+            if results_path is not None:
+                append_results_row(
+                    results_path,
+                    model_id=provider_id,
+                    variant=variant_name,
+                    dataset_tag="lmes_temporal",
+                    report=report,
+                    mean_latency=latency,
+                )
             variants.append(
                 {"variant": variant_name, "report": report, "latency": latency}
             )
