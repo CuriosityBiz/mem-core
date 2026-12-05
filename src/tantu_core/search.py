@@ -51,7 +51,7 @@ Design source: design.md §3 (hybrid baseline), §5 (config object).
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
 from tantu_core.config import get_settings
@@ -85,23 +85,32 @@ def _parse_iso_datetime(value: str) -> datetime:
 def _normalize_temporal_arg(value: str) -> str:
     """Normalize a temporal argument for correct comparison semantics.
 
-    A date-only input (e.g. ``"2024-06-01"``) is ambiguous: the caller
-    usually means the *entire day*, but strict lexicographic comparison
-    against full timestamps (``"2024-06-01T09:00:00+00:00"``) drops
-    same-day memories because ``"2024-06-01" < "2024-06-01T09:00"``.
+    Date-only args are treated as a snapshot at 23:59:59.999999+00:00;
+    event windows that expired earlier in the day are excluded
+    (half-open ``t < event_to`` holds).
 
-    This function parses the input and, for date-only values, extends
-    the range to end-of-day (``T23:59:59.999999+00:00``).  Full
-    timestamps are returned unchanged so existing behaviour is
-    preserved exactly.
+    Full timestamps are normalized to UTC and rendered with ``+00:00``:
+    ``Z`` → ``+00:00``, lowercase ``t`` → ``T``, fractional seconds
+    normalized, and all offsets converted to UTC for consistent
+    lexicographic ordering.
     """
     dt = _parse_iso_datetime(value)
-    # Check if the input was a bare date (no time component).
-    # After parsing, if the original string has no 'T' and no 't',
-    # treat it as date-only.
-    if "T" not in value and "t" not in value:
+    # Detect date-only via date.fromisoformat: succeeds for bare dates
+    # (e.g. "2024-06-01"), raises ValueError for anything with a time
+    # component.  This is correct even when the time uses a space or
+    # any other single-char separator (fromisoformat is permissive on
+    # the top-level parse, but date.fromisoformat is strict about the
+    # absence of a time portion).
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        pass  # not a bare date
+    else:
         # Extend to end-of-day so same-day events survive.
         dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+
+    # Convert all inputs to UTC for consistent lexicographic comparison.
+    dt = dt.astimezone(UTC)
     return dt.isoformat()
 
 
@@ -259,6 +268,17 @@ class LocalSearch:
 
         Temporal arguments
         ------------------
+        Both arguments are first normalized through the single choke
+        point ``_normalize_temporal_arg``, which converts everything
+        to UTC with a ``+00:00`` suffix (``Z`` → ``+00:00``,
+        lowercase ``t`` → ``T``, fractions normalized, offsets
+        converted to UTC).  Date-only values become
+        ``T23:59:59.999999+00:00``.
+
+        The resulting normalized strings are then compared
+        lexicographically against the stored ``event_from`` /
+        ``event_to`` / ``created_at`` / ``expired_at`` fields.
+
         *``as_of``* (event time): keep a memory iff
         ``(event_from is None or event_from <= t)`` AND
         ``(event_to is None or t < event_to)``.  NULL ``event_from``
@@ -267,11 +287,6 @@ class LocalSearch:
 
         *``as_known_at``* (transaction time): keep a memory iff
         ``created_at <= t`` AND ``(expired_at is None or t < expired_at)``.
-
-        Both arguments are compared lexicographically as ISO-8601
-        strings — the caller MUST supply uniformly formatted values
-        (e.g. ``+00:00`` suffix).  No parsing or normalization
-        is performed.
 
         Args:
             query: Free-text search query.
