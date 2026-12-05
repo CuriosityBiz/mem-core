@@ -214,4 +214,5 @@ A change is done when it passes tests on all three platforms, respects the invar
 
 ## When unsure
 
-Prefer the simpler option, say what you assumed, and leave a note in PLAN.md under Open questions rather than guessing silently.
+Prefer the simpler option, say what you assumed, and leave a note in PLAN.md under Open questions rather than guessing silently.<!-- tracker: PR5 review-fix cycles -->
+- [x] PR5-review-fix — caveman-review 🔴s (3) + second-opinion r2 (5) — done 2026-11-28 (fix1: EOD-inclusive date-only + strict parse at search() choke point, spatial find_memory id, RESULTS row dedup; r2: date.fromisoformat detection (space/x-sep closes), astimezone(UTC) normalization, EOD-snapshot docstrings + closed-window pin, mutation-proven caller-loop tests (reviewer live-mutation 12/6+4/2 RED); durability follow-up pending; 1114 tests cov 90.87%; PASS chain: glm-5.3 ×4 gates)
