@@ -507,7 +507,7 @@ class TestCachePersistence:
         self,
         tmp_path: Path,
     ) -> None:
-        """Changing model_id produces a different cache key → rebuild."""
+        """Changing model_id produces a different cache key -> rebuild."""
 
         import eval.runner_core as rc
         from eval.runner_core import build_store_and_search
@@ -537,7 +537,7 @@ class TestCachePersistence:
             )
             close1()
 
-            # Second build with model "different-model" → different cache key
+            # Second build with model "different-model" -> different cache key
             provider2 = FakeEmbedder(dim=384)
             _store2, _, close2, _ = build_store_and_search(
                 provider2,
@@ -548,7 +548,7 @@ class TestCachePersistence:
                 corpus_path=corpus_path,
             )
 
-            # Different model → different key → cache MISS → must embed
+            # Different model -> different key -> cache MISS -> must embed
             assert provider2._embed_calls > 0, (
                 f"Different model should rebuild: embed_calls={provider2._embed_calls}"
             )
@@ -560,7 +560,7 @@ class TestCachePersistence:
         self,
         tmp_path: Path,
     ) -> None:
-        """Changing the corpus file changes the fingerprint → rebuild."""
+        """Changing the corpus file changes the fingerprint -> rebuild."""
         import json
 
         import eval.runner_core as rc
@@ -602,7 +602,7 @@ class TestCachePersistence:
             )
             close1()
 
-            # Second build with modified corpus → different fingerprint → rebuild
+            # Second build with modified corpus -> different fingerprint -> rebuild
             provider2 = FakeEmbedder(dim=384)
             _store2, _, close2, _ = build_store_and_search(
                 provider2,
@@ -843,6 +843,7 @@ class TestConcurrentBuildGuard:
 
 # ---------------------------------------------------------------------------
 # Regression: Bug 3 — double-append fixed; _append_slice_section is sole owner
+# Durability: per-run persistence + _append_slice_section writes only header
 # ---------------------------------------------------------------------------
 
 
@@ -862,61 +863,117 @@ def _mock_results_path(tmpdir: Path) -> Path:
         mod.RESULTS_PATH = original_path
 
 
-def test_single_run_produces_exactly_two_rows(tmp_path: Path) -> None:
-    """One run with 2 variants → exactly 2 rows in RESULTS.md.
+class FakeReport:
+    """Minimal report shape for _execute_run tests."""
 
-    Regression: before the fix, _execute_run called append_results_row
-    for each variant, then _append_slice_section called it again for
-    each variant, doubling rows to 4.
+    def __init__(self) -> None:
+        self.recall = 0.5
+        self.mrr = 0.4
+        self.write_costs = {"hybrid": None, "+as-of": None}
+        self.tokens_loaded = 100
+        self.per_ability: dict[str, MagicMock] = {}
 
-    After fix: _append_slice_section is the sole owner, so 1 run x 2
-    variants = 2 rows.
+
+def test_three_runs_produce_six_rows_through_caller_loop(tmp_path: Path) -> None:
+    """Drive run_lmes_temporal's caller loop (mock run_core_variant) and assert
+    RESULTS.md row count.
+
+    Regression: the old test called _append_slice_section directly, so the
+    duplicate append in _execute_run stayed green.  This test exercises the
+    actual caller loop in run_lmes_temporal via mocked run_core_variant,
+    so that the real _execute_run (the sole owner of row emission) runs.
+    Catches re-introduction of the duplicate-append bug.
+
+    Three runs x 2 variants = 6 rows.
     """
     with _mock_results_path(tmp_path) as results_file:
+        from unittest.mock import MagicMock, patch
+
         import eval.run_lmes_temporal as mod
 
-        class FakeReport:
-            def __init__(self) -> None:
-                self.recall = 0.5
-                self.mrr = 0.4
-                self.write_costs = {"hybrid": None, "+as-of": None}
-                self.tokens_loaded = 100
-                self.per_ability: dict[str, MagicMock] = {}
+        # Mock run_core_variant: each call returns (FakeReport, latency).
+        # 3 runs x 2 variants = 6 calls total.
+        fake_reports = [(FakeReport(), 0.01)] * 6
 
-        runs_data = [
-            {
-                "variants": [
-                    {
-                        "variant": "hybrid",
-                        "report": FakeReport(),
-                        "latency": 0.01,
-                    },
-                    {
-                        "variant": "+as-of",
-                        "report": FakeReport(),
-                        "latency": 0.01,
-                    },
-                ]
-            }
+        with (
+            patch.object(mod, "run_core_variant", side_effect=fake_reports),
+            patch.object(mod, "_preflight_server_check"),
+            patch.object(mod, "_load_instances", return_value=[]),
+            patch.object(mod, "filter_temporal_slice", return_value=([], {})),
+            patch.object(mod, "validate_unique_questions"),
+            patch.object(
+                mod, "export_slice", return_value={"pairs": 0, "corpus_sessions": 0}
+            ),
+            patch.object(
+                mod,
+                "build_store_and_search",
+                return_value=(MagicMock(), MagicMock(), lambda: None, 0),
+            ),
+            patch.object(mod, "load_qa_pairs", return_value=[]),
+            patch.object(mod, "_load_as_of_sidecar", return_value={}),
+        ):
+            mod.run_lmes_temporal(
+                model_id="fake",
+                dim=384,
+                window_tokens=32768,
+                n_runs=3,
+                k=3,
+                dataset_path=tmp_path / "fake.json",
+            )
+
+        content = results_file.read_text(encoding="utf-8")
+        model_rows = [
+            line
+            for line in content.strip().split("\n")
+            if line.startswith("| ") and "fake" in line and "lmes_temporal" in line
         ]
-
-        mod._append_slice_section(
-            results_file,
-            model_id="fake",
-            dim=384,
-            k=3,
-            n_runs=1,
-            slice_size=10,
-            ability_counts={},
-            abstention_count=0,
-            corpus_session_count=5,
-            runs_data=runs_data,
-            gate_delta=5.0,
-            gate_met=False,
-            window_tokens=8192,
-            effective_window=5488,
-            truncation_count=0,
+        assert len(model_rows) == 6, (
+            f"Expected 6 rows (3 runs x 2 variants), "
+            f"got {len(model_rows)}: {model_rows}"
         )
+
+
+def test_one_run_produces_exactly_two_rows(tmp_path: Path) -> None:
+    """Single invocation through the caller loop: 1 run -> 2 rows.
+
+    Regression: the old test called _append_slice_section directly, so the
+    duplicate append in _execute_run stayed green.  This test exercises the
+    actual caller loop via mocked run_core_variant, so that the real
+    _execute_run runs and rows are emitted through the correct path.
+    """
+    with _mock_results_path(tmp_path) as results_file:
+        from unittest.mock import MagicMock, patch
+
+        import eval.run_lmes_temporal as mod
+
+        # Mock run_core_variant: 1 run x 2 variants = 2 calls.
+        fake_reports = [(FakeReport(), 0.01)] * 2
+
+        with (
+            patch.object(mod, "run_core_variant", side_effect=fake_reports),
+            patch.object(mod, "_preflight_server_check"),
+            patch.object(mod, "_load_instances", return_value=[]),
+            patch.object(mod, "filter_temporal_slice", return_value=([], {})),
+            patch.object(mod, "validate_unique_questions"),
+            patch.object(
+                mod, "export_slice", return_value={"pairs": 0, "corpus_sessions": 0}
+            ),
+            patch.object(
+                mod,
+                "build_store_and_search",
+                return_value=(MagicMock(), MagicMock(), lambda: None, 0),
+            ),
+            patch.object(mod, "load_qa_pairs", return_value=[]),
+            patch.object(mod, "_load_as_of_sidecar", return_value={}),
+        ):
+            mod.run_lmes_temporal(
+                model_id="fake",
+                dim=384,
+                window_tokens=32768,
+                n_runs=1,
+                k=3,
+                dataset_path=tmp_path / "fake.json",
+            )
 
         content = results_file.read_text(encoding="utf-8")
         model_rows = [
@@ -929,53 +986,108 @@ def test_single_run_produces_exactly_two_rows(tmp_path: Path) -> None:
         )
 
 
-def test_three_runs_produce_six_rows(tmp_path: Path) -> None:
-    """Three runs with 2 variants → exactly 6 rows."""
-    with _mock_results_path(tmp_path) as results_file:
-        import eval.run_lmes_temporal as mod
+def test_date_only_detection_via_date_fromisoformat() -> None:
+    """date-only values (bare date) are detected via date.fromisoformat,
+    not by substring sniffing for 'T'."""
+    from datetime import date
 
-        class FakeReport:
-            def __init__(self) -> None:
-                self.recall = 0.5
-                self.mrr = 0.4
-                self.write_costs = {"hybrid": None, "+as-of": None}
-                self.tokens_loaded = 100
-                self.per_ability: dict[str, MagicMock] = {}
+    from tantu_core.search import _normalize_temporal_arg
 
-        runs_data = [
-            {
-                "variants": [
-                    {"variant": "hybrid", "report": FakeReport(), "latency": 0.01},
-                    {"variant": "+as-of", "report": FakeReport(), "latency": 0.01},
-                ]
-            }
-            for _ in range(3)
-        ]
+    # Bare date -> date.fromisoformat succeeds
+    assert date.fromisoformat("2024-06-01") is not None
+    # Strings with any time component (space, x, etc.) -> date.fromisoformat fails
+    for bad in ("2024-06-01 09:00:00", "2024-06-01x09:00:00", "2024-06-01T09:00:00"):
+        try:
+            date.fromisoformat(bad)
+            assert False, f"date.fromisoformat should fail for {bad!r}"
+        except ValueError:
+            pass  # expected
 
-        mod._append_slice_section(
-            results_file,
-            model_id="fake",
-            dim=384,
-            k=3,
-            n_runs=3,
-            slice_size=20,
-            ability_counts={},
-            abstention_count=0,
-            corpus_session_count=10,
-            runs_data=runs_data,
-            gate_delta=5.0,
-            gate_met=False,
-            window_tokens=8192,
-            effective_window=5488,
-            truncation_count=0,
-        )
+    # Verify _normalize_temporal_arg extends bare dates to EOD
+    result = _normalize_temporal_arg("2024-06-01")
+    assert result == "2024-06-01T23:59:59.999999+00:00", f"Got {result!r}"
 
-        content = results_file.read_text(encoding="utf-8")
-        model_rows = [
-            line
-            for line in content.strip().split("\n")
-            if line.startswith("| ") and "fake" in line and "lmes_temporal" in line
-        ]
-        assert len(model_rows) == 6, (
-            f"Expected 6 rows (3 runs x 2 variants), got {len(model_rows)}"
-        )
+    # Full timestamps stay as-is (just normalized to UTC)
+    result = _normalize_temporal_arg("2024-06-01T09:00:00+00:00")
+    assert result == "2024-06-01T09:00:00+00:00", f"Got {result!r}"
+
+    # Space-separated time must NOT be treated as date-only
+    result = _normalize_temporal_arg("2024-06-01 09:00:00")
+    assert "23:59:59" not in result, (
+        f"Space-sep time must NOT be widened to EOD; got {result!r}"
+    )
+
+    # Non-T separator must NOT be treated as date-only
+    result = _normalize_temporal_arg("2024-06-01x09:00:00")
+    assert "23:59:59" not in result, (
+        f"X-sep time must NOT be widened to EOD; got {result!r}"
+    )
+
+
+def test_non_utc_offset_converted_to_utc() -> None:
+    """Non-UTC offsets are converted to UTC via astimezone(UTC).
+
+    as_of='2024-06-01T09:00:00-05:00' (= 14:00 UTC) normalizes to
+    '2024-06-01T14:00:00+00:00' — same instant, lex-comparable with
+    stored +00:00 values.
+    """
+    from tantu_core.search import _normalize_temporal_arg
+
+    # -05:00 offset -> UTC
+    result = _normalize_temporal_arg("2024-06-01T09:00:00-05:00")
+    assert result == "2024-06-01T14:00:00+00:00", f"Got {result!r}"
+
+    # +03:00 offset -> UTC
+    result = _normalize_temporal_arg("2024-06-01T10:00:00+03:00")
+    assert result == "2024-06-01T07:00:00+00:00", f"Got {result!r}"
+
+    # Z suffix -> +00:00
+    result = _normalize_temporal_arg("2024-06-01T10:00:00Z")
+    assert result == "2024-06-01T10:00:00+00:00", f"Got {result!r}"
+
+    # Naive datetime -> treated as UTC (unchanged semantics)
+    result = _normalize_temporal_arg("2024-06-01T10:00:00")
+    assert result == "2024-06-01T10:00:00+00:00", f"Got {result!r}"
+
+
+def test_non_utc_lexicographic_ordering() -> None:
+    """Post-normalization ordering is correct: same-instant comparison
+    must yield lex-equivalent strings.
+
+    as_of='2024-06-01T09:00:00-05:00' (= 14:00 UTC) must survive a
+    memory with event_from='2024-06-01T10:00:00+00:00' (= 10:00 UTC),
+    because 14:00 UTC >=10:00 UTC -> lex comparison '2024-06-01T14:00:00+00:00'
+    >= '2024-06-01T10:00:00+00:00' -> True.
+    """
+    from tantu_core.search import _normalize_temporal_arg
+
+    as_of_norm = _normalize_temporal_arg("2024-06-01T09:00:00-05:00")
+    event_from = _normalize_temporal_arg("2024-06-01T10:00:00+00:00")
+
+    assert as_of_norm == "2024-06-01T14:00:00+00:00"
+    assert event_from == "2024-06-01T10:00:00+00:00"
+    assert as_of_norm >= event_from, (
+        f"UTC-normalized as_of must be >= event_from: {as_of_norm} >= {event_from}"
+    )
+
+
+def test_eod_closed_window_excluded() -> None:
+    """Pinning test for EOD snapshot semantics.
+
+    A window that closed mid-day (event_to 12:00) is excluded when
+    as_of is date-only (extended to 23:59:59.999999+00:00), because
+    t=23:59:59.999999 >= event_to=12:00 -> t < event_to is False
+    half-open interval FAIL -> memory excluded.
+
+    An event window that ends at 18:00 on the same day is also excluded.
+    Only windows that extend past 23:59:59.999999 survive the EOD snapshot.
+    """
+    from tantu_core.search import _normalize_temporal_arg
+
+    as_of = _normalize_temporal_arg("2024-06-01")  # EOD snapshot
+    event_to_12 = _normalize_temporal_arg("2024-06-01T12:00:00+00:00")
+    event_to_18 = _normalize_temporal_arg("2024-06-01T18:00:00+00:00")
+
+    # Closed windows are excluded (t >= event_to for both)
+    assert not (as_of < event_to_12), "t=23:59:59.999999 < 12:00 should be False"
+    assert not (as_of < event_to_18), "t=23:59:59.999999 < 18:00 should be False"
