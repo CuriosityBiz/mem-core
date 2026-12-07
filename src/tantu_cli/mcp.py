@@ -17,6 +17,8 @@ No math, SQL, or hashing in tool bodies.
 
 from __future__ import annotations
 
+import asyncio
+
 from fastmcp import FastMCP
 
 from tantu_cli.cli import _build_provider, _build_store
@@ -88,7 +90,7 @@ async def tantu_recall(
             return "No query provided"
         provider_instance = _build_provider(provider)
         dim = await provider_instance.dim()
-        store, vec_idx, lex_idx = _build_store(db, dim)
+        store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db, dim)
         try:
             fusion = RRFFusionPolicy()
             scope = Scope(project=project) if project else None
@@ -152,7 +154,7 @@ async def tantu_save(
         source_uri = source_uri or "mcp://save"
         provider_instance = _build_provider(provider)
         dim = await provider_instance.dim()
-        store, vec_idx, lex_idx = _build_store(db, dim)
+        store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db, dim)
         try:
             # Build a single VerbatimRecord from the content.
             # Memory id is deterministic; a single content block

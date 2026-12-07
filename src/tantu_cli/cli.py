@@ -13,7 +13,7 @@ import functools
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import typer
 
@@ -31,7 +31,11 @@ from tantu_core.source.source_pi import PiSessionSource
 from tantu_core.storage.relational_store import RelationalStore
 from tantu_core.storer import Storer
 from tantu_core.types import Scope
+from tantu_core.vector.factory import build_vector_index
 from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+
+if TYPE_CHECKING:
+    from tantu_core.vector.lancedb_index import LanceDBIndex
 
 app = typer.Typer(
     name="tantu",
@@ -48,7 +52,7 @@ app = typer.Typer(
 def _build_store(
     db_path: str | Path,
     dim: int,
-) -> tuple[RelationalStore, SqliteVecIndex | None, FTS5Index | None]:
+) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
     """Build a fully-wired RelationalStore with vector + lexical indexes.
 
     Creates the store first (applies migrations) then the indexes so
@@ -65,8 +69,17 @@ def _build_store(
     """
     path_str = str(db_path)
     store = RelationalStore(path_str)
-    vec_idx = SqliteVecIndex(path_str, dim=dim)
-    lex_idx = FTS5Index(path_str)
+    try:
+        vec_idx = build_vector_index(path_str, dim=dim)
+    except Exception:
+        store.close()
+        raise
+    try:
+        lex_idx = FTS5Index(path_str)
+    except Exception:
+        vec_idx.close()
+        store.close()
+        raise
     store._vector_index = vec_idx
     store._lexical_index = lex_idx
     return store, vec_idx, lex_idx
@@ -335,7 +348,13 @@ def re_embed(
         new_provider = build_embedding_provider(settings.active)
 
     store = RelationalStore(str(db))
-    vec_idx = SqliteVecIndex(str(db), dim=asyncio.run(new_provider.dim()))
+    try:
+        vec_idx = build_vector_index(
+            db, dim=asyncio.run(new_provider.dim()), synchronize=False
+        )
+    except Exception:
+        store.close()
+        raise
     store._vector_index = vec_idx
 
     try:

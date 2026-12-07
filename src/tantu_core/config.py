@@ -13,7 +13,7 @@ map, query prefixes).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field
@@ -88,6 +88,21 @@ class RetrievalConfig(BaseModel):
     fetch_max_chars: int | None = None
 
 
+class VectorIndexConfig(BaseModel):
+    """Startup selection for the derived vector index.
+
+    SQLite remains the canonical memory store and lexical index for either
+    backend. LanceDB is an optional, local-only vector index; an empty path
+    derives a sibling directory from the canonical database filename.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    backend: Literal["sqlite_vec", "lancedb"] = "sqlite_vec"
+    lancedb_path: str = ""
+    lancedb_table: str = Field(default="memories", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 class Settings(BaseModel):
     """Top-level configuration for tantu_core.
 
@@ -102,6 +117,7 @@ class Settings(BaseModel):
         cache_dir: Directory where HF models are cached on first download.
         fusion: Fusion policy (RRF constant, etc.).
         retrieval: Retrieval defaults (k, etc.).
+        vector_index: Startup vector engine and optional local LanceDB location.
         window_policy: Window policy for document chunking —
             ``"full"``, ``"dual"``, or ``"split"``.
         chunk_cap: Maximum token count per chunk (tiktoken counting).
@@ -125,6 +141,7 @@ class Settings(BaseModel):
     )
     fusion: FusionConfig
     retrieval: RetrievalConfig
+    vector_index: VectorIndexConfig = Field(default_factory=VectorIndexConfig)
     window_policy: str = Field(pattern=r"^(full|dual|split)$")
     chunk_cap: int = Field(default=8192, ge=1)
     source_topics: dict[str, str]

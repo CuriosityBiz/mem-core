@@ -87,7 +87,7 @@ eval/             evaluation harness (imports tantu_core directly)
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
 - **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
-**Storage:** one SQLite file (WAL mode) holding memories, topics, and strands. Full-text search uses FTS5 over verbatim content; vector search uses the sqlite-vec extension (Phase 0 gate: bit-identical recall to an exact scan, ~200× faster; LanceDB compared and recorded). Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
+**Storage:** one SQLite file (WAL mode) holds the canonical memories, embeddings, topics, and strands. Full-text search uses FTS5 over verbatim content. Vector search defaults to sqlite-vec with an exact-scan fallback; an optional first-party LanceDB adapter stores a derived vector index in a local directory. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
@@ -109,6 +109,57 @@ tantu mcp                # start the MCP server
 ```
 
 MCP tools: `tantu_status`, `tantu_recall`, `tantu_save`, `tantu_fetch` (live). Planned: `tantu_topics`, `tantu_export`.
+
+## Choose a vector backend
+
+SQLite remains the default: a normal `uv sync` or `pip install tantu-mem`
+does not install LanceDB. To enable the optional backend in a checkout:
+
+```sh
+uv sync --frozen --extra lancedb
+```
+
+For an installed package, use `pip install 'tantu-mem[lancedb]'`. Select the
+backend in the instance's YAML settings before starting the instance:
+
+```yaml
+vector_index:
+  # sqlite_vec keeps the default SQLite index; lancedb uses the optional local backend.
+  backend: lancedb
+  lancedb_path: ""  # Empty derives a sibling directory: <SQLite database path>.lancedb
+  lancedb_table: memories
+```
+
+The default value of `backend` is `sqlite_vec`. An application embedding the
+core can load its complete instance configuration with
+`load_settings("instance-settings.yaml")`; CLI and MCP processes read the
+bundled settings plus `DYNACONF_` environment overrides at startup. For example,
+set `DYNACONF_VECTOR_INDEX__BACKEND=lancedb` in the process environment. Use
+`uv run --extra lancedb tantu ...` for commands in a checkout so uv retains the
+optional dependency. A missing extra or an invalid backend is an explicit
+configuration error.
+
+LanceDB changes the vector index only. SQLite continues to own the verbatim
+text, stored embeddings, metadata, strands, and FTS5 lexical search. The index
+is reconciled from SQLite at startup and before LanceDB searches, so an
+existing instance can switch backends without downloading an embedding model
+or re-embedding its memories. Changing the embedding model still requires
+the normal `re-embed` operation. Each instance needs its own local LanceDB
+directory/table; an empty `lancedb_path` follows that instance's SQLite path.
+Remote database URIs are not supported by this adapter.
+
+The initial LanceDB adapter uses exact vector search with the same L2 score
+convention and project/topic scoping as sqlite-vec. It does not yet introduce
+an approximate index or a performance claim. Reconciliation reads canonical
+vectors, which adds work for large stores; future incremental indexing can
+address that cost without changing the backend selection.
+
+The default and LanceDB installations run the full test suite separately on
+Linux, macOS (Apple Silicon), and Windows in CI. LanceDB 0.42.1 publishes
+binary wheels for Linux x86-64/ARM64, Windows x86-64, and macOS Apple Silicon;
+the optional backend on other platforms may require a source build. See
+[the dependency catalogue](docs/stack.md#1-storage-and-vector-search) for
+the version, license, and upstream support references.
 
 ## Phone access
 

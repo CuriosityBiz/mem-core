@@ -55,6 +55,18 @@ batch_size: 32
 cache_dir: "~/.cache/tantu"
 
 # ---------------------------------------------------------------------------
+# Derived vector index (selected once when the application starts)
+# ---------------------------------------------------------------------------
+# Keep sqlite_vec while adopting LanceDB gradually. Install the optional
+# `lancedb` extra before selecting lancedb; missing extras fail explicitly.
+# SQLite still owns verbatim memories, metadata, and FTS5 with either choice.
+# Switching backends rebuilds vectors from SQLite without calling a model.
+vector_index:
+  backend: "sqlite_vec"    # "sqlite_vec" (default) | "lancedb" (opt in)
+  lancedb_path: ""         # empty -> <SQLite db path>.lancedb; local directory only
+  lancedb_table: "memories" # table bound to one canonical SQLite database
+
+# ---------------------------------------------------------------------------
 # Fusion policy
 # ---------------------------------------------------------------------------
 fusion:

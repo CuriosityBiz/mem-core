@@ -44,6 +44,7 @@ Usage
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 import typing
 from typing import Any
@@ -52,6 +53,7 @@ import sqlite_vec  # type: ignore[import-untyped]
 
 from tantu_core.ports import VectorIndex
 from tantu_core.types import Hit, Scope
+from tantu_core.vector.errors import VectorIndexError
 
 if typing.TYPE_CHECKING:
     pass
@@ -175,6 +177,52 @@ class SqliteVecIndex(VectorIndex):
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         self._conn.close()
+
+    def synchronize(self) -> None:
+        """Reconcile the derived vec0 table with committed canonical memories.
+
+        This startup operation also makes switching back from another vector
+        engine safe after re-embedding. A SQLite write transaction protects
+        the snapshot and atomic replacement from concurrent ingesters. The
+        unchanged case does not rewrite the index.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._conn.execute(
+                "SELECT memory_id, embedding, project, topic_id "
+                "FROM memories ORDER BY memory_id"
+            ).fetchall()
+            if any(len(row[1]) != self._dim * 4 for row in rows):
+                raise VectorIndexError(
+                    "Stored embedding dimensions differ from the selected provider. "
+                    "Select the original provider or run tantu re-embed first."
+                )
+            indexed = (
+                self._conn.execute(
+                    "SELECT memory_id, embedding, project, topic_id "
+                    "FROM memories_vec ORDER BY memory_id"
+                ).fetchall()
+                if self._scope_cols_available
+                else None
+            )
+            table_sql = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'memories_vec'"
+            ).fetchone()[0]
+            dimension = re.search(r"float\s*\[\s*(\d+)\s*\]", table_sql, re.IGNORECASE)
+            same_dim = dimension is not None and int(dimension[1]) == self._dim
+            if indexed != rows or not same_dim:
+                self._conn.execute("DROP TABLE memories_vec")
+                self._ensure_schema()
+                self._conn.executemany(
+                    "INSERT INTO memories_vec "
+                    "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
+                    rows,
+                )
+                self._scope_cols_available = True
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     # -- Port: search -----------------------------------------------------
 
