@@ -23,6 +23,7 @@ import asyncio
 import math
 import os
 import random
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
@@ -310,9 +311,10 @@ class TestContentDerivedId:
         store: RelationalStore,
         vec_index: SqliteVecIndex,
         fake_embedder: FakeEmbedder,
+        tmp_path: Path,
     ) -> None:
         """Two independent ingest calls on fresh stores produce the same ids."""
-        db_path = f"/tmp/tantu_det_{os.getpid()}.db"
+        db_path = str(tmp_path / "deterministic.db")
         try:
             s1 = RelationalStore(db_path)
             v1 = SqliteVecIndex(db_path, dim=_DIM)
