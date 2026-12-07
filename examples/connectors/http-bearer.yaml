@@ -1,0 +1,14 @@
+# Start serve first; HTTP doctor connects to the already running server.
+# Supply a random token of at least 32 characters via token_env in both processes.
+# Use HTTPS at a proxy/tunnel before making the server remotely accessible.
+db: "tantu-memory.db"
+provider: "config"
+project: "personal"
+allow_write: false
+transport: "http"
+host: "127.0.0.1"
+port: 8765
+public_url: ""
+auth_mode: "bearer"
+token_env: "TANTU_CONNECTOR_TOKEN" # variable name, never the secret value
+allowed_hosts: ["localhost", "127.0.0.1", "[::1]"]

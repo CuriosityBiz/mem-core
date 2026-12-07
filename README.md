@@ -8,6 +8,18 @@
 
 ---
 
+## Connect AI clients
+
+The [connector quickstart](docs/connectors.md) covers Claude Desktop, ChatGPT web, Gemma 4, Qwen 4, Grok, Claude's Messages API, and optional A2A access. Start with a local instance:
+
+```sh
+uv sync --frozen --python 3.14
+uv run --frozen python -m tantu_cli.connectors init --output tantu-connector.yaml
+uv run --frozen python -m tantu_cli.connectors doctor --config tantu-connector.yaml
+```
+
+The configuration binds one database and project at startup and defaults to read-only. `doctor` checks real MCP initialization, discovery, and status; `--round-trip` also writes and retrieves a diagnostic memory when writes are enabled. [Commented examples](examples/connectors/) include an isolated offline demo and authenticated HTTP profiles. API turns require your model endpoint or provider credentials, and hosted applications require their own installation and authorization. Conversation capture is explicit.
+
 ## Why
 
 - We are building ***persistent memory*** for agentic AI to develop a **reliable understanding of context**.
@@ -163,7 +175,7 @@ the version, license, and upstream support references.
 
 ## Phone access
 
-Phone apps cannot reach `localhost`. Connecting Tantu to Claude or ChatGPT on a phone requires a remote MCP endpoint over HTTPS with OAuth, exposed through a tunnel from an always-on machine. Anything returned by a recall leaves your machine and enters that conversation, so the remote endpoint is designed as a separate security zone: read-mostly tools, a project allowlist, and its own credentials. See [PLAN.md](PLAN.md), Phase 5.
+Hosted clients cannot reach another computer's `localhost`. Use a reachable HTTPS MCP deployment or the client's supported tunnel mechanism, then complete its account-side setup. The connector supports a fixed project, read-only defaults, bearer authentication for API clients, and external OAuth JWT validation. All authorized callers share that project; separate tenants need separate instances and databases. Anything returned by recall/fetch to a hosted client enters that conversation. See the [remote setup and current client requirements](docs/connectors.md#5-http-authentication-and-chatgpt-web).
 
 ## Supported platforms (target)
 

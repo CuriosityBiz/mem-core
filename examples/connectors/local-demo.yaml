@@ -1,0 +1,8 @@
+# Isolated offline wiring demo; fake embeddings do not measure search quality.
+# doctor --round-trip leaves one synthetic memory in this separate database.
+db: "tantu-connector-demo.db"
+provider: "fake"
+project: "connector-demo"
+allow_write: true         # explicitly permits the diagnostic save/replay check
+transport: "stdio"
+auth_mode: "none"

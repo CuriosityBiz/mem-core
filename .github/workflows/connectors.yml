@@ -1,0 +1,27 @@
+name: Connector compatibility
+
+on:
+  pull_request:
+
+jobs:
+  protocols:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      TANTU_REQUIRE_A2A: "1"
+      TANTU_REQUIRE_LANCEDB: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Install both optional backends for connector integration
+        run: uv sync --frozen --extra a2a --extra lancedb
+      - name: Run the full model-free suite with coverage
+        run: uv run --frozen --extra a2a --extra lancedb pytest -q
+      - name: Check connector and core interface types
+        run: uv run --frozen --extra a2a --extra lancedb mypy src/tantu_cli/connectors src/tantu_core/memory_session.py src/tantu_core/async_closeable.py src/tantu_core/memory_input_error.py src/tantu_core/memory_not_found_error.py src/tantu_core/memory_permission_error.py src/tantu_core/model_connector_error.py

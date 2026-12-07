@@ -1,0 +1,14 @@
+# Install a2a extra; serve --protocol a2a --config this-file.yaml.
+# Supply a random token of at least 32 characters through the environment.
+# Separate port allows MCP and A2A processes to run simultaneously.
+# Sharing their database is appropriate only within the same trust boundary.
+db: "tantu-memory.db"
+provider: "config"
+project: "personal"
+allow_write: false
+transport: "http"
+host: "127.0.0.1"
+port: 8766
+auth_mode: "bearer"
+token_env: "TANTU_CONNECTOR_TOKEN"
+allowed_hosts: ["localhost", "127.0.0.1", "[::1]"]
