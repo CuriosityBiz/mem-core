@@ -17,7 +17,6 @@ from collections.abc import Generator
 
 import pytest
 import tiktoken
-from eval._store.types import Hit
 from eval.metrics import (
     DEFAULT_K,
     RetrievalTiming,
@@ -30,6 +29,8 @@ from eval.metrics import (
     write_cost,
 )
 from eval.qa_pairs import QAPair
+
+from tantu_core.types import Hit
 
 # ---------------------------------------------------------------------------
 # Fixtures

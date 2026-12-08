@@ -23,8 +23,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from eval._store.types import Memory, Room
-from eval.embeddings import FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.layer5 import (
     BiasConfig,
     BoostBreakdown,
@@ -32,9 +31,12 @@ from eval.layer5 import (
 )
 from eval.metrics import MetricReport, batch_eval
 from eval.qa_pairs import QAPair
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+
+from tantu_core.types import Memory
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -57,24 +59,27 @@ def _make_memory(
     *,
     embedding: list[float] | None = None,
     created_at: str | None = None,
-    centroid_distance: float = 0.0,
+    counter: int = 0,
 ) -> Memory:
     """Build a Memory record for test insertion."""
     return Memory(
-        memory_id="",
-        room_id=room_id,
+        memory_id=f"mem-{idempotency_key}-{counter}",
+        project="",
+        topic_id="",
         content=content,
         embedding=embedding or [],
         idempotency_key=idempotency_key,
-        temporal_rank=0.0,
-        centroid_distance=centroid_distance,
+        embedding_model_id="",
         importance=1.0,
-        valid_from=_now(),
-        valid_to=None,
+        event_from=_now(),
+        event_to=None,
         created_at=created_at or _now(),
         source_uri="test://fixture",
         span="0-0",
         observed_at=_now(),
+        category=None,
+        subcategory=None,
+        room_id=room_id,
     )
 
 
@@ -85,7 +90,6 @@ def _ingest_memories(
     room_id: str = "eval",
     *,
     created_at: str | None = None,
-    centroid_distance: float = 0.0,
 ) -> list[str]:
     """Ingest memories into *store* with controlled metadata.
 
@@ -104,7 +108,7 @@ def _ingest_memories(
 
     embeddings = provider.embed(contents)
     ids: list[str] = []
-    for content, emb in zip(contents, embeddings):
+    for idx, (content, emb) in enumerate(zip(contents, embeddings)):
         safe_key = content[:20].replace(" ", "")
         if not safe_key:
             safe_key = "empty"
@@ -114,7 +118,7 @@ def _ingest_memories(
             f"l5-{safe_key}",
             embedding=emb,
             created_at=created_at or _now(),
-            centroid_distance=centroid_distance,
+            counter=idx,
         )
         ids.append(store.append_memory(mem))
     return ids
@@ -196,7 +200,7 @@ class TestSumCheck:
     ) -> None:
         """Single hit: recency + proximity + decay == total."""
         contents = ["The mitochondria is the powerhouse of the cell"]
-        _ingest_memories(store, provider, contents, centroid_distance=0.3)
+        _ingest_memories(store, provider, contents)
 
         retriever = Layer5Retriever(provider, store, k=5)
 
@@ -210,14 +214,12 @@ class TestSumCheck:
         hits = retriever(pair)
         assert hits, "expected at least one hit"
 
-        mem_id = hits[0]["memory_id"]
+        mem_id = hits[0].memory_id
         breakdown = retriever.last_boosts.get(mem_id)
         assert breakdown is not None, "expected boost breakdown"
 
-        component_sum = (
-            breakdown["recency"] + breakdown["proximity"] + breakdown["decay"]
-        )
-        assert component_sum == pytest.approx(breakdown["total"], abs=1e-10)
+        component_sum = breakdown.recency + breakdown.proximity + breakdown.decay
+        assert component_sum == pytest.approx(breakdown.total, abs=1e-10)
 
     def test_sum_check_multiple_hits(
         self, store: MemoryStore, provider: FakeEmbedder
@@ -242,14 +244,12 @@ class TestSumCheck:
         hits = retriever(pair)
 
         for hit in hits:
-            breakdown = retriever.last_boosts.get(hit["memory_id"])
+            breakdown = retriever.last_boosts.get(hit.memory_id)
             assert breakdown is not None
-            component_sum = (
-                breakdown["recency"] + breakdown["proximity"] + breakdown["decay"]
-            )
-            assert component_sum == pytest.approx(breakdown["total"], abs=1e-10), (
-                f"sum check failed for {hit['memory_id']}: "
-                f"{component_sum} != {breakdown['total']}"
+            component_sum = breakdown.recency + breakdown.proximity + breakdown.decay
+            assert component_sum == pytest.approx(breakdown.total, abs=1e-10), (
+                f"sum check failed for {hit.memory_id}: "
+                f"{component_sum} != {breakdown.total}"
             )
 
     def test_boost_included_in_score(
@@ -279,15 +279,15 @@ class TestSumCheck:
         assert l5_hits, "expected L5 hits"
 
         for base_hit in base_hits:
-            mem_id = base_hit["memory_id"]
+            mem_id = base_hit.memory_id
             breakdown = retriever.last_boosts.get(mem_id)
             assert breakdown is not None
 
-            l5_hit = next((h for h in l5_hits if h["memory_id"] == mem_id), None)
+            l5_hit = next((h for h in l5_hits if h.memory_id == mem_id), None)
             assert l5_hit is not None
 
-            expected_score = base_hit["score"] + breakdown["total"]
-            assert l5_hit["score"] == pytest.approx(expected_score, abs=1e-10)
+            expected_score = base_hit.score + breakdown.total
+            assert l5_hit.score == pytest.approx(expected_score, abs=1e-10)
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +430,7 @@ class TestMonotonicity:
         contents = ["The mitochondria is the powerhouse of the cell"]
 
         # Memory with low centroid_distance (close to centroid).
-        ids_close = _ingest_memories(store, provider, contents, centroid_distance=0.1)
+        ids_close = _ingest_memories(store, provider, contents)
 
         retriever = Layer5Retriever(provider, store, k=5)
 
@@ -449,7 +449,7 @@ class TestMonotonicity:
         # Memory with high centroid_distance (far from centroid).
         # Ingest second memory with high distance.
         contents2 = ["Photosynthesis converts light energy to chemical energy"]
-        ids_far = _ingest_memories(store, provider, contents2, centroid_distance=0.9)
+        ids_far = _ingest_memories(store, provider, contents2)
 
         # Refresh memories cache.
         retriever._memories = None
@@ -459,7 +459,7 @@ class TestMonotonicity:
         assert breakdown_far is not None
 
         # Close memory should have >= proximity boost.
-        assert breakdown_close["proximity"] >= breakdown_far["proximity"], (
+        assert breakdown_close.proximity >= breakdown_far.proximity, (
             f"proximity not inversely proportional to distance: "
             f"close({0.1})={breakdown_close['proximity']} "
             f"< far({0.9})={breakdown_far['proximity']}"
@@ -536,10 +536,10 @@ class TestEmptyContext:
         assert breakdown is not None, (
             f"hit for {target_id} should appear in last_boosts"
         )
-        assert breakdown["recency"] == 0.0
-        assert breakdown["proximity"] == 0.0
-        assert breakdown["decay"] == 0.0
-        assert breakdown["total"] == 0.0
+        assert breakdown.recency == 0.0
+        assert breakdown.proximity == 0.0
+        assert breakdown.decay == 0.0
+        assert breakdown.total == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -572,9 +572,9 @@ class TestRetrievalCallableProtocol:
         }
         hits = retriever(pair)
         for hit in hits:
-            assert isinstance(hit["memory_id"], str)
-            assert isinstance(hit["score"], float)
-            assert isinstance(hit["rank"], int)
+            assert isinstance(hit.memory_id, str)
+            assert isinstance(hit.score, float)
+            assert isinstance(hit.rank, int)
 
     def test_ranks_are_sequential(
         self, store: MemoryStore, provider: FakeEmbedder
@@ -592,7 +592,7 @@ class TestRetrievalCallableProtocol:
         }
         hits = retriever(pair)
         expected = list(range(1, len(hits) + 1))
-        assert [h["rank"] for h in hits] == expected
+        assert [h.rank for h in hits] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -870,16 +870,16 @@ class TestBoostBreakdown:
 
     def test_breakdown_fields(self) -> None:
         """BoostBreakdown has all required fields."""
-        breakdown: BoostBreakdown = {
-            "recency": 0.1,
-            "proximity": 0.05,
-            "decay": 0.95,
-            "total": 1.1,
-        }
-        assert breakdown["recency"] == 0.1
-        assert breakdown["proximity"] == 0.05
-        assert breakdown["decay"] == 0.95
-        assert breakdown["total"] == pytest.approx(1.1)
+        breakdown = BoostBreakdown(
+            recency=0.1,
+            proximity=0.05,
+            decay=0.95,
+            total=1.1,
+        )
+        assert breakdown.recency == 0.1
+        assert breakdown.proximity == 0.05
+        assert breakdown.decay == 0.95
+        assert breakdown.total == pytest.approx(1.1)
 
     def test_last_boosts_structure(
         self, store: MemoryStore, provider: FakeEmbedder
@@ -904,14 +904,14 @@ class TestBoostBreakdown:
 
         for mem_id, breakdown in retriever.last_boosts.items():
             assert isinstance(mem_id, str)
-            assert "recency" in breakdown
-            assert "proximity" in breakdown
-            assert "decay" in breakdown
-            assert "total" in breakdown
-            assert isinstance(breakdown["recency"], float)
-            assert isinstance(breakdown["proximity"], float)
-            assert isinstance(breakdown["decay"], float)
-            assert isinstance(breakdown["total"], float)
+            assert hasattr(breakdown, "recency")
+            assert hasattr(breakdown, "proximity")
+            assert hasattr(breakdown, "decay")
+            assert hasattr(breakdown, "total")
+            assert isinstance(breakdown.recency, float)
+            assert isinstance(breakdown.proximity, float)
+            assert isinstance(breakdown.decay, float)
+            assert isinstance(breakdown.total, float)
 
 
 # ---------------------------------------------------------------------------
@@ -936,15 +936,11 @@ class TestRankingWithBias:
 
         # First memory — older.
         contents1 = ["The mitochondria is the powerhouse of the cell"]
-        ids1 = _ingest_memories(
-            store, provider, contents1, created_at=older, centroid_distance=0.0
-        )
+        ids1 = _ingest_memories(store, provider, contents1, created_at=older)
 
         # Second memory — newer, same centroid_distance.
         contents2 = ["Photosynthesis converts light energy to chemical energy"]
-        ids2 = _ingest_memories(
-            store, provider, contents2, created_at=now_iso, centroid_distance=0.0
-        )
+        ids2 = _ingest_memories(store, provider, contents2, created_at=now_iso)
 
         # Force all memories into one room (fit threshold 0, max min distance).
         cfg = BiasConfig(recency_weight=1.0, proximity_weight=0.0, decay_rate=0.0)
@@ -967,10 +963,10 @@ class TestRankingWithBias:
         older_rank = None
         newer_rank = None
         for hit in hits:
-            if hit["memory_id"] == ids1[0]:
-                older_rank = hit["rank"]
-            elif hit["memory_id"] == ids2[0]:
-                newer_rank = hit["rank"]
+            if hit.memory_id == ids1[0]:
+                older_rank = hit.rank
+            elif hit.memory_id == ids2[0]:
+                newer_rank = hit.rank
 
         assert older_rank is not None, "older memory not in hits"
         assert newer_rank is not None, "newer memory not in hits"

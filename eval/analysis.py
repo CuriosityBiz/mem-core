@@ -49,12 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from eval._store.types import Hit
-from eval.embeddings import (
-    EmbeddingProvider,
-    FakeEmbedder,
-    SentenceTransformersProvider,
-)
+from eval.fake_embedder import FakeEmbedder
 from eval.layer2 import Layer2Retriever
 from eval.metrics import DEFAULT_K, RetrievalCallable
 from eval.qa_pairs import QAPair, load_qa_pairs
@@ -64,7 +59,12 @@ from eval.run_eval import (
     ST_CACHE_DIR,
     _ingest_corpus,
 )
-from eval.store import MemoryStore
+from eval.spatial_store import MemoryStore
+from tantu_core.embedding.sentence_transformers_provider import (
+    SentenceTransformersProvider,
+)
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.types import Hit
 
 # ---------------------------------------------------------------------------
 # Taxonomy classification (pure functions)
