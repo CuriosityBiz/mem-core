@@ -80,7 +80,8 @@ FIXTURES = (
                 "event-time",
                 "Where was the Orchid workshop on February 1?",
                 ("venue-ash",),
-                as_of=CHANGE,
+                # Same instant as CHANGE, expressed in a different offset.
+                as_of="2025-01-31T16:00:00-08:00",
                 excluded=("venue-elm",),
             ),
         ),
