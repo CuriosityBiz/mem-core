@@ -79,40 +79,9 @@ The next architectural step is to separate the reusable memory library from
 AI-facing protocol adapters. The diagram below describes the **target state**;
 the repositories have not yet been renamed or split.
 
-```mermaid
-flowchart TD
-    subgraph Connectors["CuriosityBiz/memory-connectors"]
-        direction TB
-        MCP["MCP"]
-        A2A["A2A"]
-        Clients["AI clients & onboarding"]
-    end
-
-    subgraph Core["CuriosityBiz/memory-core"]
-        direction TB
-        API["Public memory API"]
-        Temporal["Temporal reasoning"]
-        Retrieval["Hybrid retrieval"]
-        Embedding["Embedding"]
-        Strands["Strands & provenance"]
-        Storage["Storage adapters"]
-        Lance["LanceDB"]
-        SQLite["SQLite / sqlite-vec"]
-        API --> Temporal
-        API --> Retrieval
-        API --> Strands
-        API --> Storage
-        Retrieval --> Embedding
-        Retrieval --> Storage
-        Strands --> Storage
-        Storage --> Lance
-        Storage --> SQLite
-    end
-
-    MCP -->|imports library| API
-    A2A -->|imports library| API
-    Clients -->|imports library| API
-```
+<p align="center">
+  <img src="docs/memory-architecture.svg" alt="Target architecture: memory-connectors imports memory-core as a library" width="760" />
+</p>
 
 - **`memory-core`** (currently `tantu`): owns storage, retrieval, embedding,
   temporal semantics, provenance, typed strands and the public memory API.
