@@ -597,7 +597,7 @@ finally:
         reopened_store.close()
 
 
-def test_production_dim_2k_rows_parity(
+def test_production_dim_500_rows_parity(
     tmp_path: Path,
 ) -> None:
     """Production-dim (1024) parity: 500 seeded rows, ~2 % exact duplicates.
@@ -655,6 +655,17 @@ def test_production_dim_2k_rows_parity(
             k = 1 + query_no % 10
             sqlite_hits = await sqlite_index.search(query, k=k, scope=scope)
             lance_hits = await lance_index.search(query, k=k, scope=scope)
+            exact_hits = await exact_index.search(query, k=k, scope=scope)
+            # ExactScanIndex is a valid ID oracle — memory_id ORDER
+            # matches lance and sqlite_vec (scores use different
+            # convention: cosine vs 1-sqrt(L2)).
+            # With duplicates (~2 %), exact ties may be broken
+            # differently between engines; use set equality per k.
+            assert (
+                {hit.memory_id for hit in lance_hits}
+                == {hit.memory_id for hit in sqlite_hits}
+                == {hit.memory_id for hit in exact_hits}
+            ), f"query {query_no}: ID set mismatch"
             # Score-order parity: the sorted score lists must match
             # (same values, same count).  Tied vectors (duplicates) may
             # differ in rank order between implementations.
@@ -683,9 +694,7 @@ def test_production_dim_2k_rows_parity(
 class TestLanceDBExternalWriteReconcile:
     """LanceDB-only: external canonical write visible to an open index."""
 
-    def test_external_write_sees_new_memory(
-        self, tmp_path: Path
-    ) -> None:
+    def test_external_write_sees_new_memory(self, tmp_path: Path) -> None:
         """A valid EXTERNAL write to canonical while an index is open must
         surface on the next search via data_version bump → slow-path
         reconcile.  This closes the hole where mutation data_version

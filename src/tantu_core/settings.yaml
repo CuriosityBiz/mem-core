@@ -74,6 +74,7 @@ vector_index:
   backend: "sqlite_vec"    # "sqlite_vec" (default) | "lancedb" (opt in)
   lancedb_path: ""         # empty -> <SQLite db path>.lancedb; local directory only
   lancedb_table: "memories" # table bound to one canonical SQLite database
+  store_cache_max: 8        # MCP process-level cache capacity (LRU by-replacement)
 
 # ---------------------------------------------------------------------------
 # Fusion policy

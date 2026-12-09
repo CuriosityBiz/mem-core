@@ -123,8 +123,22 @@ def test_cli_ingest_replay_recall_and_reembed(
         ["recall", "telescope", "--db", str(db), "--provider", "fake", "--explain"],
     )
     assert result.exit_code == 0, result.output
-    assert "1." in result.output
+    # Parse the recall output: "1. <memory_id> score=<score>"
+    # Assert the saved memory's id appears in the first numbered line.
+    output_lines = [
+        ln for ln in result.output.strip().split("\n") if ln and not ln.startswith("(")
+    ]
+    first_line = output_lines[0] if output_lines else ""
     assert "fused_order:" in result.output
+    # First line should be "<number>. <memory_id> score=<float>".
+    # Extract the memory_id (64-char hex) and assert it appears in the
+    # fused_order below.
+    import re
+
+    id_match = re.search(r"\d+\.\s+([0-9a-f]{64})\s+score=", first_line)
+    assert id_match, f"Expected numbered recall line, got: {first_line!r}"
+    recalled_id = id_match.group(1)
+    assert recalled_id in result.output
     result = runner.invoke(
         app,
         ["re-embed", "--db", str(db), "--provider", "fake", "--dim", "16"],

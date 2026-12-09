@@ -106,7 +106,7 @@ two independent writer processes (pinned as best-effort on local FS;
 not a supported multi-writer contract). The database engines are real; model
 embeddings are synthetic and no external AI service was called.
 
-A 2 000-row production-dim (1024) parity test also pins tie/duplicate
+A 500-row production-dim (1024) parity test also pins tie/duplicate
 behaviour that the 128-vector toy scale cannot exercise.
 
 Final local gates on Linux / CPython 3.14.10:

@@ -56,12 +56,9 @@ except ImportError:  # pragma: no cover
 # Process-level store cache (one dict + lock per-process)
 # ---------------------------------------------------------------------------
 
-# Max 8 store tuples keyed by (db_path, dim).  Cache entries stay open
-# across tool calls so the long-lived MCP process avoids rebuilding
-# vector indexes on every call.  close() on cached objects is a no-op.
+# Cache capacity — default 8, read from settings at runtime.
 _store_cache: dict[tuple[str, int], tuple[Any, Any, Any]] = {}
 _store_cache_lock: threading.Lock = threading.Lock()
-_STORE_CACHE_MAX = 8
 
 
 def cache_clear() -> None:
@@ -70,38 +67,19 @@ def cache_clear() -> None:
         _store_cache.clear()
 
 
-def _cache_build_store(
-    db_path: str, dim: int
-) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
-    """Return (store, vec_idx, lex_idx) with a small per-process cache.
-
-    Keyed by ``(db_path, dim)``.  Cached tuples are kept open across
-    calls so the MCP server avoids rebuilding vector indexes on every
-    tool invocation.  Cache eviction is LRU-by-replacement (oldest
-    entry discarded when cap is hit).  Close on cached objects is a
-    no-op (``_cache_key`` marker set below).
-
-    For use from synchronous contexts.  Callers running in an event
-    loop should use ``_cache_build_store_async`` instead.
-    """
-    key: tuple[str, int] = (db_path, dim)
-    with _store_cache_lock:
-        cached = _store_cache.get(key)
-        if cached is not None:
-            # Mark objects as cached so callers skip close().
-            for obj in cached:
-                if obj is not None:
-                    setattr(obj, "_cache_key", key)
-            return cached
-
-    # Cache miss — build fresh (called from thread, not event loop).
-    return _build_store(db_path, dim)
-
-
 async def _cache_build_store_async(
     db_path: str, dim: int
 ) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
-    """Async wrapper around ``_cache_build_store`` for use inside event loops."""
+    """Build (store, vec_idx, lex_idx) with LRU-capped cache.
+
+    Eviction moves the accessed key to the end (LRU); the
+    first-in entry is pruned when the cap is hit.
+
+    Concurrent-miss safety: if another caller inserts the same key
+    while we are building outside the lock, the builder re-checks
+    after reacquiring the lock and closes its own resources if the
+    race was lost.
+    """
     key: tuple[str, int] = (db_path, dim)
     with _store_cache_lock:
         cached = _store_cache.get(key)
@@ -113,17 +91,36 @@ async def _cache_build_store_async(
 
     # Cache miss — run blocking I/O in a thread.
     store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db_path, dim)
-    result: tuple[
-        RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index
-    ] = (store, vec_idx, lex_idx)
+    result: tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index] = (
+        store,
+        vec_idx,
+        lex_idx,
+    )
     with _store_cache_lock:
-        if len(_store_cache) >= _STORE_CACHE_MAX:
-            _store_cache.pop(next(iter(_store_cache)), None)
+        if key in _store_cache:
+            # Another caller won the race — close our resources.
+            store.close()
+            if vec_idx is not None:
+                vec_idx.close()
+            if lex_idx is not None:
+                lex_idx.close()
+            for obj in _store_cache[key]:
+                if obj is not None:
+                    setattr(obj, "_cache_key", key)
+            return _store_cache[key]
+        settings = get_settings()
+        cap = getattr(settings.vector_index, "store_cache_max", 8)
+        if len(_store_cache) >= cap:
+            # Remove the first (oldest) entry — LRU eviction with
+            # move-to-end on hit.
+            oldest_key = next(iter(_store_cache))
+            _store_cache.pop(oldest_key, None)
         _store_cache[key] = result
         for obj in result:
             if obj is not None:
                 setattr(obj, "_cache_key", key)
     return result
+
 
 mcp = FastMCP(name="tantu")
 
