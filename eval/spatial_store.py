@@ -324,7 +324,7 @@ class MemoryStore:
     def find_memory(self, memory_id: str) -> Memory | None:
         """Look up a single memory by id."""
         row = self._conn.execute(
-            "SELECT rowid, room_id, content, embedding, idempotency_key, "
+            "SELECT memory_id, room_id, content, embedding, idempotency_key, "
             "temporal_rank, centroid_distance, importance, event_from, "
             "event_to, created_at, source_uri, span, observed_at "
             "FROM memories WHERE memory_id = ?",
@@ -335,7 +335,7 @@ class MemoryStore:
             return None
 
         return Memory(
-            memory_id=str(row[0]),
+            memory_id=row[0],
             room_id=row[1],
             content=row[2],
             embedding=list(struct.unpack(f"<{self._dim}f", row[3])),

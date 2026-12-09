@@ -333,3 +333,45 @@ def test_layer2_hybrid_recall_on_production_store(
         f"hybrid retrieval on production store missed {relevant}; "
         f"got {[h.memory_id for h in hits]}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Regression: Bug 2 — find_memory returns rowid instead of memory_id
+# ---------------------------------------------------------------------------
+
+
+def test_find_memory_returns_correct_memory_id(
+    store_with_rooms: MemoryStore,
+) -> None:
+    """find_memory(memory_id).memory_id == memory_id (not rowid).
+
+    Bug: the old SQL selected ``rowid`` and bound ``str(row[0])`` as
+    memory_id, so ``find_memory`` returned the SQLite internal rowid
+    instead of the stored memory_id string.
+    """
+    known_id = "mem-aaa-42"
+    # Build memory with the known_id directly
+    test_mem = Memory(
+        memory_id=known_id,
+        room_id="room-a",
+        content="test content for memory id check",
+        embedding=_fake_embedding(42),
+        idempotency_key="key-aaa-42",
+        temporal_rank=42.0,
+        centroid_distance=0.0,
+        importance=1.0,
+        event_from=_now(),
+        event_to=None,
+        created_at=_now(),
+        source_uri="test://aaa-42",
+        span="0-42",
+        observed_at=_now(),
+    )
+    store_with_rooms.append_memory(test_mem)
+
+    found = store_with_rooms.find_memory(known_id)
+    assert found is not None
+    assert found.memory_id == known_id, (
+        f"find_memory returned memory_id={found.memory_id!r} "
+        f"instead of {known_id!r} — likely returning rowid"
+    )
