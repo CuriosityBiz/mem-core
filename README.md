@@ -73,6 +73,63 @@ The spatial thesis was the honest caveat here — and it was tested on 78 real s
 
 ## Planned architecture
 
+### Target repository architecture
+
+The next architectural step is to separate the reusable memory library from
+AI-facing protocol adapters. The diagram below describes the **target state**;
+the repositories have not yet been renamed or split.
+
+```mermaid
+flowchart TD
+    subgraph Connectors["CuriosityBiz/memory-connectors"]
+        direction TB
+        MCP["MCP"]
+        A2A["A2A"]
+        Clients["AI clients & onboarding"]
+    end
+
+    subgraph Core["CuriosityBiz/memory-core"]
+        direction TB
+        API["Public memory API"]
+        Temporal["Temporal reasoning"]
+        Retrieval["Hybrid retrieval"]
+        Embedding["Embedding"]
+        Strands["Strands & provenance"]
+        Storage["Storage adapters"]
+        Lance["LanceDB"]
+        SQLite["SQLite / sqlite-vec"]
+        API --> Temporal
+        API --> Retrieval
+        API --> Strands
+        API --> Storage
+        Retrieval --> Embedding
+        Retrieval --> Storage
+        Strands --> Storage
+        Storage --> Lance
+        Storage --> SQLite
+    end
+
+    MCP -->|imports library| API
+    A2A -->|imports library| API
+    Clients -->|imports library| API
+```
+
+- **`memory-core`** (currently `tantu`): owns storage, retrieval, embedding,
+  temporal semantics, provenance, typed strands and the public memory API.
+  It must not depend on MCP, A2A or client SDKs.
+- **`memory-connectors`** (proposed): owns MCP/A2A servers, authentication,
+  AI client adapters, onboarding and protocol interoperability tests.
+  It consumes the versioned core library; the dependency is one-way.
+
+**Migration sequence:** [PR #12](../../pull/12) introduces LanceDB as an
+optional vector index while SQLite remains canonical. A subsequent
+[full LanceDB integration](../../issues/15) will evaluate canonical storage,
+full-text search, temporal parity and rollback. The repository rename and
+protocol extraction are tracked in [issue #14](../../issues/14); existing
+connector work in [PR #13](../../pull/13) is preserved as the extraction source.
+
+### Existing layout and earlier roadmap
+
 ```
 tantu/
 src/tantu_core/   storer, recall, fusion, storage (no UI dependencies)
