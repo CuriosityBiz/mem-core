@@ -13,18 +13,30 @@ All tools accept optional ``db`` (default "tantu.db"),
 
 Tool bodies are thin: argument handling + core calls + string formatting.
 No math, SQL, or hashing in tool bodies.
+
+Process-level store cache
+-------------------------
+A small LRU cache (max 8 entries) stores (store, vec_idx, lex_idx) tuples
+keyed by ``(db_path, dim)`` to avoid rebuilding vector indexes on every
+MCP tool call.  Cache entries are not closed after use — ``close()`` on
+cached objects is a no-op to keep them reusable across calls in the
+long-lived MCP server process.  The cache is process-local (fine for
+pytest workers) and invalidated when ``cache_clear()`` is called.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import UTC, datetime
+from typing import Any
 
 from fastmcp import FastMCP
 
 from tantu_cli.cli import _build_provider, _build_store
 from tantu_core.config import RetrievalConfig, get_settings
 from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
+from tantu_core.lexical.fts5_index import FTS5Index
 from tantu_core.search import LocalSearch
 from tantu_core.storage.relational_store import (
     HistoryEntry,
@@ -33,6 +45,84 @@ from tantu_core.storage.relational_store import (
 )
 from tantu_core.storer import Storer
 from tantu_core.types import Provenance, Scope, VerbatimRecord
+from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+
+try:
+    from tantu_core.vector.lancedb_index import LanceDBIndex
+except ImportError:  # pragma: no cover
+    LanceDBIndex = None  # type: ignore[assignment,misc]
+
+# ---------------------------------------------------------------------------
+# Process-level store cache (one dict + lock per-process)
+# ---------------------------------------------------------------------------
+
+# Cache capacity — default 8, read from settings at runtime.
+_store_cache: dict[tuple[str, int], tuple[Any, Any, Any]] = {}
+_store_cache_lock: threading.Lock = threading.Lock()
+
+
+def cache_clear() -> None:
+    """Drain the store cache.  Call from a test's teardown only."""
+    with _store_cache_lock:
+        _store_cache.clear()
+
+
+async def _cache_build_store_async(
+    db_path: str, dim: int
+) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
+    """Build (store, vec_idx, lex_idx) with LRU-capped cache.
+
+    Eviction moves the accessed key to the end (LRU); the
+    first-in entry is pruned when the cap is hit.
+
+    Concurrent-miss safety: if another caller inserts the same key
+    while we are building outside the lock, the builder re-checks
+    after reacquiring the lock and closes its own resources if the
+    race was lost.
+    """
+    key: tuple[str, int] = (db_path, dim)
+    with _store_cache_lock:
+        cached = _store_cache.get(key)
+        if cached is not None:
+            # Move to end for LRU: remove and re-insert to refresh recency.
+            _store_cache[key] = _store_cache.pop(key)
+            for obj in cached:
+                if obj is not None:
+                    setattr(obj, "_cache_key", key)
+            return cached
+
+    # Cache miss — run blocking I/O in a thread.
+    store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db_path, dim)
+    result: tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index] = (
+        store,
+        vec_idx,
+        lex_idx,
+    )
+    with _store_cache_lock:
+        if key in _store_cache:
+            # Another caller won the race — close our resources.
+            store.close()
+            if vec_idx is not None:
+                vec_idx.close()
+            if lex_idx is not None:
+                lex_idx.close()
+            for obj in _store_cache[key]:
+                if obj is not None:
+                    setattr(obj, "_cache_key", key)
+            return _store_cache[key]
+        settings = get_settings()
+        cap = getattr(settings.vector_index, "store_cache_max", 8)
+        if len(_store_cache) >= cap:
+            # Remove the first (oldest) entry — LRU eviction with
+            # move-to-end on hit.
+            oldest_key = next(iter(_store_cache))
+            _store_cache.pop(oldest_key, None)
+        _store_cache[key] = result
+        for obj in result:
+            if obj is not None:
+                setattr(obj, "_cache_key", key)
+    return result
+
 
 mcp = FastMCP(name="tantu")
 
@@ -101,7 +191,7 @@ async def tantu_recall(
             return "No query provided"
         provider_instance = _build_provider(provider)
         dim = await provider_instance.dim()
-        store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db, dim)
+        store, vec_idx, lex_idx = await _cache_build_store_async(db, dim)
         try:
             fusion = RRFFusionPolicy()
             scope = Scope(project=project) if project else None
@@ -133,11 +223,12 @@ async def tantu_recall(
                 )
             return "\n".join(lines)
         finally:
-            if vec_idx is not None:
+            if vec_idx is not None and not getattr(vec_idx, "_cache_key", None):
                 vec_idx.close()
-            if lex_idx is not None:
+            if lex_idx is not None and not getattr(lex_idx, "_cache_key", None):
                 lex_idx.close()
-            store.close()
+            if not getattr(store, "_cache_key", None):
+                store.close()
     except Exception as exc:
         return f"error: {exc}"
 
@@ -176,7 +267,7 @@ async def tantu_save(
         source_uri = source_uri or "mcp://save"
         provider_instance = _build_provider(provider)
         dim = await provider_instance.dim()
-        store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db, dim)
+        store, vec_idx, lex_idx = await _cache_build_store_async(db, dim)
         try:
             # Build a single VerbatimRecord from the content.
             # Memory id is deterministic; a single content block
@@ -202,11 +293,12 @@ async def tantu_save(
                 return "error: no memory ids returned"
             return "\n".join(ids)
         finally:
-            if vec_idx is not None:
+            if vec_idx is not None and not getattr(vec_idx, "_cache_key", None):
                 vec_idx.close()
-            if lex_idx is not None:
+            if lex_idx is not None and not getattr(lex_idx, "_cache_key", None):
                 lex_idx.close()
-            store.close()
+            if not getattr(store, "_cache_key", None):
+                store.close()
     except Exception as exc:
         return f"error: {exc}"
 

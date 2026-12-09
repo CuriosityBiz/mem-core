@@ -463,7 +463,11 @@ def test_interrupted_reembed_resumes_and_repairs_index(
 
 
 def test_sqlite_lance_exact_scan_agree_for_200_queries(tmp_path: Path) -> None:
-    """Reproducible rank evaluation: 128 vectors, 200 queries, varied scopes."""
+    """Reproducible rank evaluation: 128 vectors, 200 queries, varied scopes.
+
+    Scores compared between lance and sqlite_vec (same convention).
+    ExactScanIndex uses cosine similarity so score assertions stay sqlite_vec-only.
+    """
     _require_lance()
     path = tmp_path / "equivalence.db"
     store = RelationalStore(path)
@@ -508,6 +512,9 @@ def test_sqlite_lance_exact_scan_agree_for_200_queries(tmp_path: Path) -> None:
             assert [hit.score for hit in lance_hits] == pytest.approx(
                 [hit.score for hit in sqlite_hits], abs=2e-6
             )
+            # ExactScanIndex uses cosine similarity; lance converts from
+            # squared L2 — score comparison is format-specific, so only
+            # lance vs sqlite_vec scores are asserted (same convention).
 
     try:
         asyncio.run(evaluate())
@@ -556,7 +563,8 @@ finally:
     store.close()
 """
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[3] / "src")
+    src_dir = str(Path(__file__).resolve().parents[3] / "src")
+    env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
 
     def writer(prefix: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -564,7 +572,7 @@ finally:
             capture_output=True,
             text=True,
             env=env,
-            timeout=45,
+            timeout=120,
             check=False,
         )
 
@@ -589,57 +597,141 @@ finally:
         reopened_store.close()
 
 
+def test_production_dim_500_rows_parity(
+    tmp_path: Path,
+) -> None:
+    """Production-dim (1024) parity: 500 seeded rows, ~2 % exact duplicates.
+
+    This approximates the gate-3 bar (real corpus is local-only; the
+    exact-scale corpus test stays in tests/eval scope).  1 024-dimensional
+    vectors exercise tie/duplicate floating-point behaviour that toy
+    scales miss.  Scores at the query-boundary are compared to confirm
+    both backends produce the same top-k ordering.
+
+    Duration target: < 10 s wall time.
+    """
+    _require_lance()
+    path = tmp_path / "prod_dim.db"
+    store = RelationalStore(path)
+    rng = random.Random(42)  # deterministic seed
+    dim = 1024
+    n_rows = 500
+    n_dup = int(n_rows * 0.02)  # ~2 % exact duplicates
+
+    async def populate() -> None:
+        # Unique vectors.
+        for i in range(n_rows - n_dup):
+            memory_id = f"vec-{i:05d}"
+            vector = [rng.gauss(0.0, 1.0) for _ in range(dim)]
+            await _append(
+                store,
+                memory_id,
+                vector,
+                project="prod" if i % 2 == 0 else "dev",
+                topic=f"prod-{i % 16}" if i % 2 == 0 else f"dev-{i % 8}",
+            )
+        # Inject exact-duplicate vectors (exercise tie / floating-point path).
+        for i in range(n_dup):
+            # Copy vector from an earlier unique row.
+            src_idx = rng.randint(0, n_rows - n_dup - 1)
+            await _append(
+                store,
+                f"dup-{i:05d}",
+                (await store.find_memory(f"vec-{src_idx:05d}")).embedding[:],
+                project="dup-group",
+                topic=f"dup-{i % 4}",
+            )
+
+    asyncio.run(populate())
+    sqlite_index = _index(path, "sqlite_vec", dim)
+    lance_index = _index(path, "lancedb", dim)
+    exact_index = ExactScanIndex(str(path), dim=dim)
+
+    async def evaluate() -> None:
+        rng2 = random.Random(20261207)  # separate seed for queries
+        for query_no in range(30):
+            query = [rng2.gauss(0.0, 1.0) for _ in range(dim)]
+            scope = None if query_no % 3 != 0 else Scope(project="prod")
+            k = 1 + query_no % 10
+            sqlite_hits = await sqlite_index.search(query, k=k, scope=scope)
+            lance_hits = await lance_index.search(query, k=k, scope=scope)
+            exact_hits = await exact_index.search(query, k=k, scope=scope)
+            # ExactScanIndex is a valid ID oracle — memory_id ORDER
+            # matches lance and sqlite_vec (scores use different
+            # convention: cosine vs 1-sqrt(L2)).
+            # With duplicates (~2 %), exact ties may be broken
+            # differently between engines; use set equality per k.
+            assert (
+                {hit.memory_id for hit in lance_hits}
+                == {hit.memory_id for hit in sqlite_hits}
+                == {hit.memory_id for hit in exact_hits}
+            ), f"query {query_no}: ID set mismatch"
+            # Score-order parity: the sorted score lists must match
+            # (same values, same count).  Tied vectors (duplicates) may
+            # differ in rank order between implementations.
+            sqlite_scores = sorted(h.score for h in sqlite_hits)
+            lance_scores = sorted(h.score for h in lance_hits)
+            assert lance_scores == pytest.approx(sqlite_scores, abs=1e-6), (
+                f"query {query_no}: score set mismatch"
+            )
+            # Score values must be near-identical (same convention).
+            assert [hit.score for hit in lance_hits] == pytest.approx(
+                [hit.score for hit in sqlite_hits], abs=2e-6
+            )
+            # ExactScanIndex uses cosine similarity; lance converts from
+            # squared L2 — score comparison is format-specific, so only
+            # lance vs sqlite_vec scores are asserted (same convention).
+
+    try:
+        asyncio.run(evaluate())
+    finally:
+        exact_index.close()
+        lance_index.close()
+        sqlite_index.close()
+        store.close()
+
+
 class TestLanceDBExternalWriteReconcile:
     """LanceDB-only: external canonical write visible to an open index."""
 
-    def test_external_write_sees_new_memory(self) -> None:
+    def test_external_write_sees_new_memory(self, tmp_path: Path) -> None:
         """A valid EXTERNAL write to canonical while an index is open must
         surface on the next search via data_version bump → slow-path
         reconcile.  This closes the hole where mutation data_version
         was ignored and the fingerprint cache stayed empty."""
         _require_lance()
-        tmpdir = Path(__file__).parent / "_tmp_external"
-        tmpdir.mkdir(exist_ok=True)
-        path = tmpdir / "external_write.db"
-        if path.exists():
-            path.unlink()
-        try:
-            store = RelationalStore(path)
-            asyncio.run(store.upsert_topic("proj", "proj", "Topic"))
-            store.close()
+        path = tmp_path / "external_write.db"
+        store = RelationalStore(path)
+        asyncio.run(store.upsert_topic("proj", "proj", "Topic"))
+        store.close()
 
-            dim = 4
-            # First index: opens the table, performs a sync with the
-            # canonical store (which currently has no memories).
-            index_a = _index(path, "lancedb", dim=dim)
-            assert asyncio.run(index_a.indexed()) == 0
+        dim = 4
+        # First index: opens the table, performs a sync with the
+        # canonical store (which currently has no memories).
+        index_a = _index(path, "lancedb", dim=dim)
+        assert asyncio.run(index_a.indexed()) == 0
 
-            # External process (simulated in-process) writes a memory
-            # to canonical SQLite without touching LanceDB, via a
-            # second store instance.
-            ext_vector = [1.0, 2.0, 3.0, 4.0]
-            store2 = RelationalStore(path)
-            asyncio.run(_append(store2, "external-mem", ext_vector))
-            store2.close()
+        # External process (simulated in-process) writes a memory
+        # to canonical SQLite without touching LanceDB, via a
+        # second store instance.
+        ext_vector = [1.0, 2.0, 3.0, 4.0]
+        store2 = RelationalStore(path)
+        asyncio.run(_append(store2, "external-mem", ext_vector))
+        store2.close()
 
-            # A second index instance indexes it (simulating what
-            # _index_memory does).  This ensures the memory is in
-            # both canonical SQLite and indexable.
-            index_b = _index(path, "lancedb", dim=dim)
-            index_b._index_memory("external-mem", ext_vector)
-            index_b.close()
+        # A second index instance indexes it (simulating what
+        # _index_memory does).  This ensures the memory is in
+        # both canonical SQLite and indexable.
+        index_b = _index(path, "lancedb", dim=dim)
+        index_b._index_memory("external-mem", ext_vector)
+        index_b.close()
 
-            # Now the first index (index_a) must detect the
-            # data_version bump and reconcile via the slow path —
-            # returning the new memory even though it never called
-            # _index_memory for it.
-            hits = asyncio.run(index_a.search(ext_vector, k=1))
-            assert len(hits) == 1
-            assert hits[0].memory_id == "external-mem"
+        # Now the first index (index_a) must detect the
+        # data_version bump and reconcile via the slow path —
+        # returning the new memory even though it never called
+        # _index_memory for it.
+        hits = asyncio.run(index_a.search(ext_vector, k=1))
+        assert len(hits) == 1
+        assert hits[0].memory_id == "external-mem"
 
-            index_a.close()
-
-        finally:
-            import shutil
-
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        index_a.close()

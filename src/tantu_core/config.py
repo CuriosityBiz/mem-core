@@ -103,6 +103,15 @@ class VectorIndexConfig(BaseModel):
     backend: Literal["sqlite_vec", "lancedb"] = "sqlite_vec"
     lancedb_path: str = ""
     lancedb_table: str = Field(default="memories", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    store_cache_max: int = Field(
+        default=8,
+        ge=1,
+        description=(
+            "Maximum number of store tuples cached by the MCP server "
+            "process-level cache (LRU by-replacement).  Tuned via "
+            "vector_index.store_cache_max in settings.yaml."
+        ),
+    )
 
 
 class Settings(BaseModel):
