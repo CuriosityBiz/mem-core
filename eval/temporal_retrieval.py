@@ -16,10 +16,10 @@ from statistics import mean, median
 from time import perf_counter
 
 from eval.temporal_datasets import LOADERS, longmemeval
-from eval.temporal_fixtures import EARLY, FIXTURES, Evidence, History
+from eval.temporal_fixtures import FIXTURES, History
+from eval.temporal_phase2 import phase2_memory as baseline_memory
 from eval.temporal_scoring import (
     FIXTURE_BUDGET,
-    PROJECT,
     MemoryFactory,
     Retrieve,
     hybrid,
@@ -30,7 +30,6 @@ from eval.temporal_scoring import scorecard_at_k as scorecard_at_k
 from tantu_core.embedding.fake_provider import FakeEmbedder
 from tantu_core.ports import EmbeddingProvider
 from tantu_core.search import LocalSearch
-from tantu_core.types import Memory
 
 LATENCY_K = 5
 PUBLIC_BUDGET = 4096
@@ -49,23 +48,6 @@ class TimedQuery:
 
     elapsed_ms: float
     ranked: list[str]
-
-
-def baseline_memory(item: Evidence, vector: list[float], model: str) -> Memory:
-    """Build a memory using main's validity fields."""
-    return Memory(
-        memory_id=item.id,
-        project=PROJECT,
-        topic_id=PROJECT,
-        content=item.text,
-        embedding=vector,
-        embedding_model_id=model,
-        idempotency_key=item.id,
-        valid_from=item.event_from or EARLY,
-        valid_to=item.event_to,
-        created_at=item.created_at,
-        observed_at=item.observed_at,
-    )
 
 
 async def evaluate(

@@ -19,6 +19,7 @@ Coverage target >= 80%.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import multiprocessing
 import sqlite3
@@ -62,8 +63,10 @@ def _make_memory(
     room_id: str = "",
     source_uri: str | None = None,
     span: str | None = None,
-    valid_from: str | None = None,
-    valid_to: str | None = None,
+    observed_at: str | None = None,
+    event_from: str | None = None,
+    event_to: str | None = None,
+    expired_at: str | None = None,
 ) -> Memory:
     """Build a deterministic Memory record for testing."""
     return Memory(
@@ -75,14 +78,16 @@ def _make_memory(
         idempotency_key=idempotency_key,
         embedding_model_id=embedding_model_id,
         importance=importance,
-        valid_from=valid_from if valid_from is not None else _utc_now_iso(),
-        valid_to=valid_to,
+        event_from=event_from,
+        event_to=event_to,
+        expired_at=expired_at,
         created_at=_utc_now_iso(),
         category=category,
         subcategory=subcategory,
         room_id=room_id,
         source_uri=source_uri,
         span=span,
+        observed_at=observed_at,
     )
 
 
@@ -971,8 +976,12 @@ class TestMemoryRoundTrip:
         finally:
             store.close()
 
-    def test_valid_from_valid_to_round_trip(self) -> None:
-        """valid_from and valid_to round-trip correctly."""
+    def test_event_from_event_to_round_trip(self) -> None:
+        """Memory carries event_from/event_to; store persists both.
+
+        event_from: stored value round-trips (DB NULL → Python None when None).
+        event_to: memory carries value → round-trip preserves it.
+        """
         store = _make_store(":memory:")
         try:
             asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
@@ -980,14 +989,19 @@ class TestMemoryRoundTrip:
                 memory_id="mem-valid",
                 topic_id="t1",
                 idempotency_key="idem-valid",
-                valid_from="2024-01-01T00:00:00+00:00",
-                valid_to="2024-12-31T23:59:59+00:00",
+                event_from="2024-01-01T00:00:00+00:00",
+                event_to="2024-12-31T23:59:59+00:00",
+                expired_at=None,
             )
             asyncio.run(store.append(mem))
             found = asyncio.run(store.find_memory("mem-valid"))
             assert found is not None
-            assert found.valid_from == "2024-01-01T00:00:00+00:00"
-            assert found.valid_to == "2024-12-31T23:59:59+00:00"
+            # event_from round-trips the stored value
+            assert found.event_from == "2024-01-01T00:00:00+00:00"
+            # event_to round-trips
+            assert found.event_to == "2024-12-31T23:59:59+00:00"
+            # expired_at round-trips
+            assert found.expired_at is None
         finally:
             store.close()
 
@@ -1020,3 +1034,786 @@ class TestMemoryRoundTrip:
                 assert abs(s - e) < 1e-6, f"embedding[{i}] mismatch: {s} != {e}"
         finally:
             store.close()
+
+
+# ---------------------------------------------------------------------------
+# Temporal migration (2.1) — pre-phase, idempotency, re-run safety
+# ---------------------------------------------------------------------------
+
+
+class TestTemporalMigration:
+    """Validate migration 2.1 behavior: pre-phase, backfill, idempotency."""
+
+    def test_pre_phase_fixture_migrates_event_from_null_backfill(self) -> None:
+        """Pre-2.1 DB (valid_from col) → apply_migrations → event_from NULL.
+
+        Simulates opening an existing DB built with only migration 001:
+        1. Create DB, apply 001, record 001 in _migrations (skip 002).
+        2. Insert rows using old column names (valid_from has a value).
+        3. Call apply_migrations again — 002 runs.
+        4. Verify: event_from exists, all rows have NULL event_from,
+           expired_at exists (NULL), columns renamed.
+        """
+        import importlib.resources as ir
+        import sqlite3 as sqlite3_mod
+        from importlib.resources.abc import Traversable
+
+        import tantu_core.storage.migrations as mig_mod
+        from tantu_core.storage.migrations import apply_migrations
+
+        conn = sqlite3_mod.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        _orig_files = ir.files  # capture before any patching
+
+        class _Only001(Traversable):
+            def iterdir(self) -> list[Traversable]:  # type: ignore[return]
+                return [self]
+
+            def joinpath(self, key: str) -> Traversable:
+                return self
+
+            def is_file(self) -> bool:
+                return True
+
+            def is_dir(self) -> bool:
+                return False
+
+            @property
+            def name(self) -> str:
+                return "001_init.sql"
+
+            def open(self, *a, **k):
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .open(*a, **k)
+                )
+
+            def read_bytes(self) -> bytes:
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .read_bytes()
+                )
+
+        orig = ir.files
+        orig_discover = mig_mod._discover_migrations
+        try:
+            ir.files = lambda pkg: (  # type: ignore[assignment]
+                _Only001() if pkg == "tantu_core.storage.migrations" else orig(pkg)
+            )
+            mig_mod._discover_migrations = lambda: ["001_init.sql"]
+
+            apply_migrations(conn)
+            # 001 recorded, 002 skipped.
+            migrated = set(
+                row[0]
+                for row in conn.execute("SELECT file_name FROM _migrations").fetchall()
+            )
+            assert "001_init.sql" in migrated
+            assert "002_temporal.sql" not in migrated
+
+            # Restore patches so the second apply_migrations discovers
+            # the real migration files (both 001 and 002).
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+
+            # Insert a row using old column names (valid_from has a value).
+            conn.execute(
+                "INSERT INTO topics "
+                "(topic_id, project, name) "
+                "VALUES ('t1', 'proj', 'Test')"
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('pre-mem', 'proj', 't1', 'old data', X'00010203',
+                     'pre-key', 'model', '2023-06-15T00:00:00+00:00', '2024-06-15')
+                """
+            )
+            conn.commit()
+
+            # Now apply migrations again — 002 runs.
+            executed = apply_migrations(conn)
+            assert "002_temporal.sql" in executed, "002 must have been applied"
+
+            # Verify: event_from exists (renamed from valid_from).
+            cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+            }
+            assert "event_from" in cols, "event_from column must exist"
+            assert "valid_from" not in cols, "valid_from should be renamed away"
+            assert "event_to" in cols, "event_to column must exist"
+            assert "expired_at" in cols, "expired_at column must exist"
+
+            # Verify: old row's event_from is NULL (backfill unknown).
+            row = conn.execute(
+                "SELECT event_from, event_to, expired_at "
+                "FROM memories WHERE memory_id = ?",
+                ("pre-mem",),
+            ).fetchone()
+            assert row is not None
+            assert row[0] is None, f"event_from should be NULL, got {row[0]!r}"
+            assert row[1] == "2024-06-15", (
+                f"event_to should preserve old valid_to, got {row[1]!r}"
+            )
+            assert row[2] is None, f"expired_at should be NULL, got {row[2]!r}"
+        finally:
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+            conn.close()
+
+    def test_idempotent_dup_insert_after_migration(self) -> None:
+        """ON CONFLICT(idempotency_key) still a no-op after migration 2.1."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-idem-2",
+                topic_id="t1",
+                idempotency_key="idem-replay-2",
+                content="replay test",
+            )
+            first = asyncio.run(store.append(mem))
+            assert first == "mem-idem-2"
+            # Replay — same memory, should be no-op.
+            second = asyncio.run(store.append(mem))
+            assert second == "mem-idem-2"
+            # Only one row.
+            count = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_rerun_safe_after_002(self, tmp_path: Path) -> None:
+        """Re-opening after 002 is applied: no error, no double effects."""
+        db_path = str(tmp_path) + "/tantu.db"
+        store = _make_store(db_path)
+        try:
+            # Store construction already runs apply_migrations, including 002.
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-rerun", topic_id="t1", idempotency_key="idem-rerun"
+            )
+            asyncio.run(store.append(mem))
+            count1 = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            assert count1 == 1
+
+            # Re-open the same file-based DB (triggers migration runner again).
+            store2 = _make_store(db_path)
+            try:
+                count2 = store2._conn.execute(
+                    "SELECT COUNT(*) FROM memories"
+                ).fetchone()[0]
+                assert count2 == 1, "no double rows from re-run"
+            finally:
+                store2.close()
+        finally:
+            store.close()
+
+    def test_event_from_always_null_in_db(self) -> None:
+        """Default insert (event_from=None) writes NULL; explicit value persists."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-null", topic_id="t1", idempotency_key="idem-null"
+            )
+            asyncio.run(store.append(mem))
+            # event_from=None → DB NULL.  event_to=None → DB NULL.
+            row = store._conn.execute(
+                "SELECT event_from, event_to, expired_at "
+                "FROM memories WHERE memory_id = ?",
+                ("mem-null",),
+            ).fetchone()
+            assert row is not None
+            assert row[0] is None, f"event_from should be NULL in DB, got {row[0]!r}"
+            assert row[1] is None, f"event_to should be NULL in DB, got {row[1]!r}"
+            assert row[2] is None, f"expired_at should be NULL in DB, got {row[2]!r}"
+            # round-trip: None stays None (DB NULL → Python None).
+            found = asyncio.run(store.find_memory("mem-null"))
+            assert found is not None
+            assert found.event_from is None, (
+                f"event_from should be None, got {found.event_from!r}"
+            )
+            assert found.expired_at is None
+        finally:
+            store.close()
+
+    def test_expired_at_null_for_all_rows(self) -> None:
+        """expired_at is NULL for every row (new column, default None)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            for i in range(3):
+                mem = _make_memory(
+                    memory_id=f"mem-exp-{i}",
+                    topic_id="t1",
+                    idempotency_key=f"idem-exp-{i}",
+                )
+                asyncio.run(store.append(mem))
+            # All rows should have NULL expired_at.
+            rows = store._conn.execute(
+                "SELECT expired_at FROM memories ORDER BY memory_id"
+            ).fetchall()
+            assert len(rows) == 3
+            for row in rows:
+                assert row[0] is None, f"expired_at should be NULL, got {row[0]!r}"
+            # Python-side round-trip: event_from is None (DB NULL → None).
+            found0 = asyncio.run(store.find_memory("mem-exp-0"))
+            assert found0 is not None
+            assert found0.event_from is None
+            assert found0.expired_at is None
+        finally:
+            store.close()
+
+    def test_strands_survive_migration_with_fk_off(
+        self,
+    ) -> None:
+        """Strands referencing pre-2.1 memories survive the table rebuild.
+
+        Verifies the FK-off rebuild pattern: a pre-phase DB with strands
+        rows (which reference memories by FK) must survive migration 002
+        without raising FOREIGN KEY constraint errors.  After migration,
+        the strands data must be intact and readable.
+        """
+        import importlib.resources as ir
+        from importlib.resources.abc import Traversable
+
+        import tantu_core.storage.migrations as mig_mod
+        from tantu_core.storage.migrations import apply_migrations
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        _orig_files = ir.files
+
+        class _Only001(Traversable):
+            def iterdir(self) -> list[Traversable]:  # type: ignore[return]
+                return [self]
+
+            def joinpath(self, key: str) -> Traversable:
+                return self
+
+            def is_file(self) -> bool:
+                return True
+
+            def is_dir(self) -> bool:
+                return False
+
+            @property
+            def name(self) -> str:
+                return "001_init.sql"
+
+            def open(self, *a, **k):
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .open(*a, **k)
+                )
+
+            def read_bytes(self) -> bytes:
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .read_bytes()
+                )
+
+        orig = ir.files
+        orig_discover = mig_mod._discover_migrations
+        try:
+            ir.files = lambda pkg: (  # type: ignore[assignment]
+                _Only001() if pkg == "tantu_core.storage.migrations" else orig(pkg)
+            )
+            mig_mod._discover_migrations = lambda: ["001_init.sql"]
+
+            apply_migrations(conn)
+            migrated = {
+                row[0]
+                for row in conn.execute("SELECT file_name FROM _migrations").fetchall()
+            }
+            assert "001_init.sql" in migrated
+            assert "002_temporal.sql" not in migrated
+
+            # Restore patches for second migration run
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+
+            # Insert topic + memories + strands (pre-2.1 schema with FK refs)
+            conn.execute(
+                "INSERT INTO topics (topic_id, project, name) "
+                "VALUES ('t1', 'proj', 'Test')"
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('pre-mem-1', 'proj', 't1', 'content one', X'00010203',
+                     'pre-key-1', 'model', '2023-01-01T00:00:00Z', NULL)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('pre-mem-2', 'proj', 't1', 'content two', X'04050607',
+                     'pre-key-2', 'model', '2023-06-01T00:00:00Z', '2024-06-01')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO strands (strand_id, source_id, target_id, link_type, weight)
+                VALUES ('strand-1', 'pre-mem-1', 'pre-mem-2', 'near', 1.0)
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO strands (strand_id, source_id, target_id, link_type, weight)
+                VALUES ('strand-2', 'pre-mem-2', 'pre-mem-1', 'caused', 0.8)
+                """
+            )
+            conn.commit()
+
+            # Verify strands exist before migration
+            pre_strands = conn.execute(
+                "SELECT strand_id, source_id, target_id FROM strands"
+            ).fetchall()
+            assert len(pre_strands) == 2, (
+                f"expected 2 strands pre-migration, got {len(pre_strands)}"
+            )
+
+            # Run migration 002 — must NOT raise FK error
+            executed = apply_migrations(conn)
+            assert "002_temporal.sql" in executed, "002 must have been applied"
+
+            # Verify strands survived the rebuild
+            post_strands = conn.execute(
+                "SELECT strand_id, source_id, target_id, link_type, weight "
+                "FROM strands ORDER BY strand_id"
+            ).fetchall()
+            assert len(post_strands) == 2, (
+                f"expected 2 strands post-migration, got {len(post_strands)}"
+            )
+            assert post_strands[0][0] == "strand-1"
+            assert post_strands[0][1] == "pre-mem-1"
+            assert post_strands[0][2] == "pre-mem-2"
+            assert post_strands[1][0] == "strand-2"
+            assert post_strands[1][1] == "pre-mem-2"
+            assert post_strands[1][2] == "pre-mem-1"
+
+            # Verify memories are readable (column names are new)
+            mem_rows = conn.execute(
+                "SELECT memory_id, event_from, event_to FROM memories"
+            ).fetchall()
+            assert len(mem_rows) == 2
+            assert mem_rows[0][0] == "pre-mem-1"
+            assert mem_rows[0][1] is None  # event_from = NULL
+            assert mem_rows[0][2] is None  # event_to = NULL
+            assert mem_rows[1][0] == "pre-mem-2"
+            assert mem_rows[1][2] == "2024-06-01"  # event_to preserves valid_to
+        finally:
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+            conn.close()
+
+    def test_fts5_repopulated_after_migration(
+        self,
+    ) -> None:
+        """FTS5 index is repopulated with rebuilt rows after migration.
+
+        Verifies the FTS5 ownership design: migration 002 drops the FTS5
+        table but does NOT recreate it.  On next connect, _ensure_fts5_schema
+        creates the FTS5 table and seeds it with ALL existing rows from
+        memories.  Pre-migration FTS hits must be re-findable.
+        """
+        import importlib.resources as ir
+        from importlib.resources.abc import Traversable
+
+        import tantu_core.storage.migrations as mig_mod
+        from tantu_core.lexical.fts5_index import _ensure_fts5_schema
+        from tantu_core.storage.migrations import apply_migrations
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        _orig_files = ir.files
+
+        class _Only001(Traversable):
+            def iterdir(self) -> list[Traversable]:  # type: ignore[return]
+                return [self]
+
+            def joinpath(self, key: str) -> Traversable:
+                return self
+
+            def is_file(self) -> bool:
+                return True
+
+            def is_dir(self) -> bool:
+                return False
+
+            @property
+            def name(self) -> str:
+                return "001_init.sql"
+
+            def open(self, *a, **k):
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .open(*a, **k)
+                )
+
+            def read_bytes(self) -> bytes:
+                return (
+                    _orig_files("tantu_core.storage.migrations")
+                    .joinpath("001_init.sql")
+                    .read_bytes()
+                )
+
+        orig = ir.files
+        orig_discover = mig_mod._discover_migrations
+        try:
+            ir.files = lambda pkg: (  # type: ignore[assignment]
+                _Only001() if pkg == "tantu_core.storage.migrations" else orig(pkg)
+            )
+            mig_mod._discover_migrations = lambda: ["001_init.sql"]
+
+            apply_migrations(conn)
+            migrated = {
+                row[0]
+                for row in conn.execute("SELECT file_name FROM _migrations").fetchall()
+            }
+            assert "001_init.sql" in migrated
+            assert "002_temporal.sql" not in migrated
+
+            # Restore patches
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+
+            # Insert topic + memories (pre-2.1)
+            conn.execute(
+                "INSERT INTO topics (topic_id, project, name) "
+                "VALUES ('t1', 'proj', 'Test')"
+            )
+            conn.execute(
+                """
+                INSERT INTO memories
+                    (memory_id, project, topic_id, content, embedding,
+                     idempotency_key, embedding_model_id, valid_from, valid_to)
+                VALUES
+                    ('fts-mem-1', 'proj', 't1', 'hello world', X'00010203',
+                     'fts-key-1', 'model', '2023-01-01T00:00:00Z', NULL)
+                """
+            )
+            conn.commit()
+
+            # Build FTS5 on pre-migration data (simulating existing FTS)
+            _ensure_fts5_schema(conn)
+            pre_hits = conn.execute(
+                """
+                SELECT m.memory_id
+                FROM memories_fts fts
+                JOIN memories m ON m.rowid = fts.rowid
+                WHERE memories_fts MATCH 'hello'
+                """
+            ).fetchall()
+            assert len(pre_hits) == 1, (
+                f"expected 1 pre-migration FTS hit for 'hello', got {len(pre_hits)}"
+            )
+            assert pre_hits[0][0] == "fts-mem-1"
+
+            # Run migration 002 — drops FTS5, rebuilds memories
+            executed = apply_migrations(conn)
+            assert "002_temporal.sql" in executed
+
+            # Verify FTS5 was dropped by migration
+            fts_exists = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type='table' AND name='memories_fts'"
+            ).fetchone()[0]
+            assert fts_exists == 0, "FTS5 table should be gone after migration 002"
+
+            # Rebuild FTS5 (simulating next attach — _ensure_fts5_schema)
+            _ensure_fts5_schema(conn)
+
+            # Verify FTS5 was recreated and seeded
+            post_hits = conn.execute(
+                """
+                SELECT m.memory_id
+                FROM memories_fts fts
+                JOIN memories m ON m.rowid = fts.rowid
+                WHERE memories_fts MATCH 'hello'
+                """
+            ).fetchall()
+            assert len(post_hits) == 1, (
+                f"expected 1 post-migration FTS hit for 'hello', got {len(post_hits)}"
+            )
+            assert post_hits[0][0] == "fts-mem-1"
+
+            # Also verify 'world' is findable
+            world_hits = conn.execute(
+                """
+                SELECT m.memory_id
+                FROM memories_fts fts
+                JOIN memories m ON m.rowid = fts.rowid
+                WHERE memories_fts MATCH 'world'
+                """
+            ).fetchall()
+            assert len(world_hits) == 1
+            assert world_hits[0][0] == "fts-mem-1"
+        finally:
+            ir.files = orig  # type: ignore[assignment]
+            mig_mod._discover_migrations = orig_discover
+            conn.close()
+
+
+# ── Occurrences (2.3) ─────────────────────────────────────────────────────
+
+
+class TestOccurrences:
+    """RelationalStore _append tracks occurrences per append."""
+
+    def test_gate_first_save_one_occurrence(self) -> None:
+        """First save of a memory inserts exactly 1 occurrence row."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-1",
+                topic_id="t1",
+                idempotency_key="idem-occ-1",
+                source_uri="file://a.txt",
+            )
+            asyncio.run(store.append(mem))
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+            row = store._conn.execute(
+                "SELECT memory_id, project, source_uri, observed_at FROM occurrences"
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "mem-occ-1"
+            assert row[1] == "proj"
+            assert row[2] == "file://a.txt"
+            assert row[3] is None
+        finally:
+            store.close()
+
+    def test_gate_different_source_two_occurrences(self) -> None:
+        """Same content, different source_uri → 1 memory + 2 occurrences.
+
+        Gate fixture: save same content twice with different source_uri
+        → 1 memories row + 2 occurrences rows with correct columns.
+        """
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem_a = _make_memory(
+                memory_id="mem-occ-2",
+                topic_id="t1",
+                idempotency_key="idem-occ-2",
+                source_uri="file://a.txt",
+            )
+            mem_b = _make_memory(
+                memory_id="mem-occ-2",
+                topic_id="t1",
+                idempotency_key="idem-occ-2",
+                source_uri="file://b.txt",
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            mem_count = store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[
+                0
+            ]
+            occ_count = store._conn.execute(
+                "SELECT COUNT(*) FROM occurrences"
+            ).fetchone()[0]
+            assert mem_count == 1
+            assert occ_count == 2
+            # Both source_uris present.
+            uris = {
+                row[0]
+                for row in store._conn.execute(
+                    "SELECT source_uri FROM occurrences"
+                ).fetchall()
+            }
+            assert uris == {"file://a.txt", "file://b.txt"}
+        finally:
+            store.close()
+
+    def test_gate_replay_same_observed_at_no_dup(self) -> None:
+        """Replay with same observed_at → still 2 occurrences (no-op)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-3",
+                topic_id="t1",
+                idempotency_key="idem-occ-3",
+                source_uri="file://a.txt",
+            )
+            asyncio.run(store.append(mem))
+            asyncio.run(store.append(mem))  # identical replay
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_null_source_uri_null_observed_at_no_dup(self) -> None:
+        """NULL observed_at + NULL source_uri replay → no dup (COALESCE path)."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-4",
+                topic_id="t1",
+                idempotency_key="idem-occ-4",
+                source_uri=None,
+            )
+            asyncio.run(store.append(mem))
+            asyncio.run(store.append(mem))  # same None source, same None observed_at
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_different_project_same_memory_id(self) -> None:
+        """Same memory_id, different project → distinct occurrences."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj-a", "Test Topic"))
+            mem_a = _make_memory(
+                memory_id="mem-occ-5",
+                project="proj-a",
+                topic_id="t1",
+                idempotency_key="idem-occ-5",
+            )
+            mem_b = _make_memory(
+                memory_id="mem-occ-5",
+                project="proj-b",
+                topic_id="t1",
+                idempotency_key="idem-occ-5",
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 2
+        finally:
+            store.close()
+
+    def test_add_occurrence_method_idempotent(self) -> None:
+        """Direct add_occurrence respects INSERT OR IGNORE."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "p", "Test"))
+            # Create the memory first (FK prerequisite).
+            mem = _make_memory(
+                memory_id="mem-x", topic_id="t1", idempotency_key="idem-x"
+            )
+            asyncio.run(store.append(mem))
+            # Clear existing occurrence (added by _append) to test pure idempotency.
+            store._conn.execute("DELETE FROM occurrences")
+            asyncio.run(
+                store.add_occurrence(
+                    memory_id="mem-x",
+                    project="p",
+                    source_uri="u1",
+                    observed_at="2024-01-01",
+                )
+            )
+            asyncio.run(
+                store.add_occurrence(
+                    memory_id="mem-x",
+                    project="p",
+                    source_uri="u1",
+                    observed_at="2024-01-01",
+                )
+            )
+            count = store._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[
+                0
+            ]
+            assert count == 1
+        finally:
+            store.close()
+
+    def test_list_occurrences(self) -> None:
+        """list_occurrences returns all occurrence tuples."""
+        store = _make_store(":memory:")
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            mem = _make_memory(
+                memory_id="mem-occ-6",
+                topic_id="t1",
+                idempotency_key="idem-occ-6",
+                source_uri="file://test.txt",
+                observed_at="2024-06-01T00:00:00",
+            )
+            asyncio.run(store.append(mem))
+            occs = store.list_occurrences()
+            assert len(occs) == 1
+            occ = occs[0]
+            assert occ[0] == "mem-occ-6"
+            assert occ[1] == "proj"
+            assert occ[2] == "file://test.txt"
+            assert occ[3] == "2024-06-01T00:00:00"
+        finally:
+            store.close()
+
+
+@pytest.mark.parametrize("reverse_insertion", [False, True])
+def test_supersedes_history_uses_stable_breadth_first_cap(
+    reverse_insertion: bool,
+) -> None:
+    async def check(store: RelationalStore) -> None:
+        await store.upsert_topic("topic-1", "proj", "Topic")
+        memory_ids = ["anchor", "deep", *(f"branch-{i:03}" for i in range(129))]
+        for memory_id in memory_ids:
+            await store.append(_make_memory(memory_id, idempotency_key=memory_id))
+
+        edges = [
+            (f"edge-{i:03}", "anchor", f"branch-{i:03}")
+            if i % 2 == 0
+            else (f"edge-{i:03}", f"branch-{i:03}", "anchor")
+            for i in range(129)
+        ]
+        edges += [("early-deep", "branch-000", "deep"), ("self", "anchor", "anchor")]
+        for strand_id, source, target in (
+            reversed(edges) if reverse_insertion else edges
+        ):
+            await store.add_strand(strand_id, source, target, "supersedes")
+
+        strands = await store.find_strands_for("anchor", "supersedes")
+        assert strands == [*edges[:129], edges[-1]]
+        history = await store.find_supersedes_history("anchor")
+        assert history is not None and history.truncated
+        assert [entry.memory.memory_id for entry in history.entries] == [
+            "anchor",
+            *(f"branch-{i:03}" for i in range(127)),
+        ]
+
+        store._conn.execute(
+            "DELETE FROM strands WHERE strand_id >= 'edge-126' "
+            "AND strand_id <= 'edge-128'"
+        )
+        store._conn.commit()
+        history = await store.find_supersedes_history("anchor")
+        assert history is not None and not history.truncated
+        assert len(history.entries) == 128
+        assert history.entries[-1].memory.memory_id == "deep"
+
+    with contextlib.closing(RelationalStore()) as store:
+        asyncio.run(check(store))

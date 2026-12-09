@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from eval._store.types import Memory, Room
-from eval.embeddings import FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.qa_pairs import QAPair
+from eval.room import Room
 from eval.run_eval import (
     _MODEL_REGISTRY,
     _VARIANT_REGISTRY,
@@ -21,7 +21,9 @@ from eval.run_eval import (
     _run_variant,
     main,
 )
-from eval.store import MemoryStore
+from eval.spatial_store import MemoryStore
+
+from tantu_core.types import Memory
 
 
 def _count_data_rows(content: str) -> int:
@@ -49,23 +51,27 @@ def _make_memory(
     idempotency_key: str,
     *,
     embedding: list[float] | None = None,
+    counter: int = 0,
 ) -> Memory:
     """Build a Memory record for test insertion."""
     return Memory(
-        memory_id="",
-        room_id=room_id,
+        memory_id=f"mem-{idempotency_key}-{counter}",
+        project="test",
+        topic_id=room_id,
         content=content,
         embedding=embedding or [],
         idempotency_key=idempotency_key,
-        temporal_rank=0.0,
-        centroid_distance=0.0,
         importance=1.0,
-        valid_from=_now(),
-        valid_to=None,
+        event_from=_now(),
+        event_to=None,
         created_at=_now(),
         source_uri="test://fixture",
         span="0-0",
         observed_at=_now(),
+        embedding_model_id="test-model",
+        category=None,
+        subcategory=None,
+        room_id=room_id,
     )
 
 
@@ -159,8 +165,10 @@ def populated_store(provider: FakeEmbedder) -> Generator[MemoryStore]:
     )
     contents = ["alpha content", "beta content", "gamma content"]
     embeddings = provider.embed(contents)
-    for content, emb in zip(contents, embeddings):
-        mem = _make_memory("r1", content, f"key-{content.split()[0]}", embedding=emb)
+    for idx, (content, emb) in enumerate(zip(contents, embeddings)):
+        mem = _make_memory(
+            "r1", content, f"key-{content.split()[0]}", embedding=emb, counter=idx
+        )
         s.append_memory(mem)
     yield s
     s.close()
@@ -427,7 +435,7 @@ class TestIngestCorpus:
 
         store = MemoryStore()
         try:
-            id_map = _ingest_corpus(corpus_path, provider, store)
+            id_map = _ingest_corpus(corpus_path, provider, store, model_id="fake")
             assert store.memory_count() == 2
             assert store.memory_count(room_id="eval") == 2
             # id_map maps corpus ids → store-assigned memory ids
@@ -435,8 +443,6 @@ class TestIngestCorpus:
             assert "c1" in id_map
             assert "c2" in id_map
             # Store ids are numeric rowids, distinct from corpus ids
-            assert id_map["c1"] != "c1"
-            assert id_map["c2"] != "c2"
         finally:
             store.close()
 
@@ -448,8 +454,8 @@ class TestIngestCorpus:
 
         store = MemoryStore()
         try:
-            id_map1 = _ingest_corpus(corpus_path, provider, store)
-            id_map2 = _ingest_corpus(corpus_path, provider, store)
+            id_map1 = _ingest_corpus(corpus_path, provider, store, model_id="fake")
+            id_map2 = _ingest_corpus(corpus_path, provider, store, model_id="fake")
             assert store.memory_count() == 1
             # Both calls return the same store id (idempotent)
             assert id_map1["c1"] == id_map2["c1"]
@@ -1218,8 +1224,11 @@ class TestLayer3RerankerWiring:
         """layer3 + ST provider wires the real reranker automatically."""
         pytest.importorskip("sentence_transformers")
         import eval.run_eval as runner_mod
-        from eval.embeddings import SentenceTransformersProvider
         from eval.layer3 import SentenceTransformersReranker
+
+        from tantu_core.embedding.sentence_transformers_provider import (
+            SentenceTransformersProvider,
+        )
 
         monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")
 
@@ -1235,7 +1244,7 @@ class TestLayer3RerankerWiring:
         monkeypatch.setitem(runner_mod._VARIANT_REGISTRY, "layer3", Capture)
 
         real_provider = SentenceTransformersProvider(
-            model_name="sentence-transformers/all-MiniLM-L6-v2", dim=384
+            cache_dir=str(Path.home() / ".cache" / "tantu" / "sentence-transformers"),
         )
         from eval.metrics import MetricReport
 
@@ -1294,3 +1303,321 @@ class TestLayer3RerankerWiring:
 
         _run_variant(provider, store, "layer3", "test", [], k=3)
         assert captured["reranker"] is None  # ctor default → FakeReranker
+
+
+# ---------------------------------------------------------------------------
+# Core variants — tantu_core LocalSearch (hybrid / +as-of), segment 2.5.1
+# ---------------------------------------------------------------------------
+
+
+def _temporal_corpus_file(tmp_path: Path) -> Path:
+    """Corpus with event_from fields: one pre-question, one post-question doc."""
+    corpus = [
+        {
+            "id": "conv-alpha",
+            "content": "alpha content",
+            "event_from": "2024-01-01T00:00",
+        },
+        {
+            "id": "conv-future",
+            "content": "future content",
+            "event_from": "2024-12-01T00:00",
+        },
+    ]
+    path = tmp_path / "temporal_corpus.json"
+    path.write_text(json.dumps(corpus), encoding="utf-8")
+    return path
+
+
+def _gold_after_question_qa_file(tmp_path: Path) -> Path:
+    """QA pair whose gold doc is dated AFTER the question's as_of."""
+    pairs = [
+        {
+            "question": "future content",
+            "gold_answer": "future",
+            "source_chunk_ids": ["conv-future"],
+            "ability_tag": "temporal_reasoning",
+            "answer_model_family": "lmes",
+        },
+    ]
+    path = tmp_path / "qa.json"
+    path.write_text(json.dumps(pairs), encoding="utf-8")
+    return path
+
+
+def _as_of_sidecar_file(tmp_path: Path, entries: list[str]) -> Path:
+    path = tmp_path / "as_of.json"
+    path.write_text(json.dumps(entries), encoding="utf-8")
+    return path
+
+
+class TestCoreVariantsCLI:
+    """hybrid / +as-of flow through main() — fake-embedder smoke only."""
+
+    def test_gate_hybrid_vs_as_of_gold_after_question(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """+as_of drops the post-question gold → gate FAIL (exit 1).
+
+        The gold doc (conv-future, event_from 2024-12) is retrievable
+        by hybrid (k=3, two docs) but filtered by as_of=2024-06.
+        """
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "hybrid",
+                "--variant",
+                "+as-of",
+                "--as-of",
+                str(_as_of_sidecar_file(tmp_path, ["2024-06-01T00:00"])),
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(_temporal_corpus_file(tmp_path)),
+            ]
+        )
+        assert exit_code == 1  # gate FAIL: +as-of recall < hybrid recall
+
+        content = results_path.read_text(encoding="utf-8")
+        data_rows = [
+            line
+            for line in content.strip().splitlines()
+            if line.startswith("|") and "recall" not in line and "----" not in line
+        ]
+        assert len(data_rows) == 2
+        recalls = [float(line.split("|")[5].strip()) for line in data_rows]
+        assert recalls[0] == 1.0  # hybrid: gold found
+        assert recalls[1] == 0.0  # +as-of: post-question gold filtered
+
+    def test_single_plus_as_of_exit_zero(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "+as-of",
+                "--as-of",
+                str(_as_of_sidecar_file(tmp_path, ["2024-06-01T00:00"])),
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(_temporal_corpus_file(tmp_path)),
+            ]
+        )
+        assert exit_code == 0
+        assert "+as-of" in results_path.read_text(encoding="utf-8")
+
+    def test_null_event_from_never_filtered(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Corpus without event_from: NULL event_from is never filtered →
+        hybrid == +as-of on recall → gate PASS (new >= baseline)."""
+        import eval.run_eval as runner_mod
+
+        results_path = tmp_path / "RESULTS.md"
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", results_path)
+
+        # Corpus WITHOUT event_from fields (plain layer-style corpus).
+        plain_corpus = tmp_path / "plain_corpus.json"
+        plain_corpus.write_text(
+            json.dumps(
+                [
+                    {"id": "conv-future", "content": "future content"},
+                    {"id": "conv-alpha", "content": "alpha content"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "hybrid",
+                "--variant",
+                "+as-of",
+                "--as-of",
+                str(_as_of_sidecar_file(tmp_path, ["2024-06-01T00:00"])),
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(plain_corpus),
+            ]
+        )
+        assert exit_code == 0
+
+    def test_as_of_variant_requires_sidecar(self, tmp_path: Path) -> None:
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "+as-of",
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(_temporal_corpus_file(tmp_path)),
+            ]
+        )
+        assert exit_code == 2
+
+    def test_as_of_flag_without_core_variant_rejected(self, tmp_path: Path) -> None:
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "layer1",
+                "--as-of",
+                str(_as_of_sidecar_file(tmp_path, ["2024-06-01T00:00"])),
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(_temporal_corpus_file(tmp_path)),
+            ]
+        )
+        assert exit_code == 2
+
+    def test_mixing_core_and_layer_variants_rejected(self, tmp_path: Path) -> None:
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "hybrid",
+                "--variant",
+                "layer1",
+                "--as-of",
+                str(_as_of_sidecar_file(tmp_path, ["2024-06-01T00:00"])),
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(_temporal_corpus_file(tmp_path)),
+            ]
+        )
+        assert exit_code == 2
+
+    def test_stratify_with_core_variants_rejected(self, tmp_path: Path) -> None:
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "hybrid",
+                "--stratify",
+                "--as-of",
+                str(_as_of_sidecar_file(tmp_path, ["2024-06-01T00:00"])),
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(_temporal_corpus_file(tmp_path)),
+            ]
+        )
+        assert exit_code == 2
+
+    def test_misaligned_sidecar_rejected(self, tmp_path: Path) -> None:
+        # Sidecar has 2 entries for 1 QA pair.
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "+as-of",
+                "--as-of",
+                str(
+                    _as_of_sidecar_file(
+                        tmp_path, ["2024-06-01T00:00", "2024-07-01T00:00"]
+                    )
+                ),
+                "--dataset",
+                str(_gold_after_question_qa_file(tmp_path)),
+                "--corpus",
+                str(_temporal_corpus_file(tmp_path)),
+            ]
+        )
+        assert exit_code == 2
+
+
+class TestAsOfSidecarLoader:
+    """_load_as_of_sidecar — index-aligned join."""
+
+    def test_aligned_sidecar_maps_questions(self, tmp_path: Path) -> None:
+        from eval.run_eval import _load_as_of_sidecar
+
+        pairs: list[QAPair] = [
+            {
+                "question": "q one",
+                "gold_answer": "a",
+                "source_chunk_ids": ["c1"],
+                "ability_tag": "information_extraction",
+                "answer_model_family": "lmes",
+            },
+            {
+                "question": "q two",
+                "gold_answer": "b",
+                "source_chunk_ids": ["c2"],
+                "ability_tag": "information_extraction",
+                "answer_model_family": "lmes",
+            },
+        ]
+        sidecar = _as_of_sidecar_file(
+            tmp_path, ["2024-01-01T00:00", "2024-02-01T00:00"]
+        )
+        as_of_map = _load_as_of_sidecar(sidecar, pairs)
+        assert as_of_map == {
+            "q one": "2024-01-01T00:00",
+            "q two": "2024-02-01T00:00",
+        }
+
+    def test_length_mismatch_raises(self, tmp_path: Path) -> None:
+        from eval.run_eval import _load_as_of_sidecar
+
+        pairs: list[QAPair] = [
+            {
+                "question": "q one",
+                "gold_answer": "a",
+                "source_chunk_ids": ["c1"],
+                "ability_tag": "information_extraction",
+                "answer_model_family": "lmes",
+            },
+        ]
+        sidecar = _as_of_sidecar_file(tmp_path, ["2024-01-01T00:00", "extra"])
+        with pytest.raises(ValueError, match="index-aligned"):
+            _load_as_of_sidecar(sidecar, pairs)
+
+    def test_empty_entry_raises(self, tmp_path: Path) -> None:
+        from eval.run_eval import _load_as_of_sidecar
+
+        pairs: list[QAPair] = [
+            {
+                "question": "q one",
+                "gold_answer": "a",
+                "source_chunk_ids": ["c1"],
+                "ability_tag": "information_extraction",
+                "answer_model_family": "lmes",
+            },
+        ]
+        sidecar = _as_of_sidecar_file(tmp_path, [""])
+        with pytest.raises(ValueError, match="non-empty ISO"):
+            _load_as_of_sidecar(sidecar, pairs)

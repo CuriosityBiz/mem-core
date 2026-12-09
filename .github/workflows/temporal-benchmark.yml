@@ -45,23 +45,25 @@ jobs:
           while IFS= read -r package; do
             skip+=(--no-install-package "$package")
           done < <(sed -nE 's/^name = "((cuda-|nvidia-)[^"]+|triton)"$/\1/p' uv.lock | sort -u)
-          uv sync --locked --no-dev "${skip[@]}"
+          uv sync --locked "${skip[@]}"
       - name: Score fixtures on the checked-out revision
         env:
           TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
         run: |
-          if test -f eval/temporal_phase2.py; then
-            uv run --no-sync python -m eval.temporal_phase2 > fixtures.json
-          else
-            uv run --no-sync python -m eval.temporal_retrieval > fixtures.json
-          fi
+          uv run --no-sync pytest -q --no-cov tests/eval/eval_test_temporal_phase2.py tests/eval/eval_test_temporal_retrieval.py tests/eval/eval_test_run_temporal_benchmarks.py tests/eval/eval_test_temporal_published.py tests/eval/eval_test_temporal_qa.py
+          uv run --no-sync python -m eval.temporal_phase2 > fixtures.json
+          uv run --no-sync python -m eval.temporal_retrieval > baseline-fixtures.json
+          jq -e '.labeled_window_diagnostic != null' fixtures.json
+          echo "Verified revision: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
           jq '{model, token_budget, evidence_unit, scorecard_policy, labeled_window_diagnostic,
                runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall}))}' fixtures.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: temporal-fixtures
-          path: fixtures.json
+          path: |
+            fixtures.json
+            baseline-fixtures.json
           if-no-files-found: error
           retention-days: 14
 

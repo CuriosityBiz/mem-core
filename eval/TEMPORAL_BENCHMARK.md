@@ -28,12 +28,13 @@ runner adds reference recall and warm timings while that same index is open.
 For questions with explicit exclusions, `labeled_window_diagnostic` reports
 how many labeled out-of-window records reached the budgeted native top three.
 
-Merge #5, then #7, then rebase #6. On the merged schema, replace
-`baseline_memory` with #7's `phase2_memory` and keep the public QA reference
-fields on the fixture types. The Phase 2 adapter preserves unknown event dates
-as `None` and carries transaction expiry in `expired_at`. Rerun both fixture
-entry points and the four public datasets before landing the rebase. The public
-scorecards live in this note. [Maintainer's sequencing and schema review](https://github.com/nkanish2002/tantu/pull/6#issuecomment-7225828858)
+The integration uses the Phase 2 adapter from #7 directly, preserves unknown
+event dates as `None`, and carries transaction expiry in `expired_at`.
+Both fixture entry points and the four public dataset smoke runs must be
+verified on the integrated revision before merge. The public runner uses
+only unfiltered hybrid retrieval: these scorecards are baseline evidence,
+not a Stage T rerun or a basis to reopen Stage D. The public scorecards
+live in this note. [Maintainer's sequencing and schema review](https://github.com/nkanish2002/tantu/pull/6#issuecomment-7225828858)
 
 The local rehearsal used #5 at `59445c0`, #7's Phase 2 adapter and the public
 loaders from this branch. Across all four datasets, the pinned MiniLM pilot

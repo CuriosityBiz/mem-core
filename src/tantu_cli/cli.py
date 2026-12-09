@@ -223,6 +223,17 @@ def recall(
         "-e",
         help="Print retrieval explanation (fusion order, leg ranks)",
     ),
+    as_of: str | None = typer.Option(
+        None,
+        "--as-of",
+        help="Event-time filter: keep memories whose event window contains "
+        "this ISO-8601 timestamp",
+    ),
+    as_known_at: str | None = typer.Option(
+        None,
+        "--as-known-at",
+        help="Transaction-time filter: keep memories known at this ISO-8601 timestamp",
+    ),
 ) -> None:
     """Search the tantu memory store for relevant memories.
 
@@ -243,7 +254,9 @@ def recall(
             embedder_id=asyncio.run(provider_instance.model_id()),
             scope=scope,
         )
-        hits, explanation = asyncio.run(search.search(query, k=k, scope=scope))
+        hits, explanation = asyncio.run(
+            search.search(query, k=k, scope=scope, as_of=as_of, as_known_at=as_known_at)
+        )
 
         for i, hit in enumerate(hits, start=1):
             typer.echo(f"{i}. {hit.memory_id} score={hit.score:.4f}")
@@ -253,6 +266,11 @@ def recall(
             typer.echo(f"fused_order: {explanation.fused_order}")
             typer.echo(f"vector_ranks: {explanation.vector_ranks}")
             typer.echo(f"lexical_ranks: {explanation.lexical_ranks}")
+            if explanation.event_time_predicate:
+                typer.echo(f"event_time_predicate: {explanation.event_time_predicate}")
+            if explanation.transaction_time_predicate:
+                pred = explanation.transaction_time_predicate
+                typer.echo(f"transaction_time_predicate: {pred}")
     finally:
         if vec_idx is not None:
             vec_idx.close()

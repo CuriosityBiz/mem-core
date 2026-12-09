@@ -37,8 +37,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from eval._store.types import Memory, Room, Scope, normalize_embedding
-from eval.embeddings import FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.layer4 import Layer4Retriever, PlacementConfig
 from eval.layer5 import Layer5Retriever
 from eval.layer6 import (
@@ -48,9 +47,13 @@ from eval.layer6 import (
 )
 from eval.metrics import MetricReport, batch_eval
 from eval.qa_pairs import QAPair
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+
+from tantu_core.storage.relational_store import normalize_embedding
+from tantu_core.types import Memory, Scope
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -76,23 +79,27 @@ def _make_memory(
     *,
     embedding: list[float],
     centroid_distance: float = 0.0,
+    counter: int = 0,
 ) -> Memory:
     """Build a Memory record for test insertion."""
     return Memory(
-        memory_id="",
-        room_id=room_id,
+        memory_id=f"mem-{idempotency_key}-{counter}",
+        project="",
+        topic_id="",
         content=content,
         embedding=embedding,
         idempotency_key=idempotency_key,
-        temporal_rank=0.0,
-        centroid_distance=centroid_distance,
+        embedding_model_id="",
         importance=1.0,
-        valid_from=_now(),
-        valid_to=None,
+        event_from=_now(),
+        event_to=None,
         created_at=_now(),
         source_uri="test://fixture",
         span="0-0",
         observed_at=_now(),
+        category=None,
+        subcategory=None,
+        room_id=room_id,
     )
 
 
@@ -119,8 +126,10 @@ def _append_memories(
         )
     )
     ids: list[str] = []
-    for content, emb in zip(contents, variants):
-        mem = _make_memory(room_id, content, f"l6:{content}", embedding=emb)
+    for idx, (content, emb) in enumerate(zip(contents, variants)):
+        mem = _make_memory(
+            room_id, content, f"l6:{content}", embedding=emb, counter=idx
+        )
         ids.append(store.append_memory(mem))
     return ids
 
@@ -141,7 +150,7 @@ def _blend(
     provider: FakeEmbedder, weights_texts: list[tuple[float, str]]
 ) -> list[float]:
     """Weighted blend of FakeEmbedder vectors, L2-normalized."""
-    dim = provider.dim()
+    dim = provider.dim
     acc = [0.0] * dim
     for weight, text in weights_texts:
         vec = provider.embed([text])[0]
@@ -330,9 +339,7 @@ class TestScopeIsolation:
             max_size=3,
         ),
     )
-    def test_spread_respects_room_scope(
-        self, small_store: MemoryStore, room_spec: list[tuple[int, int]]
-    ) -> None:
+    def test_spread_respects_room_scope(self, room_spec: list[tuple[int, int]]) -> None:
         """Multi-room store: hits under Scope(room_id=A) are all in room A.
 
         Includes spread-introduced hits, which must additionally be
@@ -341,6 +348,8 @@ class TestScopeIsolation:
         adjacency).  Rooms live on disjoint coordinate blocks, so
         cross-room cosine is exactly 0.0: no cross-room edge can exist.
         """
+        # Fresh store per Hypothesis example (avoids fixture reuse issues).
+        small_store = MemoryStore(dim=64)
         provider = FakeEmbedder(dim=64)
         template_by_room: dict[str, list[float]] = {}
         room_ids: list[str] = []
@@ -378,36 +387,58 @@ class TestScopeIsolation:
         scope: Scope = {"room_id": target_room}
         hits = retriever(pair, scope=scope)
         seed_hits = retriever.base(pair, k=2, scope=scope)
-        seed_ids = {h["memory_id"] for h in seed_hits}
+        seed_ids = {h.memory_id for h in seed_hits}
 
         cfg = retriever.config
+
+        # Build rowid ↔ memory_id mapping for the target room.
+        # The reference adjacency uses rowid-strings as keys, but hits
+        # carry full memory_id strings — we need to bridge the two.
+        id_map: dict[str, str] = {}  # rowid → memory_id
+        rev_map: dict[str, str] = {}  # memory_id → rowid
+        for row in small_store.conn.execute(
+            "SELECT rowid, memory_id FROM memories WHERE room_id = ?",
+            (target_room,),
+        ).fetchall():
+            rid = str(row[0])
+            id_map[rid] = row[1]
+            rev_map[row[1]] = rid
+
         reference = _ref_adjacency(small_store, target_room, cfg.edge_threshold)
-        reachable = _reachable(reference, seed_ids, cfg.max_hops)
+
+        # Convert seed_ids (memory_ids) → rowids for reference traversal.
+        seed_rowids = {rev_map[sid] for sid in seed_ids if sid in rev_map}
+        reachable = _reachable(reference, seed_rowids, cfg.max_hops)
 
         assert len(hits) <= len(seed_ids) + len(reachable)  # no phantom hits
         for hit in hits:
-            mem = small_store.find_memory(hit["memory_id"])
+            mem = small_store.find_memory(hit.memory_id)
             assert mem is not None
-            assert mem["room_id"] == target_room, (
-                f"hit {hit['memory_id']} leaked out of room "
-                f"{target_room} into {mem['room_id']}"
+            assert mem.room_id == target_room, (
+                f"hit {hit.memory_id} leaked out of room "
+                f"{target_room} into {mem.room_id}"
             )
-            if hit["memory_id"] not in seed_ids:
+            if hit.memory_id not in seed_ids:
                 # Spread-introduced: must be adjacency-reachable.
-                assert hit["memory_id"] in reachable, (
-                    f"spread hit {hit['memory_id']} not reachable from "
-                    f"{sorted(seed_ids)} within {cfg.max_hops} hops"
+                hit_rowid = rev_map.get(hit.memory_id)
+                assert hit_rowid is not None, (
+                    f"spread hit {hit.memory_id} not found in room {target_room}"
                 )
-                breakdown = retriever.last_spreads.get(hit["memory_id"])
+                assert hit_rowid in reachable, (
+                    f"spread hit {hit.memory_id} (rowid={hit_rowid}) "
+                    f"not reachable from {sorted(seed_rowids)} "
+                    f"within {cfg.max_hops} hops"
+                )
+                breakdown = retriever.last_spreads.get(hit.memory_id)
                 assert breakdown is not None
-                assert set(breakdown["seeds"]) <= seed_ids
-                assert 0 < breakdown["hops"] <= cfg.max_hops
-                seed_sum = sum(breakdown["seeds"].values())
-                assert seed_sum == pytest.approx(breakdown["total"], abs=1e-9)
+                assert set(breakdown.seeds) <= seed_ids
+                assert 0 < breakdown.hops <= cfg.max_hops
+                seed_sum = sum(breakdown.seeds.values())
+                assert seed_sum == pytest.approx(breakdown.total, abs=1e-9)
 
         # Ranks sequential.
         expected_ranks = list(range(1, len(hits) + 1))
-        assert [h["rank"] for h in hits] == expected_ranks
+        assert [h.rank for h in hits] == expected_ranks
 
     def test_isolated_memory_never_appears(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -455,7 +486,7 @@ class TestScopeIsolation:
         pair = _pair(contents[0])
         hits = retriever(pair, k=2)
 
-        final_ids = {h["memory_id"] for h in hits}
+        final_ids = {h.memory_id for h in hits}
         assert id_isolated not in final_ids, (
             "isolated memory must never appear in spreading results"
         )
@@ -463,7 +494,7 @@ class TestScopeIsolation:
         # Sanity: the isolated memory survived placement in its room.
         mem = small_store.find_memory(id_isolated)
         assert mem is not None
-        assert mem["room_id"] == "alpha"
+        assert mem.room_id == "alpha"
 
     def test_resolve_rooms_defensive_clamp(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -471,7 +502,7 @@ class TestScopeIsolation:
         """Room clamp is defensive: scope wins, empty clamp disables spread."""
         retriever = Layer6Retriever(small_provider, small_store)
 
-        assert retriever._resolve_rooms({"alpha", "beta"}, None) == {
+        assert retriever._resolve_rooms({"alpha", "beta"}) == {
             "alpha",
             "beta",
         }
@@ -579,14 +610,14 @@ class TestSpreadContributions:
         # m1's own content as the query: seeds = [m1 (1.0), m2 (~0.9)].
         pair = _pair(contents[0])
         hits = retriever(pair)
-        final_ids = [h["memory_id"] for h in hits]
+        final_ids = [h.memory_id for h in hits]
         assert id_m1 in final_ids and id_m2 in final_ids
         assert id_m3 in final_ids, "m3 should be spread-introduced"
 
         breakdown = retriever.last_spreads.get(id_m3)
         assert breakdown is not None
-        assert set(breakdown["seeds"]) == {id_m1, id_m2}
-        assert breakdown["hops"] == 1
+        assert set(breakdown.seeds) == {id_m1, id_m2}
+        assert breakdown.hops == 1
 
         # Independent expected values from the hand-built vectors.
         m1_vec = small_provider.embed([contents[0]])[0]
@@ -598,14 +629,14 @@ class TestSpreadContributions:
         expected_m2 = e23 * cfg.spread_weight * cfg.decay_factor**1
         total = expected_m1 + expected_m2
 
-        assert breakdown["seeds"][id_m1] == pytest.approx(expected_m1, abs=1e-9)
-        assert breakdown["seeds"][id_m2] == pytest.approx(expected_m2, abs=1e-9)
-        assert breakdown["spread"] == pytest.approx(total, abs=1e-9)
-        assert breakdown["total"] == pytest.approx(total, abs=1e-9)
+        assert breakdown.seeds[id_m1] == pytest.approx(expected_m1, abs=1e-9)
+        assert breakdown.seeds[id_m2] == pytest.approx(expected_m2, abs=1e-9)
+        assert breakdown.spread == pytest.approx(total, abs=1e-9)
+        assert breakdown.total == pytest.approx(total, abs=1e-9)
 
         # m3's score IS its total spread energy.
-        m3_hit = next(h for h in hits if h["memory_id"] == id_m3)
-        assert m3_hit["score"] == pytest.approx(total, abs=1e-9)
+        m3_hit = next(h for h in hits if h.memory_id == id_m3)
+        assert m3_hit.score == pytest.approx(total, abs=1e-9)
 
     def test_sum_check_all_spread_hits(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -632,11 +663,11 @@ class TestSpreadContributions:
         seeds = ids[:-1]  # m1, m2 are the seeds
         for mem_id, breakdown in retriever.last_spreads.items():
             assert mem_id not in seeds, "seeds must never appear in last_spreads"
-            seed_sum = sum(breakdown["seeds"].values())
-            assert seed_sum == pytest.approx(breakdown["total"], abs=1e-9), (
+            seed_sum = sum(breakdown.seeds.values())
+            assert seed_sum == pytest.approx(breakdown.total, abs=1e-9), (
                 f"sum check failed for {mem_id}"
             )
-            assert breakdown["spread"] == pytest.approx(breakdown["total"], abs=1e-9)
+            assert breakdown.spread == pytest.approx(breakdown.total, abs=1e-9)
 
     def test_seed_scores_unchanged(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -657,13 +688,11 @@ class TestSpreadContributions:
 
         l6_hits = retriever(pair)
         base_hits = retriever.base(pair, k=2)
-        score_by_id = {h["memory_id"]: h["score"] for h in base_hits}
+        score_by_id = {h.memory_id: h.score for h in base_hits}
 
         for hit in l6_hits:
-            if hit["memory_id"] in score_by_id:
-                assert hit["score"] == pytest.approx(
-                    score_by_id[hit["memory_id"]], abs=1e-6
-                )
+            if hit.memory_id in score_by_id:
+                assert hit.score == pytest.approx(score_by_id[hit.memory_id], abs=1e-6)
 
     def test_ranks_sequential_after_merge(
         self, small_store: MemoryStore, small_provider: FakeEmbedder
@@ -682,8 +711,8 @@ class TestSpreadContributions:
         )
         hits = retriever(_pair(contents[0]))
 
-        assert [h["rank"] for h in hits] == list(range(1, len(hits) + 1))
-        scores = [h["score"] for h in hits]
+        assert [h.rank for h in hits] == list(range(1, len(hits) + 1))
+        scores = [h.score for h in hits]
         assert scores == sorted(scores, reverse=True)
 
     def test_seeds_never_receive_spread(
@@ -739,13 +768,13 @@ class TestDeterminism:
         spreads_first = dict(retriever.last_spreads)
         second = retriever(pair)
 
-        assert [h["memory_id"] for h in first] == [h["memory_id"] for h in second]
-        assert [h["rank"] for h in first] == [h["rank"] for h in second]
+        assert [h.memory_id for h in first] == [h.memory_id for h in second]
+        assert [h.rank for h in first] == [h.rank for h in second]
         # Scores: Layer 6 spread energy is clock-free and exact; the
         # wrapped Layer 5 reads the wall clock for recency, so only the
         # combined score needs a tiny tolerance.
         for a, b in zip(first, second):
-            assert a["score"] == pytest.approx(b["score"], abs=1e-6)
+            assert a.score == pytest.approx(b.score, abs=1e-6)
         assert retriever.last_spreads == spreads_first
 
     def test_two_instances_identical(
@@ -757,10 +786,10 @@ class TestDeterminism:
 
         hits_one = retriever1(pair)
         hits_two = retriever2(pair)
-        assert [h["memory_id"] for h in hits_one] == [h["memory_id"] for h in hits_two]
-        assert [h["rank"] for h in hits_one] == [h["rank"] for h in hits_two]
+        assert [h.memory_id for h in hits_one] == [h.memory_id for h in hits_two]
+        assert [h.rank for h in hits_one] == [h.rank for h in hits_two]
         for a, b in zip(hits_one, hits_two):
-            assert a["score"] == pytest.approx(b["score"], abs=1e-6)
+            assert a.score == pytest.approx(b.score, abs=1e-6)
         assert retriever1.last_spreads == retriever2.last_spreads
 
 
@@ -788,7 +817,7 @@ class TestEdgeThresholdSensitivity:
         pair = _pair(contents[0])
         hits = retriever(pair)
 
-        assert [h["memory_id"] for h in hits] == ids[:2]
+        assert [h.memory_id for h in hits] == ids[:2]
         assert retriever.last_spreads == {}
 
     def test_low_threshold_creates_spread(
@@ -807,7 +836,7 @@ class TestEdgeThresholdSensitivity:
         pair = _pair(contents[0])
         hits = retriever(pair)
 
-        assert ids[2] in [h["memory_id"] for h in hits]
+        assert ids[2] in [h.memory_id for h in hits]
         assert ids[2] in retriever.last_spreads
 
 
@@ -904,9 +933,9 @@ class TestRetrievalCallableProtocol:
         hits = retriever(_pair("cell biology", "biology"))
         assert isinstance(hits, list)
         for hit in hits:
-            assert isinstance(hit["memory_id"], str)
-            assert isinstance(hit["score"], float)
-            assert isinstance(hit["rank"], int)
+            assert isinstance(hit.memory_id, str)
+            assert isinstance(hit.score, float)
+            assert isinstance(hit.rank, int)
 
 
 # ---------------------------------------------------------------------------
@@ -1154,14 +1183,14 @@ class TestSpreadBreakdown:
 
     def test_breakdown_fields(self) -> None:
         """SpreadBreakdown has all required fields."""
-        breakdown: SpreadBreakdown = {
-            "spread": 0.19,
-            "seeds": {"1": 0.07, "2": 0.12},
-            "hops": 1,
-            "total": 0.19,
-        }
-        assert breakdown["spread"] == pytest.approx(0.19)
-        assert breakdown["seeds"]["1"] == pytest.approx(0.07)
-        assert breakdown["seeds"]["2"] == pytest.approx(0.12)
-        assert breakdown["hops"] == 1
-        assert breakdown["total"] == pytest.approx(0.19)
+        breakdown = SpreadBreakdown(
+            spread=0.19,
+            seeds={"1": 0.07, "2": 0.12},
+            hops=1,
+            total=0.19,
+        )
+        assert breakdown.spread == pytest.approx(0.19)
+        assert breakdown.seeds["1"] == pytest.approx(0.07)
+        assert breakdown.seeds["2"] == pytest.approx(0.12)
+        assert breakdown.hops == 1
+        assert breakdown.total == pytest.approx(0.19)
