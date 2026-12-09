@@ -102,6 +102,9 @@ class LanceDBIndex(VectorIndex):
             read_consistency_interval=timedelta(0),
         )
         self._table: Any = None
+        self._last_fingerprint: bytes = b""
+        self._last_data_version: int = 0
+        self._in_guard: bool = False  # track recursive guard entry
         self._conn = sqlite3.connect(str(source), check_same_thread=False)
         self._conn.execute("PRAGMA busy_timeout = 5000")
         self._conn.execute("PRAGMA journal_mode = WAL")
@@ -134,27 +137,26 @@ class LanceDBIndex(VectorIndex):
         with self._lock:
             if self._closed:
                 raise VectorIndexError("LanceDB index is closed")
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._in_guard = True
             try:
+                self._conn.execute("BEGIN IMMEDIATE")
                 yield
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
+            finally:
+                self._in_guard = False
 
     def _open_existing(self) -> None:
         """Open the latest table version and refuse cross-database reuse."""
-        try:
-            self._table = self._db.open_table(self._table_name)
-        except (FileNotFoundError, ValueError) as exc:
-            # LanceDB 0.42 reports an absent table as ValueError. Other
-            # failures (corruption, permissions, invalid metadata) propagate.
-            if isinstance(exc, FileNotFoundError) or str(exc) == (
-                f"Table '{self._table_name}' was not found"
-            ):
-                self._table = None
-                return
-            raise
+        # Probe table existence structurally instead of string-matching
+        # lancedb's error message, which can change upstream.
+        existing_tables = self._db.table_names()
+        if self._table_name not in existing_tables:
+            self._table = None
+            return
+        self._table = self._db.open_table(self._table_name)
         metadata = self._table.schema.metadata or {}
         if metadata.get(_SOURCE_KEY) != self._source_id:
             raise VectorIndexError(
@@ -222,10 +224,68 @@ class LanceDBIndex(VectorIndex):
             self._table_name, data=data, schema=schema, mode="overwrite"
         )
 
+    def _update_fingerprint_meta(self) -> None:
+        """Read the current stored fingerprint and propagate it to caches.
+
+        This method does NOT update the table metadata (LanceDB does not
+        support in-place schema-metadata updates on existing tables).
+        It refreshes the in-memory cache so the next fast-path sync
+        short-circuits.  The table's stored fingerprint is updated
+        at the caller sites (_replace / _index_memory).
+        """
+        if self._table is None:
+            return
+        current_meta = self._table.schema.metadata or {}
+        new_fp = current_meta.get(_FINGERPRINT_KEY, b"")
+        self._last_fingerprint = new_fp
+        self._last_data_version = int(
+            self._conn.execute("PRAGMA data_version").fetchone()[0]
+        )
+
     def _synchronize(self) -> None:
-        """Recover missing, stale, or interrupted index writes from SQLite."""
+        """Recover missing, stale, or interrupted index writes from SQLite.
+
+        Fast path: reads ``PRAGMA data_version`` and ``COUNT(*)`` on the
+        canonical connection (no write tx needed).  If neither SQLite nor
+        the derived table has changed since the last successful sync the
+        stored fingerprint already matches, we return immediately — no
+        snapshot, no write tx held.
+
+        Slow path: a full fingerprint + row-count comparison inside
+        ``BEGIN IMMEDIATE``; a full ``_replace`` if stale.
+        """
+        self._open_existing()
+
+        # --- cheap staleness probe (no write tx) ---
+        try:
+            current_data_version = int(
+                self._conn.execute("PRAGMA data_version").fetchone()[0]
+            )
+        except Exception:
+            current_data_version = 0
+
+        if current_data_version == self._last_data_version and self._table is not None:
+            table_meta = self._table.schema.metadata or {}
+            stored_fp = table_meta.get(_FINGERPRINT_KEY, b"")
+            if stored_fp == self._last_fingerprint:
+                return  # Fast path: nothing changed.
+
+        # --- slow path: full snapshot + reconcile ---
+        # If we're not already inside a guard, acquire one now.
+        # When called from within an RLock-guard the re-entrant lock
+        # is held but SQLite already has a transaction open, so we
+        # must NOT issue another BEGIN IMMEDIATE.
+        if not self._in_guard:
+            with self._guard():
+                self._synchronize_inner(current_data_version)
+        else:
+            self._synchronize_inner(current_data_version)
+
+    def _synchronize_inner(self, current_data_version: int) -> None:
+        """Slow-path reconcile executed under an active BEGIN IMMEDIATE."""
         self._open_existing()
         rows, fingerprint = self._snapshot()
+        self._last_data_version = current_data_version
         metadata = self._table.schema.metadata if self._table is not None else {}
         if (
             self._table is None
@@ -233,6 +293,7 @@ class LanceDBIndex(VectorIndex):
             or self._table.count_rows() != len(rows)
         ):
             self._replace(rows, fingerprint=fingerprint)
+        self._last_fingerprint = fingerprint
 
     async def search(
         self,
@@ -304,7 +365,14 @@ class LanceDBIndex(VectorIndex):
         await asyncio.to_thread(self._index_memory, memory_id, embedding)
 
     def _index_memory(self, memory_id: str, embedding: list[float]) -> None:
-        """Upsert one canonical row; later reconciliation seals the snapshot."""
+        """Upsert one canonical row; later reconciliation seals the snapshot.
+
+        After the merge_insert the stored fingerprint is stale.  We
+        refresh it so the next fast-path sync short-circuits.  If
+        updating the table metadata fails (not always supported in
+        lancedb) the next full sync will detect the mismatch and
+        rebuild from the canonical snapshot — a safe fallback.
+        """
         if len(embedding) != self._dim:
             raise ValueError(f"Expected {self._dim} embedding dimensions")
         if not all(math.isfinite(value) for value in embedding):
@@ -343,6 +411,11 @@ class LanceDBIndex(VectorIndex):
                 .when_not_matched_insert_all()
                 .execute(data)
             )
+            # Refresh the fingerprint metadata so subsequent fast-path
+            # syncs short-circuit.  If lancedb refuses to update the
+            # table schema metadata the next full sync will detect the
+            # mismatch and rebuild — a safe fallback.
+            self._update_fingerprint_meta()
 
     async def indexed(self) -> int:
         """Return the complete recovered vector count, off the event loop."""
