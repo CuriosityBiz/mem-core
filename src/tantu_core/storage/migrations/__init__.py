@@ -29,12 +29,17 @@ Public API
 
 from __future__ import annotations
 
-import fcntl
 import importlib.resources
 import os
 import sqlite3
+import sys
 from importlib.resources.abc import Traversable
 from typing import Final
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 # Migration file extension (used for discovery).
 _SQL_EXT: Final[str] = ".sql"
@@ -96,13 +101,32 @@ def _get_db_path(conn: sqlite3.Connection) -> str | None:
         return None
 
 
+def _lock_migration_file(fd: int) -> None:
+    """Acquire the same sidecar lock on POSIX and Windows."""
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        # LK_LOCK retries contention for up to ten seconds before raising.
+        # Locking past EOF is supported; no mutable sentinel is required.
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _unlock_migration_file(fd: int) -> None:
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def apply_migrations(conn: sqlite3.Connection) -> list[str]:
     """Run all outstanding migrations and return their file names.
 
     Applies the three storage pragmas before executing any SQL.  Only runs
     migrations whose file name is not yet recorded in ``_migrations``.
 
-    Concurrency safety: an OS file lock (fcntl.flock) serialises concurrent
+    Concurrency safety: an OS file lock serialises concurrent
     processes opening the same database file — preventing a check-then-apply
     race where two processes both discover a migration unapplied and the
     loser re-executes it against an already-migrated schema.
@@ -123,7 +147,11 @@ def apply_migrations(conn: sqlite3.Connection) -> list[str]:
     if db_path:
         lock_path = db_path + ".migration.lock"
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            _lock_migration_file(lock_fd)
+        except BaseException:
+            os.close(lock_fd)
+            raise
 
     try:
         # ── set storage conveniences (pragmas) ──────────────────────────
@@ -176,6 +204,6 @@ def apply_migrations(conn: sqlite3.Connection) -> list[str]:
         # ── release lock (non-blocking: best-effort) ───────────────────
         if lock_fd is not None:
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                _unlock_migration_file(lock_fd)
             finally:
                 os.close(lock_fd)
