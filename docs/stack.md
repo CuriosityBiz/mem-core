@@ -102,8 +102,12 @@ top-k, literal scope escaping, normalization and zero vectors, idempotent
 updates, persistence, initial backfill, lost-index recovery, interrupted
 re-embedding, dimension changes, SQLite → LanceDB → SQLite rollback, YAML
 startup, CLI operations, MCP tool discovery and save → recall → fetch, and
-two independent writer processes. The database engines are real; model
+two independent writer processes (pinned as best-effort on local FS;
+not a supported multi-writer contract). The database engines are real; model
 embeddings are synthetic and no external AI service was called.
+
+A 2 000-row production-dim (1024) parity test also pins tie/duplicate
+behaviour that the 128-vector toy scale cannot exercise.
 
 Final local gates on Linux / CPython 3.14.10:
 

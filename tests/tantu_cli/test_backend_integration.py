@@ -75,7 +75,7 @@ def configured_backend(
     )
     settings = load_settings(settings_path)
     assert settings.vector_index.backend == backend
-    monkeypatch.setattr(config, "_settings", settings)
+    monkeypatch.setattr(config, "_settings", settings)  # private, no public helper
     yield backend
 
 

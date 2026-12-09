@@ -153,6 +153,7 @@ convention and project/topic scoping as sqlite-vec. It does not yet introduce
 an approximate index or a performance claim. Reconciliation reads canonical
 vectors, which adds work for large stores; future incremental indexing can
 address that cost without changing the backend selection.
+Pinned as best-effort on local FS — not a supported multi-writer contract.
 
 The default and LanceDB installations run the full test suite separately on
 Linux, macOS (Apple Silicon), and Windows in CI. LanceDB 0.42.1 publishes

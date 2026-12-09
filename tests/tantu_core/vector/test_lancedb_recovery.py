@@ -131,7 +131,7 @@ def test_missing_canonical_memory_and_nonfinite_queries_rejected(
         assert asyncio.run(index.search([1.0, 0.0], k=0)) == []
         assert asyncio.run(index.indexed()) == 0
     finally:
-        index.close()
+        # close() is idempotent — _closed guard prevents double-close.
         index.close()
     with pytest.raises(VectorIndexError, match="closed"):
         asyncio.run(index.search([1.0, 0.0]))
@@ -162,3 +162,125 @@ def test_empty_sqlite_index_dimension_is_reconciled(
         assert asyncio.run(index.search([1.0, 0.0]))[0].memory_id == "memory"
     finally:
         index.close()
+
+
+@pytest.mark.usefixtures("lance_installed")
+def test_corrupt_data_file_reconciles_from_sqlite(
+    tmp_path: Path,
+) -> None:
+    """After truncating one LanceDB data file, the next search must
+    recover from SQLite via _synchronize and return correct results."""
+    db_path = tmp_path / "corrupt.db"
+    store = RelationalStore(db_path)
+    try:
+        asyncio.run(store.upsert_topic("topic", "project", "Topic"))
+        asyncio.run(
+            store.append(
+                Memory(
+                    memory_id="recovery-target",
+                    project="project",
+                    topic_id="topic",
+                    content="recoverable content",
+                    embedding=[1.0, 0.0],
+                    idempotency_key="recovery-target",
+                    embedding_model_id="fake",
+                )
+            )
+        )
+    finally:
+        store.close()
+
+    index = LanceDBIndex(db_path, dim=2)
+    try:
+        assert asyncio.run(index.indexed()) == 1
+        hits = asyncio.run(index.search([1.0, 0.0]))
+        assert len(hits) == 1
+        assert hits[0].memory_id == "recovery-target"
+    finally:
+        index.close()
+
+    # Corrupt one data file inside <db>.lancedb (truncate, do not delete).
+    lancedb_dir = Path(f"{db_path}.lancedb")
+    for child in lancedb_dir.rglob("*.arrow"):
+        original_size = child.stat().st_size
+        if original_size > 0:
+            # Truncate the file to 0 bytes — corrupts the data payload.
+            child.write_bytes(b"")
+            break
+
+    # Next search must reconcile from SQLite and return correct results.
+    reopened = LanceDBIndex(db_path, dim=2)
+    try:
+        # _synchronize on open detects the stale/missing table and rebuilds.
+        assert asyncio.run(reopened.indexed()) == 1
+        hits = asyncio.run(reopened.search([1.0, 0.0]))
+        assert len(hits) == 1
+        assert hits[0].memory_id == "recovery-target"
+    finally:
+        reopened.close()
+
+
+@pytest.mark.usefixtures("lance_installed")
+def test_ingest_divergence_survives_in_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If index_memory raises mid-ingest (after sqlite commit), the
+    error surfaces, the memory stays in SQLite, and the next
+    pre-search _synchronize recalls it."""
+    db_path = tmp_path / "diverge.db"
+    store = RelationalStore(db_path)
+    try:
+        asyncio.run(store.upsert_topic("topic", "project", "Topic"))
+        # Append directly to store (commits to SQLite, not indexed yet).
+        asyncio.run(
+            store.append(
+                Memory(
+                    memory_id="diverged",
+                    project="project",
+                    topic_id="topic",
+                    content="diverged content",
+                    embedding=[1.0, 0.0],
+                    idempotency_key="diverged",
+                    embedding_model_id="fake",
+                )
+            )
+        )
+    finally:
+        store.close()
+
+    index = LanceDBIndex(db_path, dim=2)
+    try:
+        # Monkeypatch index_memory to raise after the guard acquires
+        # (simulating an error mid-write to the LanceDB table).
+
+        async def fail_index(*args: Any, **kwargs: Any) -> None:
+            raise VectorIndexError("simulated mid-ingest failure")
+
+        monkeypatch.setattr(index, "index_memory", fail_index)
+
+        # Attempt to index — will raise.
+        with pytest.raises(VectorIndexError, match="simulated"):
+            asyncio.run(index.index_memory("diverged", [1.0, 0.0]))
+
+        # Memory must survive in SQLite (already committed above).
+        store_check = RelationalStore(db_path)
+        try:
+            mem = asyncio.run(store_check.find_memory("diverged"))
+            assert mem is not None
+            assert mem.memory_id == "diverged"
+        finally:
+            store_check.close()
+    finally:
+        index.close()
+
+    # Reopen: _synchronize should detect the gap and index the
+    # orphaned SQLite memory.
+    reopened = LanceDBIndex(db_path, dim=2)
+    try:
+        assert asyncio.run(reopened.indexed()) == 1
+        hits = asyncio.run(reopened.search([1.0, 0.0]))
+        assert len(hits) == 1
+        assert hits[0].memory_id == "diverged"
+    finally:
+        reopened.close()

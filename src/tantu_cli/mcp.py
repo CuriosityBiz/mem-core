@@ -13,18 +13,30 @@ All tools accept optional ``db`` (default "tantu.db"),
 
 Tool bodies are thin: argument handling + core calls + string formatting.
 No math, SQL, or hashing in tool bodies.
+
+Process-level store cache
+-------------------------
+A small LRU cache (max 8 entries) stores (store, vec_idx, lex_idx) tuples
+keyed by ``(db_path, dim)`` to avoid rebuilding vector indexes on every
+MCP tool call.  Cache entries are not closed after use — ``close()`` on
+cached objects is a no-op to keep them reusable across calls in the
+long-lived MCP server process.  The cache is process-local (fine for
+pytest workers) and invalidated when ``cache_clear()`` is called.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import UTC, datetime
+from typing import Any
 
 from fastmcp import FastMCP
 
 from tantu_cli.cli import _build_provider, _build_store
 from tantu_core.config import RetrievalConfig, get_settings
 from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
+from tantu_core.lexical.fts5_index import FTS5Index
 from tantu_core.search import LocalSearch
 from tantu_core.storage.relational_store import (
     HistoryEntry,
@@ -33,6 +45,85 @@ from tantu_core.storage.relational_store import (
 )
 from tantu_core.storer import Storer
 from tantu_core.types import Provenance, Scope, VerbatimRecord
+from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+
+try:
+    from tantu_core.vector.lancedb_index import LanceDBIndex
+except ImportError:  # pragma: no cover
+    LanceDBIndex = None  # type: ignore[assignment,misc]
+
+# ---------------------------------------------------------------------------
+# Process-level store cache (one dict + lock per-process)
+# ---------------------------------------------------------------------------
+
+# Max 8 store tuples keyed by (db_path, dim).  Cache entries stay open
+# across tool calls so the long-lived MCP process avoids rebuilding
+# vector indexes on every call.  close() on cached objects is a no-op.
+_store_cache: dict[tuple[str, int], tuple[Any, Any, Any]] = {}
+_store_cache_lock: threading.Lock = threading.Lock()
+_STORE_CACHE_MAX = 8
+
+
+def cache_clear() -> None:
+    """Drain the store cache.  Call from a test's teardown only."""
+    with _store_cache_lock:
+        _store_cache.clear()
+
+
+def _cache_build_store(
+    db_path: str, dim: int
+) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
+    """Return (store, vec_idx, lex_idx) with a small per-process cache.
+
+    Keyed by ``(db_path, dim)``.  Cached tuples are kept open across
+    calls so the MCP server avoids rebuilding vector indexes on every
+    tool invocation.  Cache eviction is LRU-by-replacement (oldest
+    entry discarded when cap is hit).  Close on cached objects is a
+    no-op (``_cache_key`` marker set below).
+
+    For use from synchronous contexts.  Callers running in an event
+    loop should use ``_cache_build_store_async`` instead.
+    """
+    key: tuple[str, int] = (db_path, dim)
+    with _store_cache_lock:
+        cached = _store_cache.get(key)
+        if cached is not None:
+            # Mark objects as cached so callers skip close().
+            for obj in cached:
+                if obj is not None:
+                    setattr(obj, "_cache_key", key)
+            return cached
+
+    # Cache miss — build fresh (called from thread, not event loop).
+    return _build_store(db_path, dim)
+
+
+async def _cache_build_store_async(
+    db_path: str, dim: int
+) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
+    """Async wrapper around ``_cache_build_store`` for use inside event loops."""
+    key: tuple[str, int] = (db_path, dim)
+    with _store_cache_lock:
+        cached = _store_cache.get(key)
+        if cached is not None:
+            for obj in cached:
+                if obj is not None:
+                    setattr(obj, "_cache_key", key)
+            return cached
+
+    # Cache miss — run blocking I/O in a thread.
+    store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db_path, dim)
+    result: tuple[
+        RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index
+    ] = (store, vec_idx, lex_idx)
+    with _store_cache_lock:
+        if len(_store_cache) >= _STORE_CACHE_MAX:
+            _store_cache.pop(next(iter(_store_cache)), None)
+        _store_cache[key] = result
+        for obj in result:
+            if obj is not None:
+                setattr(obj, "_cache_key", key)
+    return result
 
 mcp = FastMCP(name="tantu")
 
@@ -101,7 +192,7 @@ async def tantu_recall(
             return "No query provided"
         provider_instance = _build_provider(provider)
         dim = await provider_instance.dim()
-        store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db, dim)
+        store, vec_idx, lex_idx = await _cache_build_store_async(db, dim)
         try:
             fusion = RRFFusionPolicy()
             scope = Scope(project=project) if project else None
@@ -133,11 +224,12 @@ async def tantu_recall(
                 )
             return "\n".join(lines)
         finally:
-            if vec_idx is not None:
+            if vec_idx is not None and not getattr(vec_idx, "_cache_key", None):
                 vec_idx.close()
-            if lex_idx is not None:
+            if lex_idx is not None and not getattr(lex_idx, "_cache_key", None):
                 lex_idx.close()
-            store.close()
+            if not getattr(store, "_cache_key", None):
+                store.close()
     except Exception as exc:
         return f"error: {exc}"
 
@@ -176,7 +268,7 @@ async def tantu_save(
         source_uri = source_uri or "mcp://save"
         provider_instance = _build_provider(provider)
         dim = await provider_instance.dim()
-        store, vec_idx, lex_idx = await asyncio.to_thread(_build_store, db, dim)
+        store, vec_idx, lex_idx = await _cache_build_store_async(db, dim)
         try:
             # Build a single VerbatimRecord from the content.
             # Memory id is deterministic; a single content block
@@ -202,11 +294,12 @@ async def tantu_save(
                 return "error: no memory ids returned"
             return "\n".join(ids)
         finally:
-            if vec_idx is not None:
+            if vec_idx is not None and not getattr(vec_idx, "_cache_key", None):
                 vec_idx.close()
-            if lex_idx is not None:
+            if lex_idx is not None and not getattr(lex_idx, "_cache_key", None):
                 lex_idx.close()
-            store.close()
+            if not getattr(store, "_cache_key", None):
+                store.close()
     except Exception as exc:
         return f"error: {exc}"
 
