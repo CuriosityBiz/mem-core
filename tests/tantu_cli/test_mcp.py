@@ -978,3 +978,69 @@ def test_history_budget_includes_anchor_and_markers(
             )
 
     asyncio.run(check())
+
+
+# ---------------------------------------------------------------------------
+# Cache eviction order (LRU move-to-end on hit)
+# ---------------------------------------------------------------------------
+
+
+def test_cache_eviction_order_lru(tmp_path: Path) -> None:
+    """Cache eviction removes LEAST recently used, not FIFO.
+
+    Fills the cache with 9 distinct (db, dim) keys (cap 8).
+    Re-accesses key 1 (moving it to end/MRU). Inserts key 9.
+    Key 1 survives; key 2 (never re-accessed) is evicted.
+    """
+
+    async def _check() -> None:
+        from tantu_cli.mcp import (
+            _cache_build_store_async,
+            _store_cache,
+            cache_clear,
+        )
+
+        provider = _build_provider("fake")
+        dim = await provider.dim()
+
+        cache_clear()
+        try:
+            # Create 9 distinct databases.
+            db_paths = [str(tmp_path / f"test_{i}.db") for i in range(1, 10)]
+
+            # Build keys 1..8 to fill the cache to capacity.
+            for db_path in db_paths[:8]:
+                await _cache_build_store_async(db_path, dim)
+
+            # Cache is now full with keys 1..8.
+            assert len(_store_cache) == 8
+
+            # Verify key 1 (db_paths[0]) is at the head (oldest insertion).
+            oldest_key = next(iter(_store_cache))
+            assert db_paths[0] in oldest_key[0]
+
+            # Re-access key 1 → moves to end (MRU). Now key 2 is at head.
+            await _cache_build_store_async(db_paths[0], dim)
+            oldest_key = next(iter(_store_cache))
+            assert db_paths[1] in oldest_key[0], (
+                f"Expected key 2 at head after re-access, got {oldest_key}"
+            )
+
+            # Insert key 9 → should evict key 2 (now LRU/head).
+            await _cache_build_store_async(db_paths[8], dim)
+
+            # Assert: key 1 survives (was re-accessed), key 2 is evicted.
+            key1 = (db_paths[0], dim)
+            key2 = (db_paths[1], dim)
+            assert key1 in _store_cache, (
+                f"Key 1 should survive (was re-accessed). Cache keys: "
+                f"{[k[0] for k in _store_cache.keys()]}"
+            )
+            assert key2 not in _store_cache, (
+                f"Key 2 should be evicted (LRU). Cache keys: "
+                f"{[k[0] for k in _store_cache.keys()]}"
+            )
+        finally:
+            cache_clear()
+
+    asyncio.run(_check())

@@ -84,6 +84,8 @@ async def _cache_build_store_async(
     with _store_cache_lock:
         cached = _store_cache.get(key)
         if cached is not None:
+            # Move to end for LRU: remove and re-insert to refresh recency.
+            _store_cache[key] = _store_cache.pop(key)
             for obj in cached:
                 if obj is not None:
                     setattr(obj, "_cache_key", key)
