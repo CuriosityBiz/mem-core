@@ -130,6 +130,11 @@ class SqliteVecIndex(VectorIndex):
         self._dim = dim
         self._ensure_schema()
         self._scope_cols_available = self._check_scope_columns()
+        self._last_data_version = int(
+            self._conn.execute("PRAGMA data_version").fetchone()[0]
+        )
+        self._last_memory_count: int = 0
+        self._last_vec_count: int = 0
 
     def _check_scope_columns(self) -> bool:
         """Check whether vec0 table has scope columns (project, topic_id).
@@ -185,9 +190,35 @@ class SqliteVecIndex(VectorIndex):
         engine safe after re-embedding. A SQLite write transaction protects
         the snapshot and atomic replacement from concurrent ingesters. The
         unchanged case does not rewrite the index.
+
+        Fast path: checks ``PRAGMA data_version`` plus row counts on
+        both tables (no write tx).  If nothing could have changed the
+        derived state, returns immediately.
         """
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            # --- cheap staleness probe (already under BEGIN IMMEDIATE)
+            current_data_version = int(
+                self._conn.execute("PRAGMA data_version").fetchone()[0]
+            )
+            mem_count = int(
+                self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            )
+            try:
+                row = self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()
+                vec_count = int(row[0])
+            except sqlite3.OperationalError:
+                vec_count = -1  # table doesn't exist → rebuild needed
+
+            if (
+                current_data_version == self._last_data_version
+                and mem_count == self._last_memory_count
+                and vec_count == self._last_vec_count
+                and mem_count > 0  # avoid zero-count false positive
+            ):
+                self._conn.commit()
+                return  # Fast path: nothing changed.
+
             rows = self._conn.execute(
                 "SELECT memory_id, embedding, project, topic_id "
                 "FROM memories ORDER BY memory_id"
@@ -219,6 +250,12 @@ class SqliteVecIndex(VectorIndex):
                     rows,
                 )
                 self._scope_cols_available = True
+            # Update staleness markers after a successful reconcile.
+            self._last_data_version = current_data_version
+            self._last_memory_count = mem_count
+            self._last_vec_count = int(
+                self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0]
+            )
             self._conn.commit()
         except Exception:
             self._conn.rollback()
