@@ -163,12 +163,6 @@ class LanceDBIndex(VectorIndex):
                 "This LanceDB table is not owned by the selected canonical database. "
                 "Choose a separate lancedb_path or lancedb_table."
             )
-        metadata = self._table.schema.metadata or {}
-        if metadata.get(_SOURCE_KEY) != self._source_id:
-            raise VectorIndexError(
-                "This LanceDB table is not owned by the selected canonical database. "
-                "Choose a separate lancedb_path or lancedb_table."
-            )
 
     def _schema(self, fingerprint: bytes) -> pa.Schema:
         """Build the fixed-width vector schema with canonical provenance."""
@@ -231,13 +225,13 @@ class LanceDBIndex(VectorIndex):
         )
 
     def _update_fingerprint_meta(self) -> None:
-        """Refresh the table's stored fingerprint metadata.
+        """Read the current stored fingerprint and propagate it to caches.
 
-        Lancedb does not support in-place schema-metadata updates on
-        existing tables; the only way is to overwrite the whole table.
-        We attempt it here so subsequent fast-path syncs short-circuit.
-        If it fails the next full sync will detect the fingerprint
-        mismatch and rebuild — a safe fallback.
+        This method does NOT update the table metadata (LanceDB does not
+        support in-place schema-metadata updates on existing tables).
+        It refreshes the in-memory cache so the next fast-path sync
+        short-circuits.  The table's stored fingerprint is updated
+        at the caller sites (_replace / _index_memory).
         """
         if self._table is None:
             return
@@ -299,7 +293,7 @@ class LanceDBIndex(VectorIndex):
             or self._table.count_rows() != len(rows)
         ):
             self._replace(rows, fingerprint=fingerprint)
-            self._last_fingerprint = fingerprint
+        self._last_fingerprint = fingerprint
 
     async def search(
         self,

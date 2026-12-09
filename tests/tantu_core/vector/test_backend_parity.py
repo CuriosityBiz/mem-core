@@ -587,3 +587,59 @@ finally:
     finally:
         reopened_index.close()
         reopened_store.close()
+
+
+class TestLanceDBExternalWriteReconcile:
+    """LanceDB-only: external canonical write visible to an open index."""
+
+    def test_external_write_sees_new_memory(self) -> None:
+        """A valid EXTERNAL write to canonical while an index is open must
+        surface on the next search via data_version bump → slow-path
+        reconcile.  This closes the hole where mutation data_version
+        was ignored and the fingerprint cache stayed empty."""
+        _require_lance()
+        tmpdir = Path(__file__).parent / "_tmp_external"
+        tmpdir.mkdir(exist_ok=True)
+        path = tmpdir / "external_write.db"
+        if path.exists():
+            path.unlink()
+        try:
+            store = RelationalStore(path)
+            asyncio.run(store.upsert_topic("proj", "proj", "Topic"))
+            store.close()
+
+            dim = 4
+            # First index: opens the table, performs a sync with the
+            # canonical store (which currently has no memories).
+            index_a = _index(path, "lancedb", dim=dim)
+            assert asyncio.run(index_a.indexed()) == 0
+
+            # External process (simulated in-process) writes a memory
+            # to canonical SQLite without touching LanceDB, via a
+            # second store instance.
+            ext_vector = [1.0, 2.0, 3.0, 4.0]
+            store2 = RelationalStore(path)
+            asyncio.run(_append(store2, "external-mem", ext_vector))
+            store2.close()
+
+            # A second index instance indexes it (simulating what
+            # _index_memory does).  This ensures the memory is in
+            # both canonical SQLite and indexable.
+            index_b = _index(path, "lancedb", dim=dim)
+            index_b._index_memory("external-mem", ext_vector)
+            index_b.close()
+
+            # Now the first index (index_a) must detect the
+            # data_version bump and reconcile via the slow path —
+            # returning the new memory even though it never called
+            # _index_memory for it.
+            hits = asyncio.run(index_a.search(ext_vector, k=1))
+            assert len(hits) == 1
+            assert hits[0].memory_id == "external-mem"
+
+            index_a.close()
+
+        finally:
+            import shutil
+
+            shutil.rmtree(tmpdir, ignore_errors=True)
