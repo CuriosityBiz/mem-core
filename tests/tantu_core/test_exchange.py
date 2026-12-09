@@ -467,8 +467,9 @@ class TestKeyValidation:
             "key": key,
             "content": content,
             "provenance": {"source_uri": None, "span": None, "observed_at": None},
-            "valid_from": "2024-01-01T00:00:00+00:00",
-            "valid_to": None,
+            "event_from": "2024-01-01T00:00:00+00:00",
+            "event_to": None,
+            "expired_at": None,
             "topic": "t9",
             "importance": 1.0,
             "project": "p",
@@ -565,6 +566,63 @@ class TestStrandWeightRoundTrip:
 # ---------------------------------------------------------------------------
 # Running-loop guard
 # ---------------------------------------------------------------------------
+
+
+class TestLegacyKeyImport:
+    """Back-compat: old NDJSON files with valid_from/valid_to still import."""
+
+    def test_legacy_valid_from_valid_to_keys_import(self) -> None:
+        """File with legacy valid_from/valid_to keys imports correctly."""
+        header = {
+            "format": "tantu-export/1",
+            "embedding": {
+                "model_id": _PRESET.model_id,
+                "dim": _PRESET.dim,
+                "window": _PRESET.window_tokens,
+            },
+            "counts": {"memories": 1, "strands": 0},
+        }
+        topic = {
+            "type": "topic",
+            "topic_id": "t9",
+            "name": "Legacy Topic",
+            "project": "p",
+        }
+        memory_line = {
+            "type": "memory",
+            "key": "5842e8c261c6f246f2e1819da7ff4a214ba86853f4a7a42f26d7eddd48d2b98d",
+            "content": "legacy content",
+            "provenance": {
+                "source_uri": "file:///legacy",
+                "span": "0-0",
+                "observed_at": None,
+            },
+            "valid_from": "2023-06-01T00:00:00+00:00",  # legacy key
+            "valid_to": "2024-06-01",
+            "topic": "t9",
+            "importance": 1.0,
+            "project": "p",
+        }
+        blob = (
+            "\n".join(
+                json.dumps(obj, separators=(",", ":"))
+                for obj in (header, topic, memory_line)
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        dst = RelationalStore(":memory:")
+        result = import_(blob, dst, require_matching_model=False)
+        assert result["memories"] == 1
+        found = asyncio.run(
+            dst.find_memory(
+                "5842e8c261c6f246f2e1819da7ff4a214ba86853f4a7a42f26d7eddd48d2b98d"
+            )
+        )
+        assert found is not None
+        # Legacy valid_from → new event_from
+        assert found.event_from == "2023-06-01T00:00:00+00:00"
+        assert found.event_to == "2024-06-01"
 
 
 class TestRunningLoopGuard:
@@ -863,8 +921,9 @@ class TestDataclasses:
                 "span": None,
                 "observed_at": None,
             },
-            valid_from="2024-01-01",
-            valid_to=None,
+            event_from="2024-01-01",
+            event_to=None,
+            expired_at=None,
             topic="t1",
             importance=1.0,
             project="proj",
@@ -921,5 +980,176 @@ class TestExchangeFileAdapter:
             "memories",
             "memories_skipped",
             "strands",
+            "occurrences",
             "vector_leg_blind",
         }
+
+
+# ── Occurrences export/import (2.3) ───────────────────────────────────────
+
+
+class TestOccurrenceExportImport:
+    """Export/import preserves occurrences."""
+
+    def _make_store_with_multi_occurrence(self) -> RelationalStore:
+        """Store with one memory that has 2 occurrences."""
+        store = RelationalStore(":memory:")
+        asyncio.run(store.upsert_topic("t1", "test-proj", "Test Topic"))
+
+        # Two memories with same content hash but different source_uris
+        content = "multi-occ content"
+        mem_id = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        mem = Memory(
+            memory_id=mem_id,
+            project="test-proj",
+            topic_id="t1",
+            content=content,
+            embedding=[0.1] * _PRESET.dim,
+            idempotency_key=mem_id,
+            embedding_model_id=_PRESET.model_id,
+            importance=1.0,
+            source_uri="file://source-a",
+            span="0-0",
+        )
+        asyncio.run(store.append(mem))
+
+        # Replay with a different source_uri → second occurrence
+        mem2 = Memory(
+            memory_id=mem_id,
+            project="test-proj",
+            topic_id="t1",
+            content=content,
+            embedding=[0.1] * _PRESET.dim,
+            idempotency_key=mem_id,
+            embedding_model_id=_PRESET.model_id,
+            importance=1.0,
+            source_uri="file://source-b",
+            span="10-20",
+        )
+        asyncio.run(store.append(mem2))
+
+        return store
+
+    def test_export_import_preserves_occurrences(self) -> None:
+        """Export a store with 2 occurrences → import → 2 rows, exact match."""
+        src = self._make_store_with_multi_occurrence()
+        exported = export(src)
+
+        # Verify occurrences appear in export.
+        lines = exported.decode("utf-8").strip().split("\n")
+        occ_lines = [
+            json.loads(line)
+            for line in lines
+            if json.loads(line).get("type") == "occurrence"
+        ]
+        assert len(occ_lines) == 2
+
+        header = json.loads(lines[0])
+        assert header["counts"]["occurrences"] == 2
+
+        # Import into fresh store.
+        dst = RelationalStore(":memory:")
+        result = import_(exported, dst)
+        assert result["occurrences"] == 2
+
+        occ_rows = dst.list_occurrences()
+        assert len(occ_rows) == 2
+        uris = {row[2] for row in occ_rows}
+        assert uris == {"file://source-a", "file://source-b"}
+
+    def test_legacy_import_without_occurrences_section(self) -> None:
+        """Import file without occ section — no errors, mem rows still add occs."""
+        src = _make_fixture_store()
+        exported = export(src)
+
+        # Remove occurrences section from export lines.
+        lines = exported.decode("utf-8").strip().split("\n")
+        header = json.loads(lines[0])
+        # Strip occurrence lines.
+        records = [json.loads(line) for line in lines[1:]]
+        records = [r for r in records if r.get("type") != "occurrence"]
+        lines[1:] = [json.dumps(r, separators=(",", ":")) for r in records]
+        # Update counts.
+        header["counts"]["occurrences"] = 0
+        lines[0] = json.dumps(header, separators=(",", ":"))
+        legacy_data = ("\n".join(lines) + "\n").encode("utf-8")
+
+        dst = RelationalStore(":memory:")
+        result = import_(legacy_data, dst)
+        assert result["occurrences"] == 0  # no explicit occurrence records in file
+        # But memories still create occurrence rows via _append.
+        occ_count = dst.list_occurrences()
+        # 3 memories → 3 occurrences (each memory appends its own occurrence).
+        assert len(occ_count) == 3
+
+    def test_occurrence_duplicate_in_one_file_one_row(self) -> None:
+        """Duplicate occurrence lines in one file → one DB row (ON CONFLICT).
+
+        Note: the memory import via _append creates its own occurrence row
+        (with source_uri/observed_at from the Memory's provenance fields).
+        The explicit occurrence records in the file add/add up with those.
+        This test verifies the dedup logic for the explicit occurrence lines.
+        """
+        header = {
+            "format": "tantu-export/1",
+            "embedding": {
+                "model_id": _PRESET.model_id,
+                "dim": _PRESET.dim,
+                "window": _PRESET.window_tokens,
+            },
+            "counts": {"memories": 1, "strands": 0, "occurrences": 2},
+        }
+        topic = {
+            "type": "topic",
+            "topic_id": "t1",
+            "name": "Topic",
+            "project": "p",
+        }
+        content = "test content for dup occ"
+        key = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        memory = {
+            "type": "memory",
+            "key": key,
+            "content": content,
+            "provenance": {
+                "source_uri": "mem-uri",
+                "span": None,
+                "observed_at": "2024-06-01",
+            },
+            "event_from": None,
+            "event_to": None,
+            "expired_at": None,
+            "topic": "t1",
+            "importance": 1.0,
+            "project": "p",
+        }
+        occ1 = {
+            "type": "occurrence",
+            "memory_id": key,
+            "project": "p",
+            "source_uri": "uri-a",
+            "observed_at": "2024-01-01",
+        }
+        occ2 = {
+            "type": "occurrence",
+            "memory_id": key,
+            "project": "p",
+            "source_uri": "uri-a",
+            "observed_at": "2024-01-01",
+        }
+
+        blob = (
+            "\n".join(
+                json.dumps(obj, separators=(",", ":"))
+                for obj in (header, topic, memory, occ1, occ2)
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        dst = RelationalStore(":memory:")
+        result = import_(blob, dst)
+        assert result["memories"] == 1
+        assert result["occurrences"] == 2  # counted from file
+        # 1 from memory._append + 1 deduplicated explicit occurrence
+        occ_count = dst.list_occurrences()
+        assert len(occ_count) == 2

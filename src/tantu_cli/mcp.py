@@ -18,14 +18,19 @@ No math, SQL, or hashing in tool bodies.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 from fastmcp import FastMCP
 
 from tantu_cli.cli import _build_provider, _build_store
-from tantu_core.config import get_settings
+from tantu_core.config import RetrievalConfig, get_settings
 from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
 from tantu_core.search import LocalSearch
-from tantu_core.storage.relational_store import RelationalStore
+from tantu_core.storage.relational_store import (
+    HistoryEntry,
+    RelationalStore,
+    SupersedesHistory,
+)
 from tantu_core.storer import Storer
 from tantu_core.types import Provenance, Scope, VerbatimRecord
 
@@ -71,6 +76,8 @@ async def tantu_recall(
     provider: str = "config",
     project: str = "",
     k: int | None = None,
+    as_of: str | None = None,
+    as_known_at: str | None = None,
 ) -> str:
     """Search the tantu memory store for relevant memories.
 
@@ -84,6 +91,10 @@ async def tantu_recall(
         project: Project scope for search filtering. Default ""
             (global/unscoped — searches all projects).
         k: Number of results to return (default from config).
+        as_of: Event-time filter — keep memories whose event window
+            (event_from/event_to) contains this ISO-8601 timestamp.
+        as_known_at: Transaction-time filter — keep memories known at
+            this ISO-8601 timestamp (created_at/expired_at).
     """
     try:
         if not query.strip():
@@ -101,7 +112,9 @@ async def tantu_recall(
                 embedder_id=await provider_instance.model_id(),
                 scope=scope,
             )
-            hits, _ = await search.search(query, k=k, scope=scope)
+            hits, explanation = await search.search(
+                query, k=k, scope=scope, as_of=as_of, as_known_at=as_known_at
+            )
 
             if not hits:
                 return "No hits"
@@ -109,6 +122,15 @@ async def tantu_recall(
             lines = []
             for i, hit in enumerate(hits, start=1):
                 lines.append(f"{i}. {hit.memory_id} score={hit.score:.4f}")
+            if explanation.event_time_predicate:
+                lines.append(
+                    f"event_time_predicate: {explanation.event_time_predicate}"
+                )
+            if explanation.transaction_time_predicate:
+                lines.append(
+                    f"transaction_time_predicate: "
+                    f"{explanation.transaction_time_predicate}"
+                )
             return "\n".join(lines)
         finally:
             if vec_idx is not None:
@@ -189,10 +211,99 @@ async def tantu_save(
         return f"error: {exc}"
 
 
+_CONTENT_TRUNCATED = "\n[content truncated, use fetch_max_chars to adjust]"
+_HISTORY_SIZE_MARKER = "[history truncated: response character limit]"
+_HISTORY_ENTRY_MARKER = "[history truncated: 128-entry limit]"
+
+
+def _fetch_content(content: str, max_chars: int | None) -> str:
+    if max_chars is not None and len(content) > max_chars:
+        return content[:max_chars] + _CONTENT_TRUNCATED
+    return content
+
+
+def _format_history_entry(entry: HistoryEntry, max_chars: int | None) -> str:
+    memory = entry.memory
+    event_from = memory.event_from if memory.event_from is not None else "null"
+    return "\n".join(
+        (
+            f"memory_id: {memory.memory_id}",
+            f"link_type: {'self' if entry.strand_id is None else 'supersedes'}",
+            f"direction: {entry.direction}",
+            f"strand_id: {entry.strand_id if entry.strand_id is not None else 'null'}",
+            f"event_from: {event_from}",
+            f"event_to: {memory.event_to if memory.event_to is not None else 'null'}",
+            f"created_at: {memory.created_at}",
+            "content:",
+            _fetch_content(memory.content, max_chars),
+        )
+    )
+
+
+def _history_date_key(value: str | None) -> tuple[int, str]:
+    if value is None:
+        return 2, ""
+    try:
+        timestamp = datetime.fromisoformat(value)
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return 0, timestamp.astimezone(UTC).isoformat()
+    except ValueError, OverflowError:
+        # Imported timestamps may be unparseable. Keep their order deterministic.
+        return 1, value
+
+
+def _format_history(history: SupersedesHistory, config: RetrievalConfig) -> str:
+    markers = []
+    if history.truncated:
+        markers.append(_HISTORY_ENTRY_MARKER)
+    if history.dangling_count:
+        markers.append(f"[dangling supersedes links: {history.dangling_count}]")
+    # Reserve space for the size marker even before deciding which blocks fit.
+    marker_reserve = sum(len(marker) + 2 for marker in (*markers, _HISTORY_SIZE_MARKER))
+    remaining = config.fetch_history_max_chars - marker_reserve
+
+    anchor, *neighbors = history.entries
+    anchor_block = _format_history_entry(anchor, config.fetch_max_chars)
+    omitted = len(anchor_block) > remaining
+    selected = [(anchor, anchor_block[:remaining])]
+    remaining -= len(selected[0][1])
+
+    for entry in neighbors:
+        block = _format_history_entry(entry, config.fetch_max_chars)
+        if len(block) + 2 <= remaining:
+            selected.append((entry, block))
+            remaining -= len(block) + 2
+        else:
+            omitted = True
+    selected.sort(
+        key=lambda pair: (
+            _history_date_key(pair[0].memory.event_from),
+            _history_date_key(pair[0].memory.created_at),
+            pair[0].memory.memory_id,
+        )
+    )
+    blocks = [block for _, block in selected]
+    for strand_id, neighbor_id in history.dangling:
+        marker = (
+            f"[dangling supersedes link: strand_id={strand_id},"
+            f" memory_id={neighbor_id}]"
+        )
+        if len(marker) + 2 <= remaining:
+            blocks.append(marker)
+            remaining -= len(marker) + 2
+        else:
+            omitted = True
+    if omitted or history.dangling_count > len(history.dangling):
+        markers.append(_HISTORY_SIZE_MARKER)
+    return "\n\n".join([*blocks, *markers])
+
+
 @mcp.tool()
 async def tantu_fetch(
     memory_id: str,
     db: str = "tantu.db",
+    history: bool = False,
 ) -> str:
     """Fetch full content for a single memory by id.
 
@@ -203,25 +314,23 @@ async def tantu_fetch(
     Args:
         memory_id: The memory identifier to fetch.
         db: Path to the SQLite database file (default: "tantu.db").
-
-    Returns:
-        The verbatim content of the memory, or a truncation marker
-        if ``fetch_max_chars`` is set and content exceeds the limit.
+        history: Include connected supersedes history in both directions.
+            Entries are ordered by event time, with unknown dates last.
+            The requested memory is always included. The response is bounded
+            by 128 memories and the configured ``fetch_history_max_chars``.
     """
     store: RelationalStore | None = None
     try:
         store = RelationalStore(db)
+        if history:
+            result = await store.find_supersedes_history(memory_id)
+            if result is None:
+                return f"error: unknown memory id: {memory_id}"
+            return _format_history(result, get_settings().retrieval)
         memory = await store.find_memory(memory_id)
         if memory is None:
             return f"error: unknown memory id: {memory_id}"
-        content = memory.content
-        max_chars = get_settings().retrieval.fetch_max_chars
-        if max_chars is not None and len(content) > max_chars:
-            content = (
-                content[:max_chars]
-                + "\n[content truncated, use fetch_max_chars to adjust]"
-            )
-        return content
+        return _fetch_content(memory.content, get_settings().retrieval.fetch_max_chars)
     except Exception as exc:
         return f"error: {exc}"
     finally:

@@ -35,7 +35,7 @@ from tantu_core.vector.errors import (
 )
 
 if TYPE_CHECKING:
-    import pyarrow as pa  # type: ignore[import-untyped]
+    import pyarrow as pa  # type: ignore
 
 _SOURCE_KEY = b"tantu.canonical_source"
 _FINGERPRINT_KEY = b"tantu.vector_fingerprint"
@@ -81,8 +81,8 @@ class LanceDBIndex(VectorIndex):
         if "://" in index_path:
             raise VectorIndexError("LanceDB index paths must be local directories")
         try:
-            import lancedb
-            import pyarrow as pa  # type: ignore[import-untyped]
+            import lancedb  # type: ignore
+            import pyarrow as pa
         except ImportError as exc:
             raise VectorBackendUnavailableError(
                 "LanceDB was selected but its optional dependencies are unavailable. "

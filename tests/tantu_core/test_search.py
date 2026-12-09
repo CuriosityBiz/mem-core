@@ -746,3 +746,932 @@ class TestConstants:
         top_k = 3
         expected_per_leg_k = top_k * SUB_LIST_N_MULTIPLIER
         assert expected_per_leg_k == 6
+
+
+# ---------------------------------------------------------------------------
+# Test: Temporal recall — as_of (event time) and as_known_at (transaction time)
+# ---------------------------------------------------------------------------
+
+
+def _patch_created_at(
+    store: RelationalStore,
+    memory_id: str,
+    iso_value: str,
+) -> None:
+    """Direct SQL UPDATE to patch created_at for a memory.
+
+    Args:
+        store: RelationalStore with an open ``_conn``.
+        memory_id: The memory row to patch.
+        iso_value: ISO-8601 value for created_at.
+    """
+    store._conn.execute(
+        "UPDATE memories SET created_at = ? WHERE memory_id = ?",
+        (iso_value, memory_id),
+    )
+    store._conn.commit()
+
+
+def _patch_event_window(
+    store: RelationalStore,
+    memory_id: str,
+    event_from: str | None,
+    event_to: str | None,
+) -> None:
+    """Direct SQL UPDATE to patch event_from / event_to.
+
+    Args:
+        store: RelationalStore with an open ``_conn``.
+        memory_id: The memory row to patch.
+        event_from: ISO-8601 value or None.
+        event_to: ISO-8601 value or None.
+    """
+    store._conn.execute(
+        "UPDATE memories SET event_from = ?, event_to = ? WHERE memory_id = ?",
+        (event_from, event_to, memory_id),
+    )
+    store._conn.commit()
+
+
+class TestTemporalRecallAsOf:
+    """Event-time temporal filter: as_of parameter."""
+
+    def test_as_of_keeps_in_window(self, db_path: str) -> None:
+        """memA event_from=01-01..event_to=06-01: as_of=03-01 kept."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="temporal")
+
+        memories = ["event window memory"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="temporal",
+            vec_idx=vec_idx,
+        )
+
+        _patch_event_window(
+            store,
+            ids[0],
+            event_from="2024-01-01T00:00:00+00:00",
+            event_to="2024-06-01T00:00:00+00:00",
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, explanation = asyncio.run(
+            searcher.search("window", k=3, as_of="2024-03-01T00:00:00+00:00")
+        )
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
+        assert explanation.event_time_predicate == "as_of=2024-03-01T00:00:00+00:00"
+
+    def test_as_of_drops_out_of_window(self, db_path: str) -> None:
+        """as_of=09-01 drops memA (01-01..06-01) — t > event_to."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="temporal")
+
+        memories = ["event window memory"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="temporal",
+            vec_idx=vec_idx,
+        )
+
+        _patch_event_window(
+            store,
+            ids[0],
+            event_from="2024-01-01T00:00:00+00:00",
+            event_to="2024-06-01T00:00:00+00:00",
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, explanation = asyncio.run(
+            searcher.search("window", k=3, as_of="2024-09-01T00:00:00+00:00")
+        )
+        assert len(results) == 0
+        assert explanation.event_time_predicate == "as_of=2024-09-01T00:00:00+00:00"
+        assert explanation.fused_order == []
+
+    def test_as_of_half_open_at_event_to(self, db_path: str) -> None:
+        """as_of=06-01 exactly: memA dropped (t < event_to strict)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="temporal")
+
+        memories = ["event boundary memory"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="temporal",
+            vec_idx=vec_idx,
+        )
+
+        _patch_event_window(
+            store,
+            ids[0],
+            event_from="2024-01-01T00:00:00+00:00",
+            event_to="2024-06-01T00:00:00+00:00",
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(
+            searcher.search("boundary", k=3, as_of="2024-06-01T00:00:00+00:00")
+        )
+        assert len(results) == 0
+
+    def test_as_of_open_ended(self, db_path: str) -> None:
+        """memB event_from=06-01..event_to=None: kept at both 06-01 and 09-01."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="temporal")
+
+        memories = ["open ended event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="temporal",
+            vec_idx=vec_idx,
+        )
+
+        _patch_event_window(
+            store,
+            ids[0],
+            event_from="2024-06-01T00:00:00+00:00",
+            event_to=None,
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        # at 06-01: kept
+        results, _ = asyncio.run(
+            searcher.search("open", k=3, as_of="2024-06-01T00:00:00+00:00")
+        )
+        assert len(results) == 1
+        # at 09-01: still kept
+        results2, _ = asyncio.run(
+            searcher.search("open", k=3, as_of="2024-09-01T00:00:00+00:00")
+        )
+        assert len(results2) == 1
+
+    def test_as_of_null_event_from_never_dropped(self, db_path: str) -> None:
+        """memC event_from=None, event_to=None: kept at any as_of."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="temporal")
+
+        memories = ["unknown start event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="temporal",
+            vec_idx=vec_idx,
+        )
+
+        _patch_event_window(
+            store,
+            ids[0],
+            event_from=None,
+            event_to=None,
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        for t in [
+            "2024-01-01T00:00:00+00:00",
+            "2024-06-01T00:00:00+00:00",
+            "2025-01-01T00:00:00+00:00",
+        ]:
+            results, _ = asyncio.run(searcher.search("unknown", k=3, as_of=t))
+            assert len(results) == 1, f"failed at as_of={t}"
+
+    def test_as_of_multiple_memories(self, db_path: str) -> None:
+        """Three memories A(01-01..06-01), B(06-01..None), C(None..None).
+
+        as_of=03-01: A+C kept, B dropped.
+        as_of=09-01: B+C kept, A dropped.
+        """
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="temporal-multi")
+
+        contents = ["memory A event", "memory B event", "memory C event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            contents,
+            topic_id="temporal-multi",
+            vec_idx=vec_idx,
+        )
+
+        # A: 01-01 to 06-01
+        _patch_event_window(
+            store, ids[0], "2024-01-01T00:00:00+00:00", "2024-06-01T00:00:00+00:00"
+        )
+        # B: 06-01 to open
+        _patch_event_window(store, ids[1], "2024-06-01T00:00:00+00:00", None)
+        # C: unknown start, unknown end
+        _patch_event_window(store, ids[2], None, None)
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        # as_of=03-01: A kept, B dropped, C kept
+        results, _ = asyncio.run(
+            searcher.search("event", k=3, as_of="2024-03-01T00:00:00+00:00")
+        )
+        result_ids = {h.memory_id for h in results}
+        assert ids[0] in result_ids  # A
+        assert ids[1] not in result_ids  # B
+        assert ids[2] in result_ids  # C
+
+        # as_of=09-01: B kept, A dropped, C kept
+        results2, _ = asyncio.run(
+            searcher.search("event", k=3, as_of="2024-09-01T00:00:00+00:00")
+        )
+        result_ids2 = {h.memory_id for h in results2}
+        assert ids[0] not in result_ids2  # A
+        assert ids[1] in result_ids2  # B
+        assert ids[2] in result_ids2  # C
+
+
+class TestTemporalRecallAsKnownAt:
+    """Transaction-time temporal filter: as_known_at parameter."""
+
+    def test_as_known_at_keeps_valid(self, db_path: str) -> None:
+        """memD created=01-01, expired=None: kept at 02-01."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="txn")
+
+        memories = ["transaction memory"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="txn", vec_idx=vec_idx
+        )
+
+        _patch_created_at(store, ids[0], "2024-01-01T00:00:00+00:00")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, explanation = asyncio.run(
+            searcher.search("transaction", k=3, as_known_at="2024-02-01T00:00:00+00:00")
+        )
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
+        assert (
+            explanation.transaction_time_predicate
+            == "as_known_at=2024-02-01T00:00:00+00:00"
+        )
+
+    def test_as_known_at_expired_dropped(self, db_path: str) -> None:
+        """memE created=past, expired=03-01: dropped at 04-01 (t < expired fails)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="txn")
+
+        memories = ["expired memory"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="txn", vec_idx=vec_idx
+        )
+
+        _patch_created_at(store, ids[0], "2024-01-01T00:00:00+00:00")
+        store._conn.execute(
+            "UPDATE memories SET expired_at = ? WHERE memory_id = ?",
+            ("2024-03-01T00:00:00+00:00", ids[0]),
+        )
+        store._conn.commit()
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(
+            searcher.search("expired", k=3, as_known_at="2024-04-01T00:00:00+00:00")
+        )
+        assert len(results) == 0
+
+    def test_as_known_at_future_created_dropped(self, db_path: str) -> None:
+        """memF created=05-01, as_known_at=04-01: dropped (created > t)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="txn")
+
+        memories = ["future memory"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="txn", vec_idx=vec_idx
+        )
+
+        _patch_created_at(store, ids[0], "2024-05-01T00:00:00+00:00")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(
+            searcher.search("future", k=3, as_known_at="2024-04-01T00:00:00+00:00")
+        )
+        assert len(results) == 0
+
+    def test_as_known_at_not_yet_expired(self, db_path: str) -> None:
+        """memE at 02-01: kept (expired 03-01 > t)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="txn")
+
+        memories = ["still valid"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="txn", vec_idx=vec_idx
+        )
+
+        _patch_created_at(store, ids[0], "2024-01-01T00:00:00+00:00")
+        store._conn.execute(
+            "UPDATE memories SET expired_at = ? WHERE memory_id = ?",
+            ("2024-03-01T00:00:00+00:00", ids[0]),
+        )
+        store._conn.commit()
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(
+            searcher.search("valid", k=3, as_known_at="2024-02-01T00:00:00+00:00")
+        )
+        assert len(results) == 1
+
+
+class TestTemporalRecallCombined:
+    """Both as_of and as_known_at applied together."""
+
+    def test_both_filters_applied(self, db_path: str) -> None:
+        """A passes as_of but fails as_known_at → dropped."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="combo")
+
+        memories = ["combo memory A", "combo memory B", "combo memory C"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="combo", vec_idx=vec_idx
+        )
+
+        # A: event=01-01..12-01, created=01-01 (passes both at 03-01)
+        _patch_event_window(
+            store, ids[0], "2024-01-01T00:00:00+00:00", "2024-12-01T00:00:00+00:00"
+        )
+        _patch_created_at(store, ids[0], "2024-01-01T00:00:00+00:00")
+
+        # B: event=01-01..12-01, created=01-01, expired=02-01 (fails as_known_at)
+        _patch_event_window(
+            store, ids[1], "2024-01-01T00:00:00+00:00", "2024-12-01T00:00:00+00:00"
+        )
+        _patch_created_at(store, ids[1], "2024-01-01T00:00:00+00:00")
+        store._conn.execute(
+            "UPDATE memories SET expired_at = ? WHERE memory_id = ?",
+            ("2024-02-01T00:00:00+00:00", ids[1]),
+        )
+        store._conn.commit()
+
+        # C: event=None (unknown), created=01-01, expired=02-01 (fails as_known_at)
+        _patch_event_window(store, ids[2], None, None)
+        _patch_created_at(store, ids[2], "2024-01-01T00:00:00+00:00")
+        store._conn.execute(
+            "UPDATE memories SET expired_at = ? WHERE memory_id = ?",
+            ("2024-02-01T00:00:00+00:00", ids[2]),
+        )
+        store._conn.commit()
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, explanation = asyncio.run(
+            searcher.search(
+                "combo",
+                k=3,
+                as_of="2024-03-01T00:00:00+00:00",
+                as_known_at="2024-03-01T00:00:00+00:00",
+            )
+        )
+
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
+        assert explanation.event_time_predicate is not None
+        assert explanation.transaction_time_predicate is not None
+
+
+class TestTemporalFusedOrderPreservation:
+    """Filtered results retain original fused order AND survivor scores."""
+
+    def test_survivor_order_unchanged(self, db_path: str) -> None:
+        """Survivors keep fused order AND exact scores after filtering."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="order")
+
+        contents = ["alpha event", "beta event", "gamma event"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), contents, topic_id="order", vec_idx=vec_idx
+        )
+
+        # A: event=01-01..06-01 (keeps at 03-01)
+        _patch_event_window(
+            store, ids[0], "2024-01-01T00:00:00+00:00", "2024-06-01T00:00:00+00:00"
+        )
+        # B: event=07-01..12-01 (drops at 03-01)
+        _patch_event_window(
+            store, ids[1], "2024-07-01T00:00:00+00:00", "2024-12-01T00:00:00+00:00"
+        )
+        # C: event=None (keeps at 03-01)
+        _patch_event_window(store, ids[2], None, None)
+
+        # First, get the unfiltered fused order and scores.
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        unfiltered, _ = asyncio.run(searcher.search("event", k=3))
+        assert len(unfiltered) >= 2, "need at least 2 hits for order test"
+        unfiltered_order = [h.memory_id for h in unfiltered]
+        unfiltered_scores = {h.memory_id: h.score for h in unfiltered}
+
+        # Now filter at 03-01 (should drop B).
+        filtered, _ = asyncio.run(
+            searcher.search("event", k=3, as_of="2024-03-01T00:00:00+00:00")
+        )
+        filtered_order = [h.memory_id for h in filtered]
+
+        # Survivor order must match the unfiltered order, just shorter.
+        survivor_unfiltered = [
+            mid for mid in unfiltered_order if mid in {h.memory_id for h in filtered}
+        ]
+        assert filtered_order == survivor_unfiltered
+
+        # Survivors must retain EXACT scores from the unfiltered run
+        # (no positional rank drift in the rebuilt ExplanationRecord).
+        for hit in filtered:
+            assert hit.memory_id in unfiltered_scores, (
+                f"survivor {hit.memory_id} not in unfiltered"
+            )
+            assert abs(hit.score - unfiltered_scores[hit.memory_id]) < 1e-15, (
+                f"score drift: {hit.memory_id} filtered={hit.score} "
+                f"unfiltered={unfiltered_scores[hit.memory_id]}"
+            )
+
+
+class TestTemporalPredicateFields:
+    """ExplanationRecord predicate fields when temporal args are applied."""
+
+    def test_predicate_set_when_arg_applied(self, db_path: str) -> None:
+        """Predicate string present when arg provided."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="pred")
+
+        _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            ["pred test"],
+            topic_id="pred",
+            vec_idx=vec_idx,
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        _results, explanation = asyncio.run(
+            searcher.search("pred", k=3, as_of="2024-03-01T00:00:00+00:00")
+        )
+        assert explanation.event_time_predicate == "as_of=2024-03-01T00:00:00+00:00"
+
+        _results2, explanation2 = asyncio.run(
+            searcher.search("pred", k=3, as_known_at="2024-03-01T00:00:00+00:00")
+        )
+        assert (
+            explanation2.transaction_time_predicate
+            == "as_known_at=2024-03-01T00:00:00+00:00"
+        )
+        assert explanation2.event_time_predicate is None
+
+    def test_predicate_none_when_no_args(self, db_path: str) -> None:
+        """Predicate fields are None when no temporal args."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="pred")
+
+        _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            ["pred test"],
+            topic_id="pred",
+            vec_idx=vec_idx,
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        _, explanation = asyncio.run(searcher.search("pred", k=3))
+        assert explanation.event_time_predicate is None
+        assert explanation.transaction_time_predicate is None
+
+
+class TestTemporalFastPath:
+    """No temporal args → identical fast path."""
+
+    def test_no_args_fast_path_identical(self, db_path: str) -> None:
+        """No temporal args: same results, find_memory never called."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="fast")
+
+        contents = ["fast test one", "fast test two", "fast test three"]
+        _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), contents, topic_id="fast", vec_idx=vec_idx
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        # Spy on find_memory: count calls during unfiltered search.
+        call_count = 0
+        _orig_find_memory = store.find_memory
+
+        async def _spy_find_memory(memory_id: str):
+            nonlocal call_count
+            call_count += 1
+            return await _orig_find_memory(memory_id)
+
+        store.find_memory = _spy_find_memory
+
+        try:
+            # Unfiltered search.
+            results1, expl1 = asyncio.run(searcher.search("fast test", k=3))
+            ids1 = [h.memory_id for h in results1]
+
+            # find_memory must NOT be called when no temporal args.
+            assert call_count == 0, (
+                f"find_memory called {call_count} times in fast path"
+            )
+
+            # Search with explicit None args (should be identical, still fast path).
+            results2, _expl2 = asyncio.run(
+                searcher.search("fast test", k=3, as_of=None, as_known_at=None)
+            )
+            ids2 = [h.memory_id for h in results2]
+
+            assert ids1 == ids2
+            assert expl1.event_time_predicate is None
+            assert expl1.transaction_time_predicate is None
+
+            # find_memory still not called.
+            assert call_count == 0, (
+                f"find_memory called {call_count} times with None args"
+            )
+        finally:
+            store.find_memory = _orig_find_memory
+
+    def test_temporal_args_invoke_find_memory(self, db_path: str) -> None:
+        """With as_of applied, find_memory is called for each fused hit."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="fast")
+
+        contents = ["fast test one", "fast test two", "fast test three"]
+        _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), contents, topic_id="fast", vec_idx=vec_idx
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        call_count = 0
+        _orig_find_memory = store.find_memory
+
+        async def _spy_find_memory(memory_id: str):
+            nonlocal call_count
+            call_count += 1
+            return await _orig_find_memory(memory_id)
+
+        store.find_memory = _spy_find_memory
+
+        try:
+            # Temporal search → find_memory must be called.
+            results, _ = asyncio.run(
+                searcher.search("fast test", k=3, as_of="2024-03-01T00:00:00+00:00")
+            )
+            assert call_count > 0, "find_memory not called with as_of applied"
+            assert (
+                len(results) >= 0
+            )  # may be 0 if all dropped, but find_memory was invoked
+        finally:
+            store.find_memory = _orig_find_memory
+
+
+class TestTemporalValidationError:
+    """Empty string temporal args raise ValueError."""
+
+    def test_empty_as_of_raises(self, db_path: str) -> None:
+        """Empty string as_of → ValueError."""
+        store, _ = _make_store_vec_lex(db_path, topic_id="val")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        with pytest.raises(ValueError, match="as_of"):
+            asyncio.run(searcher.search("anything", k=3, as_of=""))
+
+    def test_empty_as_known_at_raises(self, db_path: str) -> None:
+        """Empty string as_known_at → ValueError."""
+        store, _ = _make_store_vec_lex(db_path, topic_id="val")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        with pytest.raises(ValueError, match="as_known_at"):
+            asyncio.run(searcher.search("anything", k=3, as_known_at=""))
+
+
+# ---------------------------------------------------------------------------
+# Regression: Bug 1 — date-only temporal args must include the full day
+# ---------------------------------------------------------------------------
+
+
+def _patch_full_temporal(
+    store: RelationalStore,
+    memory_id: str,
+    event_from: str | None,
+    event_to: str | None,
+) -> None:
+    """Direct SQL UPDATE to patch event_from / event_to (preserves created_at)."""
+    store._conn.execute(
+        "UPDATE memories SET event_from = ?, event_to = ? WHERE memory_id = ?",
+        (event_from, event_to, memory_id),
+    )
+    store._conn.commit()
+
+
+class TestTemporalDateOnly:
+    """Date-only temporal arguments cover the entire day (Bug 1 regression).
+
+    A date-only arg like ``--as-of 2024-06-01`` was silently dropped for
+    same-day events because ``"2024-06-01" < "2024-06-01T09:00:00+00:00"``
+    in lexicographic comparison. The fix normalizes date-only args to
+    end-of-day (T23:59:59.999999+00:00) so the entire day is included.
+    """
+
+    def test_date_only_as_of_survives_same_day_09am(self, db_path: str) -> None:
+        """Memory with event window spanning the full day: kept at date-only as_of.
+
+        Event_from=09:00 but event_to=None (open-ended): should be kept
+        because the memory was active during the day and the date-only
+        as_of normalises to end-of-day, which is still < None (open-ended).
+        """
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="dateonly")
+
+        memories = ["same day morning event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="dateonly",
+            vec_idx=vec_idx,
+        )
+
+        _patch_full_temporal(
+            store,
+            ids[0],
+            "2024-06-01T09:00:00+00:00",
+            None,  # open-ended
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(searcher.search("morning", k=3, as_of="2024-06-01"))
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
+
+    def test_date_only_as_of_survives_same_day_11pm(self, db_path: str) -> None:
+        """Memory at 23:00 with open-ended window: kept at date-only as_of."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="dateonly")
+
+        memories = ["same day late night event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="dateonly",
+            vec_idx=vec_idx,
+        )
+
+        _patch_full_temporal(
+            store,
+            ids[0],
+            "2024-06-01T23:00:00+00:00",
+            None,  # open-ended
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(searcher.search("night", k=3, as_of="2024-06-01"))
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]
+
+    def test_date_only_as_of_drops_next_day(self, db_path: str) -> None:
+        """Memory on the next day: dropped when --as-of is the prior date."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="dateonly")
+
+        memories = ["next day event"]
+        ids = _ingest_memories(
+            store,
+            FakeEmbedder(dim=_DIM),
+            memories,
+            topic_id="dateonly",
+            vec_idx=vec_idx,
+        )
+
+        _patch_full_temporal(
+            store, ids[0], "2024-06-02T00:00:00+00:00", "2024-06-02T23:59:59+00:00"
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(searcher.search("next", k=3, as_of="2024-06-01"))
+        assert len(results) == 0
+
+
+class TestTemporalStrictParsing:
+    """Strict ISO-8601 parsing rejects garbage input (Bug 1 contiguity).
+
+    Unparseable strings ("banana", "   ") must raise ValueError with a
+    clear message. The choke point is in ``search()`` so CLI and MCP
+    both inherit it.
+    """
+
+    def test_invalid_as_of_raises_value_error(self, db_path: str) -> None:
+        """Non-ISO string raises ValueError with clear message."""
+        store, _ = _make_store_vec_lex(db_path, topic_id="strict")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        with pytest.raises(ValueError, match="Invalid ISO-8601"):
+            asyncio.run(searcher.search("anything", k=3, as_of="banana"))
+
+    def test_whitespace_only_as_of_raises_value_error(self, db_path: str) -> None:
+        """Whitespace-only string raises ValueError."""
+        store, _ = _make_store_vec_lex(db_path, topic_id="strict")
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        with pytest.raises(ValueError, match="Invalid ISO-8601"):
+            asyncio.run(searcher.search("anything", k=3, as_of="   "))
+
+    def test_full_timestamp_behavior_unchanged(self, db_path: str) -> None:
+        """Full timestamps still use half-open window (no normalization)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="fullts")
+
+        memories = ["full timestamp test"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="fullts", vec_idx=vec_idx
+        )
+
+        _patch_full_temporal(
+            store, ids[0], "2024-06-01T00:00:00+00:00", "2024-06-01T00:00:00+00:00"
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        # As-of exactly at event_to → dropped (half-open, strict <).
+        results, _ = asyncio.run(
+            searcher.search("full", k=3, as_of="2024-06-01T00:00:00+00:00")
+        )
+        assert len(results) == 0
+
+    def test_full_timestamp_survives_in_window(self, db_path: str) -> None:
+        """Full timestamp in window: kept (no change from original behavior)."""
+        store, vec_idx = _make_store_vec_lex(db_path, topic_id="fullts")
+
+        memories = ["full timestamp in window"]
+        ids = _ingest_memories(
+            store, FakeEmbedder(dim=_DIM), memories, topic_id="fullts", vec_idx=vec_idx
+        )
+
+        _patch_full_temporal(
+            store, ids[0], "2024-06-01T00:00:00+00:00", "2024-06-02T00:00:00+00:00"
+        )
+
+        searcher = LocalSearch(
+            provider=FakeEmbedder(dim=_DIM),
+            store=store,
+            fusion=RRFFusionPolicy(),
+            embedder_id="fake",
+            top_k=3,
+        )
+
+        results, _ = asyncio.run(
+            searcher.search("window", k=3, as_of="2024-06-01T12:00:00+00:00")
+        )
+        assert len(results) == 1
+        assert results[0].memory_id == ids[0]

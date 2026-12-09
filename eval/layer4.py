@@ -5,24 +5,52 @@ embeddings are scored against room centroids to select the best room
 before scoped vector search.  Placement (write-time) uses the same
 centroid mechanism to assign memories to rooms via FIT/NEW logic.
 
-Placement config is carried in :class:`PlacementConfig`, not as
-literals in the logic.  Dynaconf wiring for production tuning lands
-at segment 1.3 — this module never imports dynaconf.
+**Eval-only spatial feature.**  Not part of tantu_core.
 
-No tantu_core imports — standalone eval module.
+Uses tantu_core for embedding (via provider) and direct SQL for
+room-scoped vector search.
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import math
+import sqlite3
 import struct
 import time
 from dataclasses import dataclass
 
-from eval._store.types import Hit, Room, Scope, normalize_embedding
-from eval.embeddings import EmbeddingProvider
 from eval.qa_pairs import QAPair
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.types import Hit
+
+# ---------------------------------------------------------------------------
+# Async compat
+# ---------------------------------------------------------------------------
+
+
+def _async_run(coro):
+    """Run an async coroutine synchronously."""
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    if loop.is_running():
+        return asyncio.run(coro)
+    return loop.run_until_complete(coro)
+
+
+def _sync_call(fn, *args, **kwargs):
+    """Call a function, handling both sync and async."""
+    result = fn(*args, **kwargs)
+    if inspect.isawaitable(result) or asyncio.isfuture(result):
+        return _async_run(result)
+    return result
+
 
 __all__ = [
     "DEFAULT_ROOM_MAX_SIZE",
@@ -35,14 +63,11 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 DEFAULT_ROOM_MAX_SIZE: int = 0
-"""No hard cap on room size by default.  0 means unlimited.
-
-Calibrate against real datasets; set in ``PlacementConfig`` when needed.
-"""
+"""No hard cap on room size by default.  0 means unlimited."""
 
 
 # ---------------------------------------------------------------------------
-# Placement config — all knobs, no literals in the logic
+# Placement config
 # ---------------------------------------------------------------------------
 
 
@@ -50,25 +75,10 @@ Calibrate against real datasets; set in ``PlacementConfig`` when needed.
 class PlacementConfig:
     """Configuration for room placement (write path).
 
-    All tunables live here.  Starting guesses are documented;
-    calibrate against real datasets.  Dynaconf wiring for production
-    use is planned at segment 1.3 — this dataclass is eval-scoped and
-    does **not** import dynaconf.
-
     Attributes:
         room_fit_threshold: Cosine similarity threshold for FIT gate.
-            If a memory's embedding has cosine similarity >= this value
-            against a room centroid, it is placed in that room.
-            Starting guess: 0.75.
-        new_room_min_distance: Minimum cosine distance from all existing
-            room centroids to justify creating a new room.  Cosine
-            distance is ``1 - cosine_similarity``.  If the memory is
-            closer than this to any room, it is FIT to the closest room
-            even if below :attr:`room_fit_threshold`.  Starting guess:
-            0.5.
-        room_max_size: Maximum memories per room.  0 means unlimited.
-            When a room reaches this size, new memories go to a new room.
-            Default: :data:`DEFAULT_ROOM_MAX_SIZE`.
+        new_room_min_distance: Minimum cosine distance to create new room.
+        room_max_size: Maximum memories per room (0 = unlimited).
     """
 
     room_fit_threshold: float = 0.75
@@ -81,45 +91,58 @@ class PlacementConfig:
 # ---------------------------------------------------------------------------
 
 
+def normalize_embedding(embedding: list[float]) -> list[float]:
+    """L2-normalize an embedding."""
+    norm = math.sqrt(sum(v * v for v in embedding))
+    if norm == 0.0:
+        return embedding
+    return [v / norm for v in embedding]
+
+
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    """Cosine similarity between two vectors.
-
-    Vectors need not be normalized (handles zero vectors safely).
-
-    Args:
-        a: First vector.
-        b: Second vector.
-
-    Returns:
-        Cosine similarity in ``[-1, 1]``.
-    """
+    """Cosine similarity between two vectors."""
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot: float = sum(ax * bx for ax, bx in zip(a, b))
-    norm_a: float = math.sqrt(sum(ax * ax for ax in a))
-    norm_b: float = math.sqrt(sum(bx * bx for bx in b))
+    dot = sum(ax * bx for ax, bx in zip(a, b))
+    norm_a = math.sqrt(sum(ax * ax for ax in a))
+    norm_b = math.sqrt(sum(bx * bx for bx in b))
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
     return float(dot / (norm_a * norm_b))
 
 
 def _mean_embedding(vectors: list[list[float]]) -> list[float]:
-    """Normalized mean of a list of vectors.
-
-    Computes element-wise mean, then L2-normalizes the result.
-    Returns the zero vector if *vectors* is empty.
-
-    Args:
-        vectors: Non-empty list of same-length vectors.
-
-    Returns:
-        Unit-length mean vector.
-    """
+    """Normalized mean of a list of vectors."""
     if not vectors:
         return []
     dim = len(vectors[0])
     mean = [sum(v[i] for v in vectors) / len(vectors) for i in range(dim)]
-    return normalize_embedding(mean)
+    norm = math.sqrt(sum(v * v for v in mean))
+    return [v / norm for v in mean] if norm > 0 else mean
+
+
+def _run_vec_search(
+    conn: sqlite3.Connection, query_vec: list[float], k: int, room_id: str
+) -> list[Hit]:
+    """Run vector search via sqlite-vec on the connection, scoped to room."""
+    import sqlite_vec
+
+    query_blob = sqlite_vec.serialize_float32(normalize_embedding(query_vec))
+    rows = conn.execute(
+        """\
+        SELECT mv.memory_id, 1.0 - mv.distance AS score
+        FROM memories_vec mv
+        WHERE mv.embedding MATCH ?
+          AND mv.k = ?
+          AND mv.room_id = ?
+        ORDER BY mv.distance ASC
+        """,
+        (query_blob, k, room_id),
+    ).fetchall()
+    return [
+        Hit(memory_id=str(row[0]), score=row[1], rank=i + 1)
+        for i, row in enumerate(rows)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -133,29 +156,18 @@ class Layer4Retriever:
     Two-phase operation:
 
     1. **Placement** (write path): memories are embedded and scored
-       against room centroids.  The FIT/NEW decision uses
-       :class:`PlacementConfig` knobs — no numeric literals.  Room
-       centroids are updated as normalized means of member embeddings.
-
+       against room centroids.
     2. **Routing** (read path): query embedding is scored against room
        centroids; the best-scoring room is selected and vector search
        is scoped to that room only.
-
-    Placement is triggered lazily on the first :meth:`__call__` if
-    :meth:`place_all` has not already been called.  Subsequent calls
-    are idempotent.
-
-    Routing-stage latency is accumulated in :attr:`routing_seconds`
-    and reset by :meth:`reset_routing_seconds`.
 
     Conforms to :class:`~eval.metrics.RetrievalCallable`.
 
     Args:
         provider: Embedding model for encoding queries and document
             content.
-        store: Open memory store.
-        config: Placement configuration.  Defaults to a
-            :class:`PlacementConfig` with documented starting guesses.
+        store: Open memory store (spatial, with direct connection access).
+        config: Placement configuration.
         k: Default number of results per query.
         scope: Optional room-level scoping override.
     """
@@ -164,16 +176,11 @@ class Layer4Retriever:
     _store: MemoryStore
     _config: PlacementConfig
     _k: int
-    _scope: Scope | None
+    _scope: dict | None
     _placed: bool
 
     routing_seconds: float
-    """Accumulated routing-stage latency in seconds.
-
-    Reset at the start of each eval batch via
-    :meth:`reset_routing_seconds`.  Mean routing latency for a run is
-    ``routing_seconds / num_queries``.
-    """
+    """Accumulated routing-stage latency."""
 
     def __init__(
         self,
@@ -182,7 +189,7 @@ class Layer4Retriever:
         config: PlacementConfig | None = None,
         *,
         k: int = 10,
-        scope: Scope | None = None,
+        scope: dict | None = None,
     ) -> None:
         self._provider = provider
         self._store = store
@@ -199,39 +206,23 @@ class Layer4Retriever:
         pair: QAPair,
         *,
         k: int | None = None,
-        scope: Scope | None = None,
+        scope: dict | None = None,
     ) -> list[Hit]:
-        """Route query to the best room, then search within that room.
-
-        If placement has not yet been performed, :meth:`place_all` is
-        called first (placement runs once per instance, guarded by
-        :attr:`._placed`).  Query embedding is scored against
-        room centroids; the best-scoring room is selected and a
-        room-scoped vector search is executed.
-
-        Args:
-            pair: QA pair (``question`` field is used as the query).
-            k: Override default top-k.
-            scope: Override default scoping.
-
-        Returns:
-            Ranked hits scoped to the selected room.
-        """
+        """Route query to the best room, then search within that room."""
         top_k = k if k is not None else self._k
         effective_scope = scope if scope is not None else self._scope
 
-        # Lazy placement on first call
         if not self._placed:
             self.place_all()
 
-        query_emb = self._provider.embed_query([pair["question"]])[0]
+        # --- embed query ---
+        query_emb = _sync_call(self._provider.embed_query, [pair["question"]])[0]
         normalized = normalize_embedding(query_emb)
 
-        # --- routing: score against room centroids -------------------------
+        # --- routing -------------------------------------------------------
         t0 = time.monotonic()
 
         if effective_scope and effective_scope.get("room_id"):
-            # Explicit scope override — use it directly
             selected_room_id = effective_scope["room_id"]
         else:
             selected_room_id = self._route(normalized)
@@ -241,43 +232,37 @@ class Layer4Retriever:
         if selected_room_id is None:
             return []
 
-        # --- scoped vector search ------------------------------------------
-        return self._store.search_vectors(
-            normalized,
-            k=top_k,
-            scope={"room_id": selected_room_id},
-        )
+        # --- room-scoped vector search ---
+        return _run_vec_search(self._store.conn, normalized, top_k, selected_room_id)
+
+    # -- Routing -----------------------------------------------------------
+
+    def _route(self, query_embedding: list[float]) -> str | None:
+        """Score query against room centroids and select the best room."""
+        rooms = self._store.rooms_of()
+        best_sim = -1.0
+        best_room_id = None
+
+        for room in rooms:
+            if room.centroid is None:
+                continue
+            sim = _cosine_similarity(query_embedding, room.centroid)
+            if sim > best_sim:
+                best_sim = sim
+                best_room_id = room.room_id
+
+        return best_room_id
 
     # -- Placement ---------------------------------------------------------
 
     def place_all(self) -> dict[str, str]:
         """Place all store memories into rooms using centroid FIT/NEW logic.
 
-        Iterates memories in insertion order (by rowid).  For each
-        memory:
-
-        1. Compute cosine similarity against all existing room centroids.
-        2. If max similarity >= :attr:`PlacementConfig.room_fit_threshold`,
-           assign the memory to that room (FIT) and update the centroid.
-        3. If the memory is far enough from all rooms
-           (distance >= :attr:`PlacementConfig.new_room_min_distance`),
-           create a new room (NEW) with the memory's embedding as the
-           initial centroid.
-        4. If between thresholds (too close for a new room but below
-           the FIT threshold), assign to the closest room anyway.
-
-        The method re-decides every memory against the CURRENT stored
-        centroids and MAY REASSIGN rooms when centroids have drifted
-        (e.g. after a prior call shifted members).  Placement is
-        deterministic only for the same write order on a FRESH store
-        (no pre-existing rooms) — that invariant is tested and holds.
-
         Returns:
-            Mapping from memory store ids to assigned room ids.
+            Mapping from memory ids to assigned room ids.
         """
-        # Collect all memories in insertion order.
         rows = self._store.conn.execute(
-            "SELECT rowid, room_id, content, embedding FROM memories ORDER BY rowid"
+            "SELECT memory_id, room_id, content, embedding FROM memories ORDER BY rowid"
         ).fetchall()
 
         if not rows:
@@ -291,50 +276,49 @@ class Layer4Retriever:
         def _parse_emb(blob: bytes) -> list[float]:
             return list(struct.unpack(f"<{dim}f", blob))
 
-        # Existing room embeddings cache (room_id -> list of embeddings).
-        # We track embeddings per room for centroid updates.
         room_embeddings: dict[str, list[list[float]]] = {}
         room_centroids: dict[str, list[float]] = {}
         assignment: dict[str, str] = {}
 
-        # Pre-load existing rooms' embeddings and centroids.
         existing_rooms = self._store.rooms_of()
 
-        # Seed room_counter past existing room ids so re-placement
-        # never reuses an id and clobbers an existing room via upsert.
-        room_counter: int = max(
+        room_counter = max(
             (
-                int(room["room_id"].split("_")[-1])
+                int(room.room_id.split("_")[-1])
                 for room in existing_rooms
-                if room["room_id"].startswith("room_")
-                and room["room_id"].split("_")[-1].isdigit()
+                if room.room_id.startswith("room_")
+                and room.room_id.split("_")[-1].isdigit()
             ),
             default=0,
         )
 
         for room in existing_rooms:
-            rid = room["room_id"]
-            if room["centroid"] is not None:
-                room_centroids[rid] = room["centroid"]
-                # Load member embeddings for centroid updates.
+            rid = room.room_id
+            if room.centroid is not None:
+                room_centroids[rid] = list(room.centroid)
                 member_rows = self._store.conn.execute(
                     "SELECT embedding FROM memories WHERE room_id = ?",
                     (rid,),
                 ).fetchall()
                 room_embeddings[rid] = [_parse_emb(r[0]) for r in member_rows if r[0]]
             else:
-                room_centroids[rid] = []
-                room_embeddings[rid] = []
-
-        # Track which rooms we created (so we can delete empty ones).
-        created_rooms: set[str] = set()
+                # Room exists but has no centroid yet — compute from
+                # existing memories so that pre-seeded rooms are respected.
+                member_rows = self._store.conn.execute(
+                    "SELECT embedding FROM memories WHERE room_id = ?",
+                    (rid,),
+                ).fetchall()
+                room_embeddings[rid] = [_parse_emb(r[0]) for r in member_rows if r[0]]
+                if room_embeddings[rid]:
+                    room_centroids[rid] = _mean_embedding(room_embeddings[rid])
+                else:
+                    room_centroids[rid] = []
 
         for row in rows:
-            memory_id: str = str(row[0])
-            content: str = row[2]
+            memory_id = str(row[0])
+            content = row[2]
             embedding = _parse_emb(row[3])
 
-            # Determine placement: FIT or NEW.
             decision, target_room = self._decide_placement(
                 embedding, room_centroids, room_embeddings
             )
@@ -342,7 +326,6 @@ class Layer4Retriever:
             if decision == "new":
                 room_counter += 1
                 room_id = f"room_{room_counter:04d}"
-                # Generate room name from content prefix.
                 name_words = content.split()[:4]
                 room_name = (
                     " ".join(name_words) if name_words else f"Room {room_counter}"
@@ -360,56 +343,43 @@ class Layer4Retriever:
                 )
                 room_centroids[room_id] = embedding[:]
                 room_embeddings[room_id] = [embedding]
-                created_rooms.add(room_id)
                 target_room = room_id
             else:
-                # FIT — update room centroid.
                 assert target_room is not None
                 room_embeddings[target_room].append(embedding)
                 new_centroid = _mean_embedding(room_embeddings[target_room])
                 room_centroids[target_room] = new_centroid
 
-                # Update room centroid in store.
-                existing = next(
-                    (r for r in existing_rooms if r["room_id"] == target_room),
-                    None,
-                )
-                room_record = (
-                    existing
-                    if existing is not None
-                    else Room(
+                self._store.upsert_room(
+                    Room(
                         room_id=target_room,
                         name=target_room,
-                        centroid=new_centroid,
+                        centroid=list(new_centroid),
                         entry_memory_id=None,
                         visit_count=0,
                         last_visited=None,
                     )
                 )
-                room_record["centroid"] = new_centroid
-                self._store.upsert_room(room_record)
 
-            # Update memory room_id in store.
             self._store.conn.execute(
-                "UPDATE memories SET room_id = ? WHERE rowid = ?",
-                (target_room, int(memory_id)),
+                "UPDATE memories SET room_id = ? WHERE memory_id = ?",
+                (target_room, memory_id),
             )
-            # Update vec0 index room_id.
             self._store.conn.execute(
                 "UPDATE memories_vec SET room_id = ? WHERE memory_id = ?",
-                (target_room, int(memory_id)),
+                (target_room, memory_id),
             )
 
             assignment[memory_id] = target_room
 
         self._store.conn.commit()
 
-        # Remove any existing rooms that are now empty.
         for room in existing_rooms:
-            rid = room["room_id"]
-            count = self._store.memory_count(room_id=rid)
+            count = self._store.memory_count(room_id=room.room_id)
             if count == 0:
-                self._store.conn.execute("DELETE FROM rooms WHERE room_id = ?", (rid,))
+                self._store.conn.execute(
+                    "DELETE FROM rooms WHERE room_id = ?", (room.room_id,)
+                )
         self._store.conn.commit()
 
         self._placed = True
@@ -421,31 +391,15 @@ class Layer4Retriever:
         room_centroids: dict[str, list[float]],
         room_embeddings: dict[str, list[list[float]]],
     ) -> tuple[str, str | None]:
-        """Decide FIT or NEW for a memory embedding.
-
-        Uses :attr:`PlacementConfig` knobs — no numeric literals.
-
-        Args:
-            embedding: The memory's embedding vector.
-            room_centroids: Current room centroids.
-            room_embeddings: Current room member embeddings.
-
-        Returns:
-            Tuple of decision (``"fit"`` / ``"new"``) and target room id
-            (for ``"fit"``) or ``None`` (for ``"new"``).
-        """
+        """Decide FIT or NEW for a memory embedding."""
         active_rooms = {
-            rid: centroid
-            for rid, centroid in room_centroids.items()
-            if centroid  # skip rooms with no centroid
+            rid: centroid for rid, centroid in room_centroids.items() if centroid
         }
 
         if not active_rooms:
             return ("new", None)
 
-        # Check room size limit.
         if self._config.room_max_size > 0:
-            # Filter to rooms that haven't reached max size.
             eligible = {
                 rid: centroid
                 for rid, centroid in active_rooms.items()
@@ -455,9 +409,8 @@ class Layer4Retriever:
                 return ("new", None)
             active_rooms = eligible
 
-        # Find closest room by cosine similarity.
-        best_sim: float = -1.0
-        best_room: str | None = None
+        best_sim = -1.0
+        best_room = None
 
         for rid, centroid in active_rooms.items():
             sim = _cosine_similarity(embedding, centroid)
@@ -468,53 +421,20 @@ class Layer4Retriever:
         if best_room is None:
             return ("new", None)
 
-        # --- FIT gate (from config) ---------------------------------------
         if best_sim >= self._config.room_fit_threshold:
             return ("fit", best_room)
 
-        # --- Distance check: far enough for a new room? --------------------
         cosine_distance = 1.0 - best_sim
         if cosine_distance >= self._config.new_room_min_distance:
             return ("new", None)
 
-        # Between thresholds — too close for a new room, FIT to closest.
         return ("fit", best_room)
 
-    # -- Routing -----------------------------------------------------------
-
-    def _route(self, query_embedding: list[float]) -> str | None:
-        """Score query against room centroids and select the best room.
-
-        Args:
-            query_embedding: Normalized query vector.
-
-        Returns:
-            Room id with the highest cosine similarity to the query,
-            or ``None`` if no rooms have centroids.
-        """
-        rooms = self._store.rooms_of()
-        best_sim: float = -1.0
-        best_room_id: str | None = None
-
-        for room in rooms:
-            if room["centroid"] is None:
-                continue
-            sim = _cosine_similarity(query_embedding, room["centroid"])
-            if sim > best_sim:
-                best_sim = sim
-                best_room_id = room["room_id"]
-
-        return best_room_id
+    # -- Properties --------------------------------------------------------
 
     def reset_routing_seconds(self) -> None:
-        """Reset accumulated routing latency to zero.
-
-        Call before a batch of queries to measure routing latency
-        for that batch.
-        """
+        """Reset accumulated routing latency to zero."""
         self.routing_seconds = 0.0
-
-    # -- Properties --------------------------------------------------------
 
     @property
     def provider(self) -> EmbeddingProvider:
@@ -529,7 +449,7 @@ class Layer4Retriever:
     @property
     def model_id(self) -> str:
         """The model id of the current provider."""
-        return self._provider.model_id()
+        return self._provider.model_id
 
     @property
     def config(self) -> PlacementConfig:

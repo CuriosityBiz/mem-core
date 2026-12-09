@@ -21,7 +21,6 @@ from typing import ClassVar
 
 import eval.bench_vector as bench
 import pytest
-from eval._store.types import EMBEDDING_DIM, Scope
 from eval.bench_vector import (
     RANK_AGREEMENT_THRESHOLD,
     RECALL_DIFF_THRESHOLD,
@@ -34,9 +33,9 @@ from eval.bench_vector import (
     row_ok,
     write_preamble,
 )
-from eval.embeddings import FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.metrics import DEFAULT_K
-from eval.store import MemoryStore
+from eval.spatial_store import MemoryStore
 
 # Tiny offline ladder: fast, deterministic, exercises every code path that
 # the real ladder (100/500/2000/5000) exercises.
@@ -44,11 +43,13 @@ _SIZES: tuple[int, ...] = (12, 24)
 _QUERIES = 2
 _REPEATS = 2
 
+DIM = 384
+
 
 @pytest.fixture
 def store() -> Generator[MemoryStore]:
     """In-memory store for a single test."""
-    s = MemoryStore(dim=EMBEDDING_DIM)
+    s = MemoryStore(dim=DIM)
     yield s
     s.close()
 
@@ -56,7 +57,7 @@ def store() -> Generator[MemoryStore]:
 @pytest.fixture
 def provider() -> FakeEmbedder:
     """Deterministic fake embedder (no network, no real model)."""
-    return FakeEmbedder(dim=EMBEDDING_DIM)
+    return FakeEmbedder(dim=DIM)
 
 
 @pytest.fixture
@@ -113,7 +114,7 @@ class TestFixture:
         self, provider: FakeEmbedder, fixture: BenchmarkFixture
     ) -> None:
         """Two independent builds produce identical contents and ids."""
-        with MemoryStore(dim=EMBEDDING_DIM) as other:
+        with MemoryStore(dim=DIM) as other:
             f2 = build_fixture(other, provider, _SIZES)
         f1 = fixture
         assert f1.rooms.keys() == f2.rooms.keys()
@@ -154,10 +155,9 @@ class TestBackendEquivalence:
             room = fixture.rooms[size]
             for idx in range(room.size):
                 emb = provider.embed([room.contents[idx]])[0]
-                scope: Scope = {"room_id": room.room_id}
-                vec0 = store.search_vectors(emb, k=DEFAULT_K, scope=scope)
-                exact = store.search_vectors_exact_scan(emb, k=DEFAULT_K, scope=scope)
-                assert [h["memory_id"] for h in vec0] == [h["memory_id"] for h in exact]
+                vec0 = store.search_vectors(emb, k=DEFAULT_K, scope=None)
+                exact = store.search_vectors_exact_scan(emb, k=DEFAULT_K, scope=None)
+                assert [h.memory_id for h in vec0] == [h.memory_id for h in exact]
 
 
 class TestBenchRoom:

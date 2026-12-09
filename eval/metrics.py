@@ -41,8 +41,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from eval._store.types import Hit
 from eval.qa_pairs import QAPair
+from tantu_core.types import Hit
 
 # ---------------------------------------------------------------------------
 # Defaults
@@ -107,7 +107,7 @@ def recall_at_k(
     if not relevant_ids:
         return 0.0
 
-    retrieved_in_top_k = {h["memory_id"] for h in hits[:k]}
+    retrieved_in_top_k = {h.memory_id for h in hits[:k]}
     hits_relevant = retrieved_in_top_k & relevant_ids
     return len(hits_relevant) / len(relevant_ids)
 
@@ -134,7 +134,7 @@ def first_reciprocal_rank(
         Reciprocal rank in ``(0, 1]``, or 0.0 if no relevant hit appears.
     """
     for i, hit in enumerate(hits):
-        if hit["memory_id"] in relevant_ids:
+        if hit.memory_id in relevant_ids:
             return 1.0 / (i + 1)
     return 0.0
 
@@ -392,9 +392,9 @@ def batch_eval(
 
         if content_lookup is not None:
             contents = [
-                content_lookup(h["memory_id"])
+                content_lookup(h.memory_id)
                 for h in hits
-                if content_lookup(h["memory_id"]) is not None
+                if content_lookup(h.memory_id) is not None
             ]
             total_tokens += tokens_loaded(contents)
 
@@ -418,9 +418,9 @@ def batch_eval(
         if content_lookup is not None and hits:
             tag_key = "abstention" if is_abstention else tag
             tag_contents = [
-                content_lookup(h["memory_id"])
+                content_lookup(h.memory_id)
                 for h in hits
-                if content_lookup(h["memory_id"]) is not None
+                if content_lookup(h.memory_id) is not None
             ]
             ability_data[tag_key].tokens += tokens_loaded(tag_contents)
 

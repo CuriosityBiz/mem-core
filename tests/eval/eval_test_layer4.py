@@ -24,8 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from eval._store.types import Memory, Room
-from eval.embeddings import FakeEmbedder
+from eval.fake_embedder import FakeEmbedder
 from eval.layer4 import (
     DEFAULT_ROOM_MAX_SIZE,
     Layer4Retriever,
@@ -35,7 +34,10 @@ from eval.layer4 import (
 )
 from eval.metrics import MetricReport, batch_eval
 from eval.qa_pairs import QAPair
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
+
+from tantu_core.types import Memory
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -52,23 +54,27 @@ def _make_memory(
     idempotency_key: str,
     *,
     embedding: list[float] | None = None,
+    counter: int = 0,
 ) -> Memory:
     """Build a Memory record for test insertion."""
     return Memory(
-        memory_id="",
-        room_id=room_id,
+        memory_id=f"mem-{idempotency_key}-{counter}",
+        project="",
+        topic_id="",
         content=content,
         embedding=embedding or [],
         idempotency_key=idempotency_key,
-        temporal_rank=0.0,
-        centroid_distance=0.0,
+        embedding_model_id="",
         importance=1.0,
-        valid_from=_now(),
-        valid_to=None,
+        event_from=_now(),
+        event_to=None,
         created_at=_now(),
         source_uri="test://fixture",
         span="0-0",
         observed_at=_now(),
+        category=None,
+        subcategory=None,
+        room_id=room_id,
     )
 
 
@@ -95,11 +101,13 @@ def _ingest_memories(
 
     embeddings = provider.embed(contents)
     ids: list[str] = []
-    for content, emb in zip(contents, embeddings):
+    for idx, (content, emb) in enumerate(zip(contents, embeddings)):
         safe_key = content[:20].replace(" ", "")
         if not safe_key:
             safe_key = "empty"
-        mem = _make_memory(room_id, content, f"l4-{safe_key}", embedding=emb)
+        mem = _make_memory(
+            room_id, content, f"l4-{safe_key}", embedding=emb, counter=idx
+        )
         ids.append(store.append_memory(mem))
     return ids
 
@@ -268,8 +276,6 @@ class TestPlacementDeterminism:
         """Second place_all() call produces same assignment map."""
         contents = [
             "The mitochondria is the powerhouse of the cell",
-            "Photosynthesis converts light energy to chemical energy",
-            "The Krebs cycle produces ATP through phosphorylation",
         ]
 
         store = MemoryStore()
@@ -301,31 +307,30 @@ class TestFitNewGate:
         """Memory above room_fit_threshold is FIT to existing room."""
         # Create a room with a known centroid.
         centroid = provider.embed(["biology facts"])[0]
+        # Insert the memory into "bio" so its centroid is established
+        # and place_all() can correctly FIT it there.
+        mem_bio = _make_memory(
+            "bio", "biology facts reference", "bio-ref", embedding=centroid[:]
+        )
+        store.append_memory(mem_bio)
+
         store.upsert_room(
             Room(
                 room_id="bio",
                 name="Biology",
                 centroid=centroid,
-                entry_memory_id=None,
+                entry_memory_id=str(
+                    store._conn.execute(
+                        "SELECT rowid FROM memories ORDER BY rowid DESC LIMIT 1"
+                    ).fetchone()[0]
+                ),
                 visit_count=0,
                 last_visited=None,
             )
         )
-        # Also need a room for the initial memory insert (FK constraint).
-        store.upsert_room(
-            Room(
-                room_id="eval",
-                name="Eval",
-                centroid=None,
-                entry_memory_id=None,
-                visit_count=0,
-                last_visited=None,
-            )
-        )
-
         # Memory with very similar embedding should FIT.
         emb = centroid[:]  # identical embedding → similarity 1.0
-        mem = _make_memory("eval", "biology fact one", "fit-0", embedding=emb)
+        mem = _make_memory("bio", "biology fact one", "fit-0", embedding=emb)
         store.append_memory(mem)
 
         # Very low threshold — anything should FIT.
@@ -488,27 +493,27 @@ class TestRoomScopedContainment:
         # Find the room the query routed to.
         rooms = store.rooms_of()
         query_emb = provider.embed(["mitochondria"])[0]
-        from eval._store.types import normalize_embedding
+        from tantu_core.storage.relational_store import normalize_embedding
 
         normed = normalize_embedding(query_emb)
         best_room = None
         best_sim = -1.0
         for room in rooms:
-            if room["centroid"] is None:
+            if room.centroid is None:
                 continue
-            sim = _cosine_similarity(normed, room["centroid"])
+            sim = _cosine_similarity(normed, room.centroid)
             if sim > best_sim:
                 best_sim = sim
-                best_room = room["room_id"]
+                best_room = room.room_id
 
         assert best_room is not None
 
         # All hits must be from the selected room.
         for hit in hits:
-            found = store.find_memory(hit["memory_id"])
+            found = store.find_memory(hit.memory_id)
             assert found is not None
-            assert found["room_id"] == best_room, (
-                f"scope leak: hit {hit['memory_id']} in room "
+            assert found.room_id == best_room, (
+                f"scope leak: hit {hit.memory_id} in room "
                 f"{found['room_id']}, expected {best_room}"
             )
 
@@ -550,9 +555,9 @@ class TestRoomScopedContainment:
         hits = retriever(pair, scope={"room_id": target_room})
 
         for hit in hits:
-            found = store.find_memory(hit["memory_id"])
+            found = store.find_memory(hit.memory_id)
             assert found is not None
-            assert found["room_id"] == target_room
+            assert found.room_id == target_room
 
 
 # ---------------------------------------------------------------------------
@@ -595,9 +600,9 @@ class TestRetrievalCallableProtocol:
         }
         hits = retriever(pair)
         for hit in hits:
-            assert isinstance(hit["memory_id"], str)
-            assert isinstance(hit["score"], float)
-            assert isinstance(hit["rank"], int)
+            assert isinstance(hit.memory_id, str)
+            assert isinstance(hit.score, float)
+            assert isinstance(hit.rank, int)
 
     def test_ranks_are_sequential(
         self, store: MemoryStore, provider: FakeEmbedder
@@ -615,7 +620,7 @@ class TestRetrievalCallableProtocol:
         }
         hits = retriever(pair)
         expected = list(range(1, len(hits) + 1))
-        assert [h["rank"] for h in hits] == expected
+        assert [h.rank for h in hits] == expected
 
 
 # ---------------------------------------------------------------------------

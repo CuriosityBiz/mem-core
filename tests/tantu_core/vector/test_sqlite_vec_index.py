@@ -82,7 +82,7 @@ def _make_memory(
         embedding=embedding or [0.1] * _DIM,
         idempotency_key=idempotency_key,
         embedding_model_id="fake-0",
-        valid_from=datetime.now(UTC).isoformat(),
+        event_from=datetime.now(UTC).isoformat(),
         created_at=datetime.now(UTC).isoformat(),
     )
 
@@ -462,8 +462,10 @@ class TestRebuildUpgrade:
                 vec_idx._conn.execute(
                     "INSERT OR IGNORE INTO memories "
                     "(memory_id, project, topic_id, content, embedding, "
-                    "idempotency_key, embedding_model_id, valid_from, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "idempotency_key, embedding_model_id, source_uri, span, "
+                    "observed_at, importance, event_from, event_to, "
+                    "created_at, category, sub_category, room_id, expired_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         mid,
                         "proj-x",
@@ -472,8 +474,17 @@ class TestRebuildUpgrade:
                         blob,
                         f"idem-{mid}",
                         "fake-0",
+                        None,
+                        None,
+                        None,
+                        1.0,
+                        None,  # event_from — NULL per spec 2.1
+                        "2025-01-01T00:00:00+00:00",  # event_to
                         "2025-01-01T00:00:00+00:00",
-                        "2025-01-01T00:00:00+00:00",
+                        None,
+                        None,
+                        "",
+                        None,  # expired_at
                     ),
                 )
             vec_idx._conn.commit()

@@ -80,12 +80,14 @@ class RetrievalConfig(BaseModel):
 
     Attributes:
         k: Default number of results to return from retrieval.
-        fetch_max_chars: Maximum characters for ``tantu_fetch`` output
-            (``None`` = no truncation).
+        fetch_max_chars: Maximum content characters per fetched memory
+            (``None`` = no per-memory limit).
+        fetch_history_max_chars: Maximum characters in the full history response.
     """
 
     k: int = Field(ge=1)
     fetch_max_chars: int | None = None
+    fetch_history_max_chars: int = Field(default=16_384, ge=2048)
 
 
 class VectorIndexConfig(BaseModel):

@@ -18,8 +18,10 @@ import math
 import sqlite3
 import struct
 import typing
+from collections import deque
 from collections.abc import Generator
 from pathlib import Path
+from typing import Literal, NamedTuple
 
 import sqlite_vec  # type: ignore[import-untyped]
 
@@ -30,6 +32,30 @@ if typing.TYPE_CHECKING:
     from tantu_core.ports import LexicalIndex, VectorIndex
 
 _LOG = logging.getLogger(__name__)
+
+_HISTORY_MAX_ENTRIES = 128
+_FIND_STRANDS_FOR = """\
+SELECT strand_id, source_id, target_id FROM strands
+WHERE source_id = ? AND link_type = ?
+UNION ALL
+SELECT strand_id, source_id, target_id FROM strands
+WHERE target_id = ? AND link_type = ? AND source_id <> ?
+ORDER BY strand_id
+"""
+
+
+class HistoryEntry(NamedTuple):
+    memory: Memory
+    direction: Literal["anchor", "predecessor", "successor"]
+    strand_id: str | None
+
+
+class SupersedesHistory(NamedTuple):
+    entries: list[HistoryEntry]
+    dangling: list[tuple[str, str]]
+    dangling_count: int
+    truncated: bool
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -263,9 +289,9 @@ class RelationalStore:
                 memory_id, project, topic_id, content,
                 embedding, idempotency_key, embedding_model_id,
                 source_uri, span, observed_at,
-                importance, valid_from, valid_to,
-                created_at, category, sub_category, room_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                importance, event_from, event_to,
+                created_at, category, sub_category, room_id, expired_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(idempotency_key) DO NOTHING
             """,
             (
@@ -280,16 +306,31 @@ class RelationalStore:
                 memory.span,
                 memory.observed_at,
                 memory.importance,
-                memory.valid_from,
-                memory.valid_to,
+                memory.event_from,
+                memory.event_to,  # event_to — pass memory's value
                 memory.created_at,
                 memory.category,
                 memory.subcategory,
                 memory.room_id,
+                memory.expired_at,  # expired_at — pass memory's value
             ),
         )
 
         if cursor.rowcount > 0:
+            # Track occurrence in the same transaction as the memory INSERT.
+            self._conn.execute(
+                """\
+                INSERT OR IGNORE INTO occurrences
+                    (memory_id, project, source_uri, observed_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    memory.memory_id,
+                    memory.project,
+                    memory.source_uri,
+                    memory.observed_at,
+                ),
+            )
             if not self._in_tx:
                 self._conn.commit()
             return memory.memory_id
@@ -312,6 +353,22 @@ class RelationalStore:
         # reads as if it might undo unrelated work, which it can't.
         # Inside tx() (_in_tx) the outer owner controls the boundary and
         # its exit-commit closes this transaction — skip our own.
+        #
+        # Occurrence INSERT runs on the conflict path too, **before** the
+        # commit guard, in the same transaction as the memory INSERT.
+        self._conn.execute(
+            """\
+            INSERT OR IGNORE INTO occurrences
+                (memory_id, project, source_uri, observed_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                memory.memory_id,
+                memory.project,
+                memory.source_uri,
+                memory.observed_at,
+            ),
+        )
         if not self._in_tx:
             self._conn.commit()
 
@@ -406,8 +463,8 @@ class RelationalStore:
             """\
             SELECT memory_id, project, topic_id, content, embedding,
                    idempotency_key, embedding_model_id, source_uri,
-                   span, observed_at, importance, valid_from, valid_to,
-                   created_at, category, sub_category, room_id
+                   span, observed_at, importance, event_from, event_to,
+                   created_at, category, sub_category, room_id, expired_at
             FROM memories
             WHERE memory_id = ?
             """,
@@ -432,12 +489,13 @@ class RelationalStore:
             span=row[8],
             observed_at=row[9],
             importance=row[10],
-            valid_from=row[11],
-            valid_to=row[12],
+            event_from=row[11] if row[11] is not None else None,  # DB NULL → None
+            event_to=row[12],  # event_to
             created_at=row[13],
             category=row[14],
             subcategory=row[15],
             room_id=row[16],
+            expired_at=row[17] if row[17] is not None else None,
         )
 
     # -- Port: upsert_room -----------------------------------------------
@@ -507,19 +565,32 @@ class RelationalStore:
     # -- Extra: counts (sanctioned per 1.15 spec) -------------------------
 
     def counts(self) -> dict[str, int]:
-        """Return row counts for the three core tables.
+        """Return row counts for the core tables.
 
         Convenience method for the CLI status command — performs
-        three ``COUNT(*)`` queries against ``memories``, ``topics``,
-        and ``strands``.
+        ``COUNT(*)`` queries against ``memories``, ``topics``,
+        ``strands``, and ``occurrences``.
 
         Returns:
-            ``{"memories": N, "topics": N, "strands": N}``.
+            ``{"memories": N, "topics": N, "strands": N, "occurrences": N}``.
         """
         mem_count = self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         topic_count = self._conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
         strand_count = self._conn.execute("SELECT COUNT(*) FROM strands").fetchone()[0]
-        return {"memories": mem_count, "topics": topic_count, "strands": strand_count}
+        occ_count = (
+            self._conn.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]
+            if self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name='occurrences'"
+            ).fetchone()
+            else 0
+        )
+        return {
+            "memories": mem_count,
+            "topics": topic_count,
+            "strands": strand_count,
+            "occurrences": occ_count,
+        }
 
     # -- Extra: add_strand (sanctioned per 1.17) --------------------------
 
@@ -547,6 +618,67 @@ class RelationalStore:
             self._add_strand, strand_id, source_id, target_id, link_type, weight
         )
 
+    async def find_strands_for(
+        self, memory_id: str, link_type: str
+    ) -> list[tuple[str, str, str]]:
+        """Return (strand_id, source_id, target_id) for typed incident strands."""
+        return await asyncio.to_thread(
+            lambda: list(self._find_strands_for(memory_id, link_type))
+        )
+
+    def _find_strands_for(
+        self, memory_id: str, link_type: str
+    ) -> Generator[tuple[str, str, str]]:
+        cursor = self._conn.execute(
+            _FIND_STRANDS_FOR, (memory_id, link_type, memory_id, link_type, memory_id)
+        )
+        with contextlib.closing(cursor):
+            yield from cursor
+
+    async def find_supersedes_history(self, memory_id: str) -> SupersedesHistory | None:
+        """Walk both directions in BFS order, taking incident edges by strand ID."""
+        return await asyncio.to_thread(self._find_supersedes_history, memory_id)
+
+    def _find_supersedes_history(self, memory_id: str) -> SupersedesHistory | None:
+        anchor = self._find_memory(memory_id)
+        if anchor is None:
+            return None
+        entries = [HistoryEntry(anchor, "anchor", None)]
+        dangling: list[tuple[str, str]] = []
+        dangling_count = 0
+        seen = {memory_id}
+        queue = deque([memory_id])
+        while queue:
+            current_id = queue.popleft()
+            with contextlib.closing(
+                self._find_strands_for(current_id, "supersedes")
+            ) as strands:
+                for strand_id, source_id, target_id in strands:
+                    outgoing = source_id == current_id
+                    neighbor_id = target_id if outgoing else source_id
+                    if neighbor_id in seen:
+                        continue
+                    memory = self._find_memory(neighbor_id)
+                    if memory is None:
+                        dangling_count += 1
+                        if len(dangling) < _HISTORY_MAX_ENTRIES:
+                            dangling.append((strand_id, neighbor_id))
+                    elif len(entries) == _HISTORY_MAX_ENTRIES:
+                        return SupersedesHistory(
+                            entries, dangling, dangling_count, True
+                        )
+                    else:
+                        entries.append(
+                            HistoryEntry(
+                                memory,
+                                "predecessor" if outgoing else "successor",
+                                strand_id,
+                            )
+                        )
+                        seen.add(neighbor_id)
+                        queue.append(neighbor_id)
+        return SupersedesHistory(entries, dangling, dangling_count, False)
+
     def _add_strand(
         self,
         strand_id: str,
@@ -563,6 +695,49 @@ class RelationalStore:
             VALUES (?, ?, ?, ?, ?)
             """,
             (strand_id, source_id, target_id, link_type, weight),
+        )
+        if not self._in_tx:
+            self._conn.commit()
+
+    # -- Extra: add_occurrence (sanctioned per 2.3) -------------------------
+
+    async def add_occurrence(
+        self,
+        memory_id: str,
+        project: str,
+        source_uri: str | None,
+        observed_at: str | None,
+    ) -> None:
+        """Insert an occurrence with idempotent guard.
+
+        Uses ``INSERT OR IGNORE`` on the unique index so that
+        replaying the same occurrence is a no-op.
+
+        Args:
+            memory_id: Content-derived memory identifier (FK → memories).
+            project: Project scope.
+            source_uri: Source of this observation.
+            observed_at: When first observed.
+        """
+        await asyncio.to_thread(
+            self._add_occurrence, memory_id, project, source_uri, observed_at
+        )
+
+    def _add_occurrence(
+        self,
+        memory_id: str,
+        project: str,
+        source_uri: str | None,
+        observed_at: str | None,
+    ) -> None:
+        """Sync add_occurrence implementation."""
+        self._conn.execute(
+            """\
+            INSERT OR IGNORE INTO occurrences
+                (memory_id, project, source_uri, observed_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (memory_id, project, source_uri, observed_at),
         )
         if not self._in_tx:
             self._conn.commit()
@@ -587,8 +762,8 @@ class RelationalStore:
             """\
             SELECT memory_id, project, topic_id, content, embedding,
                    idempotency_key, embedding_model_id, source_uri,
-                   span, observed_at, importance, valid_from, valid_to,
-                   created_at, category, sub_category, room_id
+                   span, observed_at, importance, event_from, event_to,
+                   created_at, category, sub_category, room_id, expired_at
             FROM memories
             """
         ).fetchall()
@@ -610,12 +785,14 @@ class RelationalStore:
                     span=row[8],
                     observed_at=row[9],
                     importance=row[10],
-                    valid_from=row[11],
-                    valid_to=row[12],
+                    # event_from — DB NULL → None
+                    event_from=(row[11] if row[11] is not None else None),
+                    event_to=row[12],  # event_to
                     created_at=row[13],
                     category=row[14],
                     subcategory=row[15],
                     room_id=row[16],
+                    expired_at=row[17] if row[17] is not None else None,
                 )
             )
         return result
@@ -653,6 +830,24 @@ class RelationalStore:
         """Sync list_strands implementation."""
         rows = self._conn.execute(
             "SELECT source_id, target_id, link_type, weight FROM strands"
+        ).fetchall()
+        return [(row[0], row[1], row[2], row[3]) for row in rows]
+
+    # -- Extra: list_occurrences (sanctioned per 2.3) ----------------------
+
+    def list_occurrences(
+        self,
+    ) -> list[tuple[str, str, str | None, str | None]]:
+        """Return all occurrences in the store.
+
+        Bulk reader — sanctioned for exchange export.  Each occurrence
+        is returned as a 4-tuple ``(memory_id, project, source_uri, observed_at)``.
+
+        Returns:
+            List of occurrence tuples.
+        """
+        rows = self._conn.execute(
+            "SELECT memory_id, project, source_uri, observed_at FROM occurrences"
         ).fetchall()
         return [(row[0], row[1], row[2], row[3]) for row in rows]
 

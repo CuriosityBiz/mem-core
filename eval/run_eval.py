@@ -21,41 +21,48 @@ no gate, metrics additionally stratified per ``answer_model_family``
 placement write-cost measurement (layer-4 ``place_all`` measured on a
 fresh store fed the same corpus).
 
+Core variants (segment 2.5.1): ``--variant hybrid --variant +as-of``
+run on a ``tantu_core`` ``LocalSearch`` built from the corpus
+(records may carry an ``event_from`` ISO field) — ``hybrid`` is the
+no-temporal-filter baseline, ``+as-of`` applies the per-question
+``as_of`` from the ``--as-of`` sidecar (fake-embedder smoke support;
+real slice runs belong to segment 2.6)::
+
+    python -m eval.run_eval --model fake --variant hybrid \
+        --variant +as-of --as-of data/as_of.json \
+        --dataset data/qa.json --corpus data/corpus.json
+
 Embedding model: pass one of :data:`_MODEL_REGISTRY`'s short names via
 ``--model``.  When ``--model`` is omitted the pinned default
 :data:`DEFAULT_MODEL` is used.  The pin (and its evidence — the real
 model-comparison section in ``eval/RESULTS.md``, segment 0.16) applies
-to every Phase-0 layer run; the tantu_core default stays 384d until a
-separate follow-up flips it.
+to every Phase-0 layer run; the tantu_core default stays 384d.
 
 Local fixture files (``eval/data/test_*.json``) are git-ignored and serve
 as development conveniences only; they are not present on a fresh clone.
 
-No tantu_core imports — standalone eval module.
+Migration note (segment 2.0): eval now imports tantu_core (ports, types,
+RelationalStore).  The Phase-0 standalone rule is superseded by the
+eval-on-SRC migration.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, overload
 
-from eval._store.types import (
-    EMBEDDING_DIM,
-    Hit,
-    Memory,
-    Room,
-)
-from eval.embeddings import (
-    EmbeddingProvider,
-    FakeEmbedder,
-    SentenceTransformersProvider,
-)
-from eval.layer1 import Layer1Retriever
+from eval.adapter_longmemeval import append_records, open_lmes_store
+from eval.fake_embedder import FakeEmbedder
+from eval.layer1 import Layer1Retriever, _sync_call
 from eval.layer2 import Layer2Retriever
 from eval.layer3 import Layer3Retriever, Reranker, SentenceTransformersReranker
 from eval.layer4 import Layer4Retriever
@@ -64,7 +71,79 @@ from eval.layer6 import Layer6Retriever
 from eval.layer7 import Layer7Retriever
 from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
-from eval.store import MemoryStore
+from eval.room import Room
+from eval.spatial_store import MemoryStore
+from tantu_core.config import EmbeddingPreset
+from tantu_core.embedding.fake_provider import FakeEmbedder as CoreFakeEmbedder
+from tantu_core.embedding.sentence_transformers_provider import (
+    SentenceTransformersProvider,
+)
+from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
+from tantu_core.ports import EmbeddingProvider
+from tantu_core.search import LocalSearch
+from tantu_core.storage.relational_store import RelationalStore
+from tantu_core.types import Hit, Memory
+
+# ---------------------------------------------------------------------------
+# Typed retriever dispatch
+# ---------------------------------------------------------------------------
+
+
+@overload
+def _make_retriever(
+    variant_name: Literal["layer1"],
+    retriever_cls: type[Layer1Retriever],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = ...,
+) -> Layer1Retriever: ...
+
+
+@overload
+def _make_retriever(
+    variant_name: Literal["layer2"],
+    retriever_cls: type[Layer2Retriever],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = ...,
+) -> Layer2Retriever: ...
+
+
+@overload
+def _make_retriever(
+    variant_name: Literal["layer3"],
+    retriever_cls: type[Layer3Retriever],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = ...,
+) -> Layer3Retriever: ...
+
+
+def _make_retriever(
+    variant_name: str,
+    retriever_cls: Callable[..., object],
+    provider: EmbeddingProvider,
+    store: MemoryStore,
+    *,
+    k: int,
+    reranker: Reranker | None = None,
+) -> object:
+    """Create a retriever instance with type-safe dispatch.
+
+    Auto-wires SentenceTransformersReranker for layer3 with an ST provider.
+    """
+    if variant_name == "layer3" and reranker is None:
+        if isinstance(provider, SentenceTransformersProvider):
+            reranker = SentenceTransformersReranker(cache_folder=ST_CACHE_DIR)
+        return retriever_cls(provider, store, reranker, k=k)
+    return retriever_cls(provider, store, k=k)
+
 
 # ---------------------------------------------------------------------------
 # Default model pin (Phase-0 layer runs)
@@ -74,15 +153,13 @@ DEFAULT_MODEL: str = "mxbai-embed-large-v1"
 """Embedding model pinned for every Phase-0 layer run.
 
 Evidence: the real-dataset model comparison sections in
-``eval/RESULTS.md`` (segment 0.16, 17 QA pairs / 105-doc corpus,
-k=3) — ``mxbai-embed-large-v1`` has the best recall@k and mrr on the
+``eval/RESULTS.md`` (segment 0.16, 17 QA pairs / 105-doc corpus, k=3)
+— ``mxbai-embed-large-v1`` has the best recall@k and mrr on the
 leading variants (layer1 0.5882 / 0.6373, layer2 0.5588 / 0.6373)
 versus ``all-MiniLM-L6-v2`` (0.4706 / 0.5490) and
 ``snowflake-arctic-embed-m`` (0.0588 vector-only; only competitive
 behind the layer3 reranker, 0.5000).  This pins only the eval-harness
-runner's ``--model`` default; ``EMBEDDING_DIM`` (384) in
-``eval/_store/types.py`` still carries the old 384d default and is a
-reported follow-up.
+runner's ``--model`` default.
 """
 
 ST_CACHE_DIR: str = str(
@@ -99,18 +176,36 @@ instead; the dir is user-local, git-ignored, and shared across runs.
 # ---------------------------------------------------------------------------
 
 _MODEL_REGISTRY: dict[str, tuple[str, int]] = {
-    "fake": ("fake", EMBEDDING_DIM),
+    "fake": ("fake", 384),
     "all-MiniLM-L6-v2": ("sentence-transformers/all-MiniLM-L6-v2", 384),
     "snowflake-arctic-embed-m": ("snowflake/snowflake-arctic-embed-m", 768),
-    "embeddinggemma-300m": ("google/embeddinggemma-300m", 768),
+    "embeddinggemma-300m": ("google/embeddinggemma-300m", 1024),
     "mxbai-embed-large-v1": ("mixedbread-ai/mxbai-embed-large-v1", 1024),
 }
 """Mapping of model short names to (sentence-transformers id, embedding dimension).
 
-``fake`` selects :class:`~eval.embeddings.FakeEmbedder` (test-only).
-All other names select :class:`~eval.embeddings.SentenceTransformersProvider`
+``fake`` selects :class:`~eval.fake_embedder.FakeEmbedder` (test-only).
+All other names select :class:`~tantu_core.embedding.SentenceTransformersProvider`
 with the full id as ``model_name``.
 """
+
+# Per-model query prefixes.  sentence-transformers does not auto-apply
+# these on plain encode() — the harness must prepend them.
+_QUERY_PREFIXES: dict[str, str] = {
+    "mixedbread-ai/mxbai-embed-large-v1": (
+        "Represent this sentence for searching relevant passages: "
+    ),
+    "snowflake/snowflake-arctic-embed-m": (
+        "Represent this sentence for searching relevant passages: "
+    ),
+    "google/embeddinggemma-300m": "task: search result | query: ",
+}
+
+
+def _model_query_prefix(model_id: str) -> str:
+    """Return the query prefix for a given model id."""
+    return _QUERY_PREFIXES.get(model_id, "")
+
 
 # ---------------------------------------------------------------------------
 # Variant registry — name → retriever constructor
@@ -129,6 +224,33 @@ _VARIANT_REGISTRY: dict[str, type] = {
 
 Values must be retriever classes accepting ``(provider, store, *, k, scope)``
 and conforming to :class:`~eval.metrics.RetrievalCallable`.
+
+Two pseudo-variants bypass the registry and run on a ``tantu_core``
+``LocalSearch`` (see :data:`_CORE_VARIANTS`): the ``hybrid`` baseline
+and the ``+as-of`` temporal variant (segment 2.5.1 — smoke support;
+real slice runs belong to 2.6).
+"""
+
+# ---------------------------------------------------------------------------
+# Core variants — tantu_core LocalSearch (hybrid / +as-of)
+# ---------------------------------------------------------------------------
+
+_CORE_VARIANTS: dict[str, str] = {
+    "hybrid": (
+        "tantu_core LocalSearch — vector+FTS legs, RRF fusion, no temporal filter"
+    ),
+    "+as-of": (
+        "same store and fusion as hybrid, plus the per-question as_of "
+        "temporal filter (requires --as-of sidecar)"
+    ),
+}
+"""Registry-exempt variants built flag-wise (segment 2.5.1).
+
+The sync spatial layers (1-7) cannot take ``as_of`` — the temporal
+gate lives in ``tantu_core.search.LocalSearch``.  These variants build
+a fresh ``RelationalStore`` + ``LocalSearch`` from the corpus (with
+optional ``event_from`` fields) instead of running a registry class
+on the eval ``MemoryStore``.
 """
 
 # ---------------------------------------------------------------------------
@@ -312,6 +434,8 @@ def _measure_placement(
     corpus_path: Path,
     provider: EmbeddingProvider,
     dim: int,
+    *,
+    model_id: str = "",
 ) -> PlacementCost:
     """Measure layer-4 placement cost on a fresh store (PARKED 0.10).
 
@@ -321,7 +445,7 @@ def _measure_placement(
     """
     placement_store = MemoryStore(dim=dim)
     try:
-        _ingest_corpus(corpus_path, provider, placement_store)
+        _ingest_corpus(corpus_path, provider, placement_store, model_id=model_id)
         retriever = Layer4Retriever(provider, placement_store)
         t0 = time.monotonic()
         assignment = retriever.place_all()
@@ -336,6 +460,228 @@ def _measure_placement(
 
 
 # ---------------------------------------------------------------------------
+# Core variants — corpus ingestion onto tantu_core + LocalSearch
+# ---------------------------------------------------------------------------
+
+
+def _load_as_of_sidecar(path: Path, qa_pairs: list[QAPair]) -> dict[str, str]:
+    """Load the ``as_of`` sidecar and join it to *qa_pairs* by question.
+
+    The sidecar is a JSON array of ISO strings **index-aligned** with
+    the QA pairs array (``QAPair`` carries no question id).  Returns a
+    question-text → ``as_of`` map; duplicate question texts are an
+    error (the join would be ambiguous).
+
+    Raises:
+        ValueError: On a non-array sidecar, length mismatch,
+            non-string entries, or duplicate question texts.
+    """
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise ValueError("as_of sidecar must be a JSON array of ISO strings")
+    if len(entries) != len(qa_pairs):
+        raise ValueError(
+            f"as_of sidecar has {len(entries)} entries for {len(qa_pairs)} "
+            "QA pairs — sidecar must be index-aligned with the dataset"
+        )
+    as_of_map: dict[str, str] = {}
+    for pair, entry in zip(qa_pairs, entries):
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("as_of sidecar entries must be non-empty ISO strings")
+        if pair["question"] in as_of_map:
+            raise ValueError(
+                "duplicate question text in dataset — as_of sidecar join is ambiguous"
+            )
+        as_of_map[pair["question"]] = entry.strip()
+    return as_of_map
+
+
+def _ingest_corpus_core(
+    corpus_path: Path,
+    provider: EmbeddingProvider,
+    db_path: Path,
+    *,
+    dim: int,
+    model_id: str,
+) -> tuple[RelationalStore, dict[str, str]]:
+    """Ingest the corpus onto a wired ``tantu_core`` store (segment 2.5.1).
+
+    Same record schema as :func:`_ingest_corpus` (``{id, content}``)
+    plus an optional ``event_from`` ISO field per record — the
+    +``as_of`` variant filters on it (records without it have NULL
+    ``event_from`` and are never filtered by the temporal gate).
+    Uses :func:`eval.adapter_longmemeval.open_lmes_store` wiring and
+    :func:`eval.adapter_longmemeval.append_records` (RelationalStore →
+    SqliteVecIndex → FTS5, direct ``Memory`` appends — the Storer
+    never sets ``event_from``).
+
+    Returns:
+        ``(store, id_map)`` — the wired ``RelationalStore`` (caller
+        closes it) and the corpus-id → memory-id map.
+    """
+    records = json.loads(corpus_path.read_text(encoding="utf-8"))
+    if not isinstance(records, list):
+        raise ValueError("corpus file must contain a JSON array")
+    store, vector_index, _lexical_index = open_lmes_store(
+        db_path, dim=dim, project="eval", topic_id="corpus"
+    )
+    id_map = append_records(
+        store,
+        vector_index,
+        provider,
+        records,
+        id_prefix="corpus:",
+        project="eval",
+        topic_id="corpus",
+        model_id=model_id,
+    )
+    return store, id_map
+
+
+def _run_core_variant(
+    search: LocalSearch,
+    store: RelationalStore,
+    qa_pairs: list[QAPair],
+    k: int,
+    id_map: dict[str, str],
+    variant_name: str,
+    dataset_tag: str,
+    model_id: str,
+    as_of_map: dict[str, str] | None,
+) -> MetricReport:
+    """Run one core variant (``hybrid`` / ``+as-of``) through LocalSearch.
+
+    Mirrors :func:`_run_variant`'s contract (translate hits via the
+    reverse id_map, count tokens via ``content_lookup``, append a
+    RESULTS.md row) but retrieves through async ``LocalSearch.search``
+    bridged sync via ``eval.layer1._sync_call`` — with the per-question
+    ``as_of`` when *as_of_map* is provided.
+    """
+    reverse_map = {v: key for key, v in id_map.items()}
+
+    def wrapped_retrieve(pair: QAPair) -> list[Hit]:
+        as_of = as_of_map.get(pair["question"]) if as_of_map is not None else None
+        hits, _ = _sync_call(search.search, pair["question"], k=k, as_of=as_of)
+        return [
+            Hit(
+                memory_id=reverse_map.get(h.memory_id, h.memory_id),
+                score=h.score,
+                rank=h.rank,
+            )
+            for h in hits
+        ]
+
+    def content_lookup(memory_id: str) -> str | None:
+        mem = _sync_call(store.find_memory, id_map.get(memory_id, memory_id))
+        return mem.content if mem else None
+
+    report = batch_eval(qa_pairs, wrapped_retrieve, content_lookup=content_lookup, k=k)
+
+    timings = report.timings
+    mean_latency = sum(t.total for t in timings) / len(timings) if timings else 0.0
+
+    _append_results(
+        RESULTS_PATH,
+        model_id=model_id,
+        variant=variant_name,
+        dataset_tag=dataset_tag,
+        report=report,
+        mean_latency=mean_latency,
+    )
+    print(f"variant={variant_name} recall@{k}={report.recall:.4f} mrr={report.mrr:.4f}")
+    return report
+
+
+def _run_core_variants(
+    args: argparse.Namespace,
+    provider: EmbeddingProvider,
+    model_id: str,
+    dim: int,
+) -> int:
+    """Run the core-variant flow: ``hybrid`` baseline vs ``+as-of``.
+
+    Builds a throwaway file-backed ``tantu_core`` store from the
+    corpus, then runs each named core variant (``hybrid`` first, then
+    ``+as-of`` per ``--variant`` order) and applies the same gate as
+    the layer flow when two variants are named.
+    """
+    if any(v not in _CORE_VARIANTS for v in args.variant):
+        print(
+            "error: core variants (hybrid, +as-of) cannot be mixed with "
+            "layer variants in one run"
+        )
+        return 2
+    if args.stratify:
+        print("error: --stratify is not supported with core variants")
+        return 2
+    if "+as-of" in args.variant and args.as_of is None:
+        print("error: variant '+as-of' requires --as-of (sidecar JSON)")
+        return 2
+
+    # LocalSearch needs the async tantu_core provider protocol; the
+    # eval FakeEmbedder is sync.  Swap it for the tantu_core fake
+    # (same deterministic MD5-seeded unit vectors).
+    if model_id == "fake":
+        provider = CoreFakeEmbedder(dim=dim)
+
+    qa_pairs = load_qa_pairs(args.dataset)
+    try:
+        as_of_map = (
+            _load_as_of_sidecar(args.as_of, qa_pairs)
+            if args.as_of is not None
+            else None
+        )
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return 2
+
+    tmp_dir = tempfile.mkdtemp(prefix="tantu_eval_core_")
+    store: RelationalStore | None = None
+    try:
+        store, id_map = _ingest_corpus_core(
+            args.corpus,
+            provider,
+            Path(tmp_dir) / "core.db",
+            dim=dim,
+            model_id=model_id,
+        )
+        search = LocalSearch(
+            provider,
+            store,
+            RRFFusionPolicy(),
+            embedder_id=model_id,
+            top_k=args.k,
+        )
+        dataset_tag = args.dataset.stem
+        reports = [
+            _run_core_variant(
+                search,
+                store,
+                qa_pairs,
+                args.k,
+                id_map,
+                variant_name,
+                dataset_tag,
+                model_id,
+                as_of_map if variant_name == "+as-of" else None,
+            )
+            for variant_name in args.variant
+        ]
+
+        if len(reports) == 2:
+            if reports[1].recall >= reports[0].recall:
+                print("gate: PASS (new >= baseline)")
+                return 0
+            print("gate: FAIL (new < baseline)")
+            return 1
+        return 0
+    finally:
+        if store is not None:
+            store.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # Corpus ingestion
 # ---------------------------------------------------------------------------
 
@@ -344,6 +690,8 @@ def _ingest_corpus(
     corpus_path: Path,
     provider: EmbeddingProvider,
     store: MemoryStore,
+    *,
+    model_id: str,
 ) -> dict[str, str]:
     """Load a corpus of documents into *store* for retrieval evaluation.
 
@@ -383,27 +731,30 @@ def _ingest_corpus(
 
     # Batch-embed all content.
     contents = [r["content"] for r in records]
-    embeddings = provider.embed(contents)
+    embeddings = _sync_call(provider.embed, contents)
 
     now_str = datetime.now(UTC).isoformat()
     id_map: dict[str, str] = {}
     for record, embedding in zip(records, embeddings):
         doc_id = record["id"]
         mem = Memory(
-            memory_id=doc_id,
-            room_id="eval",
+            memory_id=f"corpus:{doc_id}",
+            project="eval",
+            topic_id="corpus",
             content=record["content"],
             embedding=embedding,
             idempotency_key=f"corpus:{doc_id}",
-            temporal_rank=0.0,
-            centroid_distance=0.0,
             importance=1.0,
-            valid_from=now_str,
-            valid_to=None,
+            event_from=now_str,
+            event_to=None,
             created_at=now_str,
             source_uri=f"corpus://{doc_id}",
             span="0-0",
             observed_at=now_str,
+            embedding_model_id=model_id,
+            category=None,
+            subcategory=None,
+            room_id="eval",
         )
         store_id = store.append_memory(mem)
         id_map[doc_id] = store_id
@@ -422,6 +773,7 @@ def _run_variant(
     *,
     stratify: bool = False,
     reranker: Reranker | None = None,
+    model_id: str = "",
 ) -> MetricReport:
     """Run a single variant and return its :class:`MetricReport`.
 
@@ -462,12 +814,9 @@ def _run_variant(
     retriever_class = _VARIANT_REGISTRY[variant_name]
 
     # Layer 3 takes a reranker; other layers take only (provider, store).
-    if variant_name == "layer3":
-        if reranker is None and isinstance(provider, SentenceTransformersProvider):
-            reranker = SentenceTransformersReranker(cache_folder=ST_CACHE_DIR)
-        retriever = retriever_class(provider, store, reranker, k=k)  # type: ignore[call-arg]
-    else:
-        retriever = retriever_class(provider, store, k=k)
+    retriever = _make_retriever(
+        variant_name, retriever_class, provider, store, k=k, reranker=reranker
+    )
 
     # Reverse map: store_id -> corpus_id (for translating hits)
     reverse_map: dict[str, str] = {}
@@ -480,9 +829,9 @@ def _run_variant(
             return hits
         return [
             Hit(
-                memory_id=reverse_map.get(h["memory_id"], h["memory_id"]),
-                score=h["score"],
-                rank=h["rank"],
+                memory_id=reverse_map.get(h.memory_id, h.memory_id),
+                score=h.score,
+                rank=h.rank,
             )
             for h in hits
         ]
@@ -500,7 +849,7 @@ def _run_variant(
     def content_lookup(memory_id: str) -> str | None:
         store_id = forward_map.get(memory_id, memory_id)
         mem = store.find_memory(store_id)
-        return mem["content"] if mem else None
+        return mem.content if mem else None
 
     report = batch_eval(qa_pairs, wrapped_retrieve, content_lookup=content_lookup, k=k)
 
@@ -515,7 +864,7 @@ def _run_variant(
 
     _append_results(
         RESULTS_PATH,
-        model_id=provider.model_id(),
+        model_id=model_id,
         variant=variant_name,
         dataset_tag=dataset_tag,
         report=report,
@@ -536,7 +885,7 @@ def _run_variant(
             )
             _append_comparison_row(
                 RESULTS_PATH,
-                model_id=provider.model_id(),
+                model_id=model_id,
                 variant=variant_name,
                 family_report=FamilyReport(
                     family=family,
@@ -599,6 +948,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to corpus JSON file (array of {id, content} records)",
     )
     parser.add_argument(
+        "--as-of",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the as_of sidecar JSON (array of ISO strings "
+            "index-aligned with the dataset). Required by the '+as-of' "
+            "variant; ignored otherwise."
+        ),
+    )
+    parser.add_argument(
         "--stratify",
         action="store_true",
         help=(
@@ -619,22 +978,36 @@ def main(argv: list[str] | None = None) -> int:
         print(msg)
         return 2
 
-    model_name, dim = _MODEL_REGISTRY[args.model]
+    model_id, registry_dim = _MODEL_REGISTRY[args.model]
+
     if args.model == "fake":
-        provider: EmbeddingProvider = FakeEmbedder(dim=dim)
+        provider: EmbeddingProvider = FakeEmbedder(dim=registry_dim)
     else:
+        preset = EmbeddingPreset(
+            model_id=model_id,
+            dim=registry_dim,
+            window_tokens=512,
+            query_prefix=_model_query_prefix(model_id),
+        )
         provider = SentenceTransformersProvider(  # pragma: no cover
-            model_name=model_name,
-            dim=dim,
-            cache_folder=ST_CACHE_DIR,
+            preset=preset,
+            cache_dir=ST_CACHE_DIR,
         )
 
+    if args.as_of is not None and not any(v in _CORE_VARIANTS for v in args.variant):
+        print("error: --as-of is only used by the '+as-of' variant")
+        return 2
+
+    # --- core variants (tantu_core LocalSearch; +as_of temporal) ----------
+    if any(v in _CORE_VARIANTS for v in args.variant):
+        return _run_core_variants(args, provider, model_id, registry_dim)
+
     # --- construct store (shared across variants for fair comparison) ---------
-    store = MemoryStore(dim=dim)
+    store = MemoryStore(dim=registry_dim)
 
     try:
         # --- ingest corpus ---------------------------------------------------
-        id_map = _ingest_corpus(args.corpus, provider, store)
+        id_map = _ingest_corpus(args.corpus, provider, store, model_id=model_id)
 
         # --- load QA pairs ---------------------------------------------------
         qa_pairs = load_qa_pairs(args.dataset)
@@ -642,10 +1015,15 @@ def main(argv: list[str] | None = None) -> int:
 
         # --- stratified comparison mode ---------------------------------------
         if args.stratify:
-            placement = _measure_placement(args.corpus, provider, dim)
+            placement = _measure_placement(
+                args.corpus,
+                provider,
+                registry_dim,
+                model_id=model_id,
+            )
             _append_comparison_section(
                 RESULTS_PATH,
-                model_id=provider.model_id(),
+                model_id=model_id,
                 dataset_tag=dataset_tag,
                 k=args.k,
                 placement=placement,
@@ -661,6 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
                         args.k,
                         id_map=id_map,
                         stratify=True,
+                        model_id=model_id,
                     )
             except ValueError as exc:
                 print(f"error: {exc}")
@@ -677,6 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
                 qa_pairs,
                 args.k,
                 id_map=id_map,
+                model_id=model_id,
             )
         except ValueError as exc:
             print(f"error: {exc}")
@@ -693,6 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
                     qa_pairs,
                     args.k,
                     id_map=id_map,
+                    model_id=model_id,
                 )
             except ValueError as exc:
                 print(f"error: {exc}")

@@ -284,7 +284,12 @@ class TestIngest:
         vec_index: SqliteVecIndex,
         fake_embedder: FakeEmbedder,
     ) -> None:
-        """Memories have valid_from at ingest time and valid_to=None."""
+        """Memories have event_from=None at ingest time (unknown) and event_to=None.
+
+        After 2.2 the never-write-time contract is now event_from=None
+        when no explicit time is provided — this replaces the 2.1
+        write-time assertion (valid_from was a timestamp on ingest).
+        """
         storer = Storer(
             records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
         )
@@ -293,8 +298,10 @@ class TestIngest:
         for mem_id in ids:
             found = asyncio.run(store.find_memory(mem_id))
             assert found is not None, f"memory {mem_id} not found"
-            assert found.valid_from is not None
-            assert found.valid_to is None
+            assert found.event_from is None, (
+                f"event_from should be None (unknown), got {found.event_from!r}"
+            )
+            assert found.event_to is None
 
 
 # ---------------------------------------------------------------------------
