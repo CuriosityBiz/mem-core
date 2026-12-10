@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 # ---------------------------------------------------------------------------
 # Model registry
@@ -762,6 +765,10 @@ class TestConcurrentBuildGuard:
         finally:
             rc.CACHE_BASE = orig
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="flock + os.fork are POSIX-only",
+    )
     def test_flock_blocks_concurrent_persist(self, tmp_path: Path) -> None:
         """Hold lock from child process — _persist_to_cache blocks until released.
 
