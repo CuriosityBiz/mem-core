@@ -6,6 +6,14 @@ The active dependency catalogue for the Python reference implementation, mirrori
 
 **Code platform (AGENT.md conventions):** Python **3.14+** floor (torch/sentence-transformers ship cp314 wheels — verified by the 0.19 install, 2026-10-20; cp315 remains unverified, so the floor stands until checked at the next bump); **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines (function-level imports or `importlib.util.LazyLoader` — 3.15 has no native lazy-import feature); one class per file, ports module holds the interfaces, adapters live per-implementation.
 
+**LanceDB adoption (2026-12-07):** the optional `lancedb` extra pins
+LanceDB **0.42.1**, released 2026-11-30, under **Apache-2.0**. It implements
+the vector port; the canonical SQLite store and FTS5 remain in use for both
+backend choices. Upstream version and platform evidence:
+[PyPI release](https://pypi.org/project/lancedb/0.42.1/),
+[license](https://github.com/lancedb/lancedb/blob/main/LICENSE), and
+[Python API](https://lancedb.github.io/lancedb/python/python/).
+
 ## 0. The port list — the battery slots
 
 Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters live in adapter modules, selected at runtime from config.  This table lists all 10 ports with their adapters and variant back-ends.
@@ -15,7 +23,7 @@ Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters 
 | 1 | `EmbeddingProvider` | `embedding/sentence_transformers_provider.py`, `embedding/openai_provider.py` | `sentence_transformers` (torch in-process), `openai` (httpx, /v1/embeddings), Ollama shim, TEI server | `build_embedding_provider(preset)` | `sentence_transformers` (preset.engine default) |
 | 2 | `MemoryStore` | `storage/relational_store.py` | stdlib sqlite3 (WAL, FTS5, sqlite-vec) | — (direct construction) | sqlite3 |
 | 3 | `LexicalIndex` | `lexical/fts5_index.py` | SQLite FTS5, tantivy (Lucene-grade) | — (direct construction) | FTS5 |
-| 4 | `VectorIndex` | `vector/sqlite_vec_index.py` | sqlite-vec, exact-scan fallback | — (direct construction) | sqlite-vec |
+| 4 | `VectorIndex` | `vector/sqlite_vec_index.py`, `vector/lancedb_index.py` | sqlite-vec, exact-scan fallback, optional LanceDB | `build_vector_index(db_path, dim=..., config=...)` | `sqlite_vec` |
 | 5 | `FusionPolicy` | `fusion/rrf_fusion.py` | RRF, custom weighted fusion | — (direct construction) | RRF |
 | 6 | `QueryPreProcessor` | *(inline in providers)* | query prefix from preset | — (no separate adapter yet) | prefix from preset |
 | 7 | `Reranker` | `rank/openai_reranker.py` | `openai` (httpx, /v1/rerank) | `build_reranker(model_id, engine="openai")` | — (optional, cut Phase 0) |
@@ -27,7 +35,7 @@ Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters 
 |---|---|---|---|
 | `EmbeddingProvider` | sentence-transformers (PyTorch in-process) | Ollama, TEI/other servers, fastembed (ONNX) | sentence-transformers 6.1.0, torch 2.14.1 (0.19 swap, 2026-10-20) |
 | `Reranker` (optional — cut in Phase 0, port retained) | sentence-transformers CrossEncoder | TEI server, ONNX cross-encoder (optimum) | sentence-transformers 6.1.0 |
-| `VectorIndex` | sqlite-vec, with exact-scan fallback | FAISS/hnswlib/usearch (libraries), LanceDB (embedded), Qdrant/Milvus/Weaviate (server), pgvector (Postgres) | sqlite-vec 0.1.9 stable (0.1.10a4 alpha), lancedb 0.39.0 |
+| `VectorIndex` | sqlite-vec, with exact-scan fallback | LanceDB (implemented, opt-in); candidates: FAISS/hnswlib/usearch, Qdrant/Milvus/Weaviate, pgvector | sqlite-vec 0.1.9; lancedb 0.42.1 (Apache-2.0, verified 2026-12-07) |
 | `LexicalIndex` | SQLite FTS5 | tantivy (Lucene-grade) | tantivy 0.26.2 (official Python bindings) |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
 | `RelationalStore` | stdlib `sqlite3` (WAL, busy-timeout) | asyncpg / psycopg server tier | — (stdlib) |
@@ -44,10 +52,85 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 - **stdlib `sqlite3`** — the default spine: WAL, FTS5, `busy_timeout`, loadable extensions (sqlite-vec), custom functions for score fusion. Everything (memories, rooms, strands, tunnels, trajectories) lives in one SQLite file per the data model. Keep transactions short per AGENT.md; the stdlib driver is synchronous — if async is ever needed at the server tier, that is a server-profile adapter concern, not a core one.
 - **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the default `VectorIndex`. Caveat: 0.1.10 is still **alpha** (0.1.10a4). Keep the exact-scan fallback permanently tested; it is sufficient at personal scale and is the safe failure mode. This is PLAN.md's open question, to be settled by Phase 0/1 benchmarks.
-- **lancedb 0.39.0** — embedded, disk-resident columnar vector store on the Lance format. The natural upgrade when the store outgrows SQLite: still zero infrastructure, scales past RAM. Already on PLAN.md's shortlist.
+- **lancedb 0.42.1** — optional first-party vector adapter over the embedded Lance format. Install with `uv sync --frozen --extra lancedb` or `pip install 'tantu-mem[lancedb]'`. This pin adds no server requirement and does not change the default install. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; Tantu tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
 - **Qdrant / pgvector** (server tier, via their official Python clients) — the HA vector tier.
 - **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](archive/vector-backend-comparison.md).
 - **tantivy 0.26.2** — official Python bindings (the engine under Meilisearch/Quickwit); the LexicalIndex swap-in when BM25 quality demands it.
+
+### Select and maintain the vector backend
+
+Instance YAML selects `vector_index.backend: sqlite_vec` (default) or
+`vector_index.backend: lancedb`. `vector_index.lancedb_path: ""` derives
+`<SQLite database path>.lancedb`; `vector_index.lancedb_table` defaults to
+`memories`. The factory in `vector/factory.py` reads this configuration at
+construction. `load_settings(path)` accepts a complete instance YAML file;
+CLI/MCP processes also support the existing dynaconf environment merge,
+including `DYNACONF_VECTOR_INDEX__BACKEND=lancedb`. Backend selection does not
+require editing application code. A missing optional dependency or unknown
+backend fails clearly instead of silently selecting a different engine.
+
+SQLite is authoritative for verbatim text, stored embeddings, scope metadata,
+and strands; FTS5 still supplies the lexical leg. LanceDB is a rebuildable
+vector index. It reconciles against SQLite on startup and before search, and
+the SQLite vector backend reconciles on startup when switching back. This
+repairs stale derived state after an interrupted write or a backend change.
+The two engines do not share a transaction. Canonical reconciliation adds
+read work and is a correctness measure, not an incremental change feed.
+Use separate local directories/tables for separate SQLite instances; remote
+LanceDB services and shared remote storage are outside this adapter's scope.
+
+The initial adapter performs exact search and applies project/topic filters
+before selecting the nearest `k` results. LanceDB returns squared L2
+distance; the adapter converts it to `1 - sqrt(distance)` to preserve
+sqlite-vec's score convention. Values in SQL predicates are escaped; column
+names are fixed by the adapter. Approximate index tuning is deliberately
+deferred until a reproducible evaluation supports it. Backend changes reuse
+the stored embeddings; model or dimension changes still use `re-embed`.
+
+### LanceDB adoption validation — 2026-12-07
+
+The backend parity suite runs real sqlite-vec and LanceDB 0.42.1 operations
+with deterministic synthetic embeddings. Its reproducible rank evaluation
+uses seed `20261207`, 128 stored 16-dimensional vectors, and 200 queries with
+`k` varying from 1 to 10. It rotates unscoped, project-only, topic-only, and
+combined scopes. All 200 queries returned the same ordered IDs as sqlite-vec
+and the independent exact-scan implementation; LanceDB and sqlite-vec scores
+agreed within absolute tolerance `2e-6`.
+
+The 44 shared parity/integration cases also passed: scope filtering before
+top-k, literal scope escaping, normalization and zero vectors, idempotent
+updates, persistence, initial backfill, lost-index recovery, interrupted
+re-embedding, dimension changes, SQLite → LanceDB → SQLite rollback, YAML
+startup, CLI operations, MCP tool discovery and save → recall → fetch, and
+two independent writer processes (pinned as best-effort on local FS;
+not a supported multi-writer contract). The database engines are real; model
+embeddings are synthetic and no external AI service was called.
+
+A 500-row production-dim (1024) parity test also pins tie/duplicate
+behaviour that the 128-vector toy scale cannot exercise.
+
+Final local gates on Linux / CPython 3.14.10:
+
+| Installation | Full-suite result | Coverage |
+|---|---|---|
+| Default, without LanceDB | 1,020 passed; 27 skipped | 90.36% |
+| With the LanceDB extra | 1,046 passed; 1 skipped | 93.29% |
+
+The shared skip is an existing evaluation requiring an unavailable real
+dataset. Default-only skips are tests requiring the optional LanceDB extra.
+The local sandbox required clearing injected proxy variables and selecting
+the `spawn` multiprocessing method; no tests were excluded to work around
+those environment restrictions. The default CI flag `TANTU_REQUIRE_LANCEDB=0`
+was also checked separately for the missing-extra recovery cases.
+
+Reproduce the focused checks with
+`uv run --frozen --extra lancedb pytest tests/tantu_core/vector/test_backend_parity.py tests/tantu_cli/test_backend_integration.py --no-cov`;
+run `uv run --frozen --extra lancedb pytest` for the full coverage gate.
+The configured Linux/macOS/Windows CI matrix remains the cross-platform
+gate; these local results do not establish those remote CI outcomes.
+This is a correctness/equivalence evaluation, not a latency benchmark or a
+new real-model retrieval-quality result. Approximate indexing, large-store
+throughput and tie-order equivalence were not evaluated here.
 
 ## 2. Graph algorithms
 
@@ -114,12 +197,18 @@ Every policy must emit the same explanation record (routing scores, boosts, fina
 - **ruff 0.16.10** — lint + format (single tool).
 - **mypy / pyright** — type-checking `tantu_core` (the porting contract is typed; AGENT.md conventions).
 - The concurrency test (many writers, one file) runs against the stdlib sqlite3 default; each storage adapter ships its own equivalent.
+- PR CI runs the full suite with the existing ≥80% coverage gate on Linux,
+  macOS Apple Silicon, and Windows, both without the optional extra and with
+  real LanceDB installed. The LanceDB job requires an importable native
+  runtime before running tests, so a missing dependency cannot turn that job
+  into a successful skip. Deterministic fake embeddings keep these tests
+  offline; the database operations use the real engines.
 
 ## 7. HA and scale: the opt-in growth ladder
 
 The default never changes (local library, one SQLite file, offline). Growth is a *profile*, each step only taken when the previous one measurably fails:
 
-1. **Bigger single node** — LanceDB (disk-resident, columnar) or a usearch index file; still zero infrastructure.
+1. **Alternative single-node vector engine** — the optional first-party LanceDB adapter is available through instance configuration, with SQLite still authoritative. Its initial exact-search implementation prioritizes equivalent behavior; large-scale performance and approximate indexing remain evaluation work. A usearch index file remains a candidate.
 2. **Standby replication** — stream the SQLite WAL to S3 for point-in-time recovery (Litestream-style; an external ops tool, not a dependency). Not live HA, but it removes the "one machine" fear cheaply.
 3. **Server profile (`tantu-server`)** — stateless FastAPI API nodes over a managed tier: Postgres + pgvector + Apache AGE (one DB, standard PG HA tooling) and/or Qdrant (HA sharded) and/or Neo4j/SurrealDB cluster. Multi-tenant OAuth rides on this profile for Phase 5's remote zone. All of it reached through the same ports — `tantu_core` does not know which profile it is running in.
 4. **Own consensus — only if forced**: writing our own Raft is a project, not a feature. The non-goals stand: no database server in the default setup; if we ever need Raft, we have failed to pick a managed store honestly.

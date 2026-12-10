@@ -1,15 +1,13 @@
 name: PR Tests
 
-# Model-free CI: all tests use deterministic stubs / fake providers
-# (verified — no real model download or inference is triggered anywhere
-# in tests/). Core suite runs in ~6s.
+# Model-free CI: deterministic embeddings exercise real local databases.
+# Keep a default installation without LanceDB and an opt-in installation
+# on every supported operating system; both retain the coverage gate.
 #
 # tests/eval is LOCAL-ONLY (maintainer-accepted 2026-11-27): eval tests
 # read git-ignored eval/data/ corpora that don't exist on CI runners,
-# and the eval package itself is only covered by those tests — so CI
-# skips them and scopes the coverage gate to tantu_core + tantu_cli.
-# LongMemEval eval runs happen on the dev box against the Lemonade
-# embedding server, not in CI (see docs/PARKED.md, segment 2.6.2).
+# so CI skips them and scopes the coverage gate to tantu_core + tantu_cli.
+# LongMemEval eval runs happen on the dev box, not in CI.
 
 on:
   pull_request:
@@ -30,16 +28,34 @@ jobs:
         run: uv run --frozen ruff format --check .
 
   test:
-    runs-on: ubuntu-latest
+    name: Tests (${{ matrix.os }}, ${{ matrix.vector_backend }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+        vector_backend: [sqlite_vec, lancedb]
+    env:
+      TANTU_REQUIRE_LANCEDB: ${{ matrix.vector_backend == 'lancedb' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.14"
           enable-cache: true
-      - name: Install dependencies
+      - name: Install default dependencies
+        if: matrix.vector_backend == 'sqlite_vec'
         run: uv sync --frozen
+      - name: Verify the default installation excludes LanceDB
+        if: matrix.vector_backend == 'sqlite_vec'
+        run: uv run --no-sync python -c "import importlib.util; assert importlib.util.find_spec('lancedb') is None"
+      - name: Install LanceDB extra
+        if: matrix.vector_backend == 'lancedb'
+        run: uv sync --frozen --extra lancedb
+      - name: Require the real LanceDB runtime
+        if: matrix.vector_backend == 'lancedb'
+        run: uv run --no-sync python -c "import lancedb, pyarrow; print(lancedb.__version__, pyarrow.__version__)"
       - name: Run tests (core suite with coverage gate; eval harness is local-only)
         run: >-
-          uv run pytest -q --ignore=tests/eval
+          uv run --no-sync pytest -q --ignore=tests/eval
           -o addopts="--cov=tantu_core --cov=tantu_cli --cov-fail-under=80 --no-cov-on-fail --import-mode=importlib"

@@ -17,6 +17,7 @@ import math
 import os
 import random
 import typing
+from pathlib import Path
 
 from tantu_core.storage.relational_store import RelationalStore
 from tantu_core.types import Memory
@@ -94,7 +95,7 @@ _QUERY_BATTERY: list[list[float]] = [_fake_embedding(i, _DIM) for i in range(200
 class TestVec0ExactEquivalence:
     """vec0 and exact-scan produce identical rankings."""
 
-    def test_vec0_exact_scan_rankings_identical(self) -> None:
+    def test_vec0_exact_scan_rankings_identical(self, tmp_path: Path) -> None:
         """For every query in the battery, vec0 and exact-scan yield
         the same memory_id ordering (rankings are bit-identical).
 
@@ -106,7 +107,7 @@ class TestVec0ExactEquivalence:
            asyncio.run() — reads only, no writes, each connection
            opened once before the loop.
         """
-        db_path = f"/tmp/vec0_exact_equiv_{os.getpid()}.db"
+        db_path = str(tmp_path / "vec0-exact-equivalence.db")
         try:
             # Build store once (writes: memories table + vec0 table).
             store = RelationalStore(db_path)

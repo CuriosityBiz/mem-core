@@ -16,6 +16,9 @@ dependencies = [
     "fastmcp>=4.1.3",
 ]
 
+[project.optional-dependencies]
+lancedb = ["lancedb==0.42.1"]
+
 [dependency-groups]
 dev = [
     "pytest==9.1.1",
@@ -45,6 +48,10 @@ select = ["E", "F", "I", "N", "W", "UP", "RUF"]
 mypy_path = "src"
 strict = true
 warn_unused_ignores = false
+
+[[tool.mypy.overrides]]
+module = ["tantu_core.vector.lancedb_index"]
+disable_error_code = ["unused-ignore"]
 
 [build-system]
 requires = ["hatchling"]
