@@ -12,7 +12,7 @@ name: PR Tests
 on:
   pull_request:
   push:
-    branches: [main, feat/phase1]
+    branches: [main]
 
 jobs:
   lint:
