@@ -43,7 +43,7 @@ Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters 
 | ~~`Router` (room routing)~~ — **removed post-Phase-0**: measured, no gain (eval/RESULTS.md; archive/routing.md) | — | topic scoping is a scope filter, not a router | — |
 | `Classifier` (topics & relation decisions — was `DecisionModel` for routing) | provenance-derived default (topics) | nearest-label embedding (same EmbeddingProvider), SetFit-class local models; candidate list + licences: archive/routing.md §4 (cc-by-nc entry excluded) | eval-gated before defaulting (design.md §11) |
 | `Miner` (ingestion sources) | filesystem + transcripts + markdown | wiki, web, PDF, git, code, live-watch | see §5 |
-| `Transport` (interfaces) | CLI + MCP stdio (**fastmcp**) | MCP Streamable HTTP (fastmcp native), Tauri app | fastmcp 2.x (asyncio-native — verify at adoption), typer 0.27.2 |
+| `Transport` (interfaces) | CLI + MCP stdio (**fastmcp**) | MCP Streamable HTTP, optional A2A JSON-RPC, planned Tauri app | fastmcp 4.1.3 (locked), typer 0.27.2; optional a2a-sdk 1.4.0 |
 | `Telemetry` | structlog | OpenTelemetry export | structlog 26.1.0, opentelemetry-api 1.45.0 |
 
 Rank fusion, routing, positional bias and spreading are **our own code** on top of these ports — no package gives us the walk, which is the point: the walk is the product; the engines are commodities.
@@ -186,10 +186,14 @@ Every policy must emit the same explanation record (routing scores, boosts, fina
 
 ## 6a. Interfaces: MCP, CLI, UI
 
-- **fastmcp (2.x — verify at adoption)** — the MCP server framework (asyncio-native; stdio for Claude Code and local clients, Streamable HTTP for the later remote profile, PLAN.md Phase 2). MCP tools (`tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`) stay thin wrappers over `tantu_core` (invariants 4/5).
-- **typer 0.27.2** — the CLI surface (`save | recall | status | enter | walk | mine | mcp`), with **rich 15.0.0** for terminal output.
-- **FastAPI 0.142.2** — the HTTP transport and the Phase-5 remote zone (rate limits, project allowlist, its own credentials).
-- **Tauri 2** — the desktop app per PLAN.md Phase 3; the Tauri sidecar spawns `tantu mcp` over stdio — the app is a reader; graph viz in `ui/` with WebGL libs (sigma.js / cytoscape.js — test on Linux webviews early, per PLAN).
+- **fastmcp 4.1.3** (locked; existing dependency `>=4.1.3`) — MCP over stdio and Streamable HTTP. The connector exposes `tantu_status`, `tantu_recall`, `tantu_fetch`, and opt-in `tantu_save` over a fixed database/project. Existing JWT and remote-auth providers supply token validation and resource discovery; an external issuer supplies login and access tokens. FastMCP's ASGI app runs on Uvicorn. Domain operations remain in `tantu_core.MemorySession`.
+- **typer 0.27.2** — the existing CLI framework. `python -m tantu_cli.connectors` provides `init`, `profile`, `serve`, `doctor`, and `chat`; see the [connector guide](connectors.md).
+- **a2a-sdk[http-server] 1.4.0**, optional `a2a` extra — the official A2A Python SDK, Apache-2.0. [Release and license verified on PyPI](https://pypi.org/project/a2a-sdk/1.4.0/) on 2026-12-07; released 2026-11-30 by the maintained [a2aproject/a2a-python](https://github.com/a2aproject/a2a-python) project. Its platform-independent wheel installs on Tantu's Python 3.14 floor. The SDK supplies Agent Cards, protocol types, JSON-RPC framing, and interoperable clients/servers, avoiding a handwritten wire protocol. Tantu advertises A2A 1.0 with immediate messages only; streaming, push notifications, and background tasks are outside this adapter. It calls the same core operations as MCP. The default install does not include or import A2A.
+- **httpx 0.28.1**, reused existing dependency — model tool loops use OpenAI-compatible Chat Completions for Gemma/Qwen/Grok and Anthropic Messages for Claude. No provider LLM SDK or mandatory remote service is added. Endpoints, credentials, and capture are explicit opt-ins; deterministic memory writes remain unchanged.
+- **FastAPI 0.142.2** — a catalogue candidate for the future managed server tier; the current connector uses FastMCP and A2A's ASGI applications rather than a new FastAPI service.
+- **Tauri 2** — the planned desktop app per PLAN.md Phase 3; it remains a thin client of the core.
+
+Connector tests use real MCP clients, the official A2A client over ASGI and authenticated loopback TCP, controlled model HTTP responses, and fake embeddings. These validate initialization, protocols, authorization, and storage wiring; they do not establish a live hosted-account connection or retrieval quality. See [connectors.md](connectors.md) for deployment and opt-in live checks.
 
 ## 6b. Testing and tooling
 

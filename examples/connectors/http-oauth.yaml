@@ -1,0 +1,17 @@
+# OAuth template: reserved example domains MUST be replaced with real services.
+# Provision HTTPS and an external OAuth authorization server separately.
+# The issuer handles login/consent and token issuance; Tantu validates JWTs.
+# All callers share this project; use separate instances/databases for tenants.
+db: "tantu-memory.db"
+provider: "config"
+project: "personal"
+allow_write: false        # saving also requires the token's memory:write scope
+transport: "http"
+host: "127.0.0.1"        # local listener behind your HTTPS proxy
+port: 8765
+public_url: "https://memory.example.com" # origin only; MCP path is /mcp
+auth_mode: "oauth"
+oauth_issuer: "https://login.example.com"
+oauth_jwks_uri: "https://login.example.com/.well-known/jwks.json"
+oauth_audience: "https://memory.example.com/mcp" # must match issued JWTs
+allowed_hosts: ["localhost", "127.0.0.1", "[::1]", "memory.example.com"]

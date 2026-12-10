@@ -1,0 +1,8 @@
+# Local MCP for real memories. Paths are relative to this YAML file.
+# Copy to your chosen data/config directory before regular use.
+db: "tantu-memory.db"
+provider: "config"       # Tantu's configured embedding provider
+project: "personal"      # fixed for every tool call
+allow_write: false        # opt in before exposing tantu_save
+transport: "stdio"
+auth_mode: "none"        # local process boundary controls access
