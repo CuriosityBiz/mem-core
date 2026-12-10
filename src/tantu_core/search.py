@@ -82,17 +82,14 @@ def _parse_iso_datetime(value: str) -> datetime:
     return dt
 
 
-def _normalize_temporal_arg(value: str) -> str:
+def _normalize_temporal_arg(value: str) -> datetime:
     """Normalize a temporal argument for correct comparison semantics.
 
     Date-only args are treated as a snapshot at 23:59:59.999999+00:00;
     event windows that expired earlier in the day are excluded
     (half-open ``t < event_to`` holds).
 
-    Full timestamps are normalized to UTC and rendered with ``+00:00``:
-    ``Z`` → ``+00:00``, lowercase ``t`` → ``T``, fractional seconds
-    normalized, and all offsets converted to UTC for consistent
-    lexicographic ordering.
+    Full timestamps are converted to UTC for comparison by instant.
     """
     dt = _parse_iso_datetime(value)
     # Detect date-only via date.fromisoformat: succeeds for bare dates
@@ -109,9 +106,14 @@ def _normalize_temporal_arg(value: str) -> str:
         # Extend to end-of-day so same-day events survive.
         dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
 
-    # Convert all inputs to UTC for consistent lexicographic comparison.
-    dt = dt.astimezone(UTC)
-    return dt.isoformat()
+    return dt.astimezone(UTC)
+
+
+def _contains_instant(at: datetime, start: str | None, end: str | None) -> bool:
+    """Test an inclusive start and exclusive end, with open bounds."""
+    return (start is None or _parse_iso_datetime(start) <= at) and (
+        end is None or at < _parse_iso_datetime(end)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -268,16 +270,8 @@ class LocalSearch:
 
         Temporal arguments
         ------------------
-        Both arguments are first normalized through the single choke
-        point ``_normalize_temporal_arg``, which converts everything
-        to UTC with a ``+00:00`` suffix (``Z`` → ``+00:00``,
-        lowercase ``t`` → ``T``, fractions normalized, offsets
-        converted to UTC).  Date-only values become
-        ``T23:59:59.999999+00:00``.
-
-        The resulting normalized strings are then compared
-        lexicographically against the stored ``event_from`` /
-        ``event_to`` / ``created_at`` / ``expired_at`` fields.
+        Query cutoffs and stored timestamps are compared as instants.
+        Date-only queries use the end of the day in UTC.
 
         *``as_of``* (event time): keep a memory iff
         ``(event_from is None or event_from <= t)`` AND
@@ -323,15 +317,10 @@ class LocalSearch:
         if as_known_at is not None and as_known_at == "":
             raise ValueError("as_known_at must be a non-empty ISO-8601 string or None")
 
-        # --- Normalize temporal arguments (single choke point) --------
-        # Date-only args must cover the entire day so same-day memories
-        # are included; strict parsing catches garbage input.
-        if as_of is not None:
-            as_of = _normalize_temporal_arg(as_of)
-        if as_known_at is not None:
-            as_known_at = _normalize_temporal_arg(as_known_at)
-
-        has_temporal = as_of is not None or as_known_at is not None
+        event_cutoff = _normalize_temporal_arg(as_of) if as_of is not None else None
+        txn_cutoff = (
+            _normalize_temporal_arg(as_known_at) if as_known_at is not None else None
+        )
 
         # --- Preprocess query (optional prefix) -------------------------
         processed_query = query
@@ -360,9 +349,9 @@ class LocalSearch:
         explanation = await self._fusion.fuse(vec_hits, lex_hits, k=top_k)
 
         # --- Temporal post-filter ---------------------------------------
-        if has_temporal:
+        if event_cutoff is not None or txn_cutoff is not None:
             hits, explanation = await self._temporal_filter(
-                explanation, top_k, as_of, as_known_at
+                explanation, top_k, event_cutoff, txn_cutoff
             )
         else:
             # Fast path: no temporal args — skip find_memory entirely.
@@ -376,8 +365,8 @@ class LocalSearch:
         self,
         explanation: ExplanationRecord,
         top_k: int,
-        as_of: str | None,
-        as_known_at: str | None,
+        as_of: datetime | None,
+        as_known_at: datetime | None,
     ) -> tuple[list[Hit], ExplanationRecord]:
         """Post-fusion temporal scope filter on fused hits.
 
@@ -403,11 +392,11 @@ class LocalSearch:
         txn_pred: str | None = None
 
         if as_of is not None:
-            event_pred = f"as_of={as_of}"
+            event_pred = f"as_of={as_of.isoformat()}"
             # event window: (event_from is None OR event_from <= t)
             #               AND (event_to is None OR t < event_to)
         if as_known_at is not None:
-            txn_pred = f"as_known_at={as_known_at}"
+            txn_pred = f"as_known_at={as_known_at.isoformat()}"
             # created_at <= t AND (expired_at is None OR t < expired_at)
 
         # --- Collect surviving memory_ids in fused order ----------------
@@ -420,23 +409,14 @@ class LocalSearch:
             if mem is None:
                 continue
 
-            # Apply as_of (event-time) gate.
-            if as_of is not None:
-                t = as_of
-                ef = mem.event_from
-                et = mem.event_to
-                # NULL event_from: never filter out (explicit gate)
-                # t < event_to strictly (half-open at event_to)
-                if (ef is not None and ef > t) or (et is not None and not (t < et)):
-                    continue
-
-            # Apply as_known_at (transaction-time) gate.
-            if as_known_at is not None:
-                t = as_known_at
-                ca = mem.created_at
-                ea = mem.expired_at
-                if ca > t or (ea is not None and not (t < ea)):
-                    continue
+            if as_of is not None and not _contains_instant(
+                as_of, mem.event_from, mem.event_to
+            ):
+                continue
+            if as_known_at is not None and not _contains_instant(
+                as_known_at, mem.created_at, mem.expired_at
+            ):
+                continue
 
             surviving_ids.append(memory_id)
 

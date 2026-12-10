@@ -1,0 +1,123 @@
+name: Temporal benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Pilot subsets or all supported examples
+        type: choice
+        options: [pilot, full]
+        default: pilot
+      model:
+        description: Local MiniLM embeddings or deterministic fake vectors
+        type: choice
+        options: [minilm, fake]
+        default: fake
+  push:
+    branches: [codex/temporal-retrieval-baseline, codex/phase2-temporal-retrieval]
+    paths:
+      - '.github/workflows/temporal-benchmark.yml'
+      - 'eval/temporal_*.py'
+      - 'eval/run_temporal_benchmarks.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: temporal-benchmark-${{ github.ref }}-${{ inputs.scope || 'pilot' }}-${{ inputs.model || 'fake' }}
+  cancel-in-progress: true
+
+jobs:
+  fixtures:
+    name: Temporal fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14'
+      - name: Install fixture dependencies
+        run: |
+          skip=(--no-install-package torch --no-install-package sentence-transformers)
+          while IFS= read -r package; do
+            skip+=(--no-install-package "$package")
+          done < <(sed -nE 's/^name = "((cuda-|nvidia-)[^"]+|triton)"$/\1/p' uv.lock | sort -u)
+          uv sync --locked "${skip[@]}"
+      - name: Score fixtures on the checked-out revision
+        env:
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+        run: |
+          uv run --no-sync pytest -q --no-cov tests/eval/eval_test_temporal_phase2.py tests/eval/eval_test_temporal_retrieval.py tests/eval/eval_test_run_temporal_benchmarks.py tests/eval/eval_test_temporal_published.py tests/eval/eval_test_temporal_qa.py
+          uv run --no-sync python -m eval.temporal_phase2 > fixtures.json
+          uv run --no-sync python -m eval.temporal_retrieval > baseline-fixtures.json
+          jq -e '.labeled_window_diagnostic != null' fixtures.json
+          echo "Verified revision: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          jq '{model, token_budget, evidence_unit, scorecard_policy, labeled_window_diagnostic,
+               runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall}))}' fixtures.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: temporal-fixtures
+          path: |
+            fixtures.json
+            baseline-fixtures.json
+          if-no-files-found: error
+          retention-days: 14
+
+  public-data:
+    name: ${{ matrix.dataset }} (${{ inputs.scope || 'pilot' }})
+    # The Phase 2 push measures only the fixtures. Its public timestamps do
+    # not label event validity or Tantu's ingestion and expiration times.
+    if: github.event_name == 'workflow_dispatch' || github.ref_name == 'codex/temporal-retrieval-baseline'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.scope == 'full' && 120 || 25 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [longmemeval, locomo, beam, memops]
+    env:
+      DATASET: ${{ matrix.dataset }}
+      BENCHMARK_SCOPE: ${{ inputs.scope || 'pilot' }}
+      MODEL: ${{ inputs.model || 'fake' }}
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.14'
+      - name: Install CPU benchmark dependencies
+        run: |
+          skip=(--no-install-package torch)
+          while IFS= read -r package; do
+            skip+=(--no-install-package "$package")
+          done < <(sed -nE 's/^name = "((cuda-|nvidia-)[^"]+|triton)"$/\1/p' uv.lock | sort -u)
+          if [[ "$MODEL" == fake ]]; then skip+=(--no-install-package sentence-transformers); fi
+          uv sync --locked --no-dev "${skip[@]}"
+          if [[ "$MODEL" == minilm ]]; then
+            uv pip install --no-deps --index https://download.pytorch.org/whl/cpu 'torch==2.14.1+cpu'
+          fi
+      - name: Acquire inputs and score labeled evidence
+        env:
+          DYNACONF_CACHE_DIR: ${{ runner.temp }}/models
+          TIKTOKEN_CACHE_DIR: ${{ runner.temp }}/tiktoken
+        run: |
+          uv run --no-sync python -m eval.run_temporal_benchmarks --dataset "$DATASET" \
+            --scope "$BENCHMARK_SCOPE" --model "$MODEL" \
+            --data-dir "$RUNNER_TEMP/temporal-data" --output-dir .
+          jq '{dataset, scope, model, histories, unscored_questions, evidence_unit,
+               token_budget, scorecard_policy,
+               runs: (.runs | map_values({legacy: .overall, scorecard: .scorecard.overall})),
+               latency: (.latency | if . then .modes |= map_values(map(del(.questions))) else null end)}' "$DATASET.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: temporal-${{ matrix.dataset }}-${{ inputs.scope || 'pilot' }}
+          path: ${{ matrix.dataset }}.json
+          if-no-files-found: error
+          retention-days: 14

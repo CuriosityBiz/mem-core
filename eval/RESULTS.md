@@ -2344,3 +2344,8 @@ store and correctly reports 0 new truncations.
 Both cache directories remain untouched:
 - `2b081a000f…` — corpus-fingerprint mismatch era (not used by gate-args)
 - `50a0c4b6d3c4…` — correct cache, warm-HIT verified above
+
+## Temporal evidence retrieval
+
+See [the temporal benchmark](TEMPORAL_BENCHMARK.md) for the fixture baseline,
+four public-data retrieval runs, and the opt-in answer evaluation.
