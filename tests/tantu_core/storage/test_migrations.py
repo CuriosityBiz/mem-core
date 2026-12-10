@@ -29,6 +29,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import sys
+
 import pytest
 
 from tantu_core.storage import migrations
@@ -1296,6 +1298,7 @@ def test_win32_unlock_uses_lk_unlck_and_reseek(
             assert locking_calls[0] == (42, fake_ms.LK_UNLCK, 1)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses the real fcntl module, unavailable on Windows")
 def test_posix_lock_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     """POSIX flock path is untouched: no msvcrt calls, no retry loop.
 
@@ -1323,6 +1326,7 @@ def test_posix_lock_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
         assert flock_calls[0] == (42, fake_lock_ex)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses the real fcntl module, unavailable on Windows")
 def test_posix_unlock_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     """POSIX unlock is untouched: fcntl.flock(LOCK_UN) once."""
     import fcntl
