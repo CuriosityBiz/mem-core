@@ -47,6 +47,23 @@ _SQL_EXT: Final[str] = ".sql"
 # The sidecar table that tracks which migrations have been applied.
 _MIGRATIONS_TABLE: Final[str] = "_migrations"
 
+# Platform-specific lock backend selection. Tests monkeypatch this
+# constant to force either path regardless of the real platform.
+_MIGRATION_LOCK_BACKEND: Final[str] = "win32" if sys.platform == "win32" else "posix"
+
+# Maximum total time to wait for the Windows file lock (seconds).
+#
+# msvcrt.locking(fd, LK_LOCK, 1) internally retries for ~10 s before
+# raising OSError/EACCES/EDEADLOCK — far shorter than a POSIX flock(LOCK_EX)
+# which blocks indefinitely.  A >10 s held lock therefore hard-fails
+# ``apply_migrations`` on Windows, breaking process serialization.
+#
+# We wrap the call in a retry loop with sleeps until this deadline.  5 min
+# is far beyond any realistic single-operation lock hold, matches the
+# "effectively blocking" behaviour of flock, and still bounds CI so a
+# genuinely hung process cannot wedge pipelines forever.
+_WIN_LOCK_TIMEOUT_SECONDS: Final[float] = 300.0
+
 
 # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -102,20 +119,45 @@ def _get_db_path(conn: sqlite3.Connection) -> str | None:
 
 
 def _lock_migration_file(fd: int) -> None:
-    """Acquire the same sidecar lock on POSIX and Windows."""
-    if sys.platform == "win32":
-        os.lseek(fd, 0, os.SEEK_SET)
-        # LK_LOCK retries contention for up to ten seconds before raising.
-        # Locking past EOF is supported; no mutable sentinel is required.
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    """Acquire the same sidecar lock on POSIX and Windows.
+
+    POSIX (flock): blocks indefinitely until the lock is available
+    (``fcntl.LOCK_EX``).
+
+    Windows (msvcrt): ``msvcrt.locking(fd, LK_LOCK, 1)`` internally retries
+    for ~10 s then raises ``OSError``.  We wrap it in a retry loop with a
+    5-minute deadline so it matches the effective "blocking" behaviour of
+    POSIX ``flock`` while still bounding CI in case a process holds the
+    lock forever.
+
+    Each retry re-seeks to offset 0 because ``msvcrt.locking`` advances the
+    file pointer.
+    """
+    if _MIGRATION_LOCK_BACKEND == "win32":
+        import time
+
+        deadline = time.monotonic() + _WIN_LOCK_TIMEOUT_SECONDS
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # type: ignore[name-defined]
+                return
+            except OSError as exc:
+                if time.monotonic() > deadline:
+                    raise OSError(
+                        f"Windows migration lock timed out after "
+                        f"{_WIN_LOCK_TIMEOUT_SECONDS:.0f}s waiting for "
+                        f"exclusive lock on fd {fd}"
+                    ) from exc
+                time.sleep(0.05)
     else:
         fcntl.flock(fd, fcntl.LOCK_EX)
 
 
 def _unlock_migration_file(fd: int) -> None:
-    if sys.platform == "win32":
+    if _MIGRATION_LOCK_BACKEND == "win32":
         os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[name-defined]
     else:
         fcntl.flock(fd, fcntl.LOCK_UN)
 

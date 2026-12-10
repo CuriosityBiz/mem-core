@@ -27,6 +27,7 @@ import sqlite3
 import tempfile
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -1128,3 +1129,216 @@ def test_strand_lookup_indexes_upgrade_existing_database(
             for detail in details
         ), details
         assert apply_migrations(store._conn) == []
+
+
+# ── win32 migration lock backend tests ────────────────────────────────────
+
+
+def _make_monotonic_backwards():
+    """Return a sequence [t0, t1, t2, ...] consumed on each call.
+
+    Useful for faking time in deadline tests.
+    """
+    i = [0]
+    base = [1000.0]
+
+    def _next():
+        t = base[0] + i[0] * 0.06  # 60 ms per call, > 50 ms sleep
+        i[0] += 1
+        return t
+
+    return _next
+
+
+def test_win32_lock_backend_selects_msvcrt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Monkeypatching _MIGRATION_LOCK_BACKEND to 'win32' activates msvcrt path.
+
+    Verifies os.lseek is called and msvcrt.locking is invoked with
+    the correct arguments (LK_LOCK, region=1).
+    """
+    fake_ms = MagicMock()
+    fake_ms.LK_LOCK = 0
+
+    with patch("tantu_core.storage.migrations.msvcrt", fake_ms, create=True):
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(migrations, "_MIGRATION_LOCK_BACKEND", "win32")
+
+            lock_fd = []
+            lseek_calls = []
+
+            def fake_lseek(fd, offset, whence):
+                lseek_calls.append((fd, offset, whence))
+                return 0
+
+            def fake_locking(fd, mode, size):
+                lock_fd.append(fd)
+                assert mode == fake_ms.LK_LOCK
+                assert size == 1
+
+            with patch("os.lseek", fake_lseek):
+                with patch.object(fake_ms, "locking", fake_locking):
+                    migrations._lock_migration_file(42)
+
+            # Exactly one lseek before the single successful locking call.
+            assert len(lseek_calls) == 1
+            assert lseek_calls[0] == (42, 0, 0)
+            assert lock_fd[0] == 42
+
+
+def test_win32_lock_reseeks_before_each_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each retry of the win32 lock re-seeks to offset 0 before locking.
+
+    msvcrt.locking advances the file pointer, so we must re-seek on every
+    attempt.  The test forces OSError on the first two attempts, then
+    succeeds on the third.
+    """
+    fake_ms = MagicMock()
+    fake_ms.LK_LOCK = 0
+
+    with patch("tantu_core.storage.migrations.msvcrt", fake_ms, create=True):
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(migrations, "_MIGRATION_LOCK_BACKEND", "win32")
+
+            attempt = [0]
+            lseek_count = [0]
+
+            def fake_lseek(fd, offset, whence):
+                lseek_count[0] += 1
+                return 0
+
+            def fake_locking(fd, mode, size):
+                attempt[0] += 1
+                if attempt[0] <= 2:
+                    raise OSError("lock contention")
+                # Third attempt succeeds.
+
+            with patch("os.lseek", fake_lseek):
+                with patch.object(fake_ms, "locking", fake_locking):
+                    # time.sleep must be a no-op — patch the module's
+                    # time.sleep via the builtin __import__ trick is fragile;
+                    # instead, replace sleep in the time module after import.
+                    import time as _time_module
+
+                    _orig_sleep = _time_module.sleep
+                    _time_module.sleep = lambda s: None
+                    try:
+                        migrations._lock_migration_file(42)
+                    finally:
+                        _time_module.sleep = _orig_sleep
+
+            # Three lseek calls: one before each of the three locking attempts.
+            assert lseek_count[0] == 3
+
+
+def test_win32_lock_deadline_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Win32 lock raises OSError when total elapsed time exceeds the deadline.
+
+    Fakes time.monotonic() to advance past _WIN_LOCK_TIMEOUT_SECONDS,
+    confirming the deadline is respected.
+    """
+    fake_ms = MagicMock()
+    fake_ms.LK_LOCK = 0
+    fake_time = _make_monotonic_backwards()
+
+    with patch("tantu_core.storage.migrations.msvcrt", fake_ms, create=True):
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(migrations, "_MIGRATION_LOCK_BACKEND", "win32")
+
+            def fake_locking(fd, mode, size):
+                raise OSError("lock contention")
+
+            with patch("os.lseek", lambda fd, offset, whence: 0):
+                with patch.object(fake_ms, "locking", fake_locking):
+                    import time as _time_module
+
+                    _orig_mono = _time_module.monotonic
+                    _orig_sleep = _time_module.sleep
+                    try:
+                        _time_module.monotonic = fake_time
+                        _time_module.sleep = lambda s: None
+                        with pytest.raises(OSError, match="timed out"):
+                            migrations._lock_migration_file(42)
+                    finally:
+                        _time_module.monotonic = _orig_mono
+                        _time_module.sleep = _orig_sleep
+
+
+def test_win32_unlock_uses_lk_unlck_and_reseek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlock via win32 backend re-seeks to 0 then calls msvcrt.locking(LK_UNLCK)."""
+    fake_ms = MagicMock()
+    fake_ms.LK_UNLCK = 2
+
+    with patch("tantu_core.storage.migrations.msvcrt", fake_ms, create=True):
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(migrations, "_MIGRATION_LOCK_BACKEND", "win32")
+
+            lseek_calls = []
+            locking_calls = []
+
+            def fake_lseek(fd, offset, whence):
+                lseek_calls.append((fd, offset, whence))
+                return 0
+
+            def fake_locking(fd, mode, size):
+                locking_calls.append((fd, mode, size))
+
+            with patch("os.lseek", fake_lseek):
+                with patch.object(fake_ms, "locking", fake_locking):
+                    migrations._unlock_migration_file(42)
+
+            assert len(lseek_calls) == 1
+            assert lseek_calls[0] == (42, 0, 0)
+            assert len(locking_calls) == 1
+            assert locking_calls[0] == (42, fake_ms.LK_UNLCK, 1)
+
+
+def test_posix_lock_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """POSIX flock path is untouched: no msvcrt calls, no retry loop.
+
+    Verify that with backend='posix' the function calls fcntl.flock
+    exactly once and returns.
+    """
+    import fcntl
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(migrations, "_MIGRATION_LOCK_BACKEND", "posix")
+
+        flock_calls = []
+        fake_lock_ex = 1
+        fake_lock_un = 2
+
+        def fake_flock(fd, flag):
+            flock_calls.append((fd, flag))
+
+        with patch.object(fcntl, "flock", fake_flock):
+            with patch.object(fcntl, "LOCK_EX", fake_lock_ex):
+                with patch.object(fcntl, "LOCK_UN", fake_lock_un):
+                    migrations._lock_migration_file(42)
+
+        assert len(flock_calls) == 1
+        assert flock_calls[0] == (42, fake_lock_ex)
+
+
+def test_posix_unlock_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """POSIX unlock is untouched: fcntl.flock(LOCK_UN) once."""
+    import fcntl
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(migrations, "_MIGRATION_LOCK_BACKEND", "posix")
+
+        flock_calls = []
+        fake_lock_un = 2
+
+        def fake_flock(fd, flag):
+            flock_calls.append((fd, flag))
+
+        with patch.object(fcntl, "flock", fake_flock):
+            with patch.object(fcntl, "LOCK_UN", fake_lock_un):
+                migrations._unlock_migration_file(42)
+
+        assert len(flock_calls) == 1
+        assert flock_calls[0] == (42, fake_lock_un)
