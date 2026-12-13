@@ -41,3 +41,6 @@ hypothesis/
 
 # Migration locks
 *.db.migration.lock
+
+# Project-local pi config (lean on global agent-dir templates/skills/agents)
+.pi/
