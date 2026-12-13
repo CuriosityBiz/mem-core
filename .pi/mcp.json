@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "mem-core": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "../loci",
+        "loci"
+      ],
+      "cwd": ".",
+      "exposure": "direct",
+      "description": "MemCore local-first memory system: save, recall (hybrid vector+lexical), and status over the mem_core store (server lives in the loci repo; functional API = mem-core)",
+      "env": {
+        "LEMONADE_API_KEY": "lemonade",
+        "DYNACONF_ACTIVE_PRESET": "lemonade-embed"
+      }
+    }
+  }
+}
