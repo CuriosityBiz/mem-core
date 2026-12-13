@@ -31,7 +31,7 @@ The taxonomy is deliberately mechanical (no LLM judge) to uphold the
 offline invariant (invariant 1: no LLM in write path, extended here
 to analysis).
 
-No tantu_core imports — standalone eval module.
+No mem_core imports — standalone eval module.
 
 Usage::
 
@@ -60,11 +60,11 @@ from eval.run_eval import (
     _ingest_corpus,
 )
 from eval.spatial_store import MemoryStore
-from tantu_core.embedding.sentence_transformers_provider import (
+from mem_core.embedding.sentence_transformers_provider import (
     SentenceTransformersProvider,
 )
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.types import Hit
+from mem_core.ports import EmbeddingProvider
+from mem_core.types import Hit
 
 # ---------------------------------------------------------------------------
 # Taxonomy classification (pure functions)

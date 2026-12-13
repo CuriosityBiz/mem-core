@@ -52,8 +52,8 @@ from eval.spatial_store import MemoryStore
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from tantu_core.storage.relational_store import normalize_embedding
-from tantu_core.types import Memory, Scope
+from mem_core.storage.relational_store import normalize_embedding
+from mem_core.types import Memory, Scope
 
 # ---------------------------------------------------------------------------
 # Helpers

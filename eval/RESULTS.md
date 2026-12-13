@@ -421,7 +421,7 @@ embeddings cluster, so ANN recall here is a lower bound, not a deployment number
 | 20k | 14.8 ms/q, recall 1.0 | 26.0 ms/q, recall 1.0 | 2.9 ms/q, recall 0.33 | — |
 | 50k | 36.7 ms/q, recall 1.0 | 67.8 ms/q, recall 1.0 | 3.4 ms/q, recall 0.23 | 5.3 ms/q, recall 0.40 |
 
-**Gate-3 verdict: LanceDB changes nothing for tantu at personal scale — sqlite-vec stays
+**Gate-3 verdict: LanceDB changes nothing for mem-core at personal scale — sqlite-vec stays
 the embedded default.** Recall identical on the real dataset; sqlite-vec brute beats
 lancedb flat search at every tested scale; ANN recall on the worst-case probe does not
 justify a second store, and the memo's caveats stand unrefuted (second-store write
@@ -806,7 +806,7 @@ not 1.0.
 0.4975/0.5074 (scorable 0.5464/0.5492). The rev-5 line mixing the seed-set
 0.0588 with full-set numbers is replaced by this same-set, same-metric pair.
 
-**EMBEDDING_DIM configurability (checked):** tantu_core is unbuilt; the eval
+**EMBEDDING_DIM configurability (checked):** mem_core is unbuilt; the eval
 harness already takes `dim` as a constructor parameter everywhere (store,
 provider) with only the default constant fixed (eval/_store/types.py). Phase 1
 must keep it configuration-driven.
@@ -1057,7 +1057,7 @@ Per-pair breakdown:
 | 8 | What critical bug in PR #5 made the WebSocket feature entirely non-functional for the frontend? | PF7-c002 | PF7-c002, PF7-c000, PF5-c002 | hit |
 | 9 | What was the issue with the WebSocket hook that could cause subscribe messages to be lost? | PF7-c002 | PF7-c000, PF7-c001, TROVE-c019 | stale_collision |
 | 10 | What two new ports were introduced by the routing memo adoption, and what does each one do? | TANTU1-c001 | TANTU1-c001, TANTU1-c004, TANTU1-c014 | hit |
-| 11 | What was the chunking strategy that was decided for tantu, and how does it vary by data type? | TANTU1-c022 | TANTU1-c005, TANTU1-c022, TANTU1-c001 | hit |
+| 11 | What was the chunking strategy that was decided for mem-core, and how does it vary by data type? | TANTU1-c022 | TANTU1-c005, TANTU1-c022, TANTU1-c001 | hit |
 | 12 | Which segments in TROVE2 had reviewer FAIL verdicts, and what specific bugs were found in each? | TROVE2-c000, TROVE2-c001 | TROVE-c010, TROVE-c027, PF5-c004 | retrieval_miss |
 | 13 | What was the user's initial request for Phase 8 in TROVE3, and what segments did the phase include? | TROVE3-c006 | TROVE-c012, TANTU1-c006, TANTU1-c024 | retrieval_miss |
 | 14 | What plan was created for the v1.3 updates in TROVE3, and what segments did it include? | TROVE3-c007 | TROVE-c000, HOME1-c011, TANTU1-c006 | retrieval_miss |
@@ -1078,7 +1078,7 @@ Aggregate summary:
 ## Segment 2.0 migration — baseline reconciliation (2026-11-24)
 
 Reconciles the eval-on-src migration (segment 2.0: `eval/_store` + `eval/store.py`
-+ `eval/embeddings.py` deleted; layers onto `tantu_core` ports; `run_eval` wires
++ `eval/embeddings.py` deleted; layers onto `mem_core` ports; `run_eval` wires
 `eval/spatial_store.MemoryStore`). An earlier appended section from a prior fix
 round of this segment contained fabricated rows (byte-copied tokens/latency,
 zero-microsecond timestamps, disproven "model drift" attribution) — it was deleted
@@ -1087,8 +1087,8 @@ wholesale; every number below comes from a real command run in this session.
 **Fix shipped this round:** `spatial_store.search_lexical` passed the raw query
 into FTS5 `MATCH` — real-model layer2/layer3 runs crashed with
 `fts5: syntax error` (near `"?"`/`","`). The old harness escaped via
-`fts5_escape`; `tantu_core` has the helper at `lexical/fts5_index.py`.
-`spatial_store` now imports it (its only `tantu_core` import), short-circuits
+`fts5_escape`; `mem_core` has the helper at `lexical/fts5_index.py`.
+`spatial_store` now imports it (its only `mem_core` import), short-circuits
 queries that escape to the empty string, and orders by FTS5 `rank ASC` — the
 previous `1.0 / (1.0 + bm25(memories_fts, ?))` scoring degenerated to equal
 scores for every hit (the raw query string bound into `bm25()` as a column
@@ -1279,7 +1279,7 @@ Previous fake-embedder smoke test: FAIL (delta +3.5pp, threshold +10pp).
 **Commands to execute:**
 1. Smoke: `uv run python -m eval.run_lmes_temporal --model fake --runs 1 --k 3`
 2. Real run: `uv run python -m eval.run_lmes_temporal --model lemonade-embed --runs 3 --k 3`
-3. Gates: `uv run pytest`, `uv run mypy --strict src/tantu_core`, `uv run ruff check .`, `uv run ruff format --check .`
+3. Gates: `uv run pytest`, `uv run mypy --strict src/mem_core`, `uv run ruff check .`, `uv run ruff format --check .`
 
 **Gate:** +as_of slice recall − hybrid slice recall ≥ 10pp → Stage D proceeds.
 Otherwise, time layers stay schema-only. Cut decision recorded per Phase-0 protocol.
@@ -1879,7 +1879,7 @@ above. The gate measurement rows themselves are untouched.
 ## Segment 2.6.1 — Embedding cache persistence
 
 New persistence layer for the temporal embedding pipeline. Cache lives
-in `<corpus_dir>/.tantu-embed-cache/`, keyed by
+in `<corpus_dir>/.mem-core-embed-cache/`, keyed by
 `{sha256(engine + model + canonical_corpus_hash)}` → `core.db`.
 
 ### Design decisions
@@ -1925,16 +1925,16 @@ in `<corpus_dir>/.tantu-embed-cache/`, keyed by
 
 ### Design
 
-**Persistence model:** `eval/runner_core.build_store_and_search` builds a tantu_core
+**Persistence model:** `eval/runner_core.build_store_and_search` builds a mem_core
 store from a slice corpus, then persists it to a keyed cache under
-`eval/data/.tantu-embed-cache/`. The cache key is
+`eval/data/.mem-core-embed-cache/`. The cache key is
 `{engine}:{model_id}:corpus_{sha256_of_canonical_corpus}:schema_{MIGRATION_SCHEMA_VERSION}`,
 where MIGRATION_SCHEMA_VERSION = 3 (synced with
-`src/tantu_core/storage/migrations/` — 001_init, 002_temporal, 003_occurrences).
+`src/mem_core/storage/migrations/` — 001_init, 002_temporal, 003_occurrences).
 
 **Concurrency guard:** `_persist_to_cache` uses `fcntl.flock(LOCK_EX)` on
-`eval/data/.tantu-embed-cache/.cache-build.lock` to serialize concurrent
-cache builds (precedent: `src/tantu_core/storage/migrations/__init__.py:126`).
+`eval/data/.mem-core-embed-cache/.cache-build.lock` to serialize concurrent
+cache builds (precedent: `src/mem_core/storage/migrations/__init__.py:126`).
 
 **Mechanical edit:** `eval/run_eval.py:525` unpacks `open_lmes_store` 3-tuple
 (`store, vector_index, _lexical_index = open_lmes_store(...)`) — without this,
@@ -2018,7 +2018,7 @@ key format is
 and the safe-dir name is `sha256(full_cache_key)[:64]`.
 
 **Scratch-corpus MISS/HIT re-measurement attempt:** A fresh scratch
-corpus MISS was performed on a temp cache directory (`/tmp/tantu_scratch_test_2`)
+corpus MISS was performed on a temp cache directory (`/tmp/mem_core_scratch_test_2`)
 with the real GGUF server. The store was built successfully and persisted.
 The `/api/v1/stats` endpoint confirmed 0-delta on the `input_tokens_total`
 counter family (consistent with it being blind to `/v1/embeddings`).
@@ -2132,7 +2132,7 @@ Per-ability mean recall (3 runs, deterministic — std=0 across all):
 | Provider path (OpenAI provider wrapper) | ~7–11k tok/s | ~1.5–1.9× overhead from provider serialization |
 | Runner effective | Query-side only | Cache HIT → 0 re-embeddings; 211 questions × 3 runs × ~50–150 tok/query |
 
-**Warm store behavior:** Second invocation loaded from cache with `Cache HIT` line printed; `n_truncated=0`; 164 MB core.db loaded from `eval/data/.tantu-embed-cache/2b081a000f7d0f8066b05dac628abdffa0a4d6e22540e706b2250c831fd60824/core.db`.
+**Warm store behavior:** Second invocation loaded from cache with `Cache HIT` line printed; `n_truncated=0`; 164 MB core.db loaded from `eval/data/.mem-core-embed-cache/2b081a000f7d0f8066b05dac628abdffa0a4d6e22540e706b2250c831fd60824/core.db`.
 
 ### Counter-family evidence (lemonade_llamacpp_prompt_tokens_total)
 
@@ -2175,7 +2175,7 @@ no HIT on any previously-built directory (including 2b081a).
 Facts:
 - Invocation #1: MISS — fresh re-embed ran (~31 min, counter delta ≈ 34.9M
   tokens = full corpus); persisted to NEW dir
-  `eval/data/.tantu-embed-cache/50a0c4b6…/core.db` (196,775,936 B) at
+  `eval/data/.mem-core-embed-cache/50a0c4b6…/core.db` (196,775,936 B) at
   20:57:56.831Z.
 - The previously recorded "Cache status: HIT (warm dir 2b081a)" and
   "second invocation loaded from 2b081a / 164 MB" are **RETRACTED** —
@@ -2306,7 +2306,7 @@ Run: `uv run python -m eval.run_lmes_temporal --model embeddinggemma-2
 preceding MISS invocation).
 
 Output excerpts (verbatim):
-- `Cache HIT: loading from /home/trooteye/workspace/tantu/eval/data/.tantu-embed-cache/50a0c4b6d3c4d62f770bbb4bb63ba9bd1a0c68374ca62fa42a75eb6ba8c20402/core.db`
+- `Cache HIT: loading from /home/trooteye/workspace/mem-core/eval/data/.mem-core-embed-cache/50a0c4b6d3c4d62f770bbb4bb63ba9bd1a0c68374ca62fa42a75eb6ba8c20402/core.db`
 - `Truncated: 0 sessions exceeded window_tokens=8192`
 
 Wall-clock: ~73 s (real: ~1m13s).

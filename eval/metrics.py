@@ -1,6 +1,6 @@
-"""Metric computation for the tantu eval harness.
+"""Metric computation for the mem-core eval harness.
 
-Pure math — no async, no LLM, no network, no tantu_core imports.
+Pure math — no async, no LLM, no network, no mem_core imports.
 Metric definitions from PLAN.md Phase 0:
 
 * Recall@k (default k=3, stricter than "any in top 5")
@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from eval.qa_pairs import QAPair
-from tantu_core.types import Hit
+from mem_core.types import Hit
 
 # ---------------------------------------------------------------------------
 # Defaults

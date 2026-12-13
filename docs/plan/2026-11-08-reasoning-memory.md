@@ -1,6 +1,6 @@
 # Phase 2 proposal — Reasoning / time / context-aware memory
 
-**Date:** 2026-11-08 · **ACTIVE plan** (adopted 2026-11-08; supersedes the Phase 1 plan as ACTIVE — Phase 1's open segment 1.28 is carried here as segment 2.0). Addresses [issue #3](https://github.com/nkanish2002/tantu/issues/3) (Design Questions). Companion: [design.md](../design.md) (v0.1 hybrid baseline), [PLAN.md](../../PLAN.md), Phase 1 plan ([2026-10-20-phase1.md](2026-10-20-phase1.md)).
+**Date:** 2026-11-08 · **ACTIVE plan** (adopted 2026-11-08; supersedes the Phase 1 plan as ACTIVE — Phase 1's open segment 1.28 is carried here as segment 2.0). Addresses [issue #3](https://github.com/nkanish2002/mem-core/issues/3) (Design Questions). Companion: [design.md](../design.md) (v0.1 hybrid baseline), [PLAN.md](../../PLAN.md), Phase 1 plan ([2026-10-20-phase1.md](2026-10-20-phase1.md)).
 
 **Status:** APPROVED by maintainer — this is the ACTIVE plan; `docs/plan/ACTIVE.md` points here. Run segments as `/seg 2.0` … `/seg 2.13`, or `/seg-run 2` for the whole list in order. The Phase 1 plan remains at [2026-10-20-phase1.md](2026-10-20-phase1.md) as a historical record.
 
@@ -30,7 +30,7 @@ Issue #3 argues that the current system — verbatim chunks + hybrid retrieval +
 
 - **No graph DB is required.** The same bi-temporal model implemented in SQLite over 100k edges runs `as_of` scans in ~0.09 ms (bi-temporal walkthrough, [aviavni.github.io](https://aviavni.github.io/database-learning-path/topics/38-graphrag-agent-memory/reading-zep-graphiti.html) companion experiment). SQLite lacks SQL:2011 `FOR SYSTEM_TIME` syntax, but the half-open-interval predicate pattern (`valid_from <= t AND (valid_to IS NULL OR t < valid_to)`) is the standard fallback and is what we will implement.
 - **Measured payoff:** on LongMemEval (gpt-4o), Zep's temporal graph lifted accuracy 60.2% → 71.2% overall vs full-context, with temporal reasoning +38.4% per-category, while shrinking the prompt from ~115k to ~1.6k tokens ([§4.3, Tables 2–3](https://arxiv.org/abs/2501.13956)).
-- **Where tantu already is:** `Memory` carries `valid_from`, `valid_to`, `observed_at`, `created_at` — the four-timestamp shape is structurally present. Two gaps: `valid_from` defaults to write time (asserting ingestion-time truth, the exact failure issue #3 names) and nothing queries the validity window.
+- **Where mem-core already is:** `Memory` carries `valid_from`, `valid_to`, `observed_at`, `created_at` — the four-timestamp shape is structurally present. Two gaps: `valid_from` defaults to write time (asserting ingestion-time truth, the exact failure issue #3 names) and nothing queries the validity window.
 
 ### 3.2 Dependency revalidation: active research, strong early evidence, simple version sufficient
 
@@ -38,7 +38,7 @@ Issue #3 gap 5 ("changed premises must trigger dependency review") is precisely 
 
 - **Cascade Memory** (ICLR 2027 submission, [acceptodds/papers/iclr2027-54143](https://acceptodds.com/papers/iclr2027-54143)): explicit dependency graph + assumption-based truth maintenance + belief-base contraction. On the MEME benchmark: 77.95% → 93.52% overall vs LLM-only; Deletion 45.0% → 96.0%, Cascade 67.7% → 96.3%. Improvement consistent across four model backbones.
 - **PACMI** ([arXiv 2610.05732](https://arxiv.org/abs/2610.05732)), **Dependency-Aware State Revision** ([arXiv 2611.02912](https://arxiv.org/html/2611.02912v1)), **BeliefMem** ([Findings of EMNLP 2026](https://aclanthology.org/2026.findings-emnlp.576/)) attack the same problem from provenance-aware and belief-base angles.
-- **The critical caveat, from Cascade Memory's own reviews:** reviewers could not attribute gains to the formal machinery (SAT checking, kernel contraction) over *plain support tracking over a dependency link table* — the full system led the Graph+ATMS configuration by only 1.8pp, single seed, and the paper assumes known, clean dependency relations. **This supports tantu implementing the simple version**: typed dependency strands + a traversal that sets `needs_revalidation` on dependents when a premise changes. Flag, don't compute, don't delete.
+- **The critical caveat, from Cascade Memory's own reviews:** reviewers could not attribute gains to the formal machinery (SAT checking, kernel contraction) over *plain support tracking over a dependency link table* — the full system led the Graph+ATMS configuration by only 1.8pp, single seed, and the paper assumes known, clean dependency relations. **This supports mem-core implementing the simple version**: typed dependency strands + a traversal that sets `needs_revalidation` on dependents when a premise changes. Flag, don't compute, don't delete.
 
 ### 3.3 Claim status + LLM extraction: extraction is the weak link; status is the mitigation
 
@@ -107,7 +107,7 @@ Extend strand types: keep `near`, `caused`, `supersedes`; add `requires`, `suppo
 
 ### 4.4 Revalidation traversal (flag, don't compute, don't delete)
 
-When a claim is superseded, contradicted, or its `event_to` closes: walk `derived_from`/`requires`/`supports` edges transitively from the changed claim and set dependents' `verification = 'needs_revalidation'`. No deletion, no value recomputation (the Cascade Memory reviews show that is where the formal machinery bought nothing we can measure). A `needs_revalidation` claim still recalls — but the explanation record carries the flag, so the consuming agent sees "this conclusion's premise changed on <date>" and can abstain. Abstention support (issue #3 gap 1) is therefore surfaced, not decided: tantu reports missing support; the agent decides.
+When a claim is superseded, contradicted, or its `event_to` closes: walk `derived_from`/`requires`/`supports` edges transitively from the changed claim and set dependents' `verification = 'needs_revalidation'`. No deletion, no value recomputation (the Cascade Memory reviews show that is where the formal machinery bought nothing we can measure). A `needs_revalidation` claim still recalls — but the explanation record carries the flag, so the consuming agent sees "this conclusion's premise changed on <date>" and can abstain. Abstention support (issue #3 gap 1) is therefore surfaced, not decided: mem-core reports missing support; the agent decides.
 
 ### 4.5 Occurrences (dedup preserving context — issue #3 gap 10)
 
@@ -129,47 +129,47 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 
 **Preconditions.**
 
-- `*(depends: 1.28)*` — superseded by segment 2.0, which carries Phase 1's 1.28 (eval-on-src migration) into this plan; all eval slices run against `tantu_core` ports, not the old eval store.
+- `*(depends: 1.28)*` — superseded by segment 2.0, which carries Phase 1's 1.28 (eval-on-src migration) into this plan; all eval slices run against `mem_core` ports, not the old eval store.
 - `*(needs LLM judge)*` — eval segments 2.6/2.10/2.13 require a judge-model decision (pin recorded in RESULTS.md before the first run); until then they hold.
 - All non-eval segments gate on deterministic fixtures only.
 
 ### Stage 0 — inherited from Phase 1
 
-**2.0 Eval-on-src migration** *(carries Phase 1 segment 1.28 verbatim; the eval PR track: eval/_store + eval/embeddings deleted, layers onto tantu_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* `← FIRST SEGMENT TO RUN`
+**2.0 Eval-on-src migration** *(carries Phase 1 segment 1.28 verbatim; the eval PR track: eval/_store + eval/embeddings deleted, layers onto mem_core ports; supersedes the phase-0 standalone rule; 1.23 bullets dissolve here)* `← FIRST SEGMENT TO RUN`
 **Files/Verify:** as specified in [2026-10-20-phase1.md](2026-10-20-phase1.md) segment 1.28.
 **Notes:** this segment is the precondition for every 2.x eval slice; carrying it here lets the Phase 2 plan take over ACTIVE.md without stranding 1.28 in a superseded plan.
 
 ### Stage T — Time (pure SQL, no LLM anywhere)
 
 **2.1 Temporal schema migration** `*(depends: 2.0)*`
-**Files:** `src/tantu_core/storage/migrations/<next>_temporal.sql`, `src/tantu_core/storage/relational_store.py` (row mapping for the renames + new columns: `valid_from`/`valid_to` → `event_from`/`event_to`; add `expired_at`; default `event_from` `NULL` — **never** write time).
+**Files:** `src/mem_core/storage/migrations/<next>_temporal.sql`, `src/mem_core/storage/relational_store.py` (row mapping for the renames + new columns: `valid_from`/`valid_to` → `event_from`/`event_to`; add `expired_at`; default `event_from` `NULL` — **never** write time).
 **Verify:** migration idempotent + re-run safe; fixture pre-phase store migrates with `event_from` backfilled **NULL** (issue #3 gap 4: unknown is unknown); idempotent duplicate insert still a no-op; mypy strict + ruff + coverage ≥80.
 **Notes:** `types.py`/`exchange.py` keep the old field names talking to the store through the row mapping until 2.2 renames them — two small segments instead of one contract-wide sweep.
 
 **2.2 Validity rename, contract-wide** `*(depends: 2.1)*` *contract-wide (≤4 files)*
-**Files:** `src/tantu_core/types.py`, `src/tantu_core/exchange.py`, `src/tantu_core/storage/relational_store.py` (row mapping now maps to renamed dataclass fields).
+**Files:** `src/mem_core/types.py`, `src/mem_core/exchange.py`, `src/mem_core/storage/relational_store.py` (row mapping now maps to renamed dataclass fields).
 **Verify:** grep-proof — `rg -n 'valid_from|valid_to' src/` returns zero hits after the segment (eval/ is replaced by 1.28); exchange NDJSON round-trip fixture carries `event_from`/`event_to`/`expired_at`; mypy strict.
 
 **2.3 Occurrences table** `*(depends: 2.2)*`
-**Files:** `src/tantu_core/storage/migrations/<next>_occurrences.sql`, `src/tantu_core/storage/relational_store.py` (occurrence insert on save; per §4.5).
+**Files:** `src/mem_core/storage/migrations/<next>_occurrences.sql`, `src/mem_core/storage/relational_store.py` (occurrence insert on save; per §4.5).
 **Verify:** duplicate-content save = one memory row + two occurrence rows `(memory_id, project, source_uri, observed_at)`; export/import preserves occurrences; migration idempotent.
 
 **2.4 `as_of` / `as_known_at` recall** `*(depends: 2.2)*`
-**Files:** `src/tantu_core/search.py`, `src/tantu_core/types.py` (temporal args on the recall query + predicate strings on the explanation record).
+**Files:** `src/mem_core/search.py`, `src/mem_core/types.py` (temporal args on the recall query + predicate strings on the explanation record).
 **Verify:** `as_of` applies `event_from <= t AND (event_to IS NULL OR t < event_to)`; `as_known_at` adds the transaction-time predicate on `created_at`/`expired_at`; explanation records carry the applied predicates verbatim; deterministic fixtures (fact true in window A, superseded at B: as_of before/during/after returns the right rows; NULL `event_from` never time-filtered out); absent temporal args = current behavior bit-identical; mypy strict.
 **Notes:** `as_of` is a scope filter, never a re-ranker — the fused order is untouched.
 
 **2.5 Temporal args on CLI + MCP** `*(depends: 2.4)*`
-**Files:** `src/tantu_cli/cli.py`, `src/tantu_cli/mcp.py` (mechanical threading of the optional temporal args; no core logic).
-**Verify:** `tantu recall --as-of <ts>` and the MCP tool parameter reach the recall port unchanged; help text updated; no behavior change when args absent.
+**Files:** `src/mem_cli/cli.py`, `src/mem_cli/mcp.py` (mechanical threading of the optional temporal args; no core logic).
+**Verify:** `mem-core recall --as-of <ts>` and the MCP tool parameter reach the recall port unchanged; help text updated; no behavior change when args absent.
 
 **2.5.1 LongMemEval adapter + judge tooling** `*(depends: 2.5)*`
 **Files:** `eval/adapter_longmemeval.py`, `eval/judge.py` (both new), `eval/run_eval.py` (as_of variant flag — mechanical edit), `eval/RESULTS.md` (decision + pin, append-only). Eval-only; no `src/` changes.
-**Verify:** adapter loads `eval/data/longmemeval/longmemeval_s_cleaned.json`, ingests each question's haystack sessions onto a `tantu_core` store, maps questions to `QAPair` (question_type → ability_tag, question_date → as_of source, answer_session_ids → gold chunk ids); `run_eval` supports the +`as_of` variant on the slice (hybrid vs +as_of, fake-embedder smoke only — real runs belong to 2.6); judge runner with frozen prompt template, model-configurable, deterministic fake judge in tests, no network in the offline default; **judge-model decision recorded in RESULTS.md before any slice run** — default: 2.6 scored mechanically (gold-session recall@k/MRR), judge pinned `glm-5.3` for the generation-style slices (2.10/2.13); full suite green; no LLM call in the test suite.
+**Verify:** adapter loads `eval/data/longmemeval/longmemeval_s_cleaned.json`, ingests each question's haystack sessions onto a `mem_core` store, maps questions to `QAPair` (question_type → ability_tag, question_date → as_of source, answer_session_ids → gold chunk ids); `run_eval` supports the +`as_of` variant on the slice (hybrid vs +as_of, fake-embedder smoke only — real runs belong to 2.6); judge runner with frozen prompt template, model-configurable, deterministic fake judge in tests, no network in the offline default; **judge-model decision recorded in RESULTS.md before any slice run** — default: 2.6 scored mechanically (gold-session recall@k/MRR), judge pinned `glm-5.3` for the generation-style slices (2.10/2.13); full suite green; no LLM call in the test suite.
 **Notes:** satisfies the `*(needs LLM judge)*` precondition of 2.6/2.10/2.13 — once this lands, the decision + pin are recorded in RESULTS.md and the tag's dependency is met; worker sizing = 2 substantive new files + 1 mechanical edit + docs append (within ceiling). The dataset is in-repo (download-once invariant already honored).
 
 **2.6 Stage gate T — temporal eval slice** `*(needs LLM judge)*` `*(depends: 2.5.1)*`
-**Files:** `eval/` slice harness (new files only) — LongMemEval temporal-reasoning + knowledge-update categories ported onto `tantu_core`, runner pattern carried from 1.28.
+**Files:** `eval/` slice harness (new files only) — LongMemEval temporal-reasoning + knowledge-update categories ported onto `mem_core`, runner pattern carried from 1.28.
 **Verify:** hybrid baseline vs +`as_of` semantics, same embedding model, same token budget, multi-run variance; result appended to `eval/RESULTS.md`.
 **Gate:** temporal slice improves ≥10pp over the hybrid baseline → Stage D proceeds. Fail → time layers stay schema-only (provenance remains useful), `/seg-run 2` stops, cut decision recorded like Phase 0's.
 
@@ -184,22 +184,22 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 **Notes:** motivates (measured 2026-11-27, server 127.0.0.1:13305, embeddinggemma-2-GGUF-UD-Q4_K_XL): raw HTTP ≈ 13–16k tok/s (5.1–6.2s per 32-session ~67k-cl100k-token batch; earlier rounds 4.7–5.1s — consistent within server variance), provider path ≈ 7–11k tok/s (~1.5–1.9× per-batch overhead, mild degradation with volume), runner effective collapsed to ≈ 1.5–3k tok/s across restart cycles — each killed attempt re-embedded from zero (throwaway `mkdtemp` store per invocation, no keyed persistence), and pre-fix rounds re-embedded whole batches per HTTP-500 retry (r3 failure mode, now stripped). REVIEWER CORRECTION: fix items (i) fail-loud and (ii) pre-send truncation are ALREADY in the working tree, uncommitted (`eval/adapter_longmemeval.py:283-325` re-raises on any 500, no retry; `eval/runner_core.py:124-165` margin binary-search truncation, budget 4, 0 gold — re-verified). Remaining work: (iii) warm store (overlaps 2.6.1's persistence goal — if 2.6.1's keying already satisfies it, 2.6.2 reduces to regression guards + protocol-note sync + clean gate run) and (iv) one clean gate re-measurement: the 2026-11-27T16:42Z gate record (FAIL, +2.2pp, Stage D CUT) has uncertain path provenance — `eval/runner_core.py` was edited 16:13Z the same hour and its recorded protocol note (7782/expected-2) drifts from the shipped tree (5,488/budget-4), so that record must NOT be treated as final. DEPENDENCY NOTE: 2.6.2 (at minimum its regression guards, protocol-note sync, and the clean gate run — plus 2.6.1's warm store so the re-measurement is not itself a 40-min re-embed) must land BEFORE the 2.6 gate verdict is treated as final; the gate verdict must come from a run on the fixed tree. Not a stage gate.
 
 **2.6.3 Fetch supersedes-history (external follow-up)** `*(no dependencies — independent of the Stage D cut)*`
-**Files:** `src/tantu_core/storage/relational_store.py` (new `find_strands_for` + `find_supersedes_history`), `src/tantu_cli/mcp.py` (opt-in `history` flag on `tantu_fetch`), `tests/tantu_core/storage/test_relational_store.py`, `tests/tantu_cli/test_mcp.py`.
-**Verify:** `tantu_fetch(memory_id, history=True)` walks the full connected `supersedes` component from the anchor in BOTH directions (predecessors + successors), each version exactly once (queue-based BFS, visited set, cycle-proof, defensive 128-entry cap with marker); output is line-based per entry: `memory_id`, `link_type` (`self` for anchor), `direction`, `strand_id`, `event_from`/`event_to` (literal `null` when unknown — NULL-dated entries included), `created_at`, then content with per-entry `fetch_max_chars` truncation; chronological order (unknown dates after dated, tie-break `created_at` then `memory_id`); default `history=False` is byte-identical to current fetch (existing tests green); regression: the original version sits outside BOTH search shortlists (per-leg cap runs pre-fusion, `src/tantu_core/search.py:279-283`) yet still appears in the history opened from the newer version, including a NULL-`event_from` entry; unknown anchor id keeps the existing error string; dangling supersedes links (impossible under FK-on writes, possible in imported DBs) emit a marker and never abort. Full suite green; no LLM in tests.
+**Files:** `src/mem_core/storage/relational_store.py` (new `find_strands_for` + `find_supersedes_history`), `src/mem_cli/mcp.py` (opt-in `history` flag on `mem_core_fetch`), `tests/mem_core/storage/test_relational_store.py`, `tests/mem_cli/test_mcp.py`.
+**Verify:** `mem_core_fetch(memory_id, history=True)` walks the full connected `supersedes` component from the anchor in BOTH directions (predecessors + successors), each version exactly once (queue-based BFS, visited set, cycle-proof, defensive 128-entry cap with marker); output is line-based per entry: `memory_id`, `link_type` (`self` for anchor), `direction`, `strand_id`, `event_from`/`event_to` (literal `null` when unknown — NULL-dated entries included), `created_at`, then content with per-entry `fetch_max_chars` truncation; chronological order (unknown dates after dated, tie-break `created_at` then `memory_id`); default `history=False` is byte-identical to current fetch (existing tests green); regression: the original version sits outside BOTH search shortlists (per-leg cap runs pre-fusion, `src/mem_core/search.py:279-283`) yet still appears in the history opened from the newer version, including a NULL-`event_from` entry; unknown anchor id keeps the existing error string; dangling supersedes links (impossible under FK-on writes, possible in imported DBs) emit a marker and never abort. Full suite green; no LLM in tests.
 **Notes:** external follow-up (Bowen, PR #5 comments — open linked versions incl. superseded entries and unknown dates). Search ranking untouched: the per-leg shortlist cap executes before the temporal post-filter, so an older version can be absent from both recall lists — fetch-by-id is the recovery path, not a search change. Opt-in default-off keeps the MCP contract at four tools (`mcp.py:6-9`); traversal lives in the store layer per the tool-body rule (`mcp.py:15-16`). Benchmark work is NOT this segment — PR #6/#7 route separately post-2.6.*. Bowen-implementable; touches no `eval/` files.
 
 ### Stage D — Dependencies + status (one traversal, no LLM)
 
 **2.7 Claim schema + strand vocabulary** `*(depends: 2.6 gate PASS)*`
-**Files:** `src/tantu_core/storage/migrations/<next>_claims.sql` (claims, claim_support tables per §4.2; strand `link_status`/`confidence` columns per §4.3).
+**Files:** `src/mem_core/storage/migrations/<next>_claims.sql` (claims, claim_support tables per §4.2; strand `link_status`/`confidence` columns per §4.3).
 **Verify:** migration idempotent; schema matches §4.2 sketch; `rg`-proofed enum values for `claim_type`/`verification`/`link_status`; no storage-layer logic beyond the tables.
 
 **2.8 Claim projection at write** `*(depends: 2.7)*`
-**Files:** `src/tantu_core/storer.py`, `src/tantu_core/types.py` (claim records; deterministic claim_type from provenance per §4.2).
+**Files:** `src/mem_core/storer.py`, `src/mem_core/types.py` (claim records; deterministic claim_type from provenance per §4.2).
 **Verify:** every save produces ≥1 claim with traceable `claim_support`; fixtures per claim_type (session statement → `observation`; imported doc → `reported_claim`); a `contradicted` claim still recalls, flagged — verification never filters retrieval; write path still zero LLM calls (asserted by test).
 
 **2.9 Revalidation traversal** `*(depends: 2.8)*`
-**Files:** `src/tantu_core/revalidation.py` (new; bounded BFS over `derived_from`/`requires`/`supports` from a changed claim → `verification = 'needs_revalidation'`).
+**Files:** `src/mem_core/revalidation.py` (new; bounded BFS over `derived_from`/`requires`/`supports` from a changed claim → `verification = 'needs_revalidation'`).
 **Verify:** fixture chains — A→B→C: change A, B and C flagged; independent-support case: B retains `supported` when another `supports` edge survives (the selective-retention case Cascade Memory's reviewers demanded); nothing deleted, no values recomputed; bounded BFS, no recursion-depth hazards; explanation records surface the flag.
 
 **2.10 Stage gate D — update/abstention eval slice** `*(needs LLM judge)*` `*(depends: 2.9)*`
@@ -210,11 +210,11 @@ Relax content-derived idempotency to an `occurrences` table: dedup the memory (k
 ### Stage M — Miner (LLM, offline, proposals only)
 
 **2.11 Miner port + no-op adapter** `*(depends: 2.10 gate PASS)*`
-**Files:** `src/tantu_core/ports.py` (`Miner` contract per §4.6), `src/tantu_core/miner/noop.py` (new).
+**Files:** `src/mem_core/ports.py` (`Miner` contract per §4.6), `src/mem_core/miner/noop.py` (new).
 **Verify:** no-op miner changes nothing (bit-identical store state); proposal rows record `proposed_by` + confidence; cost-accounting hooks present; mypy strict.
 
 **2.12 Extraction adapter (local model)** `*(depends: 2.11)*`
-**Files:** `src/tantu_core/miner/extract.py` (new; event-time resolution; strand/contradiction proposals with **bounded candidate sets** — Graphiti #1728 is the cautionary tale; derived-conclusion claims with support links).
+**Files:** `src/mem_core/miner/extract.py` (new; event-time resolution; strand/contradiction proposals with **bounded candidate sets** — Graphiti #1728 is the cautionary tale; derived-conclusion claims with support links).
 **Verify:** no proposal ever mutates a verbatim memory or a `verified` strand; write-path latency unchanged (miner is async by construction); proposal-precision fixtures on labeled pairs (threshold set in a first calibration run, recorded in RESULTS.md before gate 2.13).
 
 **2.13 Stage gate M — full reasoning eval** `*(needs LLM judge)*` `*(depends: 2.12)*`

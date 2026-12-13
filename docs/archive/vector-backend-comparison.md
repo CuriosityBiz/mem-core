@@ -7,7 +7,7 @@ Every candidate engine for the `VectorIndex` port, compared — the criteria and
 The port is deliberately narrow — `upsert`, `remove`, `search(q, k, scope)` (design.md §4.2) — with three consequences:
 
 1. **`Scope` is mandatory pushdown.** Project/room constraints ride *inside* the query, and the property test "recall never returns out-of-scope memories" (AGENT.md) runs against every adapter. Post-filtering inside an adapter is a spec violation, not an optimization. In the distributed profile this graduates from property test to security boundary: the remote zone enforces project allowlists, and out-of-scope vectors must be excluded before scores are computed.
-2. **Rank fusion is ours, not the engine's.** RRF over `LexicalIndex` + `VectorIndex` is `tantu_core` code (design.md §4.3). A candidate that bundles its own hybrid search is convenience, never architecture — and when benchmarking, the lexical side stays pinned (FTS5) so the vector backend is the only variable.
+2. **Rank fusion is ours, not the engine's.** RRF over `LexicalIndex` + `VectorIndex` is `mem_core` code (design.md §4.3). A candidate that bundles its own hybrid search is convenience, never architecture — and when benchmarking, the lexical side stays pinned (FTS5) so the vector backend is the only variable.
 3. **The walk is ours.** Routing (centroid dot products), positional bias, strand spreading and rerank never touch the vector engine. Routing runs on local caches in every profile — the vector tier only ever sees room-scoped queries, never whole-store top-k.
 
 Two properties decide the ladder:

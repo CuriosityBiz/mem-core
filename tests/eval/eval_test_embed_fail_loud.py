@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tantu_core.embedding.openai_provider import EngineRequestError
+from mem_core.embedding.openai_provider import EngineRequestError
 
 
 class TestEmbedWithRecovery:

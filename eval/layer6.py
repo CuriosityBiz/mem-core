@@ -6,7 +6,7 @@ intra-room strand edges to pull in adjacent memories.
 
 **Phase 0 stand-in for the strand graph.**  Adjacency is derived
 in-memory from cosine similarity of stored embeddings (edge_threshold).
-This is an eval-only spatial feature, not part of tantu_core.
+This is an eval-only spatial feature, not part of mem_core.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 from eval.layer5 import Layer5Retriever
 from eval.qa_pairs import QAPair
-from tantu_core.types import Hit, Scope
+from mem_core.types import Hit, Scope
 
 __all__ = [
     "Layer6Retriever",

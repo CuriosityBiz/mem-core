@@ -45,8 +45,8 @@ from eval.fake_embedder import FakeEmbedder
 from eval.metrics import DEFAULT_K, recall_at_k
 from eval.room import Room
 from eval.spatial_store import MemoryStore
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.types import Hit, Memory, Scope
+from mem_core.ports import EmbeddingProvider
+from mem_core.types import Hit, Memory, Scope
 
 # -- Thresholds: pinned before the first measured run ----------------------
 
@@ -454,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
     the pinned thresholds, 1 otherwise, 2 on argument errors.
     """
     parser = argparse.ArgumentParser(
-        description="Tantu vector gate-2 benchmark (vec0 vs exact scan)",
+        description="MemCore vector gate-2 benchmark (vec0 vs exact scan)",
     )
     parser.add_argument(
         "--sizes",

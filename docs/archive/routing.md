@@ -85,7 +85,7 @@ Why two ports (principle 1 discipline):
 - **`ScoringPolicy` boundary shifts**: `route_scores` moves out; the policy keeps `bias` and `spread_weights`. Rhai/Wasm scripting remains the escape hatch for user-authored routing logic if the config knobs are not enough (resolved: §9.1 — scripted routing is a `Router` adapter).
 - **`EngineRegistry`** gains a `router: Router` slot (and, when adopted, `decision: DecisionModel`).
 - **`ExplanationRecord`** gains `router_id` beside `policy_id` and `model_ids` (principle 3 — reproducibility is data). Every `RouteScore` carries per-strategy contributions so the inspector can answer "why this room" per recall.
-- **`tantu_enter`** (explicit room hint) enters `WalkContext`; every strategy must respect it — an external hint outranks every score.
+- **`mem_core_enter`** (explicit room hint) enters `WalkContext`; every strategy must respect it — an external hint outranks every score.
 - **Property tests** (AGENT.md discipline): (a) *order invariance* — route scores must not depend on room enumeration order; (b) *determinism* — same query, store snapshot and `model_id` → same scores; (c) *scope* — routing never proposes rooms outside the requested project scope.
 
 ## 3. The strategies
@@ -125,7 +125,7 @@ Notes:
 
 **Open-weights alternatives** (sources: Hugging Face model cards, project repos, listed in the [systemonemodels.ai](https://systemonemodels.ai) and [decisionapi.org](https://decisionapi.org/models) directories; all read 2026-10-04):
 
-| Model | Form / size | Licence | Verified notes (as reported by each project) | Tantu slot |
+| Model | Form / size | Licence | Verified notes (as reported by each project) | MemCore slot |
 |---|---|---|---|---|
 | **Laya** ([HF](https://huggingface.co/convaiinnovations/laya), Convai Innovations) | encoder (ModernBERT-large 421M EN; mmBERT-base 322M, 100+ langs; typed-decisions ckpt) | Apache-2.0 | choice/score/noul in one pass, ~33 ms (their claim); ONNX, CPU, browser; trained with RLCD against proper scoring rules; 0.766 on their own 2k-decision suite — base ckpts near chance on that suite (their own report: use the fine-tuned ckpt) | embedded default candidate (fastembed pattern: explicit first-run download, in-process) |
 | **GLiNER2.5-Decide** (Fastino) | encoder (DeBERTa-v3-large, 340M) | Apache-2.0 | call-time label schema, single pass, cross-question constraints; 60.2% avg on their 17-domain eval (SemIf 56.4%, Laya 46.6% in the same setup) | embedded candidate; CPU-capable |
@@ -144,7 +144,7 @@ Notes:
 
 Benchmarks to watch (all community/vendor-run, protocols differ): JevBench v1.4 ([GitHub](https://github.com/fstandhartinger/jevbench), 76 systems; on its 308 sealed decisions JevK5 scored 33.1% vs Jev 36.7% — the evaluator calls the set difficult), the HF Jev Decision Index (49 systems), Fastino's 17-domain suite, Laya's 2k suite. Treat cross-benchmark rankings as non-comparable; PLAN.md's benchmark-hygiene rules apply here too.
 
-**Primitives → Tantu uses:**
+**Primitives → MemCore uses:**
 
 - `choice` → room routing (this memo; ≤255 options covers palace scale) and Phase 4 supersession/contradiction classification.
 - `score` → rubric scoring (importance, urgency) if ever needed.
@@ -165,7 +165,7 @@ routing:
   loci:                       # used by strategy "loci" and by "composite"
     prior_weight: 0.3         # λ: blend of the room_transitions prior
     require_walk_state: false  # fall back to pure centroid when no walk state
-  decision:                   # opt-in extra: tantu[jev]; absent by default
+  decision:                   # opt-in extra: mem-core[jev]; absent by default
     model: laya                # laya | jevos | gliner-decide | ollama:tev1 | http://…
     escalate: on_ambiguity    # always | on_ambiguity | never (composite only)
     max_options: 64           # rooms per call; more than this → centroid pre-filter (§9.4)

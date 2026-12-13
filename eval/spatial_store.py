@@ -1,14 +1,14 @@
 """Eval-specific memory store with vec0 + FTS5 + exact-scan support.
 
-Mirrors tantu_core.storage.RelationalStore for eval layers that need
+Mirrors mem_core.storage.RelationalStore for eval layers that need
 full-scope vector + lexical search, but is a standalone class with its
 own SQLite schema, room handling, and idempotent ingestion.
 
-This module is eval-only — it does not import tantu_core storage or
+This module is eval-only — it does not import mem_core storage or
 embedding modules. The embedding provider is passed in and used directly.
-The one tantu_core import is the :func:`fts5_escape` helper, so raw
+The one mem_core import is the :func:`fts5_escape` helper, so raw
 natural-language queries cannot crash FTS5 ``MATCH`` (same behaviour as
-the tantu_core FTS5Index adapter).
+the mem_core FTS5Index adapter).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from typing import Any
 
 import sqlite_vec  # type: ignore[import-untyped]
 
-from tantu_core.lexical.fts5_index import fts5_escape
+from mem_core.lexical.fts5_index import fts5_escape
 
 __all__ = [
     "Hit",

@@ -166,7 +166,7 @@ class LLMJudge:
     ``base_url`` (missing → :class:`JudgeError` at construction, no
     request is ever attempted).  The API key is resolved lazily from
     ``api_key_env`` at call time, mirroring
-    :class:`~tantu_core.embedding.openai_provider.OpenAIEmbeddingProvider`'s
+    :class:`~mem_core.embedding.openai_provider.OpenAIEmbeddingProvider`'s
     ``preset.api_key_env`` pattern; an empty key omits the
     ``Authorization`` header entirely (keyless endpoints accepted).
 

@@ -1,8 +1,8 @@
-# Tantu
+# MemCore
 
 **A memory web for your AI tools. Local, open source, cross-platform.**
 
-*Tantu* (तन्तु) is Sanskrit for thread or fibre. Tantu stores what you and your AI assistants discuss — **verbatim** — links memories with typed **strands**, classifies every memory into a **topic taxonomy**, and recalls it with measured hybrid search (vector + full-text, rank fusion). The original spatial design ("retrieval as a walk") was built, benchmarked on real conversation history in Phase 0, and cut: it showed no gain over this baseline in any tested configuration. The evidence-driven design is [docs/design.md](docs/design.md).
+*MemCore* (तन्तु) is Sanskrit for thread or fibre. MemCore stores what you and your AI assistants discuss — **verbatim** — links memories with typed **strands**, classifies every memory into a **topic taxonomy**, and recalls it with measured hybrid search (vector + full-text, rank fusion). The original spatial design ("retrieval as a walk") was built, benchmarked on real conversation history in Phase 0, and cut: it showed no gain over this baseline in any tested configuration. The evidence-driven design is [docs/design.md](docs/design.md).
 
 > **Status: v0.1 — Phase 0 evaluation complete (2026-10-19); design finalized, building Phase 1.** See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
 
@@ -19,7 +19,7 @@ AI assistants forget everything between sessions. Existing memory tools tend to 
 
 - **Flat vector stores** put everything in one index. There is no sense of time, no structure, and no way to tell a current fact from a stale one.
 
-Tantu keeps raw conversation text verbatim, links memories with typed strands, files every memory under a topic (with optional category/sub-category), and treats *freshness* — knowing what you no longer know — as the frontier worth building.
+MemCore keeps raw conversation text verbatim, links memories with typed strands, files every memory under a topic (with optional category/sub-category), and treats *freshness* — knowing what you no longer know — as the frontier worth building.
 
 ## Core ideas
 
@@ -49,13 +49,13 @@ Auto-routing queries into topic clusters was tested across four placement famili
 
 - **Local by default.** No cloud calls are required. Your data stays on your machine.
 
-- **One install.** The CLI, the MCP server and the desktop app share the same core library.
+- **One install.** The CLI and the desktop app share the same core library; the MCP server is a separate thin package (`loci`) over the same functional API.
 
 - **Inspectable.** If the spatial features help, you should be able to see why. If they don't, you should be able to see that too.
 
 ## Language plan
 
-Tantu starts as a **Python reference implementation**. The measured design is [docs/design.md](docs/design.md), built on ports and adapters with [docs/archive/design.md](docs/archive/design.md) retained as the store-schema and profile reference (retrieval superseded). Everything stays ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
+MemCore starts as a **Python reference implementation**. The measured design is [docs/design.md](docs/design.md), built on ports and adapters with [docs/archive/design.md](docs/archive/design.md) retained as the store-schema and profile reference (retrieval superseded). Everything stays ports and adapters, so the eventual port to Rust (or another compiled language) is a mechanical translation of interfaces, not a redesign. Nothing in the design depends on Python-specific machinery.
 
 When the port happens, the Rust crate catalogue lives in [docs/rust-stack.md](docs/rust-stack.md); until then the active catalogue of Python dependencies and their adoption rules is [docs/stack.md](docs/stack.md).
 
@@ -63,7 +63,7 @@ Why Python first:
 
 - The Phase 0 evaluation harness was already going to be Python (embedding model comparison, benchmark runners, answer-model stratification all live in that ecosystem).
 
-- The ports-and-adapters design means `tantu-core` is interface-shaped, not language-shaped. A later port writes adapters against the same traits.
+- The ports-and-adapters design means `mem-core` is interface-shaped, not language-shaped. A later port writes adapters against the same traits.
 
 - Python's startup cost per hook call (tens of ms vs a native binary's ~1ms) is a real cost that Phase 2 must measure; the daemon fallback in the design (long-lived MCP process holding warm embeddings) already answers it for the interactive paths.
 
@@ -83,7 +83,7 @@ the repositories have not yet been renamed or split.
   <img src="docs/memory-architecture.svg" alt="Target architecture: memory-connectors imports memory-core as a library" width="760" />
 </p>
 
-- **`memory-core`** (currently `tantu`): owns storage, retrieval, embedding,
+- **`memory-core`** (currently `mem-core`): owns storage, retrieval, embedding,
   temporal semantics, provenance, typed strands and the public memory API.
   It must not depend on MCP, A2A or client SDKs.
 - **`memory-connectors`** (proposed): owns MCP/A2A servers, authentication,
@@ -100,22 +100,23 @@ connector work in [PR #13](../../pull/13) is preserved as the extraction source.
 ### Existing layout and earlier roadmap
 
 ```
-tantu/
-src/tantu_core/   storer, recall, fusion, storage (no UI dependencies)
-src/tantu_cli/    tantu save | recall | status | export | mcp  (used by hooks and MCP clients)
+mem-core/
+src/mem_core/   storer, recall, fusion, storage, wiring (no UI/transport deps)
+src/mem_cli/    mem-core save | recall | status | export  (used by hooks)
 app/              Tauri desktop app (topic & strand browser, retrieval inspector)
 ui/               frontend for the Tauri app
-eval/             evaluation harness (imports tantu_core directly)
+eval/             evaluation harness (imports mem_core directly)
 ```
 
-- **`src/tantu_core/`** — the domain logic. Everything downstream calls it; it calls nothing downstream (no UI, no transport deps).
-- **`src/tantu_cli/`** — the `tantu` command plus the MCP server, thin wrappers over the core.
+- **`src/mem_core/`** — the domain logic. Everything downstream calls it; it calls nothing downstream (no UI, no transport deps).
+- **`src/mem_cli/`** — the `mem-core` command, a thin wrapper over the core.
+- **MCP server** — split into its own repo (`loci`); a fastmcp wrapper calling the same `mem_core.wiring` functional API.
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
 - **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
 **Storage:** one SQLite file (WAL mode) holds the canonical memories, embeddings, topics, and strands. Full-text search uses FTS5 over verbatim content. Vector search defaults to sqlite-vec with an exact-scan fallback; an optional first-party LanceDB adapter stores a derived vector index in a local directory. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
 
-**Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `tantu-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
+**Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `mem-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
 **Design:** [docs/design.md](docs/design.md); the superseded original draft is [docs/archive/design.md](docs/archive/design.md).
 
@@ -126,26 +127,25 @@ eval/             evaluation harness (imports tantu_core directly)
 ## Planned usage
 
 ```sh
-tantu save  --project orion "Decided to move session auth to short-lived tokens because ..."
-tantu recall "why did we change session auth?"
-tantu topics             # topic taxonomy browser
-tantu status             # store stats
-tantu export --to git     # memories to a git remote / S3 / file
-tantu mcp                # start the MCP server
+mem-core save  --project orion "Decided to move session auth to short-lived tokens because ..."
+mem-core recall "why did we change session auth?"
+mem-core topics             # topic taxonomy browser
+mem-core status             # store stats
+mem-core export --to git     # memories to a git remote / S3 / file
 ```
 
-MCP tools: `tantu_status`, `tantu_recall`, `tantu_save`, `tantu_fetch` (live). Planned: `tantu_topics`, `tantu_export`.
+MCP tools `loci_status`, `loci_recall`, `loci_save`, `loci_fetch` (live) are served by the `loci` package over the same core; see that repo. Planned: `loci_topics`, `loci_export`.
 
 ## Choose a vector backend
 
-SQLite remains the default: a normal `uv sync` or `pip install tantu-mem`
+SQLite remains the default: a normal `uv sync` or `pip install mem-core-mem`
 does not install LanceDB. To enable the optional backend in a checkout:
 
 ```sh
 uv sync --frozen --extra lancedb
 ```
 
-For an installed package, use `pip install 'tantu-mem[lancedb]'`. Select the
+For an installed package, use `pip install 'mem-core-mem[lancedb]'`. Select the
 backend in the instance's YAML settings before starting the instance:
 
 ```yaml
@@ -161,7 +161,7 @@ core can load its complete instance configuration with
 `load_settings("instance-settings.yaml")`; CLI and MCP processes read the
 bundled settings plus `DYNACONF_` environment overrides at startup. For example,
 set `DYNACONF_VECTOR_INDEX__BACKEND=lancedb` in the process environment. Use
-`uv run --extra lancedb tantu ...` for commands in a checkout so uv retains the
+`uv run --extra lancedb mem-core ...` for commands in a checkout so uv retains the
 optional dependency. A missing extra or an invalid backend is an explicit
 configuration error.
 
@@ -188,7 +188,7 @@ the optional backend on other platforms may require a source build. See
 [the dependency catalogue](docs/stack.md#1-storage-and-vector-search) for
 the version, license, and upstream support references.
 
-Pass `history: true` to `tantu_fetch` to follow `supersedes` links in both
+Pass `history: true` to `mem_core_fetch` to follow `supersedes` links in both
 directions from a memory. The response includes the requested memory and lists
 versions in event-time order, with unknown dates last. The traversal takes up
 to 128 memories in breadth-first order, breaking ties by strand ID.
@@ -199,7 +199,7 @@ The response marks omitted history and dangling links.
 
 ## Phone access
 
-Phone apps cannot reach `localhost`. Connecting Tantu to Claude or ChatGPT on a phone requires a remote MCP endpoint over HTTPS with OAuth, exposed through a tunnel from an always-on machine. Anything returned by a recall leaves your machine and enters that conversation, so the remote endpoint is designed as a separate security zone: read-mostly tools, a project allowlist, and its own credentials. See [PLAN.md](PLAN.md), Phase 5.
+Phone apps cannot reach `localhost`. Connecting MemCore to Claude or ChatGPT on a phone requires a remote MCP endpoint over HTTPS with OAuth, exposed through a tunnel from an always-on machine. Anything returned by a recall leaves your machine and enters that conversation, so the remote endpoint is designed as a separate security zone: read-mostly tools, a project allowlist, and its own credentials. See [PLAN.md](PLAN.md), Phase 5.
 
 ## Supported platforms (target)
 

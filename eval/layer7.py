@@ -4,7 +4,7 @@ Sits after Layer 6 and adds a per-hit bias from the user's
 trajectory (room walk history).  Trajectory prior scores hits based on
 their room's transition probability from the current room in the walk.
 
-**Eval-only spatial feature.**  Not part of tantu_core.
+**Eval-only spatial feature.**  Not part of mem_core.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from eval.layer6 import Layer6Retriever
 from eval.qa_pairs import QAPair
-from tantu_core.types import Hit
+from mem_core.types import Hit
 
 if TYPE_CHECKING:
     from eval.fake_embedder import FakeEmbedder

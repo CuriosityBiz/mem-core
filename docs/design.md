@@ -1,4 +1,4 @@
-# Tantu design (v0.1) — the hybrid baseline
+# MemCore design (v0.1) — the hybrid baseline
 
 **The active design document.** First and only full design — project stage v0.1.
 
@@ -270,7 +270,7 @@ Write-path rules, all measured or enforced in Phase 0:
 Three workflows cover Phase 1–2: ingest, recall, and the switch that "models are
 configuration" implies.
 
-### 10.1 Ingest — "remember this session" (hook or `tantu ingest`)
+### 10.1 Ingest — "remember this session" (hook or `mem-core ingest`)
 
 ```mermaid
 sequenceDiagram
@@ -406,10 +406,10 @@ and anything an adapter can write. *Never a live database file*: export is a
 snapshot stream; import is a merge. Sync conflicts are designed out by
 construction (below) rather than resolved by machinery.
 
-**Format: `tantu-export` (NDJSON — one record per line, sorted by content hash):**
+**Format: `mem-core-export` (NDJSON — one record per line, sorted by content hash):**
 
 ```
-{"format": "tantu-export/1", "tantu_version": "…", "exported_at": "…",
+{"format": "mem-core-export/1", "mem_core_version": "…", "exported_at": "…",
  "embedding": {"model_id": "…", "dim": 1024, "window": 512}, "counts": {"memories": N, "strands": M}}
 {"type": "topic", "topic_id": "…", "name": "…", "category": "…", "subcategory": null}
 {"type": "memory", "key": "<content-hash>", "content": "…", "provenance": {"source_uri": "…", "span": "…", "observed_at": "…"},

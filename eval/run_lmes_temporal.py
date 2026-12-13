@@ -1,6 +1,6 @@
 """Runner for the LongMemEval temporal-slice stage gate (segment 2.6).
 
-Builds a throwaway tantu_core store from the **slice corpus**
+Builds a throwaway mem_core store from the **slice corpus**
 (`eval/data/lmes_temporal_corpus.json`, 9,086 sessions) and runs
 the hybrid baseline vs +as_of temporal variant N times to measure
 the recall@k delta.
@@ -69,8 +69,8 @@ from eval.slice_temporal import (
     filter_temporal_slice,
     validate_unique_questions,
 )
-from tantu_core.config import EmbeddingPreset
-from tantu_core.ports import EmbeddingProvider
+from mem_core.config import EmbeddingPreset
+from mem_core.ports import EmbeddingProvider
 
 # ---------------------------------------------------------------------------
 # Defaults
@@ -102,26 +102,26 @@ def _build_provider(
     """Construct the embedding provider for *model_id*.
 
     Uses the factory to read ``preset.engine`` from settings:
-    - ``"openai"`` engine -> :class:`~tantu_core.embedding.
+    - ``"openai"`` engine -> :class:`~mem_core.embedding.
       openai_provider.OpenAIEmbeddingProvider`
-    - ``"sentence_transformers"`` engine -> :class:`~tantu_core.embedding.
+    - ``"sentence_transformers"`` engine -> :class:`~mem_core.embedding.
       sentence_transformers_provider.SentenceTransformersProvider`
 
-    For ``--model fake`` returns :class:`~tantu_core.embedding.fake_provider.
+    For ``--model fake`` returns :class:`~mem_core.embedding.fake_provider.
       FakeEmbedder`.
     For ``--model lemonade-embed`` the preset has ``engine: "openai"`` and
     targets the local Lemonade GGUF server (``http://127.0.0.1:13305``).
     """
     if is_fake:
-        from tantu_core.embedding.fake_provider import (
+        from mem_core.embedding.fake_provider import (
             FakeEmbedder as CoreFakeEmbedder,
         )
 
         return CoreFakeEmbedder(dim=dim)
 
     # Load the preset from settings (YAML).
-    from tantu_core.config import get_settings
-    from tantu_core.embedding.factory import build_embedding_provider
+    from mem_core.config import get_settings
+    from mem_core.embedding.factory import build_embedding_provider
 
     # Resolve the HF model_id back to its preset name from settings.
     preset_name = _MODEL_TO_PRESET.get(model_id)
@@ -472,7 +472,7 @@ def run_lmes_temporal(
         engine = "fake"
     else:
         try:
-            from tantu_core.config import get_settings
+            from mem_core.config import get_settings
 
             preset_name = _MODEL_TO_PRESET.get(model_id, model_id)
             settings = get_settings()
@@ -582,7 +582,7 @@ def _execute_run(
 
     Returns a dict with 'variants' list and 'temp_dir' for cleanup.
     """
-    tmp_dir = tempfile.mkdtemp(prefix="tantu_lmes_temporal_")
+    tmp_dir = tempfile.mkdtemp(prefix="mem_core_lmes_temporal_")
 
     try:
         # Load slice files for evaluation (already loaded by caller)

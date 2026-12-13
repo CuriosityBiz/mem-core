@@ -1,9 +1,9 @@
-"""LongMemEval-S adapter — dataset → tantu_core store + QA pairs.
+"""LongMemEval-S adapter — dataset → mem_core store + QA pairs.
 
 Loads the (git-ignored, download-once) LongMemEval-S ``_cleaned``
 JSON, maps every question onto the harness's :class:`QAPair` schema,
 and ingests each question's haystack sessions as **one chunk per
-session** onto a wired ``tantu_core`` :class:`RelationalStore` —
+session** onto a wired ``mem_core`` :class:`RelationalStore` —
 ``RelationalStore`` → ``SqliteVecIndex`` → ``FTS5Index``, ``upsert_topic``
 first (FTS5 is external-content on ``memories``).
 
@@ -32,13 +32,13 @@ Mappings:
 Date normalization: dataset dates read ``YYYY/MM/DD (Ddd) HH:MM``;
 :func:`parse_lmes_date` converts to naive ISO ``YYYY-MM-DDTHH:MM``.
 Both stored ``event_from`` and the exported ``as_of`` values pass
-through the same function — the tantu_core temporal gate compares raw
+through the same function — the mem_core temporal gate compares raw
 strings lexicographically, so the two sides MUST share one
 normalization.
 
-Ingestion writes :class:`~tantu_core.types.Memory` records directly
+Ingestion writes :class:`~mem_core.types.Memory` records directly
 (``memory_id`` = ``idempotency_key`` = ``lmes:<session_id>``) — the
-:class:`~tantu_core.storer.Storer` is NOT used because it never sets
+:class:`~mem_core.storer.Storer` is NOT used because it never sets
 ``event_from``, which would make the +``as_of`` filter a no-op.
 """
 
@@ -53,12 +53,12 @@ from typing import Any
 
 from eval._compat import _sync_call
 from eval.qa_pairs import QAPair, validate_qa_pair
-from tantu_core.embedding.openai_provider import EngineRequestError
-from tantu_core.lexical.fts5_index import FTS5Index
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.storage.relational_store import RelationalStore
-from tantu_core.types import Memory
-from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+from mem_core.embedding.openai_provider import EngineRequestError
+from mem_core.lexical.fts5_index import FTS5Index
+from mem_core.ports import EmbeddingProvider
+from mem_core.storage.relational_store import RelationalStore
+from mem_core.types import Memory
+from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 ABILITY_MAP: dict[str, str] = {
     "single-session-user": "information_extraction",
@@ -91,7 +91,7 @@ def parse_lmes_date(raw: str) -> str:
 
     Returns ``YYYY-MM-DDTHH:MM`` (no timezone).  Both stored
     ``event_from`` values and exported ``as_of`` values MUST come from
-    this function — tantu_core's temporal gate compares the strings
+    this function — mem_core's temporal gate compares the strings
     lexicographically without parsing.
 
     Raises:
@@ -250,9 +250,9 @@ def open_lmes_store(
     project: str = "longmemeval",
     topic_id: str = "longmemeval",
 ) -> tuple[RelationalStore, SqliteVecIndex, FTS5Index]:
-    """Wire a ``tantu_core`` store for LongMemEval ingestion.
+    """Wire a ``mem_core`` store for LongMemEval ingestion.
 
-    Recipe (mirrors ``tests/tantu_core/test_search.py``):
+    Recipe (mirrors ``tests/mem_core/test_search.py``):
     ``RelationalStore`` first (migrations create ``memories`` — FTS5
     is external-content on it), ``upsert_topic`` (topic FK), then
     ``SqliteVecIndex`` + ``FTS5Index`` attached to a second
@@ -408,7 +408,7 @@ def _build_memory(
     now_str: str,
     source_uri: str,
 ) -> Memory:
-    """Construct a :class:`~tantu_core.types.Memory` with explicit event_from.
+    """Construct a :class:`~mem_core.types.Memory` with explicit event_from.
 
     ``event_from`` (the session date) is what the +``as_of`` temporal
     gate filters on; the Storer path never sets it, so the adapter
@@ -435,10 +435,10 @@ def _build_memory(
 
 
 class LongMemEvalAdapter:
-    """Ingests LongMemEval haystack sessions onto a ``tantu_core`` store.
+    """Ingests LongMemEval haystack sessions onto a ``mem_core`` store.
 
     The store must be pre-wired (:func:`open_lmes_store`) — the adapter
-    writes through :meth:`~tantu_core.storage.relational_store.RelationalStore.append`
+    writes through :meth:`~mem_core.storage.relational_store.RelationalStore.append`
     with explicit ``event_from`` (the session date), which the
     +``as_of`` temporal gate filters on.
     """
@@ -462,7 +462,7 @@ class LongMemEvalAdapter:
             vector_index: The store's ``SqliteVecIndex`` (append does
                 not index on its own).
             lexical_index: The store's ``FTS5Index``.
-            provider: Embedding provider (async tantu_core ports and
+            provider: Embedding provider (async mem_core ports and
                 sync eval providers both work — sync bridged via
                 ``eval._compat``).
             project: Project scope for ingested memories.

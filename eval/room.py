@@ -1,8 +1,8 @@
 """Eval-scoped Room type for spatial layers 4-7.
 
-These layers are Phase-0 spatial features that don't exist in tantu_core.
+These layers are Phase-0 spatial features that don't exist in mem_core.
 This module provides the Room dataclass they depend on, plus
-normalize_embedding (mirrored from tantu_core for eval-only use).
+normalize_embedding (mirrored from mem_core for eval-only use).
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from dataclasses import dataclass
 class Room:
     """Compatibility room type for spatial layers (eval-only).
 
-    This type is not part of tantu_core — it belongs to the eval-only
-    spatial feature set (layers 4-7) that was cut from tantu_core at
+    This type is not part of mem_core — it belongs to the eval-only
+    spatial feature set (layers 4-7) that was cut from mem_core at
     the Phase 0 decision gate.
 
     Attributes:

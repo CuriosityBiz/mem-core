@@ -24,11 +24,11 @@ from eval.spatial_store import Memory as SpatialMemory
 from eval.spatial_store import MemoryStore as SpatialMemoryStore
 from eval.spatial_store import Room as SpatialRoom
 
-from tantu_core.lexical.fts5_index import FTS5Index
-from tantu_core.storage.migrations import apply_migrations
-from tantu_core.storage.relational_store import RelationalStore, normalize_embedding
-from tantu_core.types import Hit as _CoreHit
-from tantu_core.vector.exact_scan_index import ExactScanIndex, _cosine_similarity
+from mem_core.lexical.fts5_index import FTS5Index
+from mem_core.storage.migrations import apply_migrations
+from mem_core.storage.relational_store import RelationalStore, normalize_embedding
+from mem_core.types import Hit as _CoreHit
+from mem_core.vector.exact_scan_index import ExactScanIndex, _cosine_similarity
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -112,7 +112,7 @@ def prod_store() -> Generator[SpatialMemoryStore]:
 
     run_eval constructs this exact store class for real baseline runs,
     so behavioural scope tests must run against it — not only against
-    the tantu_core RelationalStore adapter used by the port-level
+    the mem_core RelationalStore adapter used by the port-level
     tests above.
     """
     s = SpatialMemoryStore()
@@ -138,23 +138,23 @@ def _make_spatial_memory(
 
 @pytest.fixture
 def store(provider: FakeEmbedder) -> Generator[RelationalStore]:
-    """In-memory tantu_core store with vector + lexical + RRF.
+    """In-memory mem_core store with vector + lexical + RRF.
 
     Shared connection between vector index, lexical index, and store.
     """
     import sqlite3 as _sqlite3
 
-    from tantu_core.lexical.fts5_index import _ensure_fts5_schema
+    from mem_core.lexical.fts5_index import _ensure_fts5_schema
 
     shared = _sqlite3.connect(
-        "file:tantu_test2?mode=memory&cache=shared",
+        "file:mem_core_test2?mode=memory&cache=shared",
         uri=True,
         check_same_thread=False,
     )
     shared.execute("PRAGMA busy_timeout = 5000")
     shared.execute("PRAGMA foreign_keys = ON")
     apply_migrations(shared)
-    shared.create_function("tantu_cosine_similarity", 2, _cosine_similarity)
+    shared.create_function("mem_core_cosine_similarity", 2, _cosine_similarity)
 
     # Create FTS5 schema on shared connection
     _ensure_fts5_schema(shared)
