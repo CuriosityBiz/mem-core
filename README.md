@@ -2,9 +2,9 @@
 
 **A memory web for your AI tools. Local, open source, cross-platform.**
 
-*MemCore* (तन्तु) is Sanskrit for thread or fibre. MemCore stores what you and your AI assistants discuss — **verbatim** — links memories with typed **strands**, classifies every memory into a **topic taxonomy**, and recalls it with measured hybrid search (vector + full-text, rank fusion). The original spatial design ("retrieval as a walk") was built, benchmarked on real conversation history in Phase 0, and cut: it showed no gain over this baseline in any tested configuration. The evidence-driven design is [docs/design.md](docs/design.md).
+*MemCore* stores what you and your AI assistants discuss — **verbatim** — links memories with typed **strands**, classifies every memory into a **topic taxonomy**, and recalls it with measured hybrid search (vector + full-text, rank fusion). The MCP server, **[loci](https://github.com/CuriosityBiz/loci)**, is named for the *method of loci* — a mnemonic walk through familiar places to find what you stored. The original spatial design ("retrieval as a walk") was built, benchmarked on real conversation history in Phase 0, and cut: it showed no gain over this baseline in any tested configuration. The evidence-driven design is [docs/design.md](docs/design.md).
 
-> **Status: v0.1 — Phase 0 evaluation complete (2026-10-19); design finalized, building Phase 1.** See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
+> **Status: v0.1 — Phase 0 evaluation complete (2026-10-19); Phase 1 & Phase 2 landed (2026-12), MCP server lives in [loci](https://github.com/CuriosityBiz/loci).** See [PLAN.md](PLAN.md) for the roadmap and [AGENT.md](AGENT.md) for contributor and coding-agent guidelines.
 
 ---
 
