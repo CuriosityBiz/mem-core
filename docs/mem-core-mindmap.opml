@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Mem core — MemCore planning mind map</title>
+    <dateCreated>Sat, 12 Dec 2026 00:00:00 EST</dateCreated>
+    <ownerName>MemCore</ownerName>
+  </head>
+  <body>
+    <outline text="Mem core">
+      <outline text="Applications">
+        <outline text="Harness" />
+        <outline text="Mem App" />
+      </outline>
+      <outline text="Protocols &amp; integrations">
+        <outline text="MCP/A2A protocol" />
+        <outline text="Obsidian plugin" />
+      </outline>
+      <outline text="Stack">
+        <outline text="Rust?" />
+        <outline text="C++" />
+        <outline text="Cross platform build somehow" />
+        <outline text="Store?">
+          <outline text="Local/Embedded">
+            <outline text="SQLite" />
+            <outline text="LanceDB" />
+            <outline text="ChromaDB" />
+            <outline text="DuckDB" />
+          </outline>
+          <outline text="Remote">
+            <outline text="PG Vector" />
+            <outline text="LanceDB Enterprise?" />
+            <outline text="Milvus" />
+            <outline text="QDrant" />
+          </outline>
+        </outline>
+      </outline>
+      <outline text="Embedding/Ranking models">
+        <outline text="Sentence-transformers (too big)" />
+        <outline text="Llama CPP (can it run everywhere?)" />
+        <outline text="Fastembed (doesn't support Metal or ROCm, and whatever is on Android)" />
+        <outline text="OpenRouter (remote and $$)" />
+        <outline text="Over API (not exactly user friendly)" />
+      </outline>
+      <outline text="Sharing memories">
+        <outline text="Store?">
+          <outline text="Git" />
+          <outline text="Database" />
+          <outline text="Files">
+            <outline text="Vector bin file" />
+            <outline text="JSON" />
+            <outline text="SQLite" />
+            <outline text="On cloud storage?" />
+          </outline>
+        </outline>
+      </outline>
+    </outline>
+  </body>
+</opml>

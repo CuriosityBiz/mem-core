@@ -17,17 +17,17 @@ RRF formula:
 
     score(d) = Σ  1 / (rrf_k + rank_in_list)     for each list containing d
 
-Consumes tantu_core ports: ``EmbeddingProvider`` +
-:class:`tantu_core.storage.RelationalStore` + ``RRFFusionPolicy``.
+Consumes mem_core ports: ``EmbeddingProvider`` +
+:class:`mem_core.storage.RelationalStore` + ``RRFFusionPolicy``.
 """
 
 from __future__ import annotations
 
 from eval._compat import _sync_call
 from eval.qa_pairs import QAPair
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.storage.relational_store import RelationalStore
-from tantu_core.types import Hit, Scope
+from mem_core.ports import EmbeddingProvider
+from mem_core.storage.relational_store import RelationalStore
+from mem_core.types import Hit, Scope
 
 __all__ = ["Layer2Retriever", "rrf_fuse"]
 
@@ -56,7 +56,7 @@ has a realistic chance of appearing in the fused top-k.  With multiplier
 
 
 # ---------------------------------------------------------------------------
-# Pure RRF fusion (sync — no tantu_core dependency)
+# Pure RRF fusion (sync — no mem_core dependency)
 # ---------------------------------------------------------------------------
 
 

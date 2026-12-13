@@ -6,7 +6,7 @@ name: PR Tests
 #
 # tests/eval is LOCAL-ONLY (maintainer-accepted 2026-11-27): eval tests
 # read git-ignored eval/data/ corpora that don't exist on CI runners,
-# so CI skips them and scopes the coverage gate to tantu_core + tantu_cli.
+# so CI skips them and scopes the coverage gate to mem_core + mem_cli.
 # LongMemEval eval runs happen on the dev box, not in CI.
 
 on:
@@ -36,7 +36,7 @@ jobs:
         os: [ubuntu-latest, macos-15, windows-latest]
         vector_backend: [sqlite_vec, lancedb]
     env:
-      TANTU_REQUIRE_LANCEDB: ${{ matrix.vector_backend == 'lancedb' && '1' || '0' }}
+      MEM_CORE_REQUIRE_LANCEDB: ${{ matrix.vector_backend == 'lancedb' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -58,4 +58,4 @@ jobs:
       - name: Run tests (core suite with coverage gate; eval harness is local-only)
         run: >-
           uv run --no-sync pytest -q --ignore=tests/eval
-          -o addopts="--cov=tantu_core --cov=tantu_cli --cov-fail-under=80 --no-cov-on-fail --import-mode=importlib"
+          -o addopts="--cov=mem_core --cov=mem_cli --cov-fail-under=80 --no-cov-on-fail --import-mode=importlib"

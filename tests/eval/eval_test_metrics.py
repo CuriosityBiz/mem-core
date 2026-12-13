@@ -30,7 +30,7 @@ from eval.metrics import (
 )
 from eval.qa_pairs import QAPair
 
-from tantu_core.types import Hit
+from mem_core.types import Hit
 
 # ---------------------------------------------------------------------------
 # Fixtures

@@ -1,9 +1,9 @@
 """Eval compat module — async helpers for sync layers.
 
-This module provides synchronous wrappers for async tantu_core methods,
+This module provides synchronous wrappers for async mem_core methods,
 used by eval spatial layers (1-7) that wrap async embedding providers.
 
-Import from here, NOT from tantu_core, in eval layers that need
+Import from here, NOT from mem_core, in eval layers that need
 synchronous async operation.
 """
 

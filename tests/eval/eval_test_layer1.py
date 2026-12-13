@@ -1,4 +1,4 @@
-"""Tests for eval.layer1 — vector-only retrieval baseline (tantu_core).
+"""Tests for eval.layer1 — vector-only retrieval baseline (mem_core).
 
 Verifies:
 - Layer 1 end-to-end: store → embed → search → ranked hits
@@ -21,9 +21,9 @@ from eval.layer1 import Layer1Retriever
 from eval.metrics import batch_eval, recall_at_k
 from eval.qa_pairs import QAPair
 
-from tantu_core.storage.relational_store import RelationalStore, normalize_embedding
-from tantu_core.types import Hit, Memory
-from tantu_core.vector.exact_scan_index import ExactScanIndex
+from mem_core.storage.relational_store import RelationalStore, normalize_embedding
+from mem_core.types import Hit, Memory
+from mem_core.vector.exact_scan_index import ExactScanIndex
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -92,7 +92,7 @@ def _make_memory(
     *,
     embedding: list[float] | None = None,
 ) -> Memory:
-    """Build a tantu_core Memory record for test insertion."""
+    """Build a mem_core Memory record for test insertion."""
     return Memory(
         memory_id="",  # auto-generated
         project="test",
@@ -125,16 +125,16 @@ def provider() -> FakeEmbedder:
 
 @pytest.fixture
 def store(provider: FakeEmbedder) -> Generator[RelationalStore]:
-    """In-memory tantu_core store with exact-scan vector index.
+    """In-memory mem_core store with exact-scan vector index.
 
     Both the store and the index share the same SQLite connection
     so that the index can query the memories table that the store owns.
     """
-    from tantu_core.storage.migrations import apply_migrations
-    from tantu_core.vector.exact_scan_index import _cosine_similarity
+    from mem_core.storage.migrations import apply_migrations
+    from mem_core.vector.exact_scan_index import _cosine_similarity
 
     shared = sqlite3.connect(
-        "file:tantu_test?mode=memory&cache=shared",
+        "file:mem_core_test?mode=memory&cache=shared",
         uri=True,
         check_same_thread=False,
     )
@@ -146,7 +146,7 @@ def store(provider: FakeEmbedder) -> Generator[RelationalStore]:
 
     # Register cosine_similarity UDF on shared connection
     shared.create_function(
-        "tantu_cosine_similarity",
+        "mem_core_cosine_similarity",
         2,
         _cosine_similarity,
     )
@@ -359,7 +359,7 @@ class TestRoomScopedSearch:
                     store._conn, mid, "test-topic", content, blob, mid, room_id=rid
                 )
 
-        # Room-scoped retriever — note: tantu_core uses project/topic scope
+        # Room-scoped retriever — note: mem_core uses project/topic scope
         retriever = Layer1Retriever(provider._inner, store, k=10)
         pair: QAPair = {
             "question": "room-a-content-0",

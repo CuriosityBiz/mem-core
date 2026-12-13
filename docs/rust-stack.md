@@ -1,14 +1,14 @@
 # Rust stack: swappable parts and the crates behind them
 
-> **Status: future-port catalogue (2026-10-03).** **Update (2026-10-19):** the port surface below predates the post-Phase-0 design ([design.md](design.md)) — retrieval ports cut in Phase 0 (`Router`, `ScoringPolicy` walk rules) are removed from the active design; `Classifier` (topics/relation) and `Exchange` (export/sync) join the surface. The compilation criteria and catalogue machinery are unchanged. Tantu's reference implementation is Python (see [stack.md](stack.md) for the active dependency catalogue). This doc is preserved as the starting point for the eventual compiled-language port described in PLAN.md's language plan — it is not a list of current dependencies. The port translates the same ports defined in [the original design draft](archive/design.md) and [stack.md](stack.md); the crate research below remains valid as of its original scan date.
+> **Status: future-port catalogue (2026-10-03).** **Update (2026-10-19):** the port surface below predates the post-Phase-0 design ([design.md](design.md)) — retrieval ports cut in Phase 0 (`Router`, `ScoringPolicy` walk rules) are removed from the active design; `Classifier` (topics/relation) and `Exchange` (export/sync) join the surface. The compilation criteria and catalogue machinery are unchanged. MemCore's reference implementation is Python (see [stack.md](stack.md) for the active dependency catalogue). This doc is preserved as the starting point for the eventual compiled-language port described in PLAN.md's language plan — it is not a list of current dependencies. The port translates the same ports defined in [the original design draft](archive/design.md) and [stack.md](stack.md); the crate research below remains valid as of its original scan date.
 
-Tantu is designed to be rebuilt continuously: the vector index, the graph store, the embedding model, the walk rules, the miners and the deployment shape must all be replaceable without touching the core's domain logic. This doc maps each "battery slot" to its default (embedded, single-file, no infra) and its swap-in adapters (server-grade, HA), with crates verified against the crates.io / GitHub APIs on **2026-10-02**. Versions and maintenance status are point-in-time — re-verify before adopting anything (see adoption rules at the end).
+MemCore is designed to be rebuilt continuously: the vector index, the graph store, the embedding model, the walk rules, the miners and the deployment shape must all be replaceable without touching the core's domain logic. This doc maps each "battery slot" to its default (embedded, single-file, no infra) and its swap-in adapters (server-grade, HA), with crates verified against the crates.io / GitHub APIs on **2026-10-02**. Versions and maintenance status are point-in-time — re-verify before adopting anything (see adoption rules at the end).
 
-Design rule (extends AGENT.md invariant 4): **every subsystem is a trait (a *port*) defined in `tantu-core`; concrete engines live in adapter crates/modules behind Cargo feature flags; runtime selection comes from the one config struct.** `tantu-core` never names an engine outside its adapter registry. The default build must remain offline, single-binary (invariant 3); every HA/server option is an opt-in *profile*. The class diagrams and profile architectures that go with this table are in [the original design draft](archive/design.md).
+Design rule (extends AGENT.md invariant 4): **every subsystem is a trait (a *port*) defined in `mem-core`; concrete engines live in adapter crates/modules behind Cargo feature flags; runtime selection comes from the one config struct.** `mem-core` never names an engine outside its adapter registry. The default build must remain offline, single-binary (invariant 3); every HA/server option is an opt-in *profile*. The class diagrams and profile architectures that go with this table are in [the original design draft](archive/design.md).
 
 ## 0. The port list — the battery slots
 
-| Port (trait in tantu-core) | Default (single binary) | Swap-in adapters | Verified crate (version, updated) |
+| Port (trait in mem-core) | Default (single binary) | Swap-in adapters | Verified crate (version, updated) |
 |---|---|---|---|
 | `EmbeddingProvider` | in-process ONNX via fastembed | candle, tract, Ollama, TEI/other servers | fastembed 7.1.0 (2026-09), candle, tract 0.23.8, ollama-rs 0.3.6 |
 | `Reranker` | ONNX cross-encoder via fastembed | TEI server; Phase-4 local classifier | fastembed (reranking per its description), ort 2.0-rc.13 |
@@ -58,7 +58,7 @@ The 2026 reality check: **kuzu is archived** (repo archived Oct 2025; crate last
 
 All miners implement one `Miner` trait: scan a source → emit candidate `Memory` chunks with provenance (source, span, timestamp, project hint) → hand them to the Scribe, which routes/places/links deterministically (invariant 1 — no LLM anywhere in this list). Sources and crates:
 
-- **Claude Code transcripts** (first-class): JSONL session files under `~/.claude/projects/`; a hooks-driven live path plus a `tantu mine` backfill command (MemPalace validated this pattern; sessions expire ~30 days without it).
+- **Claude Code transcripts** (first-class): JSONL session files under `~/.claude/projects/`; a hooks-driven live path plus a `mem-core mine` backfill command (MemPalace validated this pattern; sessions expire ~30 days without it).
 - **Markdown vaults / LLM-wikis** (Obsidian-style, llms.txt-style sites exported as markdown): **ignore 0.4.33** (ripgrep's walker — respects .gitignore), **walkdir 2.5.0**, **comrak 0.55.0** (GFM parsing; headings/front-matter as room hints), **notify 9.0-rc** for live vault watching.
 - **Wikis (live)**: **mediawiki 0.5.1** (MediaWiki API client — works against self-hosted wikis, whose raw export is exactly what an LLM-wiki provides); **quick-xml 0.42.0** for XML dumps.
 - **Web pages**: **scraper 0.27.0** (CSS-select parsing) and **lol_html 3.0.1** (Cloudflare's streaming rewriter, for crawl scale); robots.txt handling in our code; **reqwest** + **serde** everywhere.
@@ -69,7 +69,7 @@ All miners implement one `Miner` trait: scan a source → emit candidate `Memory
 
 ## 6. Walk rules: three swappable levels
 
-The nuances that govern the walk must change without recompiling Tantu or forking it:
+The nuances that govern the walk must change without recompiling MemCore or forking it:
 
 1. **Config weights** (default): the single config struct from AGENT.md — routing thresholds, boost weights, decay rates. Covers 90% of tuning.
 2. **rhai 1.26.1 scripts** (opt-in): user-editable scripts embedded via the `ScoringPolicy` and `Router` ports — safe, no unsafe, quick iteration without rebuilds. The config names a script; the script implements the port. Still deterministic — rhai is not an LLM.
@@ -79,7 +79,7 @@ Every policy must emit the same explanation record (routing scores, boosts, fina
 
 ## 7. Interfaces: MCP, CLI, UI
 
-- **rmcp 3.5.0** — the official Rust MCP SDK (modelcontextprotocol/rust-sdk; actively tracking the spec, currently 2026-07-28). Supports stdio (for Claude Code and local clients) and Streamable HTTP (stateless server mode) — exactly PLAN.md Phase 2 (stdio) and Phase 5 (HTTP + OAuth) transports. MCP tools (`tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`) stay thin wrappers over `tantu-core` (invariant 4/5). Older crates `mcp-server`/`mcp-sdk` are stale (Feb 2025) — use rmcp.
+- **rmcp 3.5.0** — the official Rust MCP SDK (modelcontextprotocol/rust-sdk; actively tracking the spec, currently 2026-07-28). Supports stdio (for Claude Code and local clients) and Streamable HTTP (stateless server mode) — exactly PLAN.md Phase 2 (stdio) and Phase 5 (HTTP + OAuth) transports. MCP tools (`mem_core_status`, `mem_core_enter`, `mem_core_recall`, `mem_core_save`, `mem_core_walk_history`, `mem_core_tunnel`) stay thin wrappers over `mem-core` (invariant 4/5). Older crates `mcp-server`/`mcp-sdk` are stale (Feb 2025) — use rmcp.
 - **axum 0.8.9** — the HTTP transport and the Phase-5 remote zone (rate limits, project allowlist, its own credentials).
 - **clap 4.6.7** — the CLI surface (`save | recall | status | enter | walk | mine | mcp`).
 - **Tauri 2** — the desktop app per PLAN.md Phase 3; graph viz in `ui/` with WebGL libs (sigma.js / cytoscape.js — test on Linux webviews early, per PLAN).
@@ -90,7 +90,7 @@ The default never changes (single binary, one SQLite file, offline). Growth is a
 
 1. **Bigger single node** — LanceDB (disk-resident, columnar) or a usearch index file; still zero infrastructure.
 2. **Standby replication** — stream the SQLite WAL to S3 for point-in-time recovery (Litestream-style; an external ops tool, not a dependency). Not live HA, but it removes the "one machine" fear cheaply.
-3. **Server profile (`tantu-server`)** — stateless API nodes (axum/tonic 0.14.6 for gRPC fan-out; async-nats 0.50.0 for event bus) over a managed tier: Postgres + pgvector + Apache AGE (one DB, standard PG HA tooling) and/or Qdrant (HA sharded) and/or Neo4j/SurrealDB cluster. Multi-tenant OAuth rides on this profile for Phase 5's remote zone. All of it reached through the same ports — `tantu-core` does not know which profile it is running in.
+3. **Server profile (`mem-core-server`)** — stateless API nodes (axum/tonic 0.14.6 for gRPC fan-out; async-nats 0.50.0 for event bus) over a managed tier: Postgres + pgvector + Apache AGE (one DB, standard PG HA tooling) and/or Qdrant (HA sharded) and/or Neo4j/SurrealDB cluster. Multi-tenant OAuth rides on this profile for Phase 5's remote zone. All of it reached through the same ports — `mem-core` does not know which profile it is running in.
 4. **Own consensus — only if forced**: **openraft 0.10.0-alpha** exists and is excellent, but writing our own Raft is a project, not a feature. The non-goals stand: no database server in the default setup; if we ever need Raft, we have failed to pick a managed store honestly.
 
 Observability for all profiles: **tracing** + **tracing-opentelemetry 0.34.0** / **opentelemetry 0.33.0** (respect AGENT.md's logging rules: IDs and scores only, never memory content, at info or above).
@@ -101,7 +101,7 @@ Observability for all profiles: **tracing** + **tracing-opentelemetry 0.34.0** /
 
 ## 10. Adoption rules (keep the stack evergreen)
 
-1. Every dependency lands behind a port, in an adapter module; `tantu-core` imports traits, not engines.
+1. Every dependency lands behind a port, in an adapter module; `mem-core` imports traits, not engines.
 2. Before adopting: re-verify version, maintenance status (last push, archived flag), license, and platform support — this scan's statuses are point-in-time. The kuzu/cozo lesson: embedded-DB projects die; ports survive them.
 3. Prefer pure-Rust/musl-friendly crates for the default build; native runtimes (ONNX, PDFium) are optional features with explicit, cacheable downloads.
 4. Anything user-editable that affects retrieval (weights, scripts, plugins) must produce explanation records and pass the Phase 0 gate before it becomes a default.

@@ -38,3 +38,6 @@ hypothesis/
 
 # Local backups
 *.tar.gz
+
+# Migration locks
+*.db.migration.lock

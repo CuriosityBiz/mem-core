@@ -8,8 +8,8 @@ unchanged.
 Reranking is read-path only (no LLM in write path) and operates on a
 fixed candidate set — it never injects unseen document ids.
 
-Consumes tantu_core ports: ``EmbeddingProvider`` +
-:class:`tantu_core.storage.RelationalStore` + :class:`tantu_core.ports.Reranker`.
+Consumes mem_core ports: ``EmbeddingProvider`` +
+:class:`mem_core.storage.RelationalStore` + :class:`mem_core.ports.Reranker`.
 """
 
 from __future__ import annotations
@@ -20,10 +20,10 @@ from collections.abc import Callable
 from eval._compat import async_run
 from eval.layer2 import Layer2Retriever
 from eval.qa_pairs import QAPair
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.ports import Reranker as RerankerPort
-from tantu_core.storage.relational_store import RelationalStore
-from tantu_core.types import Hit, Scope
+from mem_core.ports import EmbeddingProvider
+from mem_core.ports import Reranker as RerankerPort
+from mem_core.storage.relational_store import RelationalStore
+from mem_core.types import Hit, Scope
 
 __all__ = [
     "CANDIDATE_EXPAND_FACTOR",
@@ -56,7 +56,7 @@ class AsyncReranker:
     """Async wrapper around a sync reranker callable.
 
     Allows sync scoring functions to conform to the async
-    :class:`~tantu_core.ports.Reranker` protocol.
+    :class:`~mem_core.ports.Reranker` protocol.
 
     Args:
         scorer: Callable ``(query, docs) -> scores`` returning a list
@@ -125,7 +125,7 @@ class FakeReranker:
     Identical inputs always produce identical scores, across runs and
     processes.
 
-    Implements :class:`~tantu_core.ports.Reranker` directly — no
+    Implements :class:`~mem_core.ports.Reranker` directly — no
     wrapper needed.
 
     Does **not** load or call any real model.

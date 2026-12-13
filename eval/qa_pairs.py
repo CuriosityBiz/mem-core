@@ -1,4 +1,4 @@
-"""QA-pair schema, loader, and validator for the tantu eval harness.
+"""QA-pair schema, loader, and validator for the mem-core eval harness.
 
 Defines the ``QAPair`` TypedDict matching the five-field schema from
 ``docs/open-questions.md``, with ``ability_tag`` constrained to the

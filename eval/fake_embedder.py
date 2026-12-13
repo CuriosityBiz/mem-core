@@ -1,6 +1,6 @@
 """Sync compat wrapper for the async FakeEmbedder port.
 
-The tantu_core FakeEmbedder uses async methods (``embed``, ``dim``,
+The mem_core FakeEmbedder uses async methods (``embed``, ``dim``,
 ``model_id``).  This module provides a synchronous FakeEmbedder that
 matches the old eval interface so existing test fixtures work without
 changes.
@@ -15,7 +15,7 @@ from eval._compat import async_run
 
 
 class FakeEmbedder:
-    """Sync wrapper around the async tantu_core FakeEmbedder.
+    """Sync wrapper around the async mem_core FakeEmbedder.
 
     Matches the old eval FakeEmbedder interface so existing fixtures
     work without async changes.
@@ -27,7 +27,7 @@ class FakeEmbedder:
     _inner: FakeEmbedder
 
     def __init__(self, dim: int = 384) -> None:
-        from tantu_core.embedding.fake_provider import (
+        from mem_core.embedding.fake_provider import (
             FakeEmbedder as _AsyncFakeEmbedder,
         )
 

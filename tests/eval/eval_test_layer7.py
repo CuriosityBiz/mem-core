@@ -56,7 +56,7 @@ from eval.spatial_store import MemoryStore
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from tantu_core.types import Hit, Memory, Scope
+from mem_core.types import Hit, Memory, Scope
 
 # ---------------------------------------------------------------------------
 # Helpers

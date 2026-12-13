@@ -31,8 +31,8 @@ from eval.qa_pairs import QAPair
 from eval.room import Room
 from eval.spatial_store import MemoryStore
 
-from tantu_core.ports import Reranker
-from tantu_core.types import Memory
+from mem_core.ports import Reranker
+from mem_core.types import Memory
 
 # ---------------------------------------------------------------------------
 # Runner integration — registry presence

@@ -1,6 +1,6 @@
 # PLAN.md
 
-Roadmap for Tantu. Phases are ordered by risk: find out whether the core idea works before polishing anything around it.
+Roadmap for MemCore. Phases are ordered by risk: find out whether the core idea works before polishing anything around it.
 
 ## Goal
 
@@ -26,7 +26,7 @@ A local-first, cross-platform memory system for AI assistants that:
 
 ## Language plan
 
-**Python reference implementation first; compiled-language port later.** The Phase 0 harness is Python regardless, and the ports-and-adapters design makes the eventual port a mechanical translation of interfaces, not a redesign. The core package is `tantu_core`, distributed as `tantu-mem` on PyPI (the `tantu` name on PyPI is an unrelated language project, verified 2026-10-03; `tantu-mem` is free on both PyPI and crates.io), and the console command stays `tantu`.
+**Python reference implementation first; compiled-language port later.** The Phase 0 harness is Python regardless, and the ports-and-adapters design makes the eventual port a mechanical translation of interfaces, not a redesign. The core package is `mem_core`, distributed as `mem-core` on PyPI (the `mem-core` name on PyPI is an unrelated language project, verified 2026-10-03; `mem-core` is free on both PyPI and crates.io), and the console command stays `mem-core`.
 
 The port happens only when a real constraint forces it, in this order: (1) hook latency budgets a Python daemon cannot meet; (2) distribution friction pip cannot solve; (3) a dependency we need has no Python binding.
 
@@ -83,11 +83,11 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 </details>
 
-## Phase 1: `tantu_core` MVP (Python)
+## Phase 1: `mem_core` MVP (Python)
 
 **Segment plan (ACTIVE):** [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) — 18 build segments + 5 memory-quality frontier segments, each `/seg`-sized for the local worker.
 
-- Package skeleton: `src/tantu_core/`, `src/tantu_cli/`, `pyproject.toml` with a `tantu` console script (typer app), distributed as `tantu-mem` on PyPI. CI on three platforms from day one.
+- Package skeleton: `src/mem_core/`, `src/mem_cli/`, `pyproject.toml` with a `mem-core` console script (typer app), distributed as `mem-core` on PyPI. CI on three platforms from day one.
 
 - SQLite schema and migrations: memories, **topics** (the spool taxonomy: `topic_id`, category, sub_category — see docs/design.md §11), **strands** (typed links, any scope). The v1 rooms/tunnels/trajectories/transitions tables are dropped — the measured-rejected spatial branch is preserved in docs/archive/routing.md; a `room_id`-shaped migration column survives for one release if needed for compat.
 
@@ -103,17 +103,17 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - Retrieval with explanation records (both leg lists + fused order; embedder id).
 
-- Export/import via `Exchange` (docs/design.md §12): canonical `tantu-export` NDJSON, file/git/S3 adapters, merge-safe import by content-derived key, re-embed on model mismatch.
+- Export/import via `Exchange` (docs/design.md §12): canonical `mem-core-export` NDJSON, file/git/S3 adapters, merge-safe import by content-derived key, re-embed on model mismatch.
 
 - Concurrency test: multiple writer processes against one file.
 
 ## Phase 2: CLI, hooks and MCP (local)
 
-- `tantu save | recall | status | enter | walk`.
+- `mem-core save | recall | status | enter | walk`.
 
-- MCP server over stdio (**fastmcp**): `tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`.
+- MCP server over stdio (**fastmcp**): `mem_core_status`, `mem_core_enter`, `mem_core_recall`, `mem_core_save`, `mem_core_walk_history`, `mem_core_tunnel`.
 
-- Claude Code integration: periodic save, pre-compaction save, session-end update, all calling the `tantu` CLI (no shell scripts). Measure hook latency in practice; if per-invocation interpreter startup is noticeable, the fallback is a small local daemon (long-lived MCP process holding warm embeddings), not a rewrite.
+- Claude Code integration: periodic save, pre-compaction save, session-end update, all calling the `mem-core` CLI (no shell scripts). Measure hook latency in practice; if per-invocation interpreter startup is noticeable, the fallback is a small local daemon (long-lived MCP process holding warm embeddings), not a rewrite.
 
 - Tiered loading: a tiny palace map and entry points at startup, deeper recall on demand.
 
@@ -160,7 +160,7 @@ Test the graph view's WebGL behaviour on Linux early, since system webviews diff
 
 ## Phase 6: Packaging and release
 
-- Python packaging: publish `tantu-mem` to PyPI with `uv`/pip installable wheels; console script `tantu`; Python-version floor documented and tested.
+- Python packaging: publish `mem-core` to PyPI with `uv`/pip installable wheels; console script `mem-core`; Python-version floor documented and tested.
 
 - Early test of the ML runtime packaging on all platforms (sentence-transformers/torch model download must be explicit and cacheable, per the offline invariant; the ONNX swap-in carries the same requirement).
 
@@ -184,7 +184,7 @@ All tables live in one SQLite file. Memories carry `project` and `topic_id` so o
 
 ## Open questions
 
-- Names: `tantu-mem` is free on PyPI and crates.io (checked 2026-10-03); `tantu` is taken on PyPI by an unrelated language project and the GitHub repo exists (private, ours). Domains checked 2026-10-10 via RDAP: tantu.io/dev/ai/app/software are taken; **tantu-mem.io, tantumem.io and tantu.sh are available**.
+- Names: `mem-core` is free on PyPI and crates.io (checked 2026-10-03); `mem-core` is taken on PyPI by an unrelated language project and the GitHub repo exists (private, ours). Domains checked 2026-10-10 via RDAP: mem-core.io/dev/ai/app/software are taken; **mem-core.io, memcore.io and mem-core.sh are available**.
 
 - Vector backend: **decided (2026-10-18, Phase 0 gate)** — sqlite-vec (bit-identical recall to exact scan and LanceDB; record in eval/RESULTS.md). Exact-scan fallback adapter retained. Candidate memo: [docs/archive/vector-backend-comparison.md](docs/archive/vector-backend-comparison.md).
 
@@ -196,7 +196,7 @@ All tables live in one SQLite file. Memories carry `project` and `topic_id` so o
 - Eval harness QA-pair schema: **decided (2026-10-10)** — `{question, gold_answer, source_chunk_ids, ability_tag, answer_model_family}` (LongMemEval five abilities). Research memo: [docs/archive/open-questions.md](docs/archive/open-questions.md) §6.
 - v1 room/routing decisions (creation policy, Router port): **superseded (2026-10-19)** — the spatial branch was Phase-0-measured and cut. History: [docs/archive/open-questions.md](docs/archive/open-questions.md) §2, [docs/archive/routing.md](docs/archive/routing.md).
 
-- Cross-machine sync: **designed (2026-10-19)** — the `Exchange` port and canonical `tantu-export` NDJSON envelope (docs/design.md §12): export/import based (never a live DB file), merge-safe by content-derived keys, re-embed on model mismatch; file/git/S3 adapters. Optional COGX interop and the memorywire watch-list remain as the original scan recorded ([docs/archive/research-scan.md](docs/archive/research-scan.md) §8).
+- Cross-machine sync: **designed (2026-10-19)** — the `Exchange` port and canonical `mem-core-export` NDJSON envelope (docs/design.md §12): export/import based (never a live DB file), merge-safe by content-derived keys, re-embed on model mismatch; file/git/S3 adapters. Optional COGX interop and the memorywire watch-list remain as the original scan recorded ([docs/archive/research-scan.md](docs/archive/research-scan.md) §8).
 
 - Licence: **decided** — Apache-2.0 (the LICENSE file is the reference); README updated to match.
 

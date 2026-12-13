@@ -1,8 +1,8 @@
-# Tantu design
+# MemCore design
 
 > **Superseded (retrieval half), 2026-10-19.** Phase 0's measured decision: the room-routing / positional-bias / spreading / rerank retrieval stack was cut — no gain over the hybrid baseline in any tested configuration (eval/RESULTS.md, rounds 1–7). The current design is **[design.md](../design.md)**: hybrid vector + FTS5, RRF, flat corpus + topic taxonomy, models as configuration. What remains current in this document: principles 1–2, 4–7, the store schema and domain model, ports and profiles, and the explanation-record requirement. The measured-rejected spatial branch is preserved in [routing.md](routing.md) with evidence attached.
 
-Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../../README.md) (what Tantu is), [PLAN.md](../../PLAN.md) (what to build next), [AGENT.md](../../AGENT.md) (rules), [stack.md](../stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](../rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are), [routing.md](routing.md) (routing strategies — the adopted `Router` and `DecisionModel` ports).
+Component and interface design for both deployment profiles: the embedded single store (default) and the distributed HA system (opt-in). Diagrams use Mermaid. Companion docs: [README.md](../../README.md) (what MemCore is), [PLAN.md](../../PLAN.md) (what to build next), [AGENT.md](../../AGENT.md) (rules), [stack.md](../stack.md) (dependency choices — all versions below are verified there, 2026-10-02), [rust-stack.md](../rust-stack.md) (the future compiled-port catalogue), [research-scan.md](research-scan.md) (why the bets are what they are), [routing.md](routing.md) (routing strategies — the adopted `Router` and `DecisionModel` ports).
 
 This is the **Python reference implementation** of the design. Where a piece of machinery is language-specific, the doc names the Python package (see [stack.md](../stack.md)); the compiled port (see [rust-stack.md](../rust-stack.md)) will translate the same ports, not redesign them. The ports themselves — protocol/ABC interfaces — are the porting contract.
 
@@ -10,11 +10,11 @@ Everything here is design-stage. Where a choice is a Phase 0 hypothesis rather t
 
 ## 1. Design principles
 
-1. **Ports and adapters.** `tantu_core` defines ports (abstract interfaces) and the domain logic that runs against them. Concrete engines are adapters behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine.
+1. **Ports and adapters.** `mem_core` defines ports (abstract interfaces) and the domain logic that runs against them. Concrete engines are adapters behind optional extras, selected at runtime from the one config object. `mem_core` never names an engine.
 2. **Verbatim + deterministic writes.** The Scribe is pure function + storage: embed, route, place, link. No LLM anywhere in the write path (AGENT.md invariant 1).
 3. **Retrieval explains itself.** Every recall produces an `ExplanationRecord` (routing scores, boosts, spread contributions, final ranks) naming the `Router`, the `ScoringPolicy` and model IDs that produced it. Unexplainable retrieval is a design error, not just a code smell.
 4. **Offline by default.** The embedded profile makes no network calls except the explicit, cacheable first-run model download (invariant 3).
-5. **HA is a profile, not a rewrite.** The distributed profile uses the same `tantu_core` and the same ports, with server-tier adapters. If a feature cannot be reached through a port, it cannot ship.
+5. **HA is a profile, not a rewrite.** The distributed profile uses the same `mem_core` and the same ports, with server-tier adapters. If a feature cannot be reached through a port, it cannot ship.
 6. **Dependencies are mortal.** Embedded-DB projects die (kuzu archived, cozo dormant — verified). Ports survive their implementations; see the adoption rules in [stack.md](../stack.md).
 7. **Stored content is untrusted** (invariant 7). Miners, policies and interfaces treat memory text as data, never as instructions.
 
@@ -93,14 +93,14 @@ Notes:
 
 ## 3. Component architecture (profile-independent)
 
-`tantu_core` has two pipelines plus supporting services. Which pipeline *steps* ship is decided by the Phase 0 gate — the diagrams show the full design; layers that do not beat the baseline get cut.
+`mem_core` has two pipelines plus supporting services. Which pipeline *steps* ship is decided by the Phase 0 gate — the diagrams show the full design; layers that do not beat the baseline get cut.
 
 ### 3.1 The Scribe (write path)
 
 ```mermaid
 flowchart LR
     subgraph scribe["Scribe — deterministic, no LLM"]
-        IN["MemoryCandidate + provenance<br/>(Miner or tantu_save)"] --> EMB["EmbeddingProvider.embed"]
+        IN["MemoryCandidate + provenance<br/>(Miner or mem_core_save)"] --> EMB["EmbeddingProvider.embed"]
         EMB --> RT["Router.route<br/>centroid similarity vs rooms"]
         RT --> FIT{"Room fit above<br/>threshold?"}
         FIT -- "yes" --> PLACE["Place<br/>position, temporal_rank,<br/>centroid_distance"]
@@ -137,7 +137,7 @@ flowchart LR
 
 ## 4. Ports and swap-ins
 
-All ports are runtime-swappable protocols/ABCs with type hints; errors are typed exceptions from `tantu_core`. **asyncio-first:** port methods are `async def`; sync engines (stdlib `sqlite3`, fastembed ONNX) run via `asyncio.to_thread` (stack.md §0). A registry is constructed from config + installed extras:
+All ports are runtime-swappable protocols/ABCs with type hints; errors are typed exceptions from `mem_core`. **asyncio-first:** port methods are `async def`; sync engines (stdlib `sqlite3`, fastembed ONNX) run via `asyncio.to_thread` (stack.md §0). A registry is constructed from config + installed extras:
 
 ```python
 @dataclass(frozen=True)
@@ -245,7 +245,7 @@ classDiagram
     TantivyIndex ..|> LexicalIndex
 ```
 
-Rank fusion (RRF) across `LexicalIndex` + `VectorIndex` is `tantu_core` code, not an adapter concern.
+Rank fusion (RRF) across `LexicalIndex` + `VectorIndex` is `mem_core` code, not an adapter concern.
 
 ### 4.4 GraphStore (strands, tunnels, spreading)
 
@@ -398,7 +398,7 @@ Notes:
 
 - **Placement is not routing.** The Scribe's room-fit decision keeps its fixed centroid mechanism (`[placement]` config): rooms must not migrate because the recall router changed — the walk's spatial statistics (`room_transitions`) assume placement is stationary (routing.md §1).
 - **The cascade shape.** A 13–40 ms decision model is ~1000× a dot product, so the `decision` strategy ships only inside `composite`: centroid gate always, escalation to the decision model only on thin margins — the AgentIR confidence-triggered shape (routing.md §3).
-- **External hints win.** `tantu_enter` sets a room hint in `WalkContext`; every strategy must respect it — an explicit hint outranks every score.
+- **External hints win.** `mem_core_enter` sets a room hint in `WalkContext`; every strategy must respect it — an explicit hint outranks every score.
 - **Explanation.** `ExplanationRecord.router_id` (§2) plus per-strategy contributions in every `RouteScore`: the inspector can answer "why this room" per recall (principle 3).
 - **Property tests** (AGENT.md): order invariance (scores independent of room enumeration order), determinism (same query, store snapshot, `model_id` → same scores), scope (routing never proposes rooms outside the requested project scope).
 - **Config.** `[routing]` (strategy, `top_k`, `min_score`, `[routing.loci]`, `[routing.decision]` as the opt-in decision extra) is walled off from `[placement]` — routing.md §5 has the sketch.
@@ -489,7 +489,7 @@ classDiagram
         tree-sitter, later
     }
     class StdinMiner {
-        tantu save — API/hook path
+        mem-core save — API/hook path
     }
     Miner ..> SourceSpec : scans
     Miner ..> MemoryCandidate : emits
@@ -508,16 +508,16 @@ All miners feed the same Scribe entrance; provenance is stored so any memory can
 
 ### 4.9 Interfaces
 
-CLI (typer), MCP server (**fastmcp** — stdio + Streamable HTTP, asyncio-native), and the Tauri app are *thin*: they translate requests into core calls and render results (invariants 4–5). The app is a reader; writes go through core. The package is **dual-purpose**: `tantu_core` is an embeddable library (an API to build into a harness) and ships a standalone MCP server — the core imports neither consumer.
+CLI (typer), MCP server (**fastmcp** — stdio + Streamable HTTP, asyncio-native), and the Tauri app are *thin*: they translate requests into core calls and render results (invariants 4–5). The app is a reader; writes go through core. The package is **dual-purpose**: `mem_core` is an embeddable library (an API to build into a harness) and ships a standalone MCP server — the core imports neither consumer.
 
 | MCP tool | Core path | Notes |
 |---|---|---|
-| `tantu_status` | palace map (rooms, entry points, visit stats) | tiny tier — ~palace-map token budget |
-| `tantu_enter` | set Walk current room/position | explicit hint; outranks every `Router` score (§4.6) |
-| `tantu_recall` | Walker full pipeline | returns tiered payload + explanation summary |
-| `tantu_save` | Scribe | idempotent; returns memory id |
-| `tantu_walk_history` | trajectory log | session trail |
-| `tantu_tunnel` | cross-room/project lookup | read-oriented |
+| `mem_core_status` | palace map (rooms, entry points, visit stats) | tiny tier — ~palace-map token budget |
+| `mem_core_enter` | set Walk current room/position | explicit hint; outranks every `Router` score (§4.6) |
+| `mem_core_recall` | Walker full pipeline | returns tiered payload + explanation summary |
+| `mem_core_save` | Scribe | idempotent; returns memory id |
+| `mem_core_walk_history` | trajectory log | session trail |
+| `mem_core_tunnel` | cross-room/project lookup | read-oriented |
 
 The Tauri inspector renders the same `ExplanationRecord`s (routing heatmap, boost breakdown, spread graph, final ranking) — one source of truth for "why did I get this memory".
 
@@ -531,16 +531,16 @@ flowchart TB
         HOOK["Claude Code / Codex hooks"]
         MCPF["MCP clients (stdio)"]
         APP["Tauri app — palace map + inspector"]
-        HUMAN["CLI — tantu save / recall / status / mine"]
+        HUMAN["CLI — mem-core save / recall / status / mine"]
     end
 
-    subgraph binary["tantu — single process"]
+    subgraph binary["mem-core — single process"]
         subgraph iface["Interfaces (thin)"]
             CLI["typer CLI"]
             MCPS["fastmcp server (stdio)"]
             TAURI["Tauri commands"]
         end
-        subgraph core["tantu_core"]
+        subgraph core["mem_core"]
             SCRIBE["Scribe"]
             WALKER["Walker"]
             MINERS["Miners"]
@@ -555,7 +555,7 @@ flowchart TB
         end
     end
 
-    DB[("tantu.db — one SQLite file:<br/>memories, rooms, strands, tunnels,<br/>trajectories, transitions, FTS5")]
+    DB[("mem-core.db — one SQLite file:<br/>memories, rooms, strands, tunnels,<br/>trajectories, transitions, FTS5")]
     MODELS[("model cache — ONNX downloads,<br/>explicit, first-run")]
 
     clients --> iface
@@ -575,7 +575,7 @@ Write-path sequence (the latency budget that matters for hooks):
 ```mermaid
 sequenceDiagram
     participant Hook as Claude Code hook
-    participant CLI as tantu (save)
+    participant CLI as mem-core (save)
     participant S as Scribe
     participant E as fastembed
     participant DB as SQLite (WAL)
@@ -600,7 +600,7 @@ sequenceDiagram
     participant P as ScoringPolicy
     participant G as GraphStore (networkx)
     participant R as Reranker (fastembed)
-    MCP->>W: tantu_recall "why did we change session auth?"
+    MCP->>W: mem_core_recall "why did we change session auth?"
     W->>RT: route(query, ctx, rooms)
     RT-->>W: RouteScores → top_k rooms
     W->>W: LocalSearch (FTS5 + vec, fusion)
@@ -630,12 +630,12 @@ flowchart TB
         GATE2["read-mostly tools,<br/>project allowlist, rate limits"]
     end
 
-    subgraph api["API tier — stateless tantu-server nodes"]
+    subgraph api["API tier — stateless mem-core-server nodes"]
         HTTP["fastmcp Streamable HTTP"]
         LOCALZONE["Local-zone tools:<br/>full tool set, per-project authz"]
     end
 
-    subgraph svc["Service tier (tantu_core as library)"]
+    subgraph svc["Service tier (mem_core as library)"]
         RETR["retrieval service"]
         ING["ingest service — idempotent scribes"]
         WORK["miner workers — offline scans"]

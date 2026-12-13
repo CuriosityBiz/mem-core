@@ -37,7 +37,7 @@ from eval.qa_pairs import QAPair
 from eval.room import Room
 from eval.spatial_store import MemoryStore
 
-from tantu_core.types import Memory
+from mem_core.types import Memory
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -493,7 +493,7 @@ class TestRoomScopedContainment:
         # Find the room the query routed to.
         rooms = store.rooms_of()
         query_emb = provider.embed(["mitochondria"])[0]
-        from tantu_core.storage.relational_store import normalize_embedding
+        from mem_core.storage.relational_store import normalize_embedding
 
         normed = normalize_embedding(query_emb)
         best_room = None

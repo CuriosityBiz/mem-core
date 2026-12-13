@@ -22,7 +22,7 @@ placement write-cost measurement (layer-4 ``place_all`` measured on a
 fresh store fed the same corpus).
 
 Core variants (segment 2.5.1): ``--variant hybrid --variant +as-of``
-run on a ``tantu_core`` ``LocalSearch`` built from the corpus
+run on a ``mem_core`` ``LocalSearch`` built from the corpus
 (records may carry an ``event_from`` ISO field) — ``hybrid`` is the
 no-temporal-filter baseline, ``+as-of`` applies the per-question
 ``as_of`` from the ``--as-of`` sidecar (fake-embedder smoke support;
@@ -36,12 +36,12 @@ Embedding model: pass one of :data:`_MODEL_REGISTRY`'s short names via
 ``--model``.  When ``--model`` is omitted the pinned default
 :data:`DEFAULT_MODEL` is used.  The pin (and its evidence — the real
 model-comparison section in ``eval/RESULTS.md``, segment 0.16) applies
-to every Phase-0 layer run; the tantu_core default stays 384d.
+to every Phase-0 layer run; the mem_core default stays 384d.
 
 Local fixture files (``eval/data/test_*.json``) are git-ignored and serve
 as development conveniences only; they are not present on a fresh clone.
 
-Migration note (segment 2.0): eval now imports tantu_core (ports, types,
+Migration note (segment 2.0): eval now imports mem_core (ports, types,
 RelationalStore).  The Phase-0 standalone rule is superseded by the
 eval-on-SRC migration.
 """
@@ -73,16 +73,16 @@ from eval.metrics import DEFAULT_K, MetricReport, batch_eval, reset_write_costs
 from eval.qa_pairs import QAPair, load_qa_pairs
 from eval.room import Room
 from eval.spatial_store import MemoryStore
-from tantu_core.config import EmbeddingPreset
-from tantu_core.embedding.fake_provider import FakeEmbedder as CoreFakeEmbedder
-from tantu_core.embedding.sentence_transformers_provider import (
+from mem_core.config import EmbeddingPreset
+from mem_core.embedding.fake_provider import FakeEmbedder as CoreFakeEmbedder
+from mem_core.embedding.sentence_transformers_provider import (
     SentenceTransformersProvider,
 )
-from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.search import LocalSearch
-from tantu_core.storage.relational_store import RelationalStore
-from tantu_core.types import Hit, Memory
+from mem_core.fusion.rrf_fusion import RRFFusionPolicy
+from mem_core.ports import EmbeddingProvider
+from mem_core.search import LocalSearch
+from mem_core.storage.relational_store import RelationalStore
+from mem_core.types import Hit, Memory
 
 # ---------------------------------------------------------------------------
 # Typed retriever dispatch
@@ -163,7 +163,7 @@ runner's ``--model`` default.
 """
 
 ST_CACHE_DIR: str = str(
-    Path.home() / ".cache" / "tantu" / "sentence-transformers",
+    Path.home() / ".cache" / "mem-core" / "sentence-transformers",
 )
 """Durable sentence-transformers model cache (invariant 3: models download once).
 
@@ -185,7 +185,7 @@ _MODEL_REGISTRY: dict[str, tuple[str, int]] = {
 """Mapping of model short names to (sentence-transformers id, embedding dimension).
 
 ``fake`` selects :class:`~eval.fake_embedder.FakeEmbedder` (test-only).
-All other names select :class:`~tantu_core.embedding.SentenceTransformersProvider`
+All other names select :class:`~mem_core.embedding.SentenceTransformersProvider`
 with the full id as ``model_name``.
 """
 
@@ -225,19 +225,19 @@ _VARIANT_REGISTRY: dict[str, type] = {
 Values must be retriever classes accepting ``(provider, store, *, k, scope)``
 and conforming to :class:`~eval.metrics.RetrievalCallable`.
 
-Two pseudo-variants bypass the registry and run on a ``tantu_core``
+Two pseudo-variants bypass the registry and run on a ``mem_core``
 ``LocalSearch`` (see :data:`_CORE_VARIANTS`): the ``hybrid`` baseline
 and the ``+as-of`` temporal variant (segment 2.5.1 — smoke support;
 real slice runs belong to 2.6).
 """
 
 # ---------------------------------------------------------------------------
-# Core variants — tantu_core LocalSearch (hybrid / +as-of)
+# Core variants — mem_core LocalSearch (hybrid / +as-of)
 # ---------------------------------------------------------------------------
 
 _CORE_VARIANTS: dict[str, str] = {
     "hybrid": (
-        "tantu_core LocalSearch — vector+FTS legs, RRF fusion, no temporal filter"
+        "mem_core LocalSearch — vector+FTS legs, RRF fusion, no temporal filter"
     ),
     "+as-of": (
         "same store and fusion as hybrid, plus the per-question as_of "
@@ -247,7 +247,7 @@ _CORE_VARIANTS: dict[str, str] = {
 """Registry-exempt variants built flag-wise (segment 2.5.1).
 
 The sync spatial layers (1-7) cannot take ``as_of`` — the temporal
-gate lives in ``tantu_core.search.LocalSearch``.  These variants build
+gate lives in ``mem_core.search.LocalSearch``.  These variants build
 a fresh ``RelationalStore`` + ``LocalSearch`` from the corpus (with
 optional ``event_from`` fields) instead of running a registry class
 on the eval ``MemoryStore``.
@@ -460,7 +460,7 @@ def _measure_placement(
 
 
 # ---------------------------------------------------------------------------
-# Core variants — corpus ingestion onto tantu_core + LocalSearch
+# Core variants — corpus ingestion onto mem_core + LocalSearch
 # ---------------------------------------------------------------------------
 
 
@@ -504,7 +504,7 @@ def _ingest_corpus_core(
     dim: int,
     model_id: str,
 ) -> tuple[RelationalStore, dict[str, str]]:
-    """Ingest the corpus onto a wired ``tantu_core`` store (segment 2.5.1).
+    """Ingest the corpus onto a wired ``mem_core`` store (segment 2.5.1).
 
     Same record schema as :func:`_ingest_corpus` (``{id, content}``)
     plus an optional ``event_from`` ISO field per record — the
@@ -600,7 +600,7 @@ def _run_core_variants(
 ) -> int:
     """Run the core-variant flow: ``hybrid`` baseline vs ``+as-of``.
 
-    Builds a throwaway file-backed ``tantu_core`` store from the
+    Builds a throwaway file-backed ``mem_core`` store from the
     corpus, then runs each named core variant (``hybrid`` first, then
     ``+as-of`` per ``--variant`` order) and applies the same gate as
     the layer flow when two variants are named.
@@ -618,8 +618,8 @@ def _run_core_variants(
         print("error: variant '+as-of' requires --as-of (sidecar JSON)")
         return 2
 
-    # LocalSearch needs the async tantu_core provider protocol; the
-    # eval FakeEmbedder is sync.  Swap it for the tantu_core fake
+    # LocalSearch needs the async mem_core provider protocol; the
+    # eval FakeEmbedder is sync.  Swap it for the mem_core fake
     # (same deterministic MD5-seeded unit vectors).
     if model_id == "fake":
         provider = CoreFakeEmbedder(dim=dim)
@@ -635,7 +635,7 @@ def _run_core_variants(
         print(f"error: {exc}")
         return 2
 
-    tmp_dir = tempfile.mkdtemp(prefix="tantu_eval_core_")
+    tmp_dir = tempfile.mkdtemp(prefix="mem_core_eval_core_")
     store: RelationalStore | None = None
     try:
         store, id_map = _ingest_corpus_core(
@@ -908,7 +908,7 @@ def main(argv: list[str] | None = None) -> int:
         2 — argument error (unknown model/variant).
     """
     parser = argparse.ArgumentParser(
-        description="Tantu eval harness runner",
+        description="MemCore eval harness runner",
     )
     parser.add_argument(
         "--model",
@@ -998,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --as-of is only used by the '+as-of' variant")
         return 2
 
-    # --- core variants (tantu_core LocalSearch; +as_of temporal) ----------
+    # --- core variants (mem_core LocalSearch; +as_of temporal) ----------
     if any(v in _CORE_VARIANTS for v in args.variant):
         return _run_core_variants(args, provider, model_id, registry_dim)
 

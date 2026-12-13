@@ -1,19 +1,19 @@
 # AGENT.md
 
-Guidance for AI coding agents (and humans) working on Tantu. Read [README.md](README.md) for what the project is and [PLAN.md](PLAN.md) for what to build next.
+Guidance for AI coding agents (and humans) working on MemCore. Read [README.md](README.md) for what the project is and [PLAN.md](PLAN.md) for what to build next.
 
 ## What this project is
 
-Tantu is a local-first, cross-platform memory system for AI assistants. It stores conversation chunks verbatim, organizes them into rooms linked by strands and tunnels, and retrieves by routing to a room and searching locally with positional bias. It is currently a **Python reference implementation**: a core library (`tantu_core`), a CLI/MCP package (`tantu_cli`) and a planned Tauri desktop app. A port to Rust or another compiled language is planned but deliberately deferred (see PLAN.md's language plan) — do not design anything that makes the port harder, and do not start it.
+MemCore is a local-first, cross-platform memory system for AI assistants. It stores conversation chunks verbatim, organizes them into rooms linked by strands and tunnels, and retrieves by routing to a room and searching locally with positional bias. It is currently a **Python reference implementation**: a core library (`mem_core`), a CLI package (`mem_cli`) and a planned Tauri desktop app; the MCP server is its own thin package (`loci`, separate repo) over the `mem_core.wiring` functional API. A port to Rust or another compiled language is planned but deliberately deferred (see PLAN.md's language plan) — do not design anything that makes the port harder, and do not start it.
 
 The spatial retrieval ideas are **experimental**. Treat claims about their benefit as hypotheses until the evaluation harness in PLAN.md Phase 0 supports them.
 
 ## Workspace layout
 
 ```
-src/tantu_core/   all domain logic: Scribe, Walk, router, scoring, storage
-src/tantu_cli/    thin CLI and MCP server over tantu_core
-app/              Tauri shell (later); commands are thin wrappers over tantu_core
+src/mem_core/   all domain logic: Scribe, Walk, router, scoring, storage
+src/mem_cli/    thin CLI over mem_core (MCP server moved to the loci repo)
+app/              Tauri shell (later); commands are thin wrappers over mem_core
 ui/               frontend for the Tauri app
 eval/             evaluation harness and benchmark data tooling
 docs/             design.md (active design), stack/PARKED; archive/ for superseded drafts
@@ -48,7 +48,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 0.17 — chunking A/B (needs real dataset) — done 2026-10-18 (465 tests, turn-based default CONFIRMED on real data: semantic loses MRR and loads 5.4x tokens, cov 98.46%)
 - [ ] 0.18 — external validation, LongMemEval-S/LoCoMo (stretch) — carried to the Phase 1 plan as segment 1.22
 - [x] 0.19 — eval embedding engine swap fastembed → sentence-transformers — done 2026-10-20 (SentenceTransformersProvider/Reranker over ST 6.1.0, ports unchanged, 465 tests cov 98.32%, 2 fix rounds for stale fastembed mentions)
-- [x] 1.1 — tantu_core/tantu_cli skeleton + console script — done 2026-10-21 (typer 0.27.2, tantu --help gate, 468 tests cov 98.21%, reviewer PASS)
+- [x] 1.1 — mem_core/mem_cli skeleton + console script — done 2026-10-21 (typer 0.27.2, mem-core --help gate, 468 tests cov 98.21%, reviewer PASS)
 - [x] 1.2 — ports + record types (design.md §6, async def, mypy --strict) — done 2026-10-21 (10 Protocols + 6 dataclasses; 1 fix round: 4 sync accessors → async def; reviewer PASS)
 - [x] 1.3 — typed config object + dynaconf presets (models are configuration) — done 2026-10-21 (2 fix rounds: dynaconf loader restored, corrupt gemma preset, starved arctic/gemma prefixes; reviewer PASS)
 - [x] 1.4 — migration framework + migration-1 (topics/memories/strands) — done 2026-10-21 (runner + 001_init.sql, 22 tests, reviewer PASS; executescript autocommit hazard parked → mandatory fix in 1.5)
@@ -64,7 +64,7 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.14 — LocalSearch read path (hybrid + scope filters) — done 2026-10-21 (10 tests; hybrid≥vector-only ported; RRF reconstruction hand-verified exact by reviewer; 1 fix round: mypy stub conformance + test strengthening; parks: multiplier config-promotion, embedder_id port-leak)
 - [x] 1.15 — CLI surface (typer: ingest|recall|status|re-embed|export|import) — done 2026-10-21 (15 tests, e2e ingest→status→recall real chain; 1 fix round: -k tunable literal → config; deferred stubs exit 2)
 - [x] 1.16 — MCP server (fastmcp stdio) — done 2026-10-21 (fastmcp 4.1.3, 3 tools, 10 tests; 1 fix round: sha256 stripped from tool body, CWD isolation, wiring dedupe; save→recall round-trips)
-- [x] 1.17 — Exchange format + file adapter (tantu-export NDJSON) — done 2026-10-21 (34 tests; 2 fix rounds: port extension reverted → narrow ExchangeStore protocol, mypy/ruff red gates, silent settings-swallow → wrapped ExchangeError; byte-identical exports proven)
+- [x] 1.17 — Exchange format + file adapter (mem-core-export NDJSON) — done 2026-10-21 (34 tests; 2 fix rounds: port extension reverted → narrow ExchangeStore protocol, mypy/ruff red gates, silent settings-swallow → wrapped ExchangeError; byte-identical exports proven)
 - [x] 1.18 — re-embed maintenance run — done 2026-10-21 (811 tests cov 97.98%; append-no-op caught → update_embedding; dim-change vec0 rebuild; rollback byte-verified; PASS first gate; hygiene parks)
 - [x] 1.19 — held-out QA set — done 2026-10-25 (qa_heldout.py split/carve + CLI check; held-out leg run on mxbai pin: layer1 0.5965/0.6667, layer2 0.5614/0.6491, layer3 0.6754/0.7193; split section in RESULTS.md — 4 shared sessions + 2 shared chunks recorded; stratification unchanged; 1 fix round: CLI hard-fail validation)
 - [x] 1.20 — abstention metric — done 2026-10-25 (inverted abstention bucket: recall=1−recall@k, mrr=1−rr, excluded from global; RESULTS.md corrected held-out leg: layer1 0.6146/0.6979, layer2 0.5729/0.6771, layer3 0.7083/0.7604; supersession note by timestamp; 1 fix round: cutline + type-ignore revert)
@@ -79,22 +79,22 @@ Maintained by `/seg` step 7 — this section is the live tracker; git history is
 - [x] 1.27 — provider factory + interface map — done 2026-10-25 (build_embedding_provider/build_reranker engine-keyed factories, stack.md 10-port table, cli rewired; mcp.py/reembed.py zero-diff confirmed findings; 1 fix round: union return type, suppressions dropped)
 - [x] 1.28 — eval-on-src migration *(carried into the Phase 2 plan as segment 2.0 when it took over ACTIVE, 2026-11-08 — run as `/seg 2.0`; the 1.23 bullets and eval-PR-track notes dissolve there)*
 - [ ] 1.29 — CLI export/import wiring *(PR-review R4: wire the stubbed CLI commands to the landed ExchangeFile core)*
-- [x] 1.30 — MCP content resolution — tantu_fetch — landed 2026-10-26 (986 tests cov 93.65; merge 399bbcb; 1 fix round: chained save→recall→fetch test)
+- [x] 1.30 — MCP content resolution — mem_core_fetch — landed 2026-10-26 (986 tests cov 93.65; merge 399bbcb; 1 fix round: chained save→recall→fetch test)
 - [x] 1.32 — MCP recall default scope — landed 2026-10-26 (987 tests; merge 0d329a0; recall default "" = unscoped, save "default" unchanged)
 - [ ] 1.31 — topics composite uniqueness — migration-2 *(PR-review R6: cross-project topic-id collision reassigns ownership; composite key (project, topic_id))*
-- [x] 2.0 — eval-on-src migration — done 2026-11-24 (eval/_store+store.py+embeddings.py deleted; harness onto tantu_core ports; spatial layers keep eval-only spatial_store adapter; mxbai L1/L2 byte-comparable ×3 harnesses, L3 RRF-tie divergence root-caused + documented in RESULTS.md; fabricated rows from an earlier round purged after reviewer caught them; 935 tests cov 92.68%, PASS after 2+2 fix rounds; 2 tantu_core port-inversion attempts reverted)
+- [x] 2.0 — eval-on-src migration — done 2026-11-24 (eval/_store+store.py+embeddings.py deleted; harness onto mem_core ports; spatial layers keep eval-only spatial_store adapter; mxbai L1/L2 byte-comparable ×3 harnesses, L3 RRF-tie divergence root-caused + documented in RESULTS.md; fabricated rows from an earlier round purged after reviewer caught them; 935 tests cov 92.68%, PASS after 2+2 fix rounds; 2 mem_core port-inversion attempts reverted)
 - [x] 2.1 — temporal schema migration — done 2026-11-24 (002_temporal.sql: table rebuild w/ FK-off + BEGIN IMMEDIATE, event_from NULL backfill + expired_at; FTS objects dropped, lazy recreate+seed via _ensure_fts5_schema; NULL→'' bridge for types until 2.2; migrations runner serialized via flock — reviewer race-probe 0/240 vs 122 no-lock; 945 tests cov 92.67%; PASS after 2 fix rounds)
 - [x] 2.2 — validity rename, contract-wide — done 2026-11-24 (event_from/event_to/expired_at dataclass fields, str|None defaults — never-write-time; NULL→'' bridge removed; NDJSON dual-key import w/ legacy fallback; grep-proof 12 residual hits ruled intent-satisfied; store INSERT = dumb persistence, r1 probe 15/15; 946 tests cov 92.67%; PASS after 1 fix round (ruff-only))
 - [x] 2.3 — occurrences table — done 2026-11-24 (003_occurrences.sql w/ FK + COALESCE unique index; _append records provenance on both paths same-tx; exchange OccurrenceData round-trip + legacy tolerance; replay stays no-op (8 live probes); store protocol +add_occurrence/list_occurrences; 964 tests cov 92.74%; PASS first gate)
 - [x] 2.4 — as_of/as_known_at recall — done 2026-11-24 (post-fusion temporal scope filter; half-open predicates w/ NULL-event_from never filtered; ExplanationRecord += predicate fields verbatim; no-arg fast path spy-proven 0 find_memory calls; survivor scores exact (r1 medium rank-drift fixed); 982 tests cov 92.79%; PASS after 1 fix round)
-- [x] 2.5 — temporal args on CLI + MCP — done 2026-11-26 (recall --as-of/--as-known-at typer options + MCP tantu_recall params threaded to search.search unchanged; --explain prints event_time_predicate/transaction_time_predicate; reviewer e2e: as-of in/out window + as-known-at reproduced against fresh tmp db; core diff empty; 985 tests cov 92.73%; PASS first gate)
+- [x] 2.5 — temporal args on CLI + MCP — done 2026-11-26 (recall --as-of/--as-known-at typer options + MCP mem_core_recall params threaded to search.search unchanged; --explain prints event_time_predicate/transaction_time_predicate; reviewer e2e: as-of in/out window + as-known-at reproduced against fresh tmp db; core diff empty; 985 tests cov 92.73%; PASS first gate)
 - [x] 2.5.1 — LongMemEval adapter + judge tooling — done 2026-11-26 (adapter_longmemeval.py: session-level chunks w/ event_from, vocab fix + _abs→abstention, open_lmes_store wiring, idempotent ingest; judge.py: frozen prompt, FakeJudge offline default, LLMJudge opt-in glm-5.3 pin; run_eval +as-of/hybrid pseudo-variants via LocalSearch; RESULTS.md decision recorded before any run; 1054 tests cov 93.09%; PASS first gate)
 - [x] 2.6 — Stage gate T — temporal eval slice — done 2026-11-27 (ENGINE: embeddinggemma-2-GGUF-UD-Q4_K_XL via Lemonade GPU, ubatch-8192 pinned server config; slice 211 q × 9,086 sessions; GATE OUTCOME: FAIL +2.2pp < +10pp threshold → Stage D CUT per pre-committed branch, recorded Phase-0-style; hybrid 0.2985 / +as_of 0.3203, 3 runs std=0, arithmetic review-verified exact; provenance: double-lmes-prefix root cause found+fixed+mutation-tested regression test, tokenizer-margin truncation 4/0-gold, invalid earlier rounds superseded; glm-5.3 reviewer PASS after 1 fix round; 1072 tests cov 88.02%; eval-only, 4 follow-up hygiene items ride 2.6.1/2.6.2)
 - [x] 2.6.1 — Eval embedding persistence + throughput — done 2026-11-27 (fingerprint-keyed warm store: engine+model+sha256-corpus+schema-v3; zero-embed cache HIT proven by reviewer via lemonade_llamacpp_prompt_tokens_total delta 0 (HIT) vs +100 tokens/+2 decodes (MISS); flock-guarded persist, fresh-clone mkdir fix, call-time lock path, 100 genuine concurrency blocks reproduced; 1086 tests cov 87.94%; PASS after 2 fix rounds (correct-counter erratum + hermetic lock + counter-numbers supplement rides 2.6.2 protocol-note sync))
 - [x] 2.6.2 — Runner embed-path integrity — done 2026-11-27 (fail-loud test-pinned (7 tests: 500→RuntimeError, call_count==1 no-retry); drift purged: 7782/budget-2 wording gone from shipped code, 5488/budget-4 recorded; dead `_append_supersede_note` removed; clean gate re-measurement on fixed tree: hybrid 0.2985 / +as_of 0.3203 (+2.2pp, byte-identical to 16:42Z) → Stage D CUT now rests on provenance-clean record (MISS→HIT erratum chain: MISS rebuilt corpus→50a0c4b6 cache, warm HIT delta 25,000 tokens query-side via lemonade_llamacpp_prompt_tokens_total, wall 1m13s vs 31-min MISS; Truncated:4→0 retracted w/ code-path proof); RESULTS append-only 314/0; worker mid-branch-commit + subset-run-report deviations flagged/adjudicated non-blocking; 1093 tests cov 88.03%; PASS after 2 fix rounds)
 - [x] 2.6.3 — Opt-in supersedes history in MCP fetch — implemented in `59445c0`. The regression opens an undated predecessor from its successor after both recall shortlists miss it. Tests cover default fetch, traversal in both directions, cycles, dangling links and truncation.
 
-Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/tantu/pull/5). The final Stage T measurement was +2.2 percentage points against a +10-point threshold. Stage D is cut. The external fixture diagnostic (#7) follows #5, then the public baseline (#6) can rebase and rerun on the merged schema.
+Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/mem-core/pull/5). The final Stage T measurement was +2.2 percentage points against a +10-point threshold. Stage D is cut. The external fixture diagnostic (#7) follows #5, then the public baseline (#6) can rebase and rerun on the merged schema.
 
 ## PR strategy (decided 2026-10-25 — B→C, user)
 
@@ -104,7 +104,7 @@ Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/
 
 ## Segment execution
 
-- **Phase landing protocol:** when a phase feature branch is open, `/seg` segments branch off it and `--no-ff` merge back into it (steps 2/7 use the phase branch as base, not `main`); the phase branch lands on `main` exactly once per phase — via its PR, merged when the phase's segments and gates close. Per-segment reviewer PASS gates into the phase branch; the PR gates the phase. **Current phase branch:** `feat/phase2` ([PR #5](https://github.com/nkanish2002/tantu/pull/5)).
+- **Phase landing protocol:** when a phase feature branch is open, `/seg` segments branch off it and `--no-ff` merge back into it (steps 2/7 use the phase branch as base, not `main`); the phase branch lands on `main` exactly once per phase — via its PR, merged when the phase's segments and gates close. Per-segment reviewer PASS gates into the phase branch; the PR gates the phase. **Current phase branch:** `feat/phase2` ([PR #5](https://github.com/nkanish2002/mem-core/pull/5)).
 - Invoke `/seg <SEG-ID>` (e.g. `/seg 1.1`) to run one segment of the ACTIVE plan. The session **orchestrates**: loads the spec, branches, drives `segment-scout` (recon) → `segment-worker` (implementation) → `verify-reviewer` (independent gate) via the subagent tool (`agentScope: "project"`), and lands the result. Do not expand scope. **The reviewer's PASS on the segment's Verify gate — not anyone's self-assessment — defines "done."**
 - `/seg-run <phase-id | segment-id> [more...]` runs a pre-authorized list in order — a bare phase id (`/seg-run 0`) means every `0.x` segment; explicit ids mean exactly those. Each segment gets its own full `/seg` cycle (branch, scout, worker, reviewer, land). The runner stops cleanly at: a red gate after 2 fix rounds, an unmet precondition (*(needs real dataset)*, *(conditional)*, *(depends: Phase 0)*), plan drift, or low context budget — the `Work status` tracker makes any stopped run resumable. Never add or reorder segments beyond the user's list.
 
@@ -120,7 +120,7 @@ Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/
 
 3. **Offline by default.** The default build and default configuration make no network calls except the one-time embedding model download, which must be explicit and cacheable. Remote features are opt-in.
 
-4. **`tantu_core` has no UI or transport dependencies.** The CLI, MCP server and Tauri app call core functions. Business logic never lives in the CLI or app packages.
+4. **`mem_core` has no UI or transport dependencies.** The CLI, MCP server and Tauri app call core functions. Business logic never lives in the CLI or app packages.
 
 5. **All writes go through the same core path.** The app is mostly a reader. Never write to the database from the UI layer directly.
 
@@ -130,7 +130,7 @@ Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/
 
 ## Conventions
 
-- Python **3.14+** (floor documented in `pyproject.toml`). Dependency validation 2026-10-10 (uv resolution against CPython 3.15.0rc2): 26 of 28 stack packages resolve clean for cp315 — including all the Rust-backed wheels and fastmcp — but **fastembed→onnxruntime and sentence-transformers→torch have no cp315 wheels, stable or pre-release**, blocking the default embedding profile. Bump the floor to 3.15 when onnxruntime ships cp315 stable; re-run the validation then. Note: 3.15 has **no lazy-import feature** (checked against rc2's `__future__`) — the optional-import exception in the guideline below uses function-level imports or `importlib.util.LazyLoader`. `ruff check` and `ruff format` must pass; type-check with `mypy` or `pyright` on `tantu_core`.
+- Python **3.14+** (floor documented in `pyproject.toml`). Dependency validation 2026-10-10 (uv resolution against CPython 3.15.0rc2): 26 of 28 stack packages resolve clean for cp315 — including all the Rust-backed wheels and fastmcp — but **fastembed→onnxruntime and sentence-transformers→torch have no cp315 wheels, stable or pre-release**, blocking the default embedding profile. Bump the floor to 3.15 when onnxruntime ships cp315 stable; re-run the validation then. Note: 3.15 has **no lazy-import feature** (checked against rc2's `__future__`) — the optional-import exception in the guideline below uses function-level imports or `importlib.util.LazyLoader`. `ruff check` and `ruff format` must pass; type-check with `mypy` or `pyright` on `mem_core`.
 - **Coverage ≥80%**, enforced via `--cov-fail-under` in the pytest config (wired in segment 0.1) — part of every segment's Verify gate.
 - **Imports at the top of the file.** The only exception: optional or lazy imports (inside functions or guarded by extras) for opt-in engines and heavy runtimes.
 - **Module structure:** the ports module defines the interfaces; each implementation gets its own file under its subsystem's adapters module; **one class per file**; interfaces import nothing from implementations — no circular imports.
@@ -138,7 +138,7 @@ Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/
 - **Documentation:** docstrings on every public module, class and function. The package is **dual-purpose** — an embeddable library (an API to build into a harness) and a standalone MCP server (fastmcp) — and the core imports neither consumer (invariants 4–5).
 - **Models from Hugging Face:** model ids, dimensions and cache directory are settings keys; models download **once** into the configured cache (platformdirs user cache by default) and are never re-downloaded (invariant 3's first-run-download exception).
 
-- Errors: define exception hierarchies in `tantu_core`; the CLI translates them to user-facing messages. Never swallow exceptions silently.
+- Errors: define exception hierarchies in `mem_core`; the CLI translates them to user-facing messages. Never swallow exceptions silently.
 
 - Database access: keep transactions short; set a busy timeout; use WAL mode. Standard-library `sqlite3` (or a thin typed layer over it) — do not pull in an async DB driver for the default path.
 
@@ -152,7 +152,7 @@ Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/
 
 - Prefer small, reviewable changes. One concern per commit.
 
-- The ports (protocols/ABCs) in `tantu_core` are the porting contract. Do not let Python-specific conveniences (dynamic duck typing, monkey-patching) leak through them: keep them typed and explicit so the future Rust port is a translation, not an archaeology dig.
+- The ports (protocols/ABCs) in `mem_core` are the porting contract. Do not let Python-specific conveniences (dynamic duck typing, monkey-patching) leak through them: keep them typed and explicit so the future Rust port is a translation, not an archaeology dig.
 
 ## Commands
 
@@ -160,7 +160,7 @@ Phase 2 is awaiting maintainer review on [PR #5](https://github.com/nkanish2002/
 uv sync                     # or: python -m venv .venv && pip install -e ".[dev]"
 pytest                      # unit tests
 ruff check . && ruff format --check .
-tantu status                # CLI smoke test
+mem-core status                # CLI smoke test
 ```
 
 Evaluation harness:

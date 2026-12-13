@@ -15,7 +15,7 @@ Gates verified here:
 Deterministic fixtures only — no real model, no database.
 Coverage target >= 80%.
 
-No tantu_core imports — standalone eval module.
+No mem_core imports — standalone eval module.
 """
 
 from __future__ import annotations

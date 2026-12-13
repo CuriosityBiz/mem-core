@@ -3,7 +3,7 @@
 Sits after Layer 4 and adds additive per-hit bias from memory metadata:
 recency, proximity to room centroid, and age-based decay.
 
-**Eval-only spatial feature.**  Not part of tantu_core.
+**Eval-only spatial feature.**  Not part of mem_core.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from eval.layer4 import Layer4Retriever, PlacementConfig
 from eval.qa_pairs import QAPair
 from eval.spatial_store import MemoryStore as SpatialMemoryStore
-from tantu_core.types import Hit, Memory
+from mem_core.types import Hit, Memory
 
 __all__ = [
     "BiasConfig",

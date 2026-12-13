@@ -21,9 +21,9 @@ from eval.adapter_longmemeval import (
 )
 from eval.qa_pairs import load_qa_pairs
 
-from tantu_core.embedding.fake_provider import FakeEmbedder as CoreFakeEmbedder
-from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
-from tantu_core.search import LocalSearch
+from mem_core.embedding.fake_provider import FakeEmbedder as CoreFakeEmbedder
+from mem_core.fusion.rrf_fusion import RRFFusionPolicy
+from mem_core.search import LocalSearch
 
 _DIM = 384
 
@@ -219,7 +219,7 @@ class TestLoadInstances:
 
 
 class TestIngest:
-    """Ingestion onto a wired tantu_core RelationalStore."""
+    """Ingestion onto a wired mem_core RelationalStore."""
 
     def _open_store(self, tmp_path: Path) -> tuple[object, object, object]:
         return open_lmes_store(tmp_path / "lmes.db", dim=_DIM)

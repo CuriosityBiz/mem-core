@@ -5,9 +5,9 @@ embeddings are scored against room centroids to select the best room
 before scoped vector search.  Placement (write-time) uses the same
 centroid mechanism to assign memories to rooms via FIT/NEW logic.
 
-**Eval-only spatial feature.**  Not part of tantu_core.
+**Eval-only spatial feature.**  Not part of mem_core.
 
-Uses tantu_core for embedding (via provider) and direct SQL for
+Uses mem_core for embedding (via provider) and direct SQL for
 room-scoped vector search.
 """
 
@@ -24,8 +24,8 @@ from dataclasses import dataclass
 from eval.qa_pairs import QAPair
 from eval.room import Room
 from eval.spatial_store import MemoryStore
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.types import Hit
+from mem_core.ports import EmbeddingProvider
+from mem_core.types import Hit
 
 # ---------------------------------------------------------------------------
 # Async compat

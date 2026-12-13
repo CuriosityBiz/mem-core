@@ -23,7 +23,7 @@ from eval.run_eval import (
 )
 from eval.spatial_store import MemoryStore
 
-from tantu_core.types import Memory
+from mem_core.types import Memory
 
 
 def _count_data_rows(content: str) -> int:
@@ -1226,7 +1226,7 @@ class TestLayer3RerankerWiring:
         import eval.run_eval as runner_mod
         from eval.layer3 import SentenceTransformersReranker
 
-        from tantu_core.embedding.sentence_transformers_provider import (
+        from mem_core.embedding.sentence_transformers_provider import (
             SentenceTransformersProvider,
         )
 
@@ -1244,7 +1244,9 @@ class TestLayer3RerankerWiring:
         monkeypatch.setitem(runner_mod._VARIANT_REGISTRY, "layer3", Capture)
 
         real_provider = SentenceTransformersProvider(
-            cache_dir=str(Path.home() / ".cache" / "tantu" / "sentence-transformers"),
+            cache_dir=str(
+                Path.home() / ".cache" / "mem-core" / "sentence-transformers"
+            ),
         )
         from eval.metrics import MetricReport
 
@@ -1306,7 +1308,7 @@ class TestLayer3RerankerWiring:
 
 
 # ---------------------------------------------------------------------------
-# Core variants — tantu_core LocalSearch (hybrid / +as-of), segment 2.5.1
+# Core variants — mem_core LocalSearch (hybrid / +as-of), segment 2.5.1
 # ---------------------------------------------------------------------------
 
 

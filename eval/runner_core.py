@@ -1,6 +1,6 @@
 """Core variant execution for the LMES temporal runner (segment 2.6).
 
-Thin wrappers around the tantu_core LocalSearch path — builds the store,
+Thin wrappers around the mem_core LocalSearch path — builds the store,
 runs hybrid / +as_of variants, and appends results rows.
 
 Used by ``run_lmes_temporal``; not a standalone runner.
@@ -21,10 +21,10 @@ from eval._compat import _sync_call
 from eval.adapter_longmemeval import open_lmes_store
 from eval.metrics import MetricReport, batch_eval
 from eval.qa_pairs import QAPair
-from tantu_core.fusion.rrf_fusion import RRFFusionPolicy
-from tantu_core.ports import EmbeddingProvider
-from tantu_core.search import LocalSearch
-from tantu_core.storage.relational_store import RelationalStore
+from mem_core.fusion.rrf_fusion import RRFFusionPolicy
+from mem_core.ports import EmbeddingProvider
+from mem_core.search import LocalSearch
+from mem_core.storage.relational_store import RelationalStore
 
 RESULTS_PATH: Path = Path(__file__).parent / "RESULTS.md"
 
@@ -32,12 +32,12 @@ RESULTS_PATH: Path = Path(__file__).parent / "RESULTS.md"
 # Cache configuration (segment 2.6.1)
 # ---------------------------------------------------------------------------
 
-CACHE_BASE: Path = Path(__file__).parent / "data" / ".tantu-embed-cache"
+CACHE_BASE: Path = Path(__file__).parent / "data" / ".mem-core-embed-cache"
 """Embedding cache root — git-ignored via .gitignore ``eval/data/`` rule."""
 
 MIGRATION_SCHEMA_VERSION: int = 3
 """Migration count used in cache key; kept in sync with
-``src/tantu_core/storage/migrations/`` (001_init, 002_temporal, 003_occurrences)."""
+``src/mem_core/storage/migrations/`` (001_init, 002_temporal, 003_occurrences)."""
 
 _RESULTS_HEADER = (
     "| date | model_id | variant | dataset_tag | "
@@ -255,7 +255,7 @@ def build_store_and_search(
     engine: str = "openai",
     corpus_path: str | Path | None = None,
 ) -> tuple[RelationalStore, LocalSearch, callable, int]:
-    """Build a tantu_core store from the slice corpus and return LocalSearch.
+    """Build a mem_core store from the slice corpus and return LocalSearch.
 
     Loads sessions from ``eval/data/lmes_temporal_corpus.json``
     (the exported slice: 9,086 sessions) — NOT the full 500-instance
@@ -288,7 +288,7 @@ def build_store_and_search(
         close_store(); *n_truncated* is the number of sessions truncated
         for exceeding the model's context window.
     """
-    tmp_dir = tempfile.mkdtemp(prefix="tantu_lmes_core_")
+    tmp_dir = tempfile.mkdtemp(prefix="mem_core_lmes_core_")
     db_path = Path(tmp_dir) / "core.db"
 
     # Default corpus path if not provided
@@ -430,7 +430,7 @@ def run_core_variant(
     # The hits come back as lmes:<session_id> which matches the
     # QAPair source_chunk_ids (also lmes:<session_id>).
     def wrapped_retrieve(pair: QAPair) -> list:
-        from tantu_core.types import Hit
+        from mem_core.types import Hit
 
         as_of = as_of_map.get(pair["question"]) if as_of_map is not None else None
         hits, _ = _sync_call(search.search, pair["question"], k=k, as_of=as_of)

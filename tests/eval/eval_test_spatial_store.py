@@ -2,7 +2,7 @@
 
 run_eval constructs ``eval.spatial_store.MemoryStore`` for every real
 baseline run, so this file exercises exactly that store (not the
-tantu_core RelationalStore/FTS5Index adapters). Focus: the FTS5 lexical
+mem_core RelationalStore/FTS5Index adapters). Focus: the FTS5 lexical
 path, whose ``MATCH`` input must be escaped — raw natural-language
 questions previously raised ``fts5: syntax error`` and crashed real-model
 layer2/layer3 runs.
@@ -13,7 +13,7 @@ Verifies:
   dashes, quotes, parentheses) never crashes the store
 - Punctuation-only queries return an empty list instead of crashing
 - BM25 relevance ordering (more matching terms ranks first)
-- fts5_escape helper output (imported from tantu_core)
+- fts5_escape helper output (imported from mem_core)
 - Layer 2 hybrid retrieval recall through the production store
 - Deterministic fake embeddings (no real model)
 """
@@ -32,7 +32,7 @@ from eval.metrics import recall_at_k
 from eval.qa_pairs import QAPair
 from eval.spatial_store import Memory, MemoryStore, Room
 
-from tantu_core.lexical.fts5_index import fts5_escape
+from mem_core.lexical.fts5_index import fts5_escape
 
 # ---------------------------------------------------------------------------
 # Deterministic fake embeddings
@@ -260,7 +260,7 @@ def test_lexical_natural_questions_rank_relevant_first(
 ) -> None:
     """Realistic multi-token questions rank the relevant memory first."""
     store_with_rooms.append_memory(
-        _make_memory("room-a", "the tantu project moved to python 3.14", 0)
+        _make_memory("room-a", "the mem-core project moved to python 3.14", 0)
     )
     store_with_rooms.append_memory(
         _make_memory("room-a", "wal mode is enabled on every connection", 1)
@@ -275,7 +275,7 @@ def test_lexical_natural_questions_rank_relevant_first(
 
 
 # ---------------------------------------------------------------------------
-# fts5_escape helper (imported from tantu_core by spatial_store)
+# fts5_escape helper (imported from mem_core by spatial_store)
 # ---------------------------------------------------------------------------
 
 

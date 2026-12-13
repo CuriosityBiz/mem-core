@@ -2,7 +2,7 @@
 
 The active dependency catalogue for the Python reference implementation, mirroring the port structure in [design.md](design.md) §6. Every engine — embeddings, vector index, full-text search, graph store, walk rules, miners, transports — sits behind a port so the system can grow without touching core logic. The future compiled-language port is catalogued in [rust-stack.md](rust-stack.md).
 
-**Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `tantu_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `tantu_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end). The embedding-engine rows were re-verified at the **0.19 swap, 2026-10-20** (sentence-transformers 6.1.0 + torch 2.14.1 resolve and install on the 3.14 floor).
+**Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `mem_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `mem_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end). The embedding-engine rows were re-verified at the **0.19 swap, 2026-10-20** (sentence-transformers 6.1.0 + torch 2.14.1 resolve and install on the 3.14 floor).
 
 **Code platform (AGENT.md conventions):** Python **3.14+** floor (torch/sentence-transformers ship cp314 wheels — verified by the 0.19 install, 2026-10-20; cp315 remains unverified, so the floor stands until checked at the next bump); **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines (function-level imports or `importlib.util.LazyLoader` — 3.15 has no native lazy-import feature); one class per file, ports module holds the interfaces, adapters live per-implementation.
 
@@ -16,7 +16,7 @@ backend choices. Upstream version and platform evidence:
 
 ## 0. The port list — the battery slots
 
-Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters live in adapter modules, selected at runtime from config.  This table lists all 10 ports with their adapters and variant back-ends.
+Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters live in adapter modules, selected at runtime from config.  This table lists all 10 ports with their adapters and variant back-ends.
 
 | # | Port (Protocol) | Adapter file | Variant back-ends | Factory | Default |
 |---|---|---|---|---|---|
@@ -31,7 +31,7 @@ Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters 
 | 9 | `Classifier` | *(pending — eval-gated)* | provenance-derived default, SetFit, nearest-label | — (direct construction) | provenance-derived |
 | 10 | `Exchange` | `exchange.py` | file (NDJSON), git, S3 (future) | — (direct construction) | file NDJSON |
 
-| Port (Protocol in tantu_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
+| Port (Protocol in mem_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
 |---|---|---|---|
 | `EmbeddingProvider` | sentence-transformers (PyTorch in-process) | Ollama, TEI/other servers, fastembed (ONNX) | sentence-transformers 6.1.0, torch 2.14.1 (0.19 swap, 2026-10-20) |
 | `Reranker` (optional — cut in Phase 0, port retained) | sentence-transformers CrossEncoder | TEI server, ONNX cross-encoder (optimum) | sentence-transformers 6.1.0 |
@@ -43,7 +43,7 @@ Every engine sits behind a Protocol in `tantu_core/ports.py`; concrete adapters 
 | ~~`Router` (room routing)~~ — **removed post-Phase-0**: measured, no gain (eval/RESULTS.md; archive/routing.md) | — | topic scoping is a scope filter, not a router | — |
 | `Classifier` (topics & relation decisions — was `DecisionModel` for routing) | provenance-derived default (topics) | nearest-label embedding (same EmbeddingProvider), SetFit-class local models; candidate list + licences: archive/routing.md §4 (cc-by-nc entry excluded) | eval-gated before defaulting (design.md §11) |
 | `Miner` (ingestion sources) | filesystem + transcripts + markdown | wiki, web, PDF, git, code, live-watch | see §5 |
-| `Transport` (interfaces) | CLI + MCP stdio (**fastmcp**) | MCP Streamable HTTP (fastmcp native), Tauri app | fastmcp 2.x (asyncio-native — verify at adoption), typer 0.27.2 |
+| `Transport` (interfaces) | CLI (`mem_cli`); MCP stdio (**fastmcp**) in the `loci` repo | MCP Streamable HTTP (fastmcp native, same repo), Tauri app | fastmcp 2.x (asyncio-native — verify at adoption), typer 0.27.2 |
 | `Telemetry` | structlog | OpenTelemetry export | structlog 26.1.0, opentelemetry-api 1.45.0 |
 
 Rank fusion, routing, positional bias and spreading are **our own code** on top of these ports — no package gives us the walk, which is the point: the walk is the product; the engines are commodities.
@@ -52,7 +52,7 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 - **stdlib `sqlite3`** — the default spine: WAL, FTS5, `busy_timeout`, loadable extensions (sqlite-vec), custom functions for score fusion. Everything (memories, rooms, strands, tunnels, trajectories) lives in one SQLite file per the data model. Keep transactions short per AGENT.md; the stdlib driver is synchronous — if async is ever needed at the server tier, that is a server-profile adapter concern, not a core one.
 - **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the default `VectorIndex`. Caveat: 0.1.10 is still **alpha** (0.1.10a4). Keep the exact-scan fallback permanently tested; it is sufficient at personal scale and is the safe failure mode. This is PLAN.md's open question, to be settled by Phase 0/1 benchmarks.
-- **lancedb 0.42.1** — optional first-party vector adapter over the embedded Lance format. Install with `uv sync --frozen --extra lancedb` or `pip install 'tantu-mem[lancedb]'`. This pin adds no server requirement and does not change the default install. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; Tantu tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
+- **lancedb 0.42.1** — optional first-party vector adapter over the embedded Lance format. Install with `uv sync --frozen --extra lancedb` or `pip install 'mem-core[lancedb]'`. This pin adds no server requirement and does not change the default install. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; MemCore tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
 - **Qdrant / pgvector** (server tier, via their official Python clients) — the HA vector tier.
 - **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](archive/vector-backend-comparison.md).
 - **tantivy 0.26.2** — official Python bindings (the engine under Meilisearch/Quickwit); the LexicalIndex swap-in when BM25 quality demands it.
@@ -120,11 +120,11 @@ The shared skip is an existing evaluation requiring an unavailable real
 dataset. Default-only skips are tests requiring the optional LanceDB extra.
 The local sandbox required clearing injected proxy variables and selecting
 the `spawn` multiprocessing method; no tests were excluded to work around
-those environment restrictions. The default CI flag `TANTU_REQUIRE_LANCEDB=0`
+those environment restrictions. The default CI flag `MEM_CORE_REQUIRE_LANCEDB=0`
 was also checked separately for the missing-extra recovery cases.
 
 Reproduce the focused checks with
-`uv run --frozen --extra lancedb pytest tests/tantu_core/vector/test_backend_parity.py tests/tantu_cli/test_backend_integration.py --no-cov`;
+`uv run --frozen --extra lancedb pytest tests/mem_core/vector/test_backend_parity.py tests/mem_cli/test_backend_integration.py --no-cov`;
 run `uv run --frozen --extra lancedb pytest` for the full coverage gate.
 The configured Linux/macOS/Windows CI matrix remains the cross-platform
 gate; these local results do not establish those remote CI outcomes.
@@ -163,7 +163,7 @@ throughput and tie-order equivalence were not evaluated here.
 
 All miners implement one `Miner` port: scan a source → emit candidate `Memory` chunks with provenance (source, span, timestamp, project hint) → hand them to the Scribe, which routes/places/links deterministically (invariant 1 — no LLM anywhere in this list). Sources and packages:
 
-- **Claude Code transcripts** (first-class): JSONL session files under `~/.claude/projects/`; hooks-driven live path plus a `tantu mine` backfill command (MemPalace validated this pattern; sessions expire ~30 days without it).
+- **Claude Code transcripts** (first-class): JSONL session files under `~/.claude/projects/`; hooks-driven live path plus a `mem-core mine` backfill command (MemPalace validated this pattern; sessions expire ~30 days without it).
 - **Markdown vaults / LLM-wikis** (Obsidian-style, llms.txt-style sites exported as markdown): **pathspec** (gitignore-style filtering), **markdown-it-py 4.2.0** (GFM parsing; headings/front-matter as room hints), **python-frontmatter 1.3.0** for front-matter, **watchfiles 1.3.0** for live vault watching.
 - **Wikis (live)**: MediaWiki API via httpx; XML dumps via stdlib `xml.etree` (no extra binding needed).
 - **Web pages**: **httpx 0.28.1** + **beautifulsoup4 4.15.0**; robots.txt handling in our code.
@@ -176,7 +176,7 @@ All miners implement one `Miner` port: scan a source → emit candidate `Memory`
 
 **Post-Phase-0 update:** the walk rules (bias/spread/routing) this section governed were cut in Phase 0. The three-level mechanism itself survives — it now serves opt-in `FusionPolicy` and `Classifier` adapters. Original walk context: archive/routing.md.
 
-The swappable levels (config → scripts → WASM) must change without forking Tantu:
+The swappable levels (config → scripts → WASM) must change without forking MemCore:
 
 1. **Config values** (default): the single config object from AGENT.md — taxonomy map, window policy, fusion constant, model ids/dims. Covers 90% of tuning.
 2. **Embedded scripting** (opt-in): user-editable scripts implementing the `ScoringPolicy` port (bias/spread) and — since the routing adoption — the `Router` port. **Decided (2026-10-10):** level 2 = `RestrictedPython` (assumption re-validated at the first Phase 1 scripted-adapter segment — fallback is sharing the wasmtime path; expression evaluators are a dead end, they cannot implement multi-method port protocols); level 3 = `wasmtime` in both stacks. Deterministic — not an LLM. The config names a policy or router; the script implements the port. Scripts are user-installed config, a different trust class from stored content (invariant 7 governs the data they receive — typed structs, never raw text). Rust level 2 stays rhai (rust-stack.md §6). Research memo: [open-questions.md](archive/open-questions.md) §8.
@@ -186,16 +186,16 @@ Every policy must emit the same explanation record (routing scores, boosts, fina
 
 ## 6a. Interfaces: MCP, CLI, UI
 
-- **fastmcp (2.x — verify at adoption)** — the MCP server framework (asyncio-native; stdio for Claude Code and local clients, Streamable HTTP for the later remote profile, PLAN.md Phase 2). MCP tools (`tantu_status`, `tantu_enter`, `tantu_recall`, `tantu_save`, `tantu_walk_history`, `tantu_tunnel`) stay thin wrappers over `tantu_core` (invariants 4/5).
+- **fastmcp (2.x — verify at adoption)** — the MCP server framework (asyncio-native; stdio for Claude Code and local clients, Streamable HTTP for the later remote profile, PLAN.md Phase 2). MCP tools (`loci_status`, `loci_enter`, `loci_recall`, `loci_save`, `loci_walk_history`, `loci_tunnel`) stay thin wrappers over `mem_core` (invariants 4/5) — the server now ships in the dedicated `loci` repo, consuming this package's `mem_core.wiring` functional API.
 - **typer 0.27.2** — the CLI surface (`save | recall | status | enter | walk | mine | mcp`), with **rich 15.0.0** for terminal output.
 - **FastAPI 0.142.2** — the HTTP transport and the Phase-5 remote zone (rate limits, project allowlist, its own credentials).
-- **Tauri 2** — the desktop app per PLAN.md Phase 3; the Tauri sidecar spawns `tantu mcp` over stdio — the app is a reader; graph viz in `ui/` with WebGL libs (sigma.js / cytoscape.js — test on Linux webviews early, per PLAN).
+- **Tauri 2** — the desktop app per PLAN.md Phase 3; the Tauri sidecar spawns `mem-core mcp` over stdio — the app is a reader; graph viz in `ui/` with WebGL libs (sigma.js / cytoscape.js — test on Linux webviews early, per PLAN).
 
 ## 6b. Testing and tooling
 
 - **pytest 9.1.1** + **hypothesis 6.168.3** (the property tests AGENT.md already requires), deterministic fake embeddings per AGENT.md, and the Phase 0 harness gating every retrieval-behaviour change.
 - **ruff 0.16.10** — lint + format (single tool).
-- **mypy / pyright** — type-checking `tantu_core` (the porting contract is typed; AGENT.md conventions).
+- **mypy / pyright** — type-checking `mem_core` (the porting contract is typed; AGENT.md conventions).
 - The concurrency test (many writers, one file) runs against the stdlib sqlite3 default; each storage adapter ships its own equivalent.
 - PR CI runs the full suite with the existing ≥80% coverage gate on Linux,
   macOS Apple Silicon, and Windows, both without the optional extra and with
@@ -210,14 +210,14 @@ The default never changes (local library, one SQLite file, offline). Growth is a
 
 1. **Alternative single-node vector engine** — the optional first-party LanceDB adapter is available through instance configuration, with SQLite still authoritative. Its initial exact-search implementation prioritizes equivalent behavior; large-scale performance and approximate indexing remain evaluation work. A usearch index file remains a candidate.
 2. **Standby replication** — stream the SQLite WAL to S3 for point-in-time recovery (Litestream-style; an external ops tool, not a dependency). Not live HA, but it removes the "one machine" fear cheaply.
-3. **Server profile (`tantu-server`)** — stateless FastAPI API nodes over a managed tier: Postgres + pgvector + Apache AGE (one DB, standard PG HA tooling) and/or Qdrant (HA sharded) and/or Neo4j/SurrealDB cluster. Multi-tenant OAuth rides on this profile for Phase 5's remote zone. All of it reached through the same ports — `tantu_core` does not know which profile it is running in.
+3. **Server profile (`mem-core-server`)** — stateless FastAPI API nodes over a managed tier: Postgres + pgvector + Apache AGE (one DB, standard PG HA tooling) and/or Qdrant (HA sharded) and/or Neo4j/SurrealDB cluster. Multi-tenant OAuth rides on this profile for Phase 5's remote zone. All of it reached through the same ports — `mem_core` does not know which profile it is running in.
 4. **Own consensus — only if forced**: writing our own Raft is a project, not a feature. The non-goals stand: no database server in the default setup; if we ever need Raft, we have failed to pick a managed store honestly.
 
 Observability for all profiles: structlog + OpenTelemetry export (respect AGENT.md's logging rules: IDs and scores only, never memory content, at info or above).
 
 ## 8. Adoption rules (keep the stack evergreen)
 
-1. Every dependency lands behind a port, in an adapter module; `tantu_core` imports protocols, not engines.
+1. Every dependency lands behind a port, in an adapter module; `mem_core` imports protocols, not engines.
 2. Before adopting: re-verify version, maintenance status (last release), licence, and platform support — this scan's statuses are point-in-time. The kuzu/cozo lesson: embedded-DB projects die; ports survive them.
 3. Prefer pure-Python/most-portable packages for the default build; native runtimes are optional extras with explicit, cacheable downloads (PDFium), or — where the measured default requires the engine — a first-run-download ML runtime (torch since the 0.19 swap; the ONNX-era exception generalizes: the 0.19 gate showed quality parity, so the pick is a weight/latency trade, config behind the port either way).
 4. Anything user-editable that affects retrieval (weights, scripts, plugins) must produce explanation records and pass the Phase 0 gate before it becomes a default.

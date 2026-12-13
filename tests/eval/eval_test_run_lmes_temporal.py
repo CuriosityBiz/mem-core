@@ -128,7 +128,7 @@ class TestTruncationGuard:
         import eval.runner_core as rc
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         orig_cache = rc.CACHE_BASE
         rc.CACHE_BASE = tmp_path / "test-cache"
@@ -182,7 +182,7 @@ class TestTruncationGuard:
         import eval.runner_core as rc
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         # Use a tmp_path cache to ensure fresh build
         orig_cache = rc.CACHE_BASE
@@ -233,7 +233,7 @@ class TestDoublePrefixRootCause:
         from eval._compat import _sync_call
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         orig_cache = rc.CACHE_BASE
         rc.CACHE_BASE = tmp_path / "test-cache"
@@ -306,7 +306,7 @@ class TestDoublePrefixRootCause:
         from eval._compat import _sync_call
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         orig_cache = rc.CACHE_BASE
         rc.CACHE_BASE = tmp_path / "test-cache"
@@ -435,7 +435,7 @@ class TestCachePersistence:
         from eval._compat import _sync_call
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         # Redirect cache to tmp_path for test isolation
         orig_cache = rc.CACHE_BASE
@@ -515,7 +515,7 @@ class TestCachePersistence:
         import eval.runner_core as rc
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         orig_cache = rc.CACHE_BASE
         rc.CACHE_BASE = tmp_path / "test-cache"
@@ -569,7 +569,7 @@ class TestCachePersistence:
         import eval.runner_core as rc
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         orig_cache = rc.CACHE_BASE
         rc.CACHE_BASE = tmp_path / "test-cache"
@@ -632,7 +632,7 @@ class TestCachePersistence:
         import eval.runner_core as rc
         from eval.runner_core import build_store_and_search
 
-        from tantu_core.embedding.fake_provider import FakeEmbedder
+        from mem_core.embedding.fake_provider import FakeEmbedder
 
         orig_cache = rc.CACHE_BASE
         rc.CACHE_BASE = tmp_path / "test-cache"
@@ -684,8 +684,8 @@ class TestTripleClose:
         _close_all(None, None, None)  # Should not raise
 
         # Partial — should handle gracefully
-        from tantu_core.storage.relational_store import RelationalStore
-        from tantu_core.vector.sqlite_vec_index import SqliteVecIndex
+        from mem_core.storage.relational_store import RelationalStore
+        from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
         tmp_db = "/tmp/test_triple_close.db"
         try:
@@ -998,7 +998,7 @@ def test_date_only_detection_via_date_fromisoformat() -> None:
     not by substring sniffing for 'T'."""
     from datetime import date
 
-    from tantu_core.search import _normalize_temporal_arg
+    from mem_core.search import _normalize_temporal_arg
 
     # Bare date -> date.fromisoformat succeeds
     assert date.fromisoformat("2024-06-01") is not None
@@ -1038,7 +1038,7 @@ def test_non_utc_offset_converted_to_utc() -> None:
     '2024-06-01T14:00:00+00:00' — same instant, lex-comparable with
     stored +00:00 values.
     """
-    from tantu_core.search import _normalize_temporal_arg
+    from mem_core.search import _normalize_temporal_arg
 
     # -05:00 offset -> UTC
     result = _normalize_temporal_arg("2024-06-01T09:00:00-05:00")
@@ -1066,7 +1066,7 @@ def test_non_utc_lexicographic_ordering() -> None:
     because 14:00 UTC >=10:00 UTC -> lex comparison '2024-06-01T14:00:00+00:00'
     >= '2024-06-01T10:00:00+00:00' -> True.
     """
-    from tantu_core.search import _normalize_temporal_arg
+    from mem_core.search import _normalize_temporal_arg
 
     as_of_norm = _normalize_temporal_arg("2024-06-01T09:00:00-05:00")
     event_from = _normalize_temporal_arg("2024-06-01T10:00:00+00:00")
@@ -1089,7 +1089,7 @@ def test_eod_closed_window_excluded() -> None:
     An event window that ends at 18:00 on the same day is also excluded.
     Only windows that extend past 23:59:59.999999 survive the EOD snapshot.
     """
-    from tantu_core.search import _normalize_temporal_arg
+    from mem_core.search import _normalize_temporal_arg
 
     as_of = _normalize_temporal_arg("2024-06-01")  # EOD snapshot
     event_to_12 = _normalize_temporal_arg("2024-06-01T12:00:00+00:00")
