@@ -94,9 +94,9 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [ ] 3.12 — engine cycle + report (pull → push → count)
 - [ ] 3.13 — CLI sync + sync-status
 
-### Stage D — Delete *(holds for the §7.4 decision)*
+### Stage D — Delete (a tombstone deletes everywhere, decided §7.4)
 
-- [ ] 3.14 — vector removal on the index adapters *contract-wide (≤4 files)* *conditional: delete semantics §7.4 confirmed*
+- [ ] 3.14 — vector removal on the index adapters *contract-wide (≤4 files)*
 - [ ] 3.15 — forget
 - [ ] 3.16 — tombstones
 
@@ -105,7 +105,7 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [ ] 3.17 — judge port + no-op adapter
 - [ ] 3.18 — nearest-neighbour pairing
 - [ ] 3.19 — palace judgment records
-- [ ] 3.20 — stage gate J — calibration + model pin *(needs LLM judge)*
+- [ ] 3.20 — stage gate J — calibration, recommended default recorded in config
 
 ### Held
 
