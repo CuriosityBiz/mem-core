@@ -107,6 +107,6 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [ ] 3.19 — palace judgment records
 - [ ] 3.20 — stage gate J — calibration, recommended default recorded in config
 
-### Held
+### Last
 
-- [ ] 3.21 — export guard *conditional: maintainer approval (recommended, not requested)*
+- [ ] 3.21 — export guard (approved 2026-12-13, §7.5)
