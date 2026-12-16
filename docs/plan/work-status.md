@@ -74,25 +74,27 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 
 ## Phase 3 — palaces: sharing over git ([docs/plan/2026-12-13-palaces.md](docs/plan/2026-12-13-palaces.md))
 
+Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the whole plan is implemented). Segments branch off it and merge back `--no-ff`; the phase lands on `main` when PR #19 is merged.
+
 ### Stage O — Outbox, layout, codec (no git, no LLM)
 
 - [ ] 3.1 — outbox interface (port) + SQLite implementation ← NEXT
-- [ ] 3.1.1 — outbox call sites + wiring in the store
-- [ ] 3.2 — palace path layout (pure path functions)
-- [ ] 3.3 — record format (Markdown file, short header) — design pinned by §3.3, verified in 3.2/3.4
+- [ ] 3.1.1 — outbox call sites in the store
+- [ ] 3.1.2 — category and sub-category from the creator
+- [ ] 3.2 — palace layout (pure path functions)
+- [ ] 3.3 — exchange record builders
 - [ ] 3.4 — palace codec and errors *contract-wide (≤4 files)*
 
 ### Stage G — Git transport, sync, CLI (no LLM)
 
-- [ ] 3.5 — git plumbing wrapper
-- [ ] 3.6 — palace bootstrap + id → path index
-- [ ] 3.7 — pull: scan + plan
-- [ ] 3.8 — pull: apply + occurrence shard
-- [ ] 3.9 — engine: index imported memories (embed locally, one batch)
-- [ ] 3.10 — push: build plan from outbox + missing memories
-- [ ] 3.11 — conflict rule + replay
-- [ ] 3.12 — engine cycle + report (pull → push → count)
-- [ ] 3.13 — CLI sync + sync-status
+- [ ] 3.5 — configuration *contract-wide (≤4 files)*
+- [ ] 3.6 — palace transport and the git adapter
+- [ ] 3.7 — palace files (bootstrap, id → path index, apply)
+- [ ] 3.8 — push
+- [ ] 3.9 — pull
+- [ ] 3.10 — sync cycle and trigger loop
+- [ ] 3.11 — CLI
+- [ ] 3.12 — Stage G documentation
 
 ### Stage D — Delete (a tombstone deletes everywhere, decided §7.4)
 
@@ -102,10 +104,10 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 
 ### Stage J — Judge (LLM, opt-in, gated)
 
-- [ ] 3.17 — judge port + no-op adapter
-- [ ] 3.18 — nearest-neighbour pairing
-- [ ] 3.19 — palace judgment records
-- [ ] 3.20 — stage gate J — calibration, recommended default recorded in config
+- [ ] 3.17 — judge port and fake
+- [ ] 3.18 — judge adapter for an OpenAI-compatible endpoint
+- [ ] 3.19 — candidates and verdicts
+- [ ] 3.20 — stage gate J — calibration and the recommended default
 
 ### Last
 
