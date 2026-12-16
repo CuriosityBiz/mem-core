@@ -1,6 +1,6 @@
 # Work status
 
-Maintained by `/seg` step 7 — the live segment tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-11-08-reasoning-memory.md](docs/plan/2026-11-08-reasoning-memory.md) (Phase 2 — reasoning/time/context-aware memory, segments 2.0–2.13; adopted 2026-11-08 via PR #4). Phase 1 plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (historical record; open 1.28 carried into the ACTIVE plan as segment 2.0).
+Maintained by `/seg` step 7 — the live segment tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-12-13-palaces.md](docs/plan/2026-12-13-palaces.md) (Phase 3 — palaces: sharing memories across users over git, segments 3.1–3.21; adopted 2026-12-13 via PR #19). Phase 2 plan: [docs/plan/2026-11-08-reasoning-memory.md](docs/plan/2026-11-08-reasoning-memory.md) (landed; see PR #5 below). Phase 1 plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (historical record; open 1.28 carried into Phase 2 as segment 2.0).
 
 - [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
 - [x] 0.2 — dataset contract (transcript export + QA-pair schema) — done 2026-10-10 (26 tests, cov 99.5%)
@@ -71,3 +71,42 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [x] R — rename tantu → mem-core, MCP extraction to loci — merged to `main` 2026-12-13
   ([PR #16](https://github.com/CuriosityBiz/mem-core/pull/16), squash `0e84b87`; MCP server lives in
   [CuriosityBiz/loci](https://github.com/CuriosityBiz/loci) over `mem_core.wiring`).
+
+## Phase 3 — palaces: sharing over git ([docs/plan/2026-12-13-palaces.md](docs/plan/2026-12-13-palaces.md))
+
+### Stage O — Outbox, layout, codec (no git, no LLM)
+
+- [ ] 3.1 — outbox interface (port) + SQLite implementation ← NEXT
+- [ ] 3.1.1 — outbox call sites + wiring in the store
+- [ ] 3.2 — palace path layout (pure path functions)
+- [ ] 3.3 — record format (Markdown file, short header) — design pinned by §3.3, verified in 3.2/3.4
+- [ ] 3.4 — palace codec and errors *contract-wide (≤4 files)*
+
+### Stage G — Git transport, sync, CLI (no LLM)
+
+- [ ] 3.5 — git plumbing wrapper
+- [ ] 3.6 — palace bootstrap + id → path index
+- [ ] 3.7 — pull: scan + plan
+- [ ] 3.8 — pull: apply + occurrence shard
+- [ ] 3.9 — engine: index imported memories (embed locally, one batch)
+- [ ] 3.10 — push: build plan from outbox + missing memories
+- [ ] 3.11 — conflict rule + replay
+- [ ] 3.12 — engine cycle + report (pull → push → count)
+- [ ] 3.13 — CLI sync + sync-status
+
+### Stage D — Delete *(holds for the §7.4 decision)*
+
+- [ ] 3.14 — vector removal on the index adapters *contract-wide (≤4 files)* *conditional: delete semantics §7.4 confirmed*
+- [ ] 3.15 — forget
+- [ ] 3.16 — tombstones
+
+### Stage J — Judge (LLM, opt-in, gated)
+
+- [ ] 3.17 — judge port + no-op adapter
+- [ ] 3.18 — nearest-neighbour pairing
+- [ ] 3.19 — palace judgment records
+- [ ] 3.20 — stage gate J — calibration + model pin *(needs LLM judge)*
+
+### Held
+
+- [ ] 3.21 — export guard *conditional: maintainer approval (recommended, not requested)*
