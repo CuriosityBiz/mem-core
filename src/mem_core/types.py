@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +169,36 @@ class VerbatimRecord:
     content: str
     provenance: Provenance
     role: str | None = None
+
+
+# Sync-outbox operation kinds (palaces plan §3.1).  Named alias so the
+# Outbox port, the SQLite implementation and OutboxRow share one type.
+OutboxOp = Literal["upsert", "delete"]
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxRow:
+    """One pending row in a sync outbox — a memory's state awaiting push.
+
+    Rows coalesce by ``memory_id``: the outbox never holds more than one
+    row per memory, so a pending row is always the memory's current state
+    waiting to be written; events only ever refresh it.  ``enqueued_at``
+    is the first-insert timestamp and never changes; ``updated_at`` moves
+    with every refresh.
+
+    Attributes:
+        memory_id: The memory this row describes.
+        project: Project scope of the memory.
+        op: Pending operation — ``"upsert"`` or ``"delete"``.
+        enqueued_at: ISO-8601 timestamp of the first event (never changes).
+        updated_at: ISO-8601 timestamp of the latest event (moves).
+    """
+
+    memory_id: str
+    project: str
+    op: OutboxOp
+    enqueued_at: str
+    updated_at: str
 
 
 # ---------------------------------------------------------------------------

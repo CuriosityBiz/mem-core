@@ -17,6 +17,8 @@ from mem_core.types import (
     ExplanationRecord,
     Hit,
     Memory,
+    OutboxOp,
+    OutboxRow,
     Scope,
     VerbatimRecord,
 )
@@ -494,5 +496,89 @@ class Exchange(Protocol):
 
         Returns:
             Dict with sync operation counts.
+        """
+        ...
+
+
+# ---------------------------------------------------------------------------
+# 11. Outbox
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class Outbox(Protocol):
+    """Local change-record interface for sync (palaces plan §3.1).
+
+    Every store write site records a memory's pending state here before
+    it changes the memory; the sync engine drains rows only after a push
+    succeeds (at-least-once).  Rows coalesce by memory id — never more
+    than one row per memory — so a pending row is always the memory's
+    current state waiting to be written; events only ever refresh it.
+
+    The outbox lives in a file of its own, makes no network call
+    (invariant 3), and its implementation never opens or alters the
+    memory store's file.
+
+    Methods:
+        record: Coalesce a memory's current state into its pending row.
+        pending: List pending rows for the given projects.
+        pending_count: Count all pending rows.
+        acknowledge: Drop rows whose push succeeded.
+    """
+
+    async def record(self, memory_id: str, project: str, op: OutboxOp) -> None:
+        """Record (or refresh) a memory's pending sync state.
+
+        Coalescing: at most one row per ``memory_id``.  A later event
+        updates the row's ``op`` and ``project`` in place — both
+        directions (``upsert`` → ``delete`` and ``delete`` → ``upsert``)
+        — and keeps ``enqueued_at`` at the first insert.
+
+        Args:
+            memory_id: The memory whose state changed.
+            project: Project scope of the memory.
+            op: ``"upsert"`` (memory written) or ``"delete"`` (memory
+                forgotten).
+
+        Returns:
+            None.
+        """
+        ...
+
+    async def pending(self, projects: list[str]) -> list[OutboxRow]:
+        """List pending rows for the given projects.
+
+        A row for a memory no store knows is returned as it is — the
+        outbox never joins against the store.
+
+        Args:
+            projects: Project scopes to list.  An empty list matches no
+                rows.
+
+        Returns:
+            Pending rows ordered by ``enqueued_at``, then ``memory_id``.
+        """
+        ...
+
+    async def pending_count(self) -> int:
+        """Count all pending rows, across all projects.
+
+        Returns:
+            Number of rows currently held in the outbox.
+        """
+        ...
+
+    async def acknowledge(self, ids: list[str]) -> int:
+        """Drop rows whose push succeeded.
+
+        Call only after the palace push succeeds (at-least-once); a row
+        dropped here that was never pushed is lost.
+
+        Args:
+            ids: ``memory_id`` values to drop.  Ids with no row are
+                ignored.
+
+        Returns:
+            Number of rows actually dropped.
         """
         ...
