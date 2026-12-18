@@ -83,7 +83,7 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.1.2 — category and sub-category from the creator — done 2026-12-18 (3 tests, 1169 tests cov 87.82%, ruff/mypy clean, reviewer PASS round 1; NULL adjudicated as "two empty values")
 - [x] 3.2 — palace layout (pure path functions) — done 2026-12-18 (76 layout tests cov 100%, 1245 tests cov 87.98%, ruff/mypy clean, reviewer PASS round 1; plan golden example corrected to the 30-char rule)
 - [x] 3.3 — exchange record builders — done 2026-12-18 (4 public builders, exports byte-identical verified independently by the reviewer, exchange.py 999 lines, 1252 tests cov 88.00%, ruff/mypy clean, reviewer PASS round 1; note for 3.4: do not add to exchange.py)
-- [ ] 3.4 — palace codec and errors *contract-wide (≤4 files)* ← NEXT
+- [ ] 3.4 — palace codec and errors *contract-wide (≤4 files)* ← NEXT — impl done 2026-12-18: codec.py + errors.py pure encode/decode (memory files, manifest, occurrence lines, judgments, tombstones; no I/O, no clock, byte-deterministic LF/UTF-8, forced double-quoted header, sha256 id rule, 64 KiB MAX_TEXT_BYTES cap); PyYAML 6.0.3 promoted to direct dep + uv.lock regenerated; 84 codec tests, CI-scope suite 731 passed 28 skipped cov 88.69% ≥ 80, ruff + mypy clean; awaiting review
 
 ### Stage G — Git transport, sync, CLI (no LLM)
 
