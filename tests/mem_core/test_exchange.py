@@ -37,6 +37,7 @@ import hashlib
 import json
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -49,6 +50,10 @@ from mem_core.exchange import (
     MemoryData,
     StrandData,
     TopicData,
+    build_memory_record,
+    build_occurrence_record,
+    build_strand_record,
+    build_topic_record,
     export,
     import_,
     sync,
@@ -1153,3 +1158,115 @@ class TestOccurrenceExportImport:
         # 1 from memory._append + 1 deduplicated explicit occurrence
         occ_count = dst.list_occurrences()
         assert len(occ_count) == 2
+
+
+# ---------------------------------------------------------------------------
+# Record builders (3.3)
+# ---------------------------------------------------------------------------
+
+
+class TestRecordBuilders:
+    """Public per-record builders produce exactly what export emits."""
+
+    def test_build_topic_record(self) -> None:
+        """Topic builder returns the TopicData fields plus type."""
+        rec = build_topic_record("t9", "Name", "proj", "cat", "sub")
+        assert rec == {
+            "type": "topic",
+            "topic_id": "t9",
+            "name": "Name",
+            "project": "proj",
+            "category": "cat",
+            "subcategory": "sub",
+        }
+
+    def test_build_memory_record_default_excludes_embedding(self) -> None:
+        """Default build omits the embedding key entirely."""
+        mem = _make_memory("builder content")
+        rec = build_memory_record(mem)
+        assert "embedding" not in rec
+        assert rec["type"] == "memory"
+        assert rec["key"] == mem.memory_id
+        assert rec["content"] == "builder content"
+        assert rec["provenance"] == {
+            "source_uri": "file:///test",
+            "span": "0-0",
+            "observed_at": None,
+        }
+
+    def test_build_memory_record_with_vectors(self) -> None:
+        """with_vectors=True carries the embedding through."""
+        mem = _make_memory("builder content")
+        rec = build_memory_record(mem, with_vectors=True)
+        assert rec["embedding"] == mem.embedding
+
+    def test_build_memory_record_has_no_category_fields(self) -> None:
+        """Memory record never carries category/subcategory (3.1.2 gate)."""
+        rec = build_memory_record(_make_memory("builder content"))
+        assert "category" not in rec
+        assert "subcategory" not in rec
+
+    def test_build_strand_record(self) -> None:
+        """Strand builder uses to_dict semantics: from/to keys, weight."""
+        rec = build_strand_record("src-id", "dst-id", "near", 0.5)
+        assert rec == {
+            "type": "strand",
+            "from": "src-id",
+            "to": "dst-id",
+            "strand_type": "near",
+            "weight": 0.5,
+        }
+
+    def test_build_occurrence_record(self) -> None:
+        """Occurrence builder returns the OccurrenceData fields plus type."""
+        rec = build_occurrence_record("mem-id", "proj", "uri", "2024-01-01")
+        assert rec == {
+            "type": "occurrence",
+            "memory_id": "mem-id",
+            "project": "proj",
+            "source_uri": "uri",
+            "observed_at": "2024-01-01",
+        }
+
+    def test_export_records_match_builders(self) -> None:
+        """Every record export emits equals the builder for its row."""
+        store = _make_fixture_store()
+        exported = export(store, with_vectors=True, exported_at="fixed-ts")
+        lines = exported.decode("utf-8").strip().split("\n")
+        emitted = [json.loads(line) for line in lines[1:]]
+        by_type: dict[str, list[dict[str, Any]]] = {}
+        for rec in emitted:
+            by_type.setdefault(rec["type"], []).append(rec)
+
+        topics = asyncio.run(store.list_topics())
+        expected_topics = sorted(
+            (build_topic_record(*row) for row in topics),
+            key=lambda r: r["topic_id"],
+        )
+        assert sorted(by_type["topic"], key=lambda r: r["topic_id"]) == expected_topics
+
+        memories = asyncio.run(store.list_memories())
+        expected_memories = sorted(
+            (build_memory_record(m, with_vectors=True) for m in memories),
+            key=lambda r: r["key"],
+        )
+        assert sorted(by_type["memory"], key=lambda r: r["key"]) == expected_memories
+
+        strands = asyncio.run(store.list_strands())
+        expected_strands = sorted(
+            (build_strand_record(*row) for row in strands),
+            key=lambda r: (r["from"], r["to"]),
+        )
+        assert sorted(by_type["strand"], key=lambda r: (r["from"], r["to"])) == (
+            expected_strands
+        )
+
+        occurrences = store.list_occurrences()
+        expected_occurrences = sorted(
+            (build_occurrence_record(*row) for row in occurrences),
+            key=lambda r: (r["memory_id"], r["project"]),
+        )
+        assert (
+            sorted(by_type["occurrence"], key=lambda r: (r["memory_id"], r["project"]))
+            == expected_occurrences
+        )
