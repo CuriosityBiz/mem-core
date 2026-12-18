@@ -10,6 +10,7 @@ calls into mem-core exclusively through this functional API.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from mem_core.config import get_settings
@@ -17,6 +18,7 @@ from mem_core.embedding.factory import build_embedding_provider
 from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.lexical.fts5_index import FTS5Index
 from mem_core.ports import EmbeddingProvider
+from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.vector.factory import build_vector_index
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
@@ -26,6 +28,8 @@ try:
 except ImportError:  # pragma: no cover
     LanceDBIndex = None  # type: ignore[assignment,misc]
 
+_LOG = logging.getLogger(__name__)
+
 
 def build_store(
     db_path: str | Path,
@@ -33,10 +37,14 @@ def build_store(
 ) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
     """Build a fully-wired RelationalStore with vector + lexical indexes.
 
-    Creates the store first (applies migrations) then the indexes so
-    that FTS5 triggers can reference tables that already exist.
-    After construction, the indexes are attached to the store so that
-    ``search_vectors``/``search_lexical`` delegate correctly.
+    Creates the sync outbox first (a SQLite database of its own at
+    ``<db_path>.outbox.db``, beside the store file) and injects it into
+    the store.  If the outbox cannot be opened, the failure is logged
+    and the store is built without one — the outbox never blocks a save
+    (plan §3.1).  Then creates the store (applies migrations) and the
+    indexes so that FTS5 triggers can reference tables that already
+    exist.  After construction, the indexes are attached to the store
+    so that ``search_vectors``/``search_lexical`` delegate correctly.
 
     Args:
         db_path: Path to the SQLite database file.
@@ -46,7 +54,19 @@ def build_store(
         ``(store, vec_idx, lex_idx)`` — caller should close indexes.
     """
     path_str = str(db_path)
-    store = RelationalStore(path_str)
+    outbox_path = f"{path_str}.outbox.db"
+    outbox: SQLiteOutbox | None = None
+    try:
+        outbox = SQLiteOutbox(outbox_path)
+    except Exception:
+        # The outbox never blocks a save (plan §3.1): if its file cannot
+        # be opened, log and continue without one.  Log the path only —
+        # never memory content.
+        _LOG.warning(
+            "could not open sync outbox at %s; continuing without outbox",
+            outbox_path,
+        )
+    store = RelationalStore(path_str, outbox=outbox)
     try:
         vec_idx = build_vector_index(path_str, dim=dim)
     except Exception:
