@@ -88,7 +88,8 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 ### Stage G — Git transport, sync, CLI (no LLM)
 
 - [x] 3.5 — configuration *contract-wide (≤4 files)* — done 2026-12-18 (SyncConfig/PalaceConfig/JudgePreset + top-level judge_presets, platformdirs user-file merge, 9 new tests, 1345 tests cov 88.40%, ruff/mypy clean, reviewer PASS round 1; uv.lock byproduct accepted)
-- [ ] 3.6 — palace transport and the git adapter ← NEXT
+- [x] 3.6 — palace transport and the git adapter — done 2026-12-18 (PalaceTransport port + subprocess git adapter, 23 tests, 1368 tests cov 89.22%, ruff/mypy clean, reviewer PASS round 1 on glm-5.3 (owner-approved deviation, glm-5.4 pin rejected by Orca launch env))
+- [ ] 3.7 — palace files ← NEXT
 - [ ] 3.6 — palace transport and the git adapter
 - [ ] 3.7 — palace files (bootstrap, id → path index, apply)
 - [ ] 3.8 — push
