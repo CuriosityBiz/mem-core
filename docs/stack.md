@@ -158,6 +158,7 @@ throughput and tie-order equivalence were not evaluated here.
 - **pydantic 2.13.5** — the typed config object, with JSON schema generated for tooling (design.md §5). One config object, loaded via **dynaconf**: YAML files + env merge.
 - **dynaconf (latest 3.x — verify at adoption)** — the settings loader: YAML + env merge, layered per profile. All tunables, model ids/dimensions and the model-cache directory live here; HF/sentence-transformers models download once into the configured cache and are never re-downloaded.
 - **platformdirs 4.12.3** — cross-platform data locations (AGENT.md invariant 6: no hard-coded paths).
+- **PyYAML 6.0.3** — the YAML parser the palace codec (`sync/codec.py`) reads memory-file headers with: YAML front matter in which every value is a double-quoted string — the writer forces quoting and the reader rejects any other kind of value. Promoted from transitive to direct dependency (was already required by `huggingface-hub`/`transformers`; `dynaconf` itself lists no hard deps, so it does not arrive via the settings loader). Re-verified at adoption 2026-12-18 per §8 rule 2: version matches `uv.lock`, licence MIT, last release 2025-09-25, cp314 wheels on Linux/macOS/Windows. Segment 3.4.
 
 ## 5. Miners: how memories get written
 
