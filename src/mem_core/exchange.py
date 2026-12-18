@@ -393,6 +393,127 @@ def _sort_key(record: dict[str, Any]) -> tuple[str, ...]:
 
 
 # ---------------------------------------------------------------------------
+# Record builders (shared by snapshot export and the palace codec)
+# ---------------------------------------------------------------------------
+
+
+def build_topic_record(
+    topic_id: str,
+    name: str,
+    project: str,
+    category: str | None,
+    subcategory: str | None,
+) -> dict[str, Any]:
+    """Build one ``topic`` NDJSON record dict from a store topic row.
+
+    Args:
+        topic_id: Unique topic identifier.
+        name: Display name of the topic.
+        project: Project this topic belongs to.
+        category: Optional topic category.
+        subcategory: Optional topic sub-category.
+
+    Returns:
+        Record dict with ``"type": "topic"`` plus the TopicData fields.
+    """
+    topic_data = TopicData(
+        topic_id=topic_id,
+        name=name,
+        project=project,
+        category=category,
+        subcategory=subcategory,
+    )
+    d = dataclasses.asdict(topic_data)
+    d["type"] = "topic"
+    return d
+
+
+def build_memory_record(mem: Memory, *, with_vectors: bool = False) -> dict[str, Any]:
+    """Build one ``memory`` NDJSON record dict from a store Memory row.
+
+    ``embedding`` is present only when ``with_vectors``; ``Memory.category``
+    and ``subcategory`` are deliberately NOT part of the record (format gate).
+
+    Args:
+        mem: Store memory row to build the record from.
+        with_vectors: If True, include the embedding vector.
+
+    Returns:
+        Record dict with ``"type": "memory"`` plus the MemoryData fields.
+    """
+    provenance: dict[str, str | None] = {
+        "source_uri": mem.source_uri,
+        "span": mem.span,
+        "observed_at": mem.observed_at,
+    }
+    mem_data = MemoryData(
+        key=mem.memory_id,
+        content=mem.content,
+        provenance=provenance,
+        event_from=mem.event_from,
+        event_to=mem.event_to,
+        expired_at=mem.expired_at,
+        topic=mem.topic_id,
+        importance=mem.importance,
+        project=mem.project,
+        embedding=mem.embedding if with_vectors else None,
+    )
+    d = dataclasses.asdict(mem_data)
+    d["type"] = "memory"
+    if not with_vectors:
+        d.pop("embedding", None)
+    return d
+
+
+def build_strand_record(
+    source_id: str, target_id: str, link_type: str, weight: float
+) -> dict[str, Any]:
+    """Build one ``strand`` NDJSON record dict from a store strand row.
+
+    Uses ``StrandData.to_dict()`` semantics (``from``/``to`` keys, ``weight``
+    always emitted).
+
+    Args:
+        source_id: Source memory_id.
+        target_id: Target memory_id.
+        link_type: Link type (``"near"``, ``"caused"``, ``"supersedes"``).
+        weight: Link weight.
+
+    Returns:
+        Record dict with ``"type": "strand"``.
+    """
+    strand = StrandData(
+        from_=source_id, to=target_id, strand_type=link_type, weight=weight
+    )
+    return strand.to_dict()
+
+
+def build_occurrence_record(
+    memory_id: str, project: str, source_uri: str | None, observed_at: str | None
+) -> dict[str, Any]:
+    """Build one ``occurrence`` NDJSON record dict from a store row.
+
+    Args:
+        memory_id: Content-derived sha256 hex digest.
+        project: Project scope of this observation.
+        source_uri: Source of this observation (nullable).
+        observed_at: When first observed (nullable, ISO-8601).
+
+    Returns:
+        Record dict (``"type": "occurrence"`` + OccurrenceData fields).
+    """
+    occ_data = OccurrenceData(
+        memory_id=memory_id,
+        project=project,
+        source_uri=source_uri,
+        observed_at=observed_at,
+    )
+    d = dataclasses.asdict(occ_data)
+    d["type"] = "occurrence"
+    return d
+
+
+# ---------------------------------------------------------------------------
 # Core export / import functions
 # ---------------------------------------------------------------------------
 
@@ -510,61 +631,23 @@ def export(
 
     # Topics — include project field (design.md §12 extension).
     for topic_id, name, project, category, subcategory in topics:
-        topic_data = TopicData(
-            topic_id=topic_id,
-            name=name,
-            project=project,
-            category=category,
-            subcategory=subcategory,
+        records.append(
+            build_topic_record(topic_id, name, project, category, subcategory)
         )
-        d = dataclasses.asdict(topic_data)
-        d["type"] = "topic"
-        records.append(d)
 
     # Memories.
     for mem in memories:
-        provenance: dict[str, str | None] = {
-            "source_uri": mem.source_uri,
-            "span": mem.span,
-            "observed_at": mem.observed_at,
-        }
-        mem_data = MemoryData(
-            key=mem.memory_id,
-            content=mem.content,
-            provenance=provenance,
-            event_from=mem.event_from,
-            event_to=mem.event_to,
-            expired_at=mem.expired_at,
-            topic=mem.topic_id,
-            importance=mem.importance,
-            project=mem.project,
-            embedding=mem.embedding if with_vectors else None,
-        )
-        d = dataclasses.asdict(mem_data)
-        d["type"] = "memory"
-        if not with_vectors:
-            d.pop("embedding", None)
-        records.append(d)
+        records.append(build_memory_record(mem, with_vectors=with_vectors))
 
     # Strands — weight now round-trips (format-optional field).
     for source_id, target_id, link_type, weight in strands:
-        strand = StrandData(
-            from_=source_id, to=target_id, strand_type=link_type, weight=weight
-        )
-        d = strand.to_dict()
-        records.append(d)
+        records.append(build_strand_record(source_id, target_id, link_type, weight))
 
     # Occurrences — (memory_id, project, source_uri, observed_at).
     for memory_id, project, source_uri, observed_at in occurrences:
-        occ_data = OccurrenceData(
-            memory_id=memory_id,
-            project=project,
-            source_uri=source_uri,
-            observed_at=observed_at,
+        records.append(
+            build_occurrence_record(memory_id, project, source_uri, observed_at)
         )
-        d = dataclasses.asdict(occ_data)
-        d["type"] = "occurrence"
-        records.append(d)
 
     # Sort records by (type, sort_key).
     records.sort(key=_sort_key)
