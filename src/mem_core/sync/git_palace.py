@@ -1,0 +1,323 @@
+"""Palace git transport — the git adapter behind ``PalaceTransport``.
+
+Segment 3.6 of the palaces plan: the transport moves one palace checkout
+between the local machine and its remote git repository.  It is mem_core's
+first process launcher — every git call runs through
+``asyncio.create_subprocess_exec`` with an argument list, never a shell
+(invariant 6) — and no git library is added.
+
+Credentials are left entirely to git: the adapter passes no askpass
+handling, no prompt interception and no credential material of any kind;
+a local-path remote needs none, and a network remote uses whatever git
+itself is configured with.
+
+The transport owns the remote side of the checkout only — ``open`` clones
+when the checkout is absent, ``fetch_fast_forward`` updates it by
+fast-forward when it is present, ``changed_paths`` reports what moved
+since a synced commit and ``push`` reports a rejection as a false return.
+Staging, committing and the work-tree plan are the push engine's job
+(segment 3.8); the pre-git ``Exchange.sync`` stub in ``mem_core.exchange``
+is superseded by this adapter.
+
+Typed failures are module-local here, mirroring ``exchange.py``'s
+module-local ``ExchangeError`` family; ``sync/errors.py`` stays the
+Palace* record-format family.  Every error message carries the failing
+command's stderr tail only — never the full output, and never memory
+content.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from mem_core.config import PalaceConfig
+
+# ---------------------------------------------------------------------------
+# Typed transport errors (module-local; sync/errors.py keeps the Palace*
+# record-format family — see the module docstring)
+# ---------------------------------------------------------------------------
+
+
+class PalaceTransportError(Exception):
+    """Base exception for palace git-transport failures."""
+
+
+class GitMissingError(PalaceTransportError):
+    """The git executable is not present.
+
+    Raised when the OS cannot launch the git executable at all — the
+    transport never falls back to a shell or to a git library.
+    """
+
+
+class GitCommandError(PalaceTransportError):
+    """A git command exited non-zero.
+
+    The message carries the tail of the command's stderr only — never
+    its full output, and never memory content.
+    """
+
+
+class GitTimeoutError(PalaceTransportError):
+    """A git command ran past the transport timeout and was killed."""
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+_GIT_TIMEOUT_SECONDS = 120.0
+"""Default per-command timeout, in seconds, for one git invocation."""
+
+_STDERR_TAIL_CHARS = 2000
+"""How many trailing characters of a failing command's stderr an error message keeps."""
+
+_REJECTION_MARKERS = (
+    "[rejected]",
+    "non-fast-forward",
+    "fetch first",
+    "updates were rejected",
+)
+"""stderr markers that turn a failing ``git push`` into a rejection (``False``).
+
+git push exits non-zero for both a non-fast-forward rejection and a hard
+failure (credentials, network); these markers appear only in the
+rejection output — the ``! [rejected] …`` ref line and the "Updates were
+rejected because …" hint.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Output parsing
+# ---------------------------------------------------------------------------
+
+
+def _stderr_tail(stderr: str) -> str:
+    """Return the last ``_STDERR_TAIL_CHARS`` characters of *stderr*."""
+    if len(stderr) <= _STDERR_TAIL_CHARS:
+        return stderr
+    return "…" + stderr[-_STDERR_TAIL_CHARS:]
+
+
+def _parse_name_status(output: str) -> list[tuple[str, str]]:
+    """Parse ``git diff --name-status -z`` output into ``(status, path)`` pairs.
+
+    The stream is NUL-separated: a status token followed by one path per
+    entry, or two paths for a rename/copy (an ``R``/``C`` status).  A
+    rename or copy reports its *destination* path; the source path is
+    omitted and consumers read the checked-out tree as the source of
+    truth.
+    """
+    tokens = output.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    entries: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        i += 1
+        if status[0:1] in ("R", "C") and i + 1 < len(tokens):
+            entries.append((status, tokens[i + 1]))
+            i += 2
+        elif i < len(tokens):
+            entries.append((status, tokens[i]))
+            i += 1
+    return entries
+
+
+def _is_rejection(stderr: str) -> bool:
+    """True when *stderr* shows git refused the push as non-fast-forward."""
+    lowered = stderr.lower()
+    return any(marker in lowered for marker in _REJECTION_MARKERS)
+
+
+# ---------------------------------------------------------------------------
+# The adapter
+# ---------------------------------------------------------------------------
+
+
+class GitPalaceTransport:
+    """Drives one palace checkout's git remote (palace plan §3.6).
+
+    Every git call runs through ``asyncio.create_subprocess_exec`` with
+    an argument list — never a shell (invariant 6) — and no git library
+    is added.  Credentials are left entirely to git: the adapter passes
+    no askpass handling, no prompt interception and no credential
+    material; the spawned git inherits the environment as-is.
+
+    The transport owns the remote side of the checkout only: ``open``
+    clones when the checkout is absent, ``fetch_fast_forward`` updates it
+    by fast-forward, ``changed_paths`` reports what moved since a synced
+    commit and ``push`` reports a rejection as a false return.  Staging,
+    committing and the work-tree plan are the push engine's job (segment
+    3.8), not this adapter's.
+    """
+
+    def __init__(
+        self,
+        palace: PalaceConfig,
+        checkout: Path,
+        *,
+        git: str = "git",
+        timeout: float = _GIT_TIMEOUT_SECONDS,
+    ) -> None:
+        """Bind the transport to one palace and its local checkout.
+
+        Args:
+            palace: The palace configuration; only ``remote`` and
+                ``branch`` are used — projects and scopes are the sync
+                engine's concern, never the transport's.
+            checkout: Local directory the palace clones into and syncs
+                in; its parent directory must exist (``git clone``
+                creates only the final directory).
+            git: Git executable to launch — ``"git"`` by default; tests
+                point it at a fake executable.  An implementation detail
+                of the adapter, not a protocol member.
+            timeout: Per-command timeout, in seconds.
+        """
+        self._remote = palace.remote
+        self._branch = palace.branch
+        self._checkout = checkout
+        self._git = git
+        self._timeout = timeout
+
+    async def open(self) -> None:
+        """Open the checkout: clone the remote when it is absent.
+
+        When ``.git`` is already present the checkout counts as open and
+        nothing runs.  A clone of an empty remote succeeds with a warning
+        and no commits — the first :meth:`fetch_fast_forward` then
+        fast-forwards the unborn branch onto the remote's branch; the
+        local branch name never matters because every push uses the
+        explicit ``HEAD:refs/heads/<branch>`` refspec.
+        """
+        if (self._checkout / ".git").exists():
+            return
+        await self._run("clone", ["clone", self._remote, str(self._checkout)])
+
+    async def fetch_fast_forward(self) -> None:
+        """Fetch the palace branch and fast-forward the checkout onto it.
+
+        The fetch uses an explicit refspec that mirrors the remote branch
+        into ``refs/remotes/origin/<branch>`` (force-updated, like a
+        remote-tracking ref), then a single ``merge --ff-only`` performs
+        the atomic fast-forward: a diverged checkout fails here instead
+        of silently merging — the sync cycle's conflict rule (plan §3.4)
+        takes it from there.
+        """
+        tracking = f"refs/remotes/origin/{self._branch}"
+        await self._run(
+            "fetch",
+            self._checkout_argv(
+                [
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    f"+refs/heads/{self._branch}:{tracking}",
+                ]
+            ),
+        )
+        await self._run("merge", self._checkout_argv(["merge", "--ff-only", tracking]))
+
+    async def changed_paths(self, since: str | None) -> list[tuple[str, str]]:
+        """List ``(status, path)`` for everything changed since *since*.
+
+        *since* is a commit id in the checkout — the last synced commit —
+        and the diff runs ``<since>..HEAD``.  ``None`` means a first
+        sync: every tracked file is reported as added (``"A"``).
+
+        Statuses are git's verbatim ``--name-status`` codes (``A``, ``M``,
+        ``D``, ``R100``, …).  A rename or copy reports its destination
+        path only; the source path is omitted (see
+        :func:`_parse_name_status`).
+        """
+        if since is None:
+            output = await self._run(
+                "ls-files", self._checkout_argv(["ls-files", "-z"])
+            )
+            return [("A", path) for path in output.split("\0") if path]
+        output = await self._run(
+            "diff",
+            self._checkout_argv(["diff", "--name-status", "-z", since, "HEAD"]),
+        )
+        return _parse_name_status(output)
+
+    async def push(self) -> bool:
+        """Push the checkout's HEAD onto the palace branch.
+
+        Returns ``True`` when the remote accepted the push (including
+        "Everything up-to-date").  A non-fast-forward rejection — the
+        remote moved ahead — returns ``False``; any other failure
+        (credentials, network, a missing remote ref) raises a typed error
+        carrying the stderr tail.
+        """
+        returncode, _stdout, stderr = await self._spawn(
+            "push",
+            self._checkout_argv(["push", "origin", f"HEAD:refs/heads/{self._branch}"]),
+        )
+        if returncode == 0:
+            return True
+        if _is_rejection(stderr):
+            return False
+        raise GitCommandError(
+            f"git push failed (exit {returncode}): {_stderr_tail(stderr)}"
+        )
+
+    # -- internals ----------------------------------------------------------
+
+    def _checkout_argv(self, args: list[str]) -> list[str]:
+        """Prefix *args* with the checkout's ``git -C`` directory.
+
+        Every in-checkout command runs with ``-C <checkout>`` so the
+        adapter never changes the process's working directory; ``clone``
+        is the exception — the checkout does not exist yet.
+        """
+        return ["-C", str(self._checkout), *args]
+
+    async def _spawn(self, name: str, argv: list[str]) -> tuple[int, str, str]:
+        """Launch git with *argv* (a full argument list — never a shell).
+
+        Returns ``(returncode, stdout, stderr)``.  The executable and the
+        environment are inherited as-is: no credential handling of any
+        kind (credentials are left entirely to git).  A missing git
+        executable raises :class:`GitMissingError`; a command that runs
+        past the timeout is killed and raises :class:`GitTimeoutError`.
+        """
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._git,
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise GitMissingError(f"git executable not found: {self._git!r}") from exc
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), self._timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise GitTimeoutError(
+                f"git {name} timed out after {self._timeout:g}s and was killed"
+            ) from None
+        returncode = proc.returncode if proc.returncode is not None else -1
+        return (
+            returncode,
+            out.decode("utf-8", "replace"),
+            err.decode("utf-8", "replace"),
+        )
+
+    async def _run(self, name: str, argv: list[str]) -> str:
+        """Run git with *argv*, raising a typed error on any failure.
+
+        Returns stdout (decoded, replacement characters for invalid
+        bytes).  A non-zero exit raises :class:`GitCommandError` carrying
+        the stderr tail only.
+        """
+        returncode, stdout, stderr = await self._spawn(name, argv)
+        if returncode != 0:
+            raise GitCommandError(
+                f"git {name} failed (exit {returncode}): {_stderr_tail(stderr)}"
+            )
+        return stdout
