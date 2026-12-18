@@ -463,6 +463,8 @@ class Storer:
         await ensure_topic(self._store, topic, self._project)  # type: ignore[arg-type]
 
         # --- Build memory record ----------------------------------------
+        # Category and sub-category come from the creator, carried on the
+        # first record of the chunk; nothing infers or defaults them here.
         memory_id = self._content_hash(chunk.content)
         memory = Memory(
             memory_id=memory_id,
@@ -475,6 +477,8 @@ class Storer:
             source_uri=source_uri,
             span=span,
             observed_at=observed_at,
+            category=first_record.category,
+            subcategory=first_record.subcategory,
         )
 
         # --- Append to store (idempotent) -------------------------------
