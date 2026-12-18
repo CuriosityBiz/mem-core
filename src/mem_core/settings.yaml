@@ -114,3 +114,53 @@ source_topics:
   wiki: "wiki"
 
 default_topic: "uncategorized"
+
+# ---------------------------------------------------------------------------
+# Palace sync (plan ACTIVE.md §3.5 — palace ↔ project routing, Stage G)
+# ---------------------------------------------------------------------------
+# The values below equal the SyncConfig pydantic defaults in config.py:
+# dynaconf merges a user-level settings file shallowly at top level, so a
+# user `sync:` block replaces this one wholesale — a user file adding only
+# `sync.palaces` resets the keys it omits back to the pydantic defaults,
+# which must therefore match these values.  Repeat any key you want to keep
+# in a user file that redefines `sync:`.
+# With no palace configured the offline default is unchanged — nothing on
+# the write path or in the CLI reads this block yet.
+
+sync:
+  outbox_threshold: 200   # the sync loop runs early at this many pending rows
+  source_paths: false     # share provenance.source_uri verbatim (false = basename only)
+  observer: ""            # empty = the checkout's git user.name
+  judge:                  # Stage J; off by default. The preset is a recommendation, not a rule (§7.6)
+    enabled: false
+    active_preset: ""     # empty = no model chosen; selects a key in judge_presets by name
+
+  palaces: {}
+  #   team-tantu:
+  #     remote: "git@github.com:acme/team-tantu-memory.git"   # any git remote: SSH, HTTPS or a local path
+  #     branch: "main"               # default; the personal palace example omits it
+  #     projects: ["memcore"]        # local projects pushed to this palace; each is a wing
+  #     local_project: "team-tantu"  # pulled memories land here (default: palace name)
+  #   personal:
+  #     remote: "git@github.com:me/personal-memory.git"
+  #     projects: ["searches", "questions", "notes"]
+
+# ---------------------------------------------------------------------------
+# Judge presets (named table, like the embedding presets)
+# ---------------------------------------------------------------------------
+# Each entry: model_id, engine, base_url, api_key_env, timeout.  A value may
+# be a dynaconf template so a deployment supplies its own endpoint or key
+# through the environment; the loader resolves templates before validating.
+# NOTE: a template for an UNSET environment variable raises at load time, so
+# the package file ships this table empty — put templates in a user-level
+# settings file, never here.
+#
+# judge_presets:
+#   ollama-cloud:            # a hosted OpenAI-compatible endpoint
+#     model_id: "glm-5.3-flash"
+#     engine: "openai"
+#     base_url: "@format {env[MEM_CORE_JUDGE_BASE_URL]}"   # read at load
+#     api_key_env: "OLLAMA_CLOUD_API_KEY"
+#     timeout: 30.0
+
+judge_presets: {}
