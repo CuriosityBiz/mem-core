@@ -1,13 +1,14 @@
 """Configuration object for mem_core.
 
-Loads YAML defaults via dynaconf, merges with environment variable
+Loads YAML defaults via dynaconf, merges an optional user-level
+settings file (platformdirs-resolved) and environment variable
 overrides (prefixed ``DYNACONF_``), and validates the merged result
 with pydantic.  Every tunable lives in ``settings.yaml`` — nothing
 is hard-coded as a literal anywhere else in the codebase.
 
 Design sources: design.md §3 (fusion constant), §5 (config object —
 model presets, cache dir, batch size), §9 (window policy, source→topic
-map, query prefixes).
+map, query prefixes), plan ACTIVE.md §3.5 (palace ↔ project routing).
 """
 
 from __future__ import annotations
@@ -15,8 +16,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
+import platformdirs
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Pydantic models
@@ -60,6 +62,34 @@ class EmbeddingPreset(BaseModel):
     window_tokens: int
     query_prefix: str
     engine: str = "sentence_transformers"
+    base_url: str = ""
+    api_key_env: str = ""
+    timeout: float = 60.0
+
+
+class JudgePreset(BaseModel):
+    """A single judge (LLM) preset — a named table like the embedding
+    presets (top-level ``judge_presets`` in settings.yaml).
+
+    Each entry names the model, the harness that serves it (engine +
+    base_url) and how to call it.  A value may be a dynaconf template
+    (``"@format {env[VAR]}"``); the loader resolves templates from the
+    environment before validation, so a deployment supplies its own
+    endpoint or key through the environment.
+
+    Attributes:
+        model_id: Identifier of the judge model as the harness serves it.
+        engine: Backend engine to use.  Both harness families in the
+            plan are OpenAI-compatible endpoints, so that is the default.
+        base_url: Base URL of the judge endpoint.  Empty string falls
+            back to the provider's built-in default.
+        api_key_env: Name of the environment variable that carries the
+            API key for the provider.  Empty string means "no key needed".
+        timeout: Request timeout in seconds.  Defaults to ``60.0``.
+    """
+
+    model_id: str
+    engine: str = "openai"
     base_url: str = ""
     api_key_env: str = ""
     timeout: float = 60.0
@@ -114,6 +144,98 @@ class VectorIndexConfig(BaseModel):
     )
 
 
+class JudgeConfig(BaseModel):
+    """The ``sync.judge`` block — the judge pass, off by default.
+
+    The preset is a recommendation, not a rule (plan ACTIVE.md §3.5;
+    segment 7.6 records the calibrated default for :attr:`active_preset`
+    later).
+
+    Attributes:
+        enabled: Opt-in switch for the judge pass.  False by default
+            (invariant 3 — offline by default).
+        active_preset: Key into :attr:`Settings.judge_presets` selecting
+            the judge model by name.  Empty string means no model chosen.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    enabled: bool = False
+    active_preset: str = ""
+
+
+class PalaceConfig(BaseModel):
+    """One palace — a remote git repository that memories sync with.
+
+    Attributes:
+        remote: Any git remote: SSH, HTTPS or a local path.  Required —
+            both plan examples declare it.
+        branch: Branch to sync.  Defaults to ``"main"`` (the personal
+            palace example omits it).
+        projects: Local projects pushed to this palace; each is a wing
+            in the palace.
+        local_project: Local scope that pulled memories land in.  Empty
+            string means "the palace name" — resolved to the palace's
+            dict key by :class:`SyncConfig`'s validator, because
+            pydantic does not pass dict keys into item validators.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    remote: str
+    branch: str = "main"
+    projects: list[str] = Field(default_factory=list)
+    local_project: str = ""
+
+
+class SyncConfig(BaseModel):
+    """The ``sync`` block — palace ↔ project routing configuration.
+
+    Every field carries a default so a user settings file containing
+    only ``sync.palaces`` validates: dynaconf merges a user-level file
+    shallowly at top level, so a user ``sync:`` block replaces the
+    package ``sync:`` block wholesale and the pydantic defaults refill
+    whatever the user file omits (the package defaults in settings.yaml
+    equal these field defaults, so nothing resets silently).
+
+    Rules that keep this small (plan ACTIVE.md §3.5): a palace is one
+    local scope on pull (:attr:`PalaceConfig.local_project`), pulls
+    never propagate onward — ``local_project`` is excluded from the
+    push set — and pulled topics are namespaced locally
+    (``<palace>:<topic_id>``).
+
+    Attributes:
+        outbox_threshold: Starting guess — the sync loop runs early at
+            this many pending rows.
+        source_paths: Share provenance.source_uri verbatim (False =
+            basename only).
+        observer: Empty string means the checkout's git user.name.
+        judge: The judge pass (Stage J), off by default.
+        palaces: Palaces keyed by name.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    outbox_threshold: int = Field(default=200, ge=1)
+    source_paths: bool = False
+    observer: str = ""
+    judge: JudgeConfig = Field(default_factory=JudgeConfig)
+    palaces: dict[str, PalaceConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _fill_local_projects(self) -> SyncConfig:
+        """Resolve an empty ``local_project`` to the palace's dict key.
+
+        The palace name is the dict key, which pydantic does not pass
+        into item validators — an empty (defaulted) ``local_project``
+        therefore defaults to the palace name here.
+        """
+        for name, palace in self.palaces.items():
+            if not palace.local_project:
+                palace.local_project = name
+        return self
+
+
 class Settings(BaseModel):
     """Top-level configuration for mem_core.
 
@@ -138,6 +260,13 @@ class Settings(BaseModel):
             Documented default: 8192 (``DEFAULT_CHUNK_CAP`` in chunking).
         source_topics: Map of source identifier → topic id.
         default_topic: Topic used when a source is not in ``source_topics``.
+        sync: Palace ↔ project routing configuration (plan ACTIVE.md
+            §3.5), off and empty by default.
+        judge_presets: Named judge presets (``{"ollama-cloud":
+            JudgePreset, ...}``) selected by name from
+            :attr:`SyncConfig.judge` ``active_preset``.  Empty by
+            default; templates inside are resolved from the environment
+            by the loader before validation.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -157,6 +286,8 @@ class Settings(BaseModel):
     chunk_cap: int = Field(default=8192, ge=1)
     source_topics: dict[str, str]
     default_topic: str
+    sync: SyncConfig = Field(default_factory=SyncConfig)
+    judge_presets: dict[str, JudgePreset] = Field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # Accessors
@@ -194,24 +325,56 @@ class Settings(BaseModel):
 # ---------------------------------------------------------------------------
 
 _SETTINGS_DIR: Path = Path(__file__).resolve().parent
+_APP_NAME = "mem-core"
+
+
+def user_settings_file() -> Path:
+    """Path of the user-level settings file.
+
+    Resolved via :func:`platformdirs.user_config_dir` (invariant 6 —
+    no hard-coded paths): the per-platform user-config directory for
+    the ``mem-core`` application (e.g. ``~/.config/mem-core`` on Linux,
+    ``~/Library/Application Support/mem-core`` on macOS, ``%LOCALAPPDATA%``
+    on Windows) plus ``settings.yaml``.
+
+    The file is optional: dynaconf silently skips it when absent, so a
+    fresh machine works without a user directory.
+
+    Returns:
+        The resolved path (the file need not exist).
+    """
+    return Path(platformdirs.user_config_dir(_APP_NAME)) / "settings.yaml"
 
 
 def load_settings(settings_path: str | Path | None = None) -> Settings:
     """Load and validate the mem_core configuration.
 
     Reads YAML defaults via dynaconf, which automatically merges
-    ``DYNACONF_``-prefixed environment variables, then validates the
-    merged dict against the :class:`Settings` pydantic model.
+    ``DYNACONF_``-prefixed environment variables — applied last, over
+    every loaded file — then validates the merged dict against the
+    :class:`Settings` pydantic model.
+
+    Loading is hermetic for an explicit *settings_path*: only that file
+    is read (no user-level merge), which keeps tests and deployments
+    independent of the host's user configuration.  The default load
+    merges the optional user-level settings file
+    (:func:`user_settings_file`) over the package defaults: non-
+    colliding top-level keys coexist, a colliding top-level block is
+    replaced wholesale by the user's, and the pydantic defaults refill
+    whatever the user file omits.
 
     Args:
         settings_path: Optional override for the YAML settings file.
-            Defaults to ``settings.yaml`` alongside this module.
+            Defaults to ``settings.yaml`` alongside this module plus
+            the user-level settings file.
 
     Returns:
         A validated :class:`Settings` instance.
 
     Raises:
         FileNotFoundError: If the settings file does not exist.
+        dynaconf.DynaconfFormatError: If a ``@format`` template in the
+            loaded settings references an unset environment variable.
         pydantic.ValidationError: When merged settings fail validation
             (e.g. missing required fields, wrong types, bad enum values).
     """
@@ -219,10 +382,17 @@ def load_settings(settings_path: str | Path | None = None) -> Settings:
     if not path.is_file():
         raise FileNotFoundError(f"Settings file not found: {path}")
 
+    settings_files = [str(path)]
+    if settings_path is None:
+        # Default load: merge the user-level file over package defaults.
+        # dynaconf skips a missing user file silently; DYNACONF_ env
+        # overrides still apply last, over every file.
+        settings_files.append(str(user_settings_file()))
+
     # Dynaconf handles DYNACONF_ env overrides natively — no manual merge needed.
     raw: dict[str, Any] = {
         k.lower(): v
-        for k, v in Dynaconf(settings_files=[str(path)]).as_dict().items()
+        for k, v in Dynaconf(settings_files=settings_files).as_dict().items()
         if not k.endswith("_FOR_DYNACONF") and k != "RENAMED_VARS"
     }
 
