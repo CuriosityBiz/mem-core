@@ -582,3 +582,86 @@ class Outbox(Protocol):
             Number of rows actually dropped.
         """
         ...
+
+
+# ---------------------------------------------------------------------------
+# 12. PalaceTransport
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class PalaceTransport(Protocol):
+    """Git transport for one palace remote (palaces plan §3.6).
+
+    The transport moves a palace checkout between the local machine and
+    its remote git repository: ``open`` clones when the checkout is
+    absent, ``fetch_fast_forward`` updates it by fast-forward when it is
+    present, ``changed_paths`` reports what moved since a synced commit
+    and ``push`` reports a rejection as a false return rather than an
+    exception.
+
+    The transport is the only place mem_core touches git: every call goes
+    through ``asyncio.create_subprocess_exec`` with an argument list —
+    never a shell — no git library is added, and credentials are left
+    entirely to git.  Work-tree mutations beyond checkout and
+    fast-forward (write, stage, commit, replay) belong to the push engine
+    (segment 3.8), never to the transport.
+
+    Methods:
+        open: Clone the remote when the checkout is absent.
+        fetch_fast_forward: Fetch the palace branch and fast-forward.
+        changed_paths: Status and path of every change since a commit.
+        push: Push the checkout's HEAD onto the palace branch.
+    """
+
+    async def open(self) -> None:
+        """Open the checkout — clone the remote when it is absent.
+
+        No-op when the checkout already holds a ``.git`` directory.  A
+        fresh clone of an empty remote is valid: the first fast-forward
+        then lands the remote's branch onto the unborn local branch.
+
+        Returns:
+            None.
+        """
+        ...
+
+    async def fetch_fast_forward(self) -> None:
+        """Fetch the palace branch and fast-forward the checkout onto it.
+
+        A diverged checkout is a failure, not a merge: the transport
+        never resolves conflicts — the sync cycle's conflict rule (plan
+        §3.4) is the sync engine's to apply.
+
+        Returns:
+            None.
+        """
+        ...
+
+    async def changed_paths(self, since: str | None) -> list[tuple[str, str]]:
+        """List ``(status, path)`` for every change since *since*.
+
+        Args:
+            since: Commit id of the last synced commit, or ``None`` for
+                a first sync — every tracked file is then reported as
+                added.
+
+        Returns:
+            ``(status, path)`` pairs with git's verbatim ``--name-status``
+            codes (``"A"``, ``"M"``, ``"D"``, ``"R100"``, …).  A rename
+            or copy reports its destination path only; the source path is
+            omitted and consumers read the checked-out tree as the source
+            of truth.
+        """
+        ...
+
+    async def push(self) -> bool:
+        """Push the checkout's HEAD onto the palace branch.
+
+        Returns:
+            ``True`` when the remote accepted the push (including
+            "everything up to date"); ``False`` when the push was
+            rejected as non-fast-forward — the remote moved ahead.  Any
+            other failure raises a typed transport error.
+        """
+        ...
