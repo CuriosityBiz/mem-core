@@ -999,3 +999,153 @@ class TestChunkCapClamp:
             "effective cap must clamp to the active preset's window_tokens "
             "(10), splitting the oversized exchange"
         )
+
+
+# ---------------------------------------------------------------------------
+# Test: creator-supplied category and sub-category (3.1.2)
+# ---------------------------------------------------------------------------
+
+
+class TestCreatorCategory:
+    """Category and sub-category pass through from the creator, verbatim.
+
+    The storer copies both off the first record of each chunk into the
+    memory it builds; the existing nullable ``category``/``sub_category``
+    columns carry them and ``find_memory`` returns them. Nothing infers a
+    category and nothing reads one from config. The write path still makes
+    zero LLM calls — asserted by the ``TestNoLLM`` source-grep gate above.
+    """
+
+    @staticmethod
+    def _provenance(span: str) -> Provenance:
+        """Standard test provenance for *span* (topic maps to claude-session)."""
+        return Provenance(
+            source_uri="file:///home/user/claude.txt",
+            span=span,
+            observed_at="2025-01-01T00:00:00+00:00",
+        )
+
+    def test_category_roundtrip_first_record_of_chunk_wins(
+        self,
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Category/sub-category reach the row and come back from find_memory.
+
+        Both records of the exchange chunk carry values; the first record
+        of the chunk is the one copied into the memory.
+        """
+        records_ = [
+            VerbatimRecord(
+                id="cat:0",
+                content="User message about pasta",
+                provenance=self._provenance("0-0"),
+                role="user",
+                category="recipes",
+                subcategory="pasta",
+            ),
+            VerbatimRecord(
+                id="cat:1",
+                content="Assistant reply about recipes",
+                provenance=self._provenance("0-1"),
+                role="assistant",
+                category="other",
+                subcategory=None,
+            ),
+        ]
+        storer = Storer(
+            records_, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 1
+
+        found = asyncio.run(store.find_memory(ids[0]))
+        assert found is not None
+        assert found.category == "recipes"
+        assert found.subcategory == "pasta"
+
+    def test_record_with_neither_stores_empty_values(
+        self,
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """A record carrying neither stores empty values (None, no conversion).
+
+        The ``category``/``sub_category`` columns are nullable with no
+        default; ``None`` passes through and ``find_memory`` returns None.
+        """
+        records_ = [
+            VerbatimRecord(
+                id="cat:none",
+                content="User message with no category",
+                provenance=self._provenance("0-0"),
+                role="user",
+            ),
+        ]
+        storer = Storer(
+            records_, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 1
+
+        found = asyncio.run(store.find_memory(ids[0]))
+        assert found is not None
+        assert found.category is None
+        assert found.subcategory is None
+
+    def test_replay_of_same_text_with_category_stays_noop(
+        self,
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Replaying identical text is a no-op; the id hashes text alone.
+
+        The second pass carries a different category on the same content —
+        same memory id (content-only hash), embed not re-run, and the
+        first-write category is preserved.
+        """
+        first = [
+            VerbatimRecord(
+                id="cat:r0",
+                content="User message that gets replayed",
+                provenance=self._provenance("0-0"),
+                role="user",
+                category="recipes",
+                subcategory="pasta",
+            ),
+        ]
+        replay = [
+            VerbatimRecord(
+                id="cat:r1",
+                content="User message that gets replayed",
+                provenance=self._provenance("0-0"),
+                role="user",
+                category="other",
+                subcategory="salad",
+            ),
+        ]
+
+        ids_first = asyncio.run(
+            Storer(
+                first, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+            ).ingest()
+        )
+        ids_second = asyncio.run(
+            Storer(
+                replay, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+            ).ingest()
+        )
+
+        # Id is the hash of the text alone — category never enters it.
+        assert ids_first == ids_second
+        # No re-embedding and no second row; first-write values preserved.
+        assert fake_embedder._embed_calls == 1
+        found = asyncio.run(store.find_memory(ids_first[0]))
+        assert found is not None
+        assert found.category == "recipes"
+        assert found.subcategory == "pasta"

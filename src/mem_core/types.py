@@ -58,8 +58,9 @@ class Memory:
         span: Provenance — position within source.
         observed_at: Provenance — when first observed.
         embedding_model_id: Which model produced this embedding.
-        category: Optional topic taxonomy category.
-        subcategory: Optional topic taxonomy sub-category.
+        category: Creator-supplied category (raw value, ``None`` when unset).
+        subcategory: Creator-supplied sub-category (raw value, ``None`` when
+            unset).
         room_id: Compatibility column only — drives no logic.
     """
 
@@ -163,12 +164,18 @@ class VerbatimRecord:
         provenance: Source metadata.
         role: Conversation role (``'user'``/``'assistant'``) when the source
             provides it.
+        category: Creator-supplied category, passed through raw; ``None``
+            when the creator provides none.
+        subcategory: Creator-supplied sub-category, passed through raw;
+            ``None`` when the creator provides none.
     """
 
     id: str
     content: str
     provenance: Provenance
     role: str | None = None
+    category: str | None = None
+    subcategory: str | None = None
 
 
 # Sync-outbox operation kinds (palaces plan §3.1).  Named alias so the
