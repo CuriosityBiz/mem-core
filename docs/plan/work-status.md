@@ -78,8 +78,9 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 
 ### Stage O — Outbox, layout, codec (no git, no LLM)
 
-- [ ] 3.1 — outbox interface (port) + SQLite implementation ← NEXT
-- [ ] 3.1.1 — outbox call sites in the store
+- [x] 3.1 — outbox interface (port) + SQLite implementation — done 2026-12-18 (25 outbox tests, adapter cov 97%, 547 tests cov 81.77%, ruff/mypy clean, reviewer PASS round 1; OutboxOp/OutboxRow in types.py, additive)
+- [ ] 3.1.1 — outbox call sites in the store ← NEXT
+- [ ] 3.1.2 — category and sub-category from the creator
 - [ ] 3.1.2 — category and sub-category from the creator
 - [ ] 3.2 — palace layout (pure path functions)
 - [ ] 3.3 — exchange record builders
