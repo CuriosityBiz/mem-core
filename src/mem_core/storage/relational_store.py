@@ -26,10 +26,10 @@ from typing import Literal, NamedTuple
 import sqlite_vec  # type: ignore[import-untyped]
 
 from mem_core.storage.migrations import apply_migrations
-from mem_core.types import Hit, Memory, Scope
+from mem_core.types import Hit, Memory, OutboxOp, Scope
 
 if typing.TYPE_CHECKING:
-    from mem_core.ports import LexicalIndex, VectorIndex
+    from mem_core.ports import LexicalIndex, Outbox, VectorIndex
 
 _LOG = logging.getLogger(__name__)
 
@@ -175,6 +175,7 @@ class RelationalStore:
     _conn: sqlite3.Connection
     _vector_index: VectorIndex | None
     _lexical_index: LexicalIndex | None
+    _outbox: Outbox | None
     _in_tx: bool
 
     def __init__(
@@ -183,12 +184,14 @@ class RelationalStore:
         *,
         vector_index: VectorIndex | None = None,
         lexical_index: LexicalIndex | None = None,
+        outbox: Outbox | None = None,
     ) -> None:
         path_str: str | None = str(db_path) if db_path is not None else None
         self._conn = _open_store_connection(path_str)
         apply_migrations(self._conn)
         self._vector_index = vector_index
         self._lexical_index = lexical_index
+        self._outbox = outbox
         self._in_tx = False
 
     def close(self) -> None:
@@ -258,6 +261,34 @@ class RelationalStore:
         finally:
             self._in_tx = False
 
+    # -- Outbox call sites (palaces plan §3.1.1) ----------------------------
+
+    async def _record_outbox(self, memory_id: str, project: str, op: OutboxOp) -> None:
+        """Record a pending sync event; failures never block the write.
+
+        The outbox is optional: with no outbox injected this is a no-op
+        and store behavior is unchanged.  A failing :meth:`Outbox.record`
+        is logged with the memory id only — never memory content — and
+        the caller proceeds with the memory write regardless.  A stray
+        or missing outbox row is allowed by plan §3.1; an unrecorded
+        memory write never is.
+
+        Args:
+            memory_id: The memory whose state changed.
+            project: Project scope of the memory.
+            op: ``"upsert"`` (memory written) or ``"delete"`` (forgotten).
+        """
+        if self._outbox is None:
+            return
+        try:
+            await self._outbox.record(memory_id, project, op)
+        except Exception:
+            _LOG.warning(
+                "outbox record failed for memory_id=%s; memory write continues",
+                memory_id,
+                exc_info=True,
+            )
+
     # -- Port: append -----------------------------------------------------
 
     async def append(self, memory: Memory) -> str:
@@ -277,6 +308,10 @@ class RelationalStore:
         Returns:
             The ``memory_id`` (generated or existing).
         """
+        # Record before the write — covers both the new-row branch and the
+        # replay/conflict branch of :meth:`_append` (stray-row-allowed per
+        # plan §3.1; a memory write with no record is what must never happen).
+        await self._record_outbox(memory.memory_id, memory.project, "upsert")
         return await asyncio.to_thread(self._append, memory)
 
     def _append(self, memory: Memory) -> str:
@@ -719,6 +754,7 @@ class RelationalStore:
             source_uri: Source of this observation.
             observed_at: When first observed.
         """
+        await self._record_outbox(memory_id, project, "upsert")
         await asyncio.to_thread(
             self._add_occurrence, memory_id, project, source_uri, observed_at
         )
@@ -908,9 +944,23 @@ class RelationalStore:
         Raises:
             ValueError: If no row matches *memory_id*.
         """
+        # The outbox record needs the memory's project, which this method
+        # does not take as a parameter — look it up before the write.  A
+        # missing row records nothing; the UPDATE below raises ValueError
+        # exactly as before.
+        project = await asyncio.to_thread(self._project_of, memory_id)
+        if project is not None:
+            await self._record_outbox(memory_id, project, "upsert")
         await asyncio.to_thread(
             self._update_embedding, memory_id, embedding, embedding_model_id
         )
+
+    def _project_of(self, memory_id: str) -> str | None:
+        """Return the project of a memory row, or ``None`` if absent."""
+        row = self._conn.execute(
+            "SELECT project FROM memories WHERE memory_id = ?", (memory_id,)
+        ).fetchone()
+        return str(row[0]) if row is not None else None
 
     def _update_embedding(
         self,
