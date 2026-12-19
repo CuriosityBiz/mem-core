@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -432,6 +433,11 @@ def sync(
     ``--interval`` elapses, until interrupted).  Reports are counts
     only — never memory content.
     """
+    # Review fix: make failure visibility explicit — ``run_loop`` logs
+    # failed palace rounds at WARNING; this guarantees they reach the
+    # operator's stderr at the default level (``logging.basicConfig``
+    # is a no-op when a handler already exists).
+    logging.basicConfig(level=logging.WARNING)
     if provider not in ("config", "fake"):
         raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
     if dry_run and loop:
