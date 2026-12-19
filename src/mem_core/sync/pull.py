@@ -532,6 +532,16 @@ async def run_pull(
         # ONE embed call for the whole run — the provider batches
         # internally; hand-chunking is not this engine's job.
         embeddings = await provider.embed(texts)
+        if len(embeddings) != len(ids):
+            # A provider returning fewer (or more) vectors than texts
+            # would silently truncate the zip below: the tail memories
+            # would keep zero vectors while ``outbox.acknowledge`` dropped
+            # their rows — never re-embedded.  Fail the cycle before any
+            # write (counts only — never content).
+            raise ValueError(
+                f"embedding provider returned {len(embeddings)} vectors "
+                f"for {len(ids)} texts"
+            )
         model_id = await provider.model_id()
         # Store updates inside one transaction (the re-embed precedent:
         # a crash mid-batch rolls back cleanly, no dim-mixed state).

@@ -777,6 +777,49 @@ def test_nothing_new_makes_no_embed_call(tmp_path: Path) -> None:
     assert report.state_saved is True
 
 
+class _ShortEmbedder(FakeEmbedder):
+    """A provider misbehaving per contract: fewer vectors than texts."""
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        vectors = await super().embed(texts)
+        return vectors[:-1]
+
+
+def test_short_embed_result_fails_the_cycle_before_any_write(
+    tmp_path: Path,
+) -> None:
+    """A provider returning fewer vectors than texts fails the cycle
+    before any write: no embedding update, no index call, no ack — the
+    memories keep their outbox rows and get re-embedded on the next
+    pull (review fix: the silent ``zip`` truncation used to ack ALL
+    ids, leaving the tail on zero vectors forever)."""
+    checkout = _git_checkout(tmp_path)
+    contents = ["short embed one", "short embed two"]
+    rels = [f"wing-a/general/unsorted/t1/m{i}.md" for i in range(2)]
+    for rel, content in zip(rels, contents, strict=True):
+        _write_memory(checkout, rel, content)
+    transport = _FakeTransport([("A", rel) for rel in rels])
+    outbox = _SpyOutbox(tmp_path / "o.db")
+    index = _RecordingIndex()
+    store = RelationalStore(":memory:")
+
+    with pytest.raises(ValueError, match="vectors"):
+        _run(
+            store,
+            outbox,
+            transport,
+            checkout,
+            provider=_ShortEmbedder(dim=8),
+            vector_index=index,
+        )
+
+    assert index.indexed == []  # nothing indexed
+    assert outbox.acked == []  # no rows dropped
+    for content in contents:  # no embedding writes landed
+        row = _memory(store, _hash(content))
+        assert row.embedding is None or all(v == 0.0 for v in row.embedding)
+
+
 # ---------------------------------------------------------------------------
 # Acknowledge — import rows cleared, pulled memories never pushed onward
 # ---------------------------------------------------------------------------
