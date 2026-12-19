@@ -10,9 +10,14 @@ Owns everything that happens to a verdict after the judge produced it
   re-judged and the existing record is reused.  The codec record holds
   ONE pair (a single ``candidate_id``), so one record is written per
   memory; when the judge returned several verdicts the ``same`` one is
-  recorded when there is one, otherwise the first verdict.  Cross-member
-  propagation of judgments is parked (the push/pull engines are not in
-  this segment's file list) — judged-once is per-member local for now.
+  recorded when there is one, otherwise the first verdict.  The
+  records are palace-shared (outcome-audit gap 2): the push engine
+  stages and commits ``judgments/`` whenever the checkout holds files
+  (``push._staging_roots``), a pull checks out whatever the remote
+  gained — the files are not memory files, so pull leaves them in the
+  worktree untouched — and every member's pass reads them through
+  :func:`read_judgment`, so judged-once holds across members: a pair
+  judged by one member is never re-judged by another.
 * **A verdict only links** — a ``same`` verdict writes the judgment
   record and, when the opt-in local strand is enabled, a ``near``
   strand.  Neither ever modifies either memory's text (invariants 1
@@ -53,10 +58,15 @@ JUDGMENTS_ROOT = "judgments"
 """The palace namespace root for judgment files (segment 3.19).
 
 The tombstone precedent (``push.TOMBSTONES_ROOT``): a palace namespace
-outside the file layer's write jail, written directly.  NOTE (parked):
-the push engine's staging roots carry wings and tombstones only, and
-pull does not import judgments — judgment files written by this pass
-stay local-untracked until a later segment adds them to push/pull.
+outside the file layer's write jail, written directly.  The push engine
+stages this root whenever the checkout holds judgment files
+(``push._staging_roots`` imports this constant — the two sides can
+never drift on the layout), and a pull leaves the files in the checkout
+(they are not memory files, so ``run_pull`` leaves them alone and the
+fast-forward has already checked them out) — a member's judgments reach
+the palace and every member's :func:`read_judgment` reuse sees them
+(outcome-audit gap 2; the commit-message count excludes them —
+judgments are not plan changes).
 """
 
 NEAR_STRANDS_ENABLED = False

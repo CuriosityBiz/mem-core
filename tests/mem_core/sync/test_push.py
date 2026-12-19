@@ -53,6 +53,7 @@ from mem_core.sync import codec, layout
 from mem_core.sync import push as push_module
 from mem_core.sync import state as state_module
 from mem_core.sync.git_palace import GitPalaceTransport
+from mem_core.sync.judge.verdicts import judgment_path, write_judgment
 from mem_core.sync.palace import PalaceAction, PalaceFiles
 from mem_core.sync.pull import run_pull
 from mem_core.sync.push import PushPlan, build_plan, build_push_plan, run_push
@@ -1144,6 +1145,83 @@ def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> 
     assert second.pushed is True
     assert second.committed is False
     assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
+
+
+@_NEEDS_GIT
+def test_judgment_files_are_staged_committed_and_pushed(tmp_path: Path) -> None:
+    """The judge pass's judgment files ride the palace commit
+    (outcome-audit gap 2): ``judgments/`` joins the staging roots when
+    the checkout holds files, the files land on the remote, and the
+    commit-message count stays the memory-only form — judgments are not
+    plan changes.  ``scan()`` still ignores them (it walks ``*.md``)."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("judgment a", project="p1", topic_id="t-p1")
+    b = _memory("judgment b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    # The judge pass wrote the judgment before the push (cycle order:
+    # pull → judge → push) — untracked in the checkout at push time.
+    assert write_judgment(checkout, a.memory_id, b.memory_id, "same", 0.9) is True
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.pushed is True
+    assert report.committed is True
+    assert report.written == 2
+    # The fixed count-only message form — 2 memories; the judgment is
+    # NOT counted (judgments are not plan changes).
+    assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
+        "palace: push 2 memories"
+    )
+    judgment_rel = judgment_path(a.memory_id)
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert judgment_rel in remote_files.splitlines()
+    # Everything is committed — the judgment is not left untracked.
+    assert _git("-C", str(checkout), "status", "--porcelain") == ""
+    assert (checkout / judgment_rel).read_bytes() == codec.encode_judgment(
+        a.memory_id, b.memory_id, "same", 0.9
+    )
+    # scan() still ignores judgment files (it walks *.md only).
+    index = PalaceFiles(checkout).scan()
+    assert judgment_rel not in index.by_id.values()
+    assert judgment_rel not in index.skipped
+
+
+@_NEEDS_GIT
+def test_empty_judgments_dir_never_joins_the_staging_roots(tmp_path: Path) -> None:
+    """An existing but EMPTY ``judgments/`` directory does not join the
+    staging roots — the root joins only when files exist — and the push
+    proceeds normally (``git add`` must never see a pathspec that
+    matches nothing)."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    (checkout / "judgments").mkdir()
+    a = _memory("empty judgments a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.pushed is True
+    assert report.committed is True
+    memory_path = layout.memory_path(
+        project=a.project,
+        category=None,
+        subcategory=None,
+        topic=a.topic_id,
+        text=a.content,
+        memory_id=a.memory_id,
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path in remote_files.splitlines()
+    assert not any(p.startswith("judgments") for p in remote_files.splitlines())
 
 
 # ---------------------------------------------------------------------------

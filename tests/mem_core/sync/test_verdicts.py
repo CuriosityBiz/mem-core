@@ -6,7 +6,10 @@ Carries the verdict half of the segment's Verify clauses:
   either memory;
 * a pair is judged once — an existing judgment file is reused and the
   memory is never re-judged (per-memory existence reuse, coordinator
-  ruling; cross-member propagation is parked);
+  ruling); cross-member propagation lands with the push/pull staging
+  (outcome-audit gap 2): the push engine commits ``judgments/`` and a
+  pull leaves the files in the checkout, so the reuse holds across
+  members — pinned by the real-git cross-member test below;
 * the sync cycle completes when the judge fails, with the judge
   reported as skipped — construction-time failures raise to the caller
   and are NOT contained, call-time failures are (coordinator ruling);
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -34,6 +38,7 @@ from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.codec import decode_judgment
 from mem_core.sync.engine import build_judge_pass, run_cycle
+from mem_core.sync.git_palace import GitPalaceTransport
 from mem_core.sync.judge import verdicts as verdicts_module
 from mem_core.sync.judge.fake import FakeJudge
 from mem_core.sync.judge.verdicts import (
@@ -44,6 +49,8 @@ from mem_core.sync.judge.verdicts import (
     write_judgment,
 )
 from mem_core.sync.palace import PalaceFiles
+from mem_core.sync.pull import run_pull
+from mem_core.sync.push import run_push
 from mem_core.types import Hit, Memory, Scope
 
 _NOW = "2026-12-18T00:00:00+00:00"
@@ -658,3 +665,197 @@ def test_cycle_completes_when_the_judge_fails(tmp_path: Path) -> None:
     assert transport.push_calls == 1
     # The failed memory left no judgment behind.
     assert not (checkout / judgment_path(m1.memory_id)).exists()
+
+
+# ---------------------------------------------------------------------------
+# Cross-member judged-once — real git two checkouts (audit gap 2)
+# ---------------------------------------------------------------------------
+
+
+def _init_bare_remote(tmp_path: Path) -> Path:
+    """An empty bare remote with a ``main`` branch (test_push shape)."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(remote)],
+        check=True,
+        capture_output=True,
+    )
+    return remote
+
+
+def _clone_checkout(tmp_path: Path, remote: Path, name: str) -> Path:
+    """Clone the remote with a test identity; return the checkout path."""
+    checkout = tmp_path / name
+    subprocess.run(
+        ["git", "clone", "-q", str(remote), str(checkout)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(checkout), "config", "user.email", "t@example.invalid"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(checkout), "config", "user.name", "t"],
+        check=True,
+        capture_output=True,
+    )
+    return checkout
+
+
+def _git(*args: str) -> str:
+    """Run a real git command synchronously for fixture assertions."""
+    result = subprocess.run(["git", *args], check=True, capture_output=True, text=True)
+    return result.stdout.strip()
+
+
+class _PullIndex:
+    """Vector-index stand-in for the pull step — ``run_pull`` calls
+    ``index_memory`` duck-typed (the Storer precedent)."""
+
+    def __init__(self) -> None:
+        self.indexed: list[str] = []
+
+    async def index_memory(self, memory_id: str, embedding: list[float]) -> None:
+        self.indexed.append(memory_id)
+
+    async def search(self, query_embedding: list[float], **kw: Any) -> list[Any]:
+        return []
+
+
+@_NEEDS_GIT
+def test_judgment_propagates_across_members_and_is_not_rejudged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Outcome-audit gap 2 — cross-member judged-once, real git
+    two-checkouts (plan §3.7): member A judges a memory and pushes; the
+    judgment file rides the palace commit (the commit-message count is
+    memories only — judgments are not plan changes) even though the
+    memory itself is guard-held and never reaches the remote.  Member B,
+    holding the same memory with its own pending row, pulls: the
+    judgment file lands in B's checkout untouched (it is not a memory
+    file, so the pull leaves it alone), and B's judge pass REUSES it —
+    zero judge calls for that memory.  The judgment record holds ids
+    and labels only, and no log line at any level carries memory
+    content."""
+    secret_content = "deploy with AKIAABCDEFGHIJKLMNOP and nothing else"
+    remote = _init_bare_remote(tmp_path)
+
+    # -- Member A: the judge pass writes the judgment; the push commits
+    # and pushes it.  The secret memory itself is held by the export
+    # guard (its content matches a credential pattern), so only the
+    # judgment travels — the shape that makes cross-member reuse load-
+    # bearing: B's pending row survives the pull and meets the record.
+    a_checkout = _clone_checkout(tmp_path, remote, "a-checkout")
+    secret = _memory(secret_content)
+    candidate = _memory("member a candidate two")
+    clean = _memory("member a clean note")
+    a_store = _store_with([secret, candidate, clean])
+    a_outbox = SQLiteOutbox(tmp_path / "a-outbox.db")
+    asyncio.run(a_outbox.record(secret.memory_id, "p1", "upsert"))
+    asyncio.run(a_outbox.record(clean.memory_id, "p1", "upsert"))
+    a_judge = _ScriptedJudge(
+        {secret.memory_id: [JudgeVerdict(candidate.memory_id, "same", 0.9)]}
+    )
+    a_index = _ScriptedIndex([Hit(candidate.memory_id, 0.99, 1)])
+    a_pass = _pass(a_judge, a_store, a_outbox, a_index, a_checkout)
+    palace = PalaceConfig(
+        remote=str(remote), branch="main", projects=["p1"], local_project="local"
+    )
+    transport_a = GitPalaceTransport(palace, a_checkout)
+
+    with caplog.at_level(logging.DEBUG):
+        result_a = asyncio.run(a_pass.judge())
+        push_report = asyncio.run(
+            run_push(
+                a_store,
+                a_outbox,
+                PalaceFiles(a_checkout),
+                transport_a,
+                palace,
+                checkout=a_checkout,
+                source_paths=False,
+                now=_NOW,
+            )
+        )
+
+    assert result_a.records_written == 1
+    assert push_report.pushed is True
+    assert push_report.committed is True
+    assert push_report.held_ids == (secret.memory_id,)
+    judgment_rel = judgment_path(secret.memory_id)
+    remote_files = _git(
+        "-C", str(remote), "ls-tree", "-r", "--name-only", "main"
+    ).splitlines()
+    # The judgment is on the remote; the secret memory is not — the two
+    # clean memories (the clean row + the candidate backfill) plus the
+    # judgment are all the remote holds.
+    assert judgment_rel in remote_files
+    assert len(remote_files) == 3
+    # The count-only message form — 2 memories; the judgment is NOT
+    # counted (judgments are not plan changes).
+    assert _git("-C", str(a_checkout), "log", "-1", "--format=%s") == (
+        "palace: push 2 memories"
+    )
+
+    # -- Member B: the same memory locally, its own pending row; clone
+    # the palace (the pull's fast-forward leg), run the pull, then the
+    # judge pass.
+    b_checkout = _clone_checkout(tmp_path, remote, "b-checkout")
+    b_store = _store_with([secret, candidate])
+    b_outbox = SQLiteOutbox(tmp_path / "b-outbox.db")
+    asyncio.run(b_outbox.record(secret.memory_id, "p1", "upsert"))
+    b_judge = _ScriptedJudge(
+        {secret.memory_id: [JudgeVerdict(candidate.memory_id, "distinct", 0.4)]}
+    )
+    transport_b = GitPalaceTransport(palace, b_checkout)
+
+    with caplog.at_level(logging.DEBUG):
+        pull_report = asyncio.run(
+            run_pull(
+                b_store,
+                b_outbox,
+                transport_b,
+                palace,
+                palace_name="pal",
+                checkout=b_checkout,
+                provider=FakeEmbedder(dim=8),
+                vector_index=_PullIndex(),
+                now=_NOW,
+            )
+        )
+        b_pass = _pass(
+            b_judge,
+            b_store,
+            b_outbox,
+            _ScriptedIndex([Hit(candidate.memory_id, 0.99, 1)]),
+            b_checkout,
+        )
+        result_b = asyncio.run(b_pass.judge())
+
+    # The pull treated the judgment as no memory file: the two clean
+    # memory files are the whole read set (the judgment is never
+    # counted, never imported), and the file is in B's checkout with
+    # member A's exact bytes.
+    assert pull_report.read == 2
+    assert pull_report.imported == 1
+    assert (b_checkout / judgment_rel).read_bytes() == (
+        a_checkout / judgment_rel
+    ).read_bytes()
+    record = decode_judgment((b_checkout / judgment_rel).read_bytes())
+    # Ids and labels only — never memory content.
+    assert sorted(record) == ["candidate_id", "confidence", "memory_id", "verdict"]
+    assert secret_content not in (b_checkout / judgment_rel).read_bytes().decode()
+    # B's own pending row survives the pull (the memory was held — no
+    # memory file arrived for it) and the judge pass REUSES A's record:
+    # zero judge calls, the memory counted as reused, nothing written.
+    assert result_b.reused == 1
+    assert result_b.judged == 0
+    assert result_b.records_written == 0
+    assert b_judge.calls == []
+
+    # No content in any log line — ids, counts and paths only.
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret_content not in logs
+    assert "AKIAABCDEFGHIJKLMNOP" not in logs

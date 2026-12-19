@@ -207,11 +207,14 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
     ``test_engine.py``; this scan is the source-level half.
 
     Segment 3.19 updated this test deliberately, as its docstring
-    anticipated: the engine's ``build_judge_pass`` hook is the one
-    legitimate import outside the package (coordinator ruling) and is
-    the single allowlisted entry below.  The fake and the OpenAI
-    adapter stay package-internal — no line outside ``sync/judge/``
-    may import them.
+    anticipated: the engine's ``build_judge_pass`` hook is a legitimate
+    import outside the package (coordinator ruling).  The outcome-audit
+    gap-2 fix added the second legitimate entry: the push engine
+    imports :data:`~mem_core.sync.judge.verdicts.JUDGMENTS_ROOT` so the
+    staging roots carry the judgments root without re-deriving the
+    layout (the ``tombstone_path`` anti-drift precedent).  The fake and
+    the OpenAI adapter stay package-internal — no line outside
+    ``sync/judge/`` may import them.
     """
     forbidden = (
         "from mem_core.sync.judge",
@@ -219,9 +222,13 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
         "sync.judge.fake",
         "sync.judge.openai",
     )
-    # The 3.19 mechanical hook — the only allowed judge import outside
-    # the package, matched per line so nothing else in engine.py slips.
-    allowed = {"sync/engine.py": "from mem_core.sync.judge.verdicts import"}
+    # The allowed judge imports outside the package, matched per line so
+    # nothing else slips through: the 3.19 mechanical hook in engine.py
+    # and the push engine's JUDGMENTS_ROOT import (audit gap 2).
+    allowed = {
+        "sync/engine.py": "from mem_core.sync.judge.verdicts import",
+        "sync/push.py": "from mem_core.sync.judge.verdicts import",
+    }
     root = Path(mem_core.__file__).parent
     offenders = []
     for path in sorted(root.rglob("*.py")):
