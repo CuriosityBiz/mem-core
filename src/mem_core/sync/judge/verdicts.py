@@ -72,6 +72,19 @@ are no-ops and the strand survives export/import.  The strand is a
 link only — never a text change.
 """
 
+MAX_JUDGE_ROWS_PER_PASS = 20
+"""How many pending upsert rows one judge pass judges (review fix).
+
+The pass makes ONE judge call per row (each call individually
+time-bounded), so an uncapped backlog is an unbounded sequential tail
+in the first pass — a large store's first sync would judge every
+pending memory back to back.  Rows past the cap are deferred to the
+next pass; deferral is free: judging never acks the outbox row (the
+push pass acks it), so the next cycle picks up exactly where this one
+stopped.  The cap bounds one pass's worst case, not the backlog's
+fate.
+"""
+
 _TEMP_FILE_PREFIX = ".palace-tmp-"
 
 
@@ -133,10 +146,13 @@ def read_judgment(checkout: Path, memory_id: str) -> dict[str, Any] | None:
     """The memory's existing judgment record, or ``None`` when absent.
 
     The judged-once lookup: the judgment file's existence in the
-    checkout is the marker.  A present but corrupt file raises
-    :class:`~mem_core.sync.errors.PalaceFormatError` — a hand-edited or
-    truncated record is a real palace error, surfaced (the engine
-    contains it as a judge failure) rather than silently re-judged.
+    checkout is the marker.  A present but corrupt file (hand-edited,
+    truncated, otherwise undecodable) is treated as ABSENT (review
+    fix): the id is re-judged this pass and the corrupt record
+    atomically replaced.  The old behaviour — raising — marked the
+    judge failed every cycle, so one bad file wedged judgment for
+    every memory until a human deleted the file.  The id is logged,
+    never the content.
 
     Args:
         checkout: The palace checkout directory.
@@ -144,15 +160,22 @@ def read_judgment(checkout: Path, memory_id: str) -> dict[str, Any] | None:
 
     Returns:
         The decoded record (``memory_id``, ``candidate_id``,
-        ``verdict``, ``confidence``), or ``None`` when no judgment file
-        exists for the memory.
+        ``verdict``, ``confidence``), or ``None`` when no judgment
+        file exists (or the file is corrupt — see above).
     """
     path = checkout / judgment_path(memory_id)
     try:
         data = path.read_bytes()
     except FileNotFoundError:
         return None
-    return decode_judgment(data)
+    try:
+        return decode_judgment(data)
+    except PalaceFormatError:
+        _LOG.warning(
+            "judge: judgment file for %s is corrupt — re-judging and replacing it",
+            memory_id,
+        )
+        return None
 
 
 def write_judgment(
@@ -249,6 +272,9 @@ class JudgePassResult:
             identical).
         strands_added: ``near`` strands added (only possible while
             :data:`NEAR_STRANDS_ENABLED`).
+        deferred: Pending upsert rows past
+            :data:`MAX_JUDGE_ROWS_PER_PASS` — not judged this pass,
+            they resume at the next one (judging never acks rows).
     """
 
     judged: int = 0
@@ -256,6 +282,7 @@ class JudgePassResult:
     skipped: int = 0
     records_written: int = 0
     strands_added: int = 0
+    deferred: int = 0
 
 
 class DuplicateJudgePass:
@@ -271,9 +298,11 @@ class DuplicateJudgePass:
     off.
 
     Per pass, for each pending ``upsert`` outbox row in the palace's
-    projects:
+    projects (up to :data:`MAX_JUDGE_ROWS_PER_PASS` — the rest defer
+    to the next pass, review fix):
 
-    1. a judgment file already present → reuse, never re-judge;
+    1. a judgment file already present → reuse, never re-judge (a
+       corrupt file reads as absent and is replaced — review fix);
     2. the memory's stored text and embedding come from the store (a
        row for a memory the store no longer knows is skipped);
     3. bounded candidates via
@@ -328,10 +357,17 @@ class DuplicateJudgePass:
             containment, which reports the judge as skipped.
         """
         rows = await self._outbox.pending(list(self._palace.projects))
+        # Review fix: cap the pass.  One judge call per row (each
+        # individually time-bounded) — an uncapped backlog is an
+        # unbounded sequential tail.  Rows past the cap defer to the
+        # next pass for free: judging never acks the row (the push
+        # pass does), so the next cycle resumes exactly here.
+        upserts = [row for row in rows if row.op == "upsert"]
+        # (delete rows travel as tombstones, never judged)
+        deferred = max(len(upserts) - MAX_JUDGE_ROWS_PER_PASS, 0)
+        rows = upserts[:MAX_JUDGE_ROWS_PER_PASS]
         judged = reused = skipped = records_written = strands_added = 0
         for row in rows:
-            if row.op != "upsert":
-                continue  # deletes travel as tombstones, never judged
             if read_judgment(self._checkout, row.memory_id) is not None:
                 reused += 1  # judged once — the record is reused
                 continue
@@ -383,13 +419,16 @@ class DuplicateJudgePass:
             skipped=skipped,
             records_written=records_written,
             strands_added=strands_added,
+            deferred=deferred,
         )
         _LOG.debug(
-            "judge pass: judged %d reused %d skipped %d records %d strands %d",
+            "judge pass: judged %d reused %d skipped %d records %d strands %d "
+            "deferred %d",
             result.judged,
             result.reused,
             result.skipped,
             result.records_written,
             result.strands_added,
+            result.deferred,
         )
         return result
