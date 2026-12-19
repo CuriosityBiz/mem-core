@@ -507,6 +507,24 @@ def sync(
                 )
             )
             _echo_cycle_report(report)
+            # Review fix: scripts/CI must be able to detect a failed
+            # sync — exit 2 when the push was rejected after replays
+            # (the plan carried content and the remote refused it:
+            # ``retries > 0`` is exactly that shape), when the judge
+            # pass failed, or when palace files were quarantined as
+            # invalid.  A converged cycle (empty plan, ``noop=True``)
+            # and a stray-only drop are successes.  ``SystemExit``
+            # rather than ``typer.Exit``: the exception handler above
+            # would rewrite the latter to exit 1.  The ``finally``
+            # below still closes every handle.
+            push = report.push
+            rejected = push is not None and not push.pushed and push.retries > 0
+            if (
+                rejected
+                or report.judge_status == "failed"
+                or (report.pull is not None and report.pull.skipped_invalid > 0)
+            ):
+                raise SystemExit(2)
     finally:
         outbox.close()
         if vec_idx is not None:

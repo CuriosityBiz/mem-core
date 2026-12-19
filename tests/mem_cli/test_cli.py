@@ -21,6 +21,8 @@ from mem_cli.cli import _build_provider
 from mem_core.config import PalaceConfig
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.engine import CycleReport
+from mem_core.sync.pull import PullReport
+from mem_core.sync.push import PushReport
 from mem_core.sync.state import SyncState
 from mem_core.sync.state import save as save_sync_state
 
@@ -964,3 +966,46 @@ def test_sync_push_e2e(
     )
     assert again.exit_code == 0, again.stdout + again.stderr
     assert "noop=True" in again.stdout
+
+
+@pytest.mark.parametrize(
+    ("report", "expected_exit"),
+    [
+        # A push rejected after replays — the sync failed (review fix).
+        (CycleReport(push=PushReport(committed=True, pushed=False, retries=2)), 2),
+        # The judge pass failed.
+        (CycleReport(judge_status="failed"), 2),
+        # Palace files were quarantined as invalid.
+        (CycleReport(pull=PullReport(skipped_invalid=1)), 2),
+        # A converged cycle — the empty plan is a success.
+        (CycleReport(push=PushReport(noop=True)), 0),
+        # Strays only, dropped — nothing was rejected, success.
+        (CycleReport(push=PushReport(acknowledged=2)), 0),
+        # A dry-run planned everything and ran nothing, success.
+        (CycleReport(dry_run=True, planned_changes=3), 0),
+    ],
+)
+def test_sync_exit_code_follows_the_report(
+    work_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    report: CycleReport,
+    expected_exit: int,
+) -> None:
+    """The one-shot sync exits 2 exactly when the report says the sync
+    failed (review fix): a push rejected after replays, a failed judge
+    pass, or quarantined palace files.  Scripts/CI can now detect a
+    failed sync; a converged cycle stays exit 0."""
+
+    async def _fake_cycle(*args: object, **kwargs: object) -> CycleReport:
+        return report
+
+    monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+    result = runner.invoke(
+        app,
+        ["sync", "work", "--db", str(tmp_path / "db"), "--provider", "fake"],
+    )
+    assert result.exit_code == expected_exit, result.stdout + result.stderr
