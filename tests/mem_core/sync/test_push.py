@@ -1465,6 +1465,106 @@ def test_replay_after_reset_rewrites_the_tombstone(tmp_path: Path) -> None:
     assert asyncio.run(outbox.pending_count()) == 0
 
 
+@_NEEDS_GIT
+def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None:
+    """The wedge the stale-index replay used to leave (review fix):
+    the remote relocates the memory file between our pull and our
+    push, the push is rejected, and the replay rebuilds the plan
+    against the post-reset tree — the file lands where the remote
+    actually holds it, not as a duplicate at the stale path."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    a = _memory("rebuild replay a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    stale_path = layout.memory_path(
+        project=a.project,
+        category=None,
+        subcategory=None,
+        topic=a.topic_id,
+        text=a.content,
+        memory_id=a.memory_id,
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert stale_path in remote_files.splitlines()
+
+    # The remote relocates the file while our checkout sits at the
+    # old tip — a rename inside the same wing (the palace namespace
+    # jail fixes the path shape, so the move stays in-directory).
+    _git("-C", str(seed), "pull", "-q", "origin", "main")
+    new_path = stale_path.rsplit("/", 1)[0] + "/relocated.md"
+    _git("-C", str(seed), "mv", stale_path, new_path)
+    _git("-C", str(seed), "commit", "-m", "relocate the memory file")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    # A fresh upsert row keeps the next push non-empty; the push is
+    # rejected (the remote moved) and the replay rebuilds.
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert second.pushed is True
+    assert second.retries == 1
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    # The file lands at its relocated path only — the stale plan's
+    # path would have planted a second copy of the same memory id.
+    assert remote_files.splitlines() == [new_path]
+    head_files = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
+    assert head_files.splitlines() == [new_path]
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_a_second_delete_of_a_tombstoned_memory_is_not_rechurned(
+    tmp_path: Path,
+) -> None:
+    """The tombstone echo (review fix): a delete row recorded after
+    the remote already holds the tombstone keeps the remote's
+    ``deleted_at`` — the tombstone bytes stay identical, the apply
+    skips the write, no new commit churns the palace, and the row is
+    acknowledged."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("echo a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+
+    # The forget: the tombstone lands on the remote under its first
+    # delete time.
+    asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
+    deleted_at = asyncio.run(outbox.pending(["p1"]))[0].updated_at
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.pushed is True
+    tombstone_file = checkout / "tombstones" / f"{a.memory_id}.json"
+    original = tombstone_file.read_bytes()
+    assert codec.decode_tombstone(original)["deleted_at"] == deleted_at
+
+    # A second delete row — a pull-side forget echoes a newer row
+    # timestamp; the remote tombstone must not be rewritten under it.
+    asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
+    third = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert third.pushed is True
+    assert third.committed is False  # byte-identical: nothing to commit
+    assert third.tombstones_written == 0
+    assert third.tombstones_skipped == 1
+    assert tombstone_file.read_bytes() == original  # the remote's time survives
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
 # ---------------------------------------------------------------------------
 # The real-store forget flows (reviewer fix) — forget deletes the store
 # row; the re-save lands an upsert row
@@ -1733,6 +1833,34 @@ def test_secret_in_source_uri_held_only_when_shared_verbatim() -> None:
     minimised = _plan([], [mem_clean], source_paths=False)
     assert minimised.held_ids == ()
     assert len(minimised.changes) == 1
+
+
+def test_secret_in_topic_id_is_held_via_the_record_scan() -> None:
+    """The record travels to the palace whole — a secret carried in a
+    field beyond content (here ``topic_id``, which also names the
+    drawer path) is held too, not just the content (review fix)."""
+    sneaky = _memory("a clean memory", topic_id="api_key=abcdefghijklmnopqrst")
+    plan = _plan([], [sneaky])
+    assert plan.held_ids == (sneaky.memory_id,)
+    assert plan.changes == ()
+    assert plan.ack_ids == ()
+
+
+def test_malformed_timestamp_keeps_the_delete_intent() -> None:
+    """A delete row that cannot be compared — a malformed ``created_at``
+    on the memory side or ``updated_at`` on the row side — keeps the
+    delete intent standing (the tombstone is planned) instead of
+    raising out of the plan build (review fix)."""
+    mem = _memory("stale clock")
+    bad_created = replace(mem, created_at="not-a-timestamp")
+    plan = _plan([_row(bad_created.memory_id, op="delete")], [bad_created])
+    assert len(plan.tombstones) == 1
+    assert plan.tombstones[0].memory_id == bad_created.memory_id
+
+    bad_updated = replace(_row(mem.memory_id, op="delete"), updated_at="garbage")
+    plan = _plan([bad_updated], [mem])
+    assert len(plan.tombstones) == 1
+    assert plan.tombstones[0].memory_id == mem.memory_id
 
 
 def test_resurrected_secret_memory_is_held_too() -> None:
