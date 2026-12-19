@@ -70,6 +70,20 @@ _POSITIVES: list[tuple[str, str]] = [
     ('config has api_key = "abc123def456ghi789"', "secret_assignment"),
     ("password: hunter2hunter2hunter2", "secret_assignment"),
     ("TOKEN=SuPerSeCrEtVaLuE123", "secret_assignment"),
+    # Vendor-qualified assignment names (review fix: the old bare-keyword
+    # ``\b`` anchors missed every one of these).
+    (
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI0123456789abcdef",
+        "secret_assignment",
+    ),
+    ("SECRET_KEY=abcdefghijklmnopqrstuvwxyz012345", "secret_assignment"),
+    ("API_TOKEN=abcdef0123456789abcdef", "secret_assignment"),
+    ("AUTH_TOKEN=abcdef0123456789abcdef", "secret_assignment"),
+    # A base64 value's ``=`` padding belongs to the captured value.
+    ("base64token=QUJDREVGR0hJSktMTU5PUFFSU1ZVWy05OA==", "secret_assignment"),
+    # A real value merely containing a placeholder word still holds
+    # (the substring rule used to exclude it — review fix).
+    ("api_key=myexamplekey12345678", "secret_assignment"),
     (
         "db postgres://admin:hunter2secret@db.internal:5432/mem",
         "uri_userinfo_password",
@@ -107,6 +121,9 @@ _NEGATIVES: list[str] = [
     "https://admin:CHANGEME@db.internal",
     # Ordinary prose that mentions credential words.
     "meeting notes: rotate the api key and review the token policy",
+    # Prose that looks like an assignment but carries no value.
+    "my token is not a secret here",
+    "the answer is 42",
 ]
 
 
@@ -156,3 +173,23 @@ def test_scan_is_pure(text: str) -> None:
     first = guard.scan(text)
     assert guard.scan(text) == first
     assert set(first) <= _PATTERN_NAMES
+
+
+# ---------------------------------------------------------------------------
+# Placeholder adjacency — the docs example beside a real key (review fix)
+# ---------------------------------------------------------------------------
+
+
+def test_real_key_beside_the_doc_example_still_fires() -> None:
+    """A real key embedded in text that also carries the documentation
+    example is found: the aws rule carries no placeholder check, and
+    the known-example exclusion is exact-value, never adjacency."""
+    text = "compare AKIAIOSFODNN7EXAMPLE with AKIAZQ9LMNO3PLM456AB done"
+    assert guard.scan(text) == ("aws_access_key",)
+
+
+def test_doc_example_alone_never_fires() -> None:
+    """The documentation example is excluded on its own and when it is
+    the value of an assignment — the exclusion is exact-value only."""
+    assert guard.scan("key AKIAIOSFODNN7EXAMPLE is the documentation example") == ()
+    assert guard.scan("api_key=AKIAIOSFODNN7EXAMPLE") == ()

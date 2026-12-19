@@ -264,7 +264,7 @@ class RelationalStore:
     # -- Outbox call sites (palaces plan §3.1.1) ----------------------------
 
     async def _record_outbox(self, memory_id: str, project: str, op: OutboxOp) -> None:
-        """Record a pending sync event; failures never block the write.
+        """Record a pending sync event; upsert failures never block.
 
         The outbox is optional: with no outbox injected this is a no-op
         and store behavior is unchanged.  A failing :meth:`Outbox.record`
@@ -272,6 +272,14 @@ class RelationalStore:
         the caller proceeds with the memory write regardless.  A stray
         or missing outbox row is allowed by plan §3.1; an unrecorded
         memory write never is.
+
+        The exception is ``op="delete"`` (review fix): the delete row IS
+        the forget intent.  Swallowing its failure leaves the memory
+        gone locally while its palace file stays forever — no tombstone,
+        no propagation, other members keep the content.  Delete-record
+        failures therefore PROPAGATE, before any store mutation: the
+        memory survives to be forgotten again once the outbox is
+        healthy.
 
         Args:
             memory_id: The memory whose state changed.
@@ -283,6 +291,11 @@ class RelationalStore:
         try:
             await self._outbox.record(memory_id, project, op)
         except Exception:
+            if op == "delete":
+                # The delete row is the forget intent — fail closed
+                # (review fix); the store is untouched at this point
+                # (the record runs before any removal).
+                raise
             _LOG.warning(
                 "outbox record failed for memory_id=%s; memory write continues",
                 memory_id,
@@ -994,11 +1007,11 @@ class RelationalStore:
         Ordering (plan §3.8 and §3.1.1):
 
         1. The outbox ``"delete"`` row is recorded **before anything is
-           removed** — best-effort, following the :meth:`_record_outbox`
-           convention: a failing record is logged (id only) and never
-           blocks the forget.  Recording coalesces with a pending
-           ``"upsert"`` row for the same id (one row per id, op
-           refreshed in place).
+           removed** — and the delete row IS the forget intent (review
+           fix): a failing record PROPAGATES before any removal, so the
+           memory is never gone locally while its palace file stays
+           forever.  Recording coalesces with a pending ``"upsert"`` row
+           for the same id (one row per id, op refreshed in place).
         2. The injected vector adapter's
            :meth:`~mem_core.ports.VectorIndex.remove` runs next —
            removal precedes the store delete.  For vec0/Lance the

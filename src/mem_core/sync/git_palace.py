@@ -13,7 +13,8 @@ itself is configured with.
 
 The transport owns the remote side of the checkout only — ``open`` clones
 when the checkout is absent, ``fetch_fast_forward`` updates it by
-fast-forward when it is present, ``changed_paths`` reports what moved
+fast-forward (raising :class:`DivergedError` when the checkout diverged),
+``changed_paths`` reports what moved
 since a synced commit and ``push`` reports a rejection as a false return.
 Staging, committing and the work-tree plan are the push engine's job
 (segment 3.8); the pre-git ``Exchange.sync`` stub in ``mem_core.exchange``
@@ -29,6 +30,8 @@ content.
 from __future__ import annotations
 
 import asyncio
+import re
+import shutil
 from pathlib import Path
 
 from mem_core.config import PalaceConfig
@@ -63,6 +66,19 @@ class GitTimeoutError(PalaceTransportError):
     """A git command ran past the transport timeout and was killed."""
 
 
+class DivergedError(PalaceTransportError):
+    """The checkout diverged from the remote branch — fast-forward refused.
+
+    Raised by :meth:`GitPalaceTransport.fetch_fast_forward` when
+    ``merge --ff-only`` refuses because the checkout carries local
+    commits the remote does not have (typically an unpushed crash
+    leftover).  The engine recovers by taking the remote tree (fetch +
+    ``reset --hard``) and retrying — the same recovery the push replay
+    uses for a rejection — because every local write is an idempotent
+    upsert the pure plan re-derives from the store.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -87,17 +103,46 @@ rejection output — the ``! [rejected] …`` ref line and the "Updates were
 rejected because …" hint.
 """
 
+_DIVERGENCE_MARKERS = ("not possible to fast-forward",)
+"""stderr markers that turn a failing ``git merge --ff-only`` into a
+:class:`DivergedError`.
+
+git's merge failure output for a diverged checkout is "fatal: Not
+possible to fast-forward, aborting."; other merge failures (a dirty
+worktree, unrelated histories) stay :class:`GitCommandError` — only the
+ divergence is recoverable by taking the remote tree.
+"""
+
 
 # ---------------------------------------------------------------------------
 # Output parsing
 # ---------------------------------------------------------------------------
 
 
+# Review fix: git echoes the remote URL in failure messages ("fatal:
+# unable to access 'https://user:token@host/palace.git/': ..."), and
+# the loop logs every palace failure's message — a token-bearing
+# remote would leak it into the logs.  Redact the whole userinfo;
+# scheme, host and path stay for debugging.
+_USERINFO_IN_URL = re.compile(r"://[^/\s@]*@")
+
+
+def _redact_url_userinfo(text: str) -> str:
+    """Replace URL userinfo (``user:token@``) with ``[redacted]@``."""
+    return _USERINFO_IN_URL.sub("://[redacted]@", text)
+
+
 def _stderr_tail(stderr: str) -> str:
-    """Return the last ``_STDERR_TAIL_CHARS`` characters of *stderr*."""
-    if len(stderr) <= _STDERR_TAIL_CHARS:
-        return stderr
-    return "…" + stderr[-_STDERR_TAIL_CHARS:]
+    """Return the last ``_STDERR_TAIL_CHARS`` characters of *stderr*.
+
+    URL userinfo is redacted BEFORE truncation (review fix — see
+    :data:`_USERINFO_IN_URL`): a tail cut that drops the ``://``
+    prefix must never expose a partial token.
+    """
+    redacted = _redact_url_userinfo(stderr)
+    if len(redacted) <= _STDERR_TAIL_CHARS:
+        return redacted
+    return "…" + redacted[-_STDERR_TAIL_CHARS:]
 
 
 def _parse_name_status(output: str) -> list[tuple[str, str]]:
@@ -130,6 +175,12 @@ def _is_rejection(stderr: str) -> bool:
     """True when *stderr* shows git refused the push as non-fast-forward."""
     lowered = stderr.lower()
     return any(marker in lowered for marker in _REJECTION_MARKERS)
+
+
+def _is_diverged(stderr: str) -> bool:
+    """True when *stderr* shows ``merge --ff-only`` refused a diverged checkout."""
+    lowered = stderr.lower()
+    return any(marker in lowered for marker in _DIVERGENCE_MARKERS)
 
 
 # ---------------------------------------------------------------------------
@@ -191,9 +242,19 @@ class GitPalaceTransport:
         fast-forwards the unborn branch onto the remote's branch; the
         local branch name never matters because every push uses the
         explicit ``HEAD:refs/heads/<branch>`` refspec.
+
+        A ``.git``-less, non-empty checkout is removed before cloning
+        (review fix): a clone killed mid-way used to leave such debris
+        behind, and ``git clone`` refuses a non-empty target — every
+        later clone would fail forever.  The checkout location is
+        sync-owned (plan §3.8: the CLI pre-creates the directory), so
+        debris there can only come from a failed clone; a ``.git``
+        checkout is never touched.
         """
         if (self._checkout / ".git").exists():
             return
+        if self._checkout.exists() and any(self._checkout.iterdir()):
+            shutil.rmtree(self._checkout)
         await self._run("clone", ["clone", self._remote, str(self._checkout)])
 
     async def fetch_fast_forward(self) -> None:
@@ -202,9 +263,10 @@ class GitPalaceTransport:
         The fetch uses an explicit refspec that mirrors the remote branch
         into ``refs/remotes/origin/<branch>`` (force-updated, like a
         remote-tracking ref), then a single ``merge --ff-only`` performs
-        the atomic fast-forward: a diverged checkout fails here instead
-        of silently merging — the sync cycle's conflict rule (plan §3.4)
-        takes it from there.
+        the atomic fast-forward: a diverged checkout raises
+        :class:`DivergedError` instead of silently merging — the sync
+        engine recovers by taking the remote tree (the push replay's
+        ``reset --hard`` recovery) and retrying the pull (plan §3.4).
         """
         tracking = f"refs/remotes/origin/{self._branch}"
         await self._run(
@@ -218,7 +280,18 @@ class GitPalaceTransport:
                 ]
             ),
         )
-        await self._run("merge", self._checkout_argv(["merge", "--ff-only", tracking]))
+        returncode, _stdout, stderr = await self._spawn(
+            "merge", self._checkout_argv(["merge", "--ff-only", tracking])
+        )
+        if returncode != 0:
+            if _is_diverged(stderr):
+                raise DivergedError(
+                    f"checkout diverged from origin/{self._branch} — "
+                    f"merge --ff-only refused (exit {returncode})"
+                )
+            raise GitCommandError(
+                f"git merge failed (exit {returncode}): {_stderr_tail(stderr)}"
+            )
 
     async def changed_paths(self, since: str | None) -> list[tuple[str, str]]:
         """List ``(status, path)`` for everything changed since *since*.

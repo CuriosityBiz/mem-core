@@ -21,6 +21,8 @@ from mem_cli.cli import _build_provider
 from mem_core.config import PalaceConfig
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.engine import CycleReport
+from mem_core.sync.pull import PullReport
+from mem_core.sync.push import PushReport
 from mem_core.sync.state import SyncState
 from mem_core.sync.state import save as save_sync_state
 
@@ -891,10 +893,11 @@ def test_sync_status_shows_state(
 
 
 @_NEEDS_GIT
-def test_sync_dry_run_clones_and_plans(
+def test_sync_dry_run_errors_on_an_absent_checkout(
     work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--dry-run clones through the CLI's convention and writes nothing."""
+    """--dry-run never clones (review fix): an absent checkout is a
+    precondition error — exit 1 with the message, nothing materialised."""
     remote = _init_bare_remote(work_settings)
     _seed_empty_commit(remote, tmp_path)
     checkout = tmp_path / "checkout"
@@ -912,9 +915,39 @@ def test_sync_dry_run_clones_and_plans(
             "fake",
         ],
     )
+    assert result.exit_code == 1
+    assert "dry-run requires an existing checkout" in result.stderr
+    assert not (checkout / ".git").exists()  # nothing was cloned
+
+
+@_NEEDS_GIT
+def test_sync_dry_run_plans_against_an_existing_checkout(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--dry-run refreshes an existing clone and plans, writing nothing."""
+    remote = _init_bare_remote(work_settings)
+    _seed_empty_commit(remote, tmp_path)
+    checkout = tmp_path / "checkout"
+    _git("clone", "-q", str(remote), str(checkout))
+    _git("-C", str(checkout), "config", "user.email", "t@example.invalid")
+    _git("-C", str(checkout), "config", "user.name", "t")
+    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+
+    result = runner.invoke(
+        app,
+        [
+            "sync",
+            "work",
+            "--dry-run",
+            "--db",
+            str(tmp_path / "mem-core.db"),
+            "--provider",
+            "fake",
+        ],
+    )
     assert result.exit_code == 0, result.stdout + result.stderr
     assert "dry-run: planned_changes=" in result.stdout
-    assert (checkout / ".git").exists()  # the CLI's convention cloned it
+    assert (checkout / ".git").exists()
     # Dry-run writes no state (the state file is a checkout sibling).
     assert not (tmp_path / "checkout.sync.json").exists()
 
@@ -964,3 +997,46 @@ def test_sync_push_e2e(
     )
     assert again.exit_code == 0, again.stdout + again.stderr
     assert "noop=True" in again.stdout
+
+
+@pytest.mark.parametrize(
+    ("report", "expected_exit"),
+    [
+        # A push rejected after replays — the sync failed (review fix).
+        (CycleReport(push=PushReport(committed=True, pushed=False, retries=2)), 2),
+        # The judge pass failed.
+        (CycleReport(judge_status="failed"), 2),
+        # Palace files were quarantined as invalid.
+        (CycleReport(pull=PullReport(skipped_invalid=1)), 2),
+        # A converged cycle — the empty plan is a success.
+        (CycleReport(push=PushReport(noop=True)), 0),
+        # Strays only, dropped — nothing was rejected, success.
+        (CycleReport(push=PushReport(acknowledged=2)), 0),
+        # A dry-run planned everything and ran nothing, success.
+        (CycleReport(dry_run=True, planned_changes=3), 0),
+    ],
+)
+def test_sync_exit_code_follows_the_report(
+    work_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    report: CycleReport,
+    expected_exit: int,
+) -> None:
+    """The one-shot sync exits 2 exactly when the report says the sync
+    failed (review fix): a push rejected after replays, a failed judge
+    pass, or quarantined palace files.  Scripts/CI can now detect a
+    failed sync; a converged cycle stays exit 0."""
+
+    async def _fake_cycle(*args: object, **kwargs: object) -> CycleReport:
+        return report
+
+    monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+    result = runner.invoke(
+        app,
+        ["sync", "work", "--db", str(tmp_path / "db"), "--provider", "fake"],
+    )
+    assert result.exit_code == expected_exit, result.stdout + result.stderr

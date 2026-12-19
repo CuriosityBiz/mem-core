@@ -63,12 +63,15 @@ Cycle decisions, recorded for the review:
   a scoped re-check then skips the commit when the palace namespace
   itself is unchanged (the tree is dirty only from foreign files).
 * **Replay** — on a rejection the engine fetches and resets onto the
-  remote tree with **its own** git plumbing, then re-applies the *same*
-  plan object: every local write is an idempotent upsert the pure plan
-  re-derives from the store, so no three-way merge is needed (§3.4:4).
+  remote tree with **its own** git plumbing, then rebuilds the plan
+  against the post-reset tree and re-applies it: every local write is
+  an idempotent upsert the pure plan re-derives from the store, so no
+  three-way merge is needed (§3.4:4).  A stale plan — built against the
+  pre-fetch index — would duplicate a file the remote relocated, so
+  the rebuild is part of the replay, not an optimisation.
   ``reset --hard`` wipes the tombstone files the first apply committed
   (they are not on the remote tip), so the replay re-applies the
-  tombstone writes from the same plan object too — the plan carries the
+  tombstone writes from the rebuilt plan too — the plan carries the
   encoded bytes, so the re-write is byte-identical.
   ``transport.fetch_fast_forward`` is deliberately not used there — it
   refuses a diverged checkout, and divergence is exactly what a
@@ -115,12 +118,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -157,6 +161,7 @@ class PushStore(Protocol):
 
     Required methods:
         list_memories: Return all memories.
+        forget: Permanently delete one memory and record its delete row.
     """
 
     async def list_memories(self) -> list[Memory]:
@@ -164,6 +169,18 @@ class PushStore(Protocol):
 
         Returns:
             List of :class:`~mem_core.types.Memory` records.
+        """
+        ...
+
+    async def forget(self, memory_id: str) -> None:
+        """Permanently delete one memory (plan §3.8 ordering).
+
+        The push engine calls it for tombstone-superseded ids (review
+        fix): the local copy is stale and the remote delete stands —
+        the forget removes the memory and records its delete row,
+        which coalesces with the dropped upsert row and re-propagates
+        the intent aligned, without churn.  ``RelationalStore``
+        satisfies it structurally.
         """
         ...
 
@@ -180,7 +197,8 @@ class TombstoneWrite:
     The push engine writes these directly (the file layer's plan jail
     accepts only memory-file and occurrence paths, and palace.py is
     out of segment 3.16's scope), and the replay re-applies them from
-    the same plan object after a ``reset --hard`` wiped them.
+    the plan rebuilt on the post-reset tree after a ``reset --hard``
+    wiped them.
 
     Attributes:
         memory_id: The id the tombstone records.
@@ -233,6 +251,13 @@ class PushPlan:
             planned for them and their outbox rows stay pending.  Ids
             only, never content; the ``allow_holdbacks`` override lets
             the user push them deliberately.
+        stale_ids: Upsert ids dropped because a tombstone at HEAD
+            supersedes the local copy (review fix — the resurrection
+            hole): no change is planned and no tombstone removal is
+            scheduled, and the push engine forgets them locally — the
+            forget's delete row (coalescing with the dropped upsert
+            row) re-propagates the delete intent aligned, without
+            churn.  Ids only, never content.
         fully_exported_projects: The push-set projects for which the
             palace holds (once this plan is applied) every memory of
             the project — the projects already exported in full, to
@@ -245,6 +270,7 @@ class PushPlan:
     ack_ids: tuple[str, ...] = ()
     stray_ids: tuple[str, ...] = ()
     held_ids: tuple[str, ...] = ()
+    stale_ids: tuple[str, ...] = ()
     fully_exported_projects: tuple[str, ...] = ()
 
 
@@ -360,18 +386,39 @@ def _change_for(
 def _holds_secret(mem: Memory, *, source_paths: bool) -> bool:
     """Whether the export guard holds *mem* back from a push (3.21).
 
-    Scans the memory's verbatim content and — when provenance is
-    shared verbatim (``source_paths=True``) — its ``source_uri``: a
-    ``scheme://user:password@`` URI would otherwise leave the machine
-    unscanned.  With provenance minimised to its basename the URI
-    never leaves, so it is not scanned.  Returns a boolean only: the
-    guard's pattern names never reach the plan, the report or the
+    Scans the memory's verbatim content and the record as it leaves —
+    the serialized :func:`~mem_core.exchange.build_memory_record`
+    output, minimised exactly the way the file layer will write it —
+    plus the derived file path: the record's fields beyond content
+    (topic, category, provenance observer) and the file name (a slug
+    of the opening words) reach the palace unscanned otherwise, and a
+    ``scheme://user:password@`` ``source_uri`` would leak unscanned
+    when provenance is shared verbatim (``source_paths=True``); when
+    it is minimised to its basename the URI never leaves, so the
+    minimised record is what gets scanned.  Returns a boolean only:
+    the guard's pattern names never reach the plan, the report or the
     logs — holds are reported by memory id alone (design.md §13.6,
     AGENT.md security rules).
     """
     if guard.scan(mem.content):
         return True
-    return bool(source_paths and mem.source_uri and guard.scan(mem.source_uri))
+    record = build_memory_record(mem)
+    if not source_paths:
+        record = _minimise_source(record)
+    if guard.scan(json.dumps(record, ensure_ascii=False)):
+        return True
+    return bool(
+        guard.scan(
+            layout.memory_path(
+                project=mem.project,
+                category=mem.category,
+                subcategory=mem.subcategory,
+                topic=mem.topic_id,
+                text=mem.content,
+                memory_id=mem.memory_id,
+            )
+        )
+    )
 
 
 def _hold(held_ids: list[str], held_set: set[str], memory_id: str) -> None:
@@ -379,6 +426,18 @@ def _hold(held_ids: list[str], held_set: set[str], memory_id: str) -> None:
     if memory_id not in held_set:
         held_set.add(memory_id)
         held_ids.append(memory_id)
+
+
+def _mark_stale(stale_ids: list[str], stale_set: set[str], memory_id: str) -> None:
+    """Record a tombstone-superseded id — deduplicated, first-seen order.
+
+    The row branch and the backfill can both reach one id (a stale
+    memory that also sits in the backfill); the set keeps ``stale_ids``
+    duplicate-free so the cycle forgets each id exactly once.
+    """
+    if memory_id not in stale_set:
+        stale_set.add(memory_id)
+        stale_ids.append(memory_id)
 
 
 TOMBSTONES_ROOT = "tombstones"
@@ -421,6 +480,93 @@ def tombstone_path(memory_id: str) -> str:
     return f"{TOMBSTONES_ROOT}/{memory_id}.json"
 
 
+def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
+    """The staging roots of *plan* — the wings it writes, plus the
+    tombstones root when the plan writes tombstones or the checkout
+    holds one to clean.
+
+    A plain upsert plans its tombstone removal unconditionally
+    (idempotent), but the root joins the staging list only when a
+    tombstone directory exists — ``git add`` refuses a pathspec that
+    matches nothing, and the removal no-ops without one.
+    """
+    return sorted(
+        {change.path.split("/", 1)[0] for change in plan.changes}
+        | (
+            {TOMBSTONES_ROOT}
+            if plan.tombstones or (checkout / TOMBSTONES_ROOT).is_dir()
+            else set()
+        )
+    )
+
+
+def _align_tombstones(checkout: Path, plan: PushPlan) -> PushPlan:
+    """Keep the checkout tree's ``deleted_at`` for tombstones it holds.
+
+    A pull-side forget of a remote tombstone records a delete row whose
+    ``updated_at`` is newer than the tombstone's original ``deleted_at``
+    — re-pushing it under the new timestamp would rewrite the tombstone
+    bytes, churn a commit and echo the delete across every member
+    (review fix).  When the checkout already holds a decodable
+    tombstone for the id, the plan carries its ``deleted_at`` instead:
+    the write is then byte-identical, the apply skips it, and the delete
+    intent — already on the remote — is not re-propagated.  A corrupt
+    or missing tombstone keeps the plan's own bytes (the write repairs
+    it).
+    """
+    if not plan.tombstones:
+        return plan
+    aligned: list[TombstoneWrite] = []
+    for tombstone in plan.tombstones:
+        data = tombstone.data
+        try:
+            existing = codec.decode_tombstone((checkout / tombstone.path).read_bytes())
+        except OSError, PalaceFormatError:
+            pass
+        else:
+            if existing["memory_id"] == tombstone.memory_id:
+                data = codec.encode_tombstone(
+                    tombstone.memory_id, existing["deleted_at"]
+                )
+        aligned.append(
+            tombstone if data == tombstone.data else replace(tombstone, data=data)
+        )
+    return replace(plan, tombstones=tuple(aligned))
+
+
+def _read_tombstones(checkout: Path) -> dict[str, str]:
+    """Read the checkout's tombstones: memory id → ``deleted_at``.
+
+    Review fix (the resurrection hole — push L1095): the plan must
+    know the remote delete state to tell a genuine re-save from a
+    stale local copy.  One ``tombstones/`` directory scan covers every
+    upsert id about to be planned (and the backfill).  A file that
+    does not decode — or decodes with a mismatched ``memory_id`` —
+    maps to the empty string: its timestamp is incomparable, and an
+    incomparable tombstone stands (never resurrect on doubt — the
+    review rule).  IO happens here; the pure builder applies the rule.
+
+    Returns:
+        Id → ``deleted_at`` for every tombstone file at the checkout;
+        the empty string marks an undecodable or mismatched file.
+    """
+    root = checkout / TOMBSTONES_ROOT
+    if not root.is_dir():
+        return {}
+    result: dict[str, str] = {}
+    for path in sorted(root.glob("*.json")):
+        memory_id = path.stem
+        try:
+            decoded = codec.decode_tombstone(path.read_bytes())
+        except OSError, PalaceFormatError:
+            result[memory_id] = ""
+            continue
+        result[memory_id] = (
+            decoded["deleted_at"] if decoded["memory_id"] == memory_id else ""
+        )
+    return result
+
+
 def _memory_postdates_delete(mem: Memory, row: OutboxRow) -> bool:
     """True when the stored memory was saved after the delete event.
 
@@ -432,10 +578,52 @@ def _memory_postdates_delete(mem: Memory, row: OutboxRow) -> bool:
     are parsed with :meth:`datetime.fromisoformat` — the store and the
     outbox write UTC ISO-8601 — never string-compared (offsets would
     lie).
+
+    A malformed timestamp on either side cannot be compared: the delete
+    intent is treated as standing (the tombstone propagates — the
+    re-save re-plans through its own upsert row) and the id is logged
+    (review fix: :meth:`datetime.fromisoformat` used to raise and fail
+    the whole plan build).
     """
-    created = datetime.fromisoformat(mem.created_at)
-    deleted_at = datetime.fromisoformat(row.updated_at)
+    try:
+        created = datetime.fromisoformat(mem.created_at)
+        deleted_at = datetime.fromisoformat(row.updated_at)
+    except ValueError:
+        _LOG.warning(
+            "push: malformed timestamp for memory %s — delete intent stands",
+            row.memory_id,
+        )
+        return False
     return created > deleted_at
+
+
+def _superseded_by_tombstone(mem: Memory, tombstones: Mapping[str, str]) -> bool:
+    """True when a tombstone at HEAD wins over the local memory copy.
+
+    The upsert-side mirror of :func:`_memory_postdates_delete` (review
+    fix — the resurrection hole): the checkout holds a tombstone for
+    the id and the local ``created_at`` neither postdates its
+    ``deleted_at`` nor is comparable with it (malformed timestamps on
+    either side, including the undecodable-file sentinel ``""``) —
+    the local copy predates the remote delete, and pushing it would
+    resurrect a deleted memory (the file written beside — or after —
+    the tombstone's removal).  A strictly newer ``created_at`` is a
+    genuine re-save: the upsert stands and the tombstone removal
+    planned alongside it clears the residue (§3.8 recovery).
+    """
+    deleted_at = tombstones.get(mem.memory_id)
+    if deleted_at is None:
+        return False
+    try:
+        created = datetime.fromisoformat(mem.created_at)
+        deleted = datetime.fromisoformat(deleted_at)
+    except ValueError:
+        _LOG.warning(
+            "push: malformed timestamp for memory %s — remote tombstone stands",
+            mem.memory_id,
+        )
+        return True
+    return created <= deleted
 
 
 # ---------------------------------------------------------------------------
@@ -451,6 +639,7 @@ def build_plan(
     push_projects: Sequence[str],
     source_paths: bool,
     allow_holdbacks: bool = False,
+    tombstones_at_head: Mapping[str, str] | None = None,
 ) -> PushPlan:
     """Build the push plan from fetched inputs — pure, no I/O.
 
@@ -467,6 +656,11 @@ def build_plan(
             (``True``) or minimised to its basename (``False``).
         allow_holdbacks: Override — when ``True`` the export guard is
             skipped and every memory is planned (segment 3.21).
+        tombstones_at_head: The checkout's tombstone state (id →
+            ``deleted_at``, :func:`_read_tombstones`) — ``None`` or
+            empty means no tombstone knowledge, and the staleness rule
+            cannot fire (review fix: the IO wrapper reads it; this
+            builder stays pure).
 
     Returns:
         The :class:`PushPlan`.  An ``upsert`` row becomes a file change
@@ -474,7 +668,12 @@ def build_plan(
         set — and it plans the id's tombstone removal alongside the
         change (idempotent: a missing tombstone is a no-op), so a
         re-save after a pushed forget re-propagates instead of being
-        excluded by a fresh member's first-pull tombstone pass.  A
+        excluded by a fresh member's first-pull tombstone pass.  An
+        upsert whose id carries a tombstone at HEAD that the local
+        ``created_at`` neither postdates nor can be compared with is
+        **dropped** instead (review fix — the resurrection hole): its
+        id lands in :attr:`PushPlan.stale_ids` for the cycle to forget
+        locally, and the tombstone stays in place.  A
         ``delete`` row whose project is in the push set carries the
         deletion intent (segment 3.16): the indexed file (when the
         palace holds one) is planned REMOVE **regardless of whether
@@ -500,6 +699,7 @@ def build_plan(
     """
     push_set = set(push_projects)
     mem_by_id = {mem.memory_id: mem for mem in memories}
+    ts_by_id = tombstones_at_head or {}
 
     changes: list[MemoryFileChange] = []
     tombstones: list[TombstoneWrite] = []
@@ -510,6 +710,8 @@ def build_plan(
     resolved_rows: set[str] = set()
     held_ids: list[str] = []
     held_set: set[str] = set()
+    stale_ids: list[str] = []
+    stale_set: set[str] = set()
 
     for row in rows:
         if row.memory_id in resolved_rows:
@@ -521,7 +723,22 @@ def build_plan(
         mem = mem_by_id.get(row.memory_id)
         project = mem.project if mem is not None else row.project
         if row.op == "upsert" and mem is not None and project in push_set:
-            if not allow_holdbacks and _holds_secret(mem, source_paths=source_paths):
+            if _superseded_by_tombstone(mem, ts_by_id):
+                # Review fix (the resurrection hole): a tombstone at
+                # HEAD supersedes the local copy — created_at neither
+                # postdates its deleted_at nor is comparable with it.
+                # The remote delete stands: drop the upsert (no change,
+                # no tombstone removal, no ack), leave the tombstone in
+                # place, and let the push engine forget the stale local
+                # copy — its delete row coalesces with this one and
+                # re-propagates the intent aligned, without churn.
+                _mark_stale(stale_ids, stale_set, mem.memory_id)
+                _LOG.debug(
+                    "push: memory %s superseded by a remote tombstone — "
+                    "upsert dropped, local forget scheduled",
+                    mem.memory_id,
+                )
+            elif not allow_holdbacks and _holds_secret(mem, source_paths=source_paths):
                 # Held (3.21): no change, no tombstone removal, no ack
                 # — the row stays pending so a later override or a
                 # cleaned store re-plans it.  Absent from ``planned``:
@@ -543,6 +760,9 @@ def build_plan(
                 # member's first pull collects tombstone ids before
                 # importing and would otherwise exclude the file.  The
                 # removal is idempotent: a missing tombstone is a no-op.
+                # (The staleness check above keeps this off the table
+                # for a copy the remote delete supersedes — a deleted
+                # memory must not resurrect.)
                 tombstone_removals.append(tombstone_path(mem.memory_id))
                 ack_ids.append(row.memory_id)
         elif row.op == "delete" and project in push_set:
@@ -605,7 +825,24 @@ def build_plan(
     for mem in sorted(memories, key=lambda m: m.memory_id):
         if mem.project not in push_set:
             continue
-        if mem.memory_id in palace_index or mem.memory_id in planned:
+        if (
+            mem.memory_id in palace_index
+            or mem.memory_id in planned
+            or mem.memory_id in stale_set
+        ):
+            continue
+        if _superseded_by_tombstone(mem, ts_by_id):
+            # Review fix: the remote tombstone supersedes a backfill
+            # candidate too (the row branch above covers row-driven
+            # ids; this is the backfill-only variant — e.g. a memory
+            # whose row was acked before the remote delete landed):
+            # drop it and schedule the local forget.
+            _mark_stale(stale_ids, stale_set, mem.memory_id)
+            _LOG.debug(
+                "push: memory %s superseded by a remote tombstone — "
+                "backfill dropped, local forget scheduled",
+                mem.memory_id,
+            )
             continue
         if not allow_holdbacks and _holds_secret(mem, source_paths=source_paths):
             # Held (3.21): the backfill skips it — absent from
@@ -639,6 +876,7 @@ def build_plan(
         ack_ids=tuple(ack_ids),
         stray_ids=tuple(stray_ids),
         held_ids=tuple(held_ids),
+        stale_ids=tuple(stale_ids),
         fully_exported_projects=fully_exported,
     )
 
@@ -656,6 +894,7 @@ async def build_push_plan(
     *,
     source_paths: bool,
     allow_holdbacks: bool = False,
+    checkout: Path | None = None,
 ) -> PushPlan:
     """Fetch the plan inputs and build the push plan (plan §3.4:3).
 
@@ -663,8 +902,11 @@ async def build_push_plan(
     memory from the store, and the palace index from the checkout (the
     sync-class :class:`~mem_core.sync.palace.PalaceFiles` call runs via
     :func:`asyncio.to_thread`, palace.py:320), then delegates to
-    :func:`build_plan`.  Read-only: nothing is applied, committed,
-    pushed or acknowledged here — that is the cycle's job.
+    :func:`build_plan`.  When *checkout* is given, its ``tombstones/``
+    state is read too (review fix — the resurrection hole), so
+    :func:`build_plan` can drop tombstone-superseded upserts.  Read-only:
+    nothing is applied, committed, pushed, acknowledged or forgotten
+    here — that is the cycle's job.
 
     Args:
         store: The local memory store.
@@ -673,6 +915,11 @@ async def build_push_plan(
         palace: The palace configuration (projects and scopes).
         source_paths: Share provenance URIs verbatim or minimised.
         allow_holdbacks: Override — skip the export guard (3.21).
+        checkout: The palace checkout directory; when given, its
+            ``tombstones/`` state is read (the IO happens here — the
+            pure builder applies the staleness rule).  ``None`` skips
+            the read, and the plan then cannot know the remote delete
+            state.
 
     Returns:
         The :class:`PushPlan` for one push run.
@@ -681,6 +928,11 @@ async def build_push_plan(
     rows = await outbox.pending(push_projects)
     memories = await store.list_memories()
     index = await asyncio.to_thread(files.scan)
+    tombstones_at_head: Mapping[str, str] = {}
+    if checkout is not None:
+        # Review fix: the remote delete state is a plan input — the
+        # read happens here (IO); the pure builder applies the rule.
+        tombstones_at_head = await asyncio.to_thread(_read_tombstones, checkout)
     plan = build_plan(
         rows,
         memories,
@@ -688,15 +940,17 @@ async def build_push_plan(
         push_projects=push_projects,
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
+        tombstones_at_head=tombstones_at_head,
     )
     _LOG.debug(
         "push plan built: %d changes, %d tombstones, %d rows to ack, "
-        "%d strays, %d held",
+        "%d strays, %d held, %d stale",
         len(plan.changes),
         len(plan.tombstones),
         len(plan.ack_ids),
         len(plan.stray_ids),
         len(plan.held_ids),
+        len(plan.stale_ids),
     )
     return plan
 
@@ -735,6 +989,11 @@ class PushReport:
             (segment 3.21) — reported by id only, never content.  A
             held-only plan still reports ``noop=True`` (nothing was
             pushed) with the holds visible here instead of silently.
+        forgotten_ids: Memory ids the cycle forgot locally because a
+            tombstone at HEAD superseded them (review fix — the
+            resurrection hole): their upserts were dropped from the
+            plan and the forget's delete rows propagate the intent.
+            Ids only, never content.
         written: Files whose bytes were (re)placed by the last apply.
         skipped: Changes that were no-ops — the file already held the
             planned bytes (an idempotent replay), or a remove found
@@ -761,6 +1020,7 @@ class PushReport:
 
     noop: bool = False
     held_ids: tuple[str, ...] = ()
+    forgotten_ids: tuple[str, ...] = ()
     written: int = 0
     skipped: int = 0
     removed: int = 0
@@ -973,6 +1233,33 @@ def _apply_tombstones(checkout: Path, plan: PushPlan) -> tuple[int, int, int]:
     return (written, skipped, removed)
 
 
+async def _forget_superseded(store: PushStore, plan: PushPlan) -> tuple[str, ...]:
+    """Forget the memories *plan* dropped as tombstone-superseded.
+
+    Review fix (the resurrection hole): a stale local copy must not
+    linger — :meth:`PushStore.forget` removes it and records its
+    delete row, coalescing with the dropped upsert row, so the next
+    push propagates the delete intent with the tombstone aligned to
+    the remote's (no churn).  The forget runs regardless of the push
+    outcome: the local copy is stale either way, and leaving it would
+    re-plan the dropped upsert forever.  Ids are logged, never content.
+
+    Returns:
+        The forgotten ids, in plan order.
+    """
+    forgotten: list[str] = []
+    for stale_id in plan.stale_ids:
+        await store.forget(stale_id)
+        forgotten.append(stale_id)
+    if forgotten:
+        _LOG.warning(
+            "push: forgot %d memories superseded by remote tombstones — %s",
+            len(forgotten),
+            ", ".join(forgotten),
+        )
+    return tuple(forgotten)
+
+
 async def run_push(
     store: PushStore,
     outbox: Outbox,
@@ -996,20 +1283,30 @@ async def run_push(
     written and unlinked directly (:func:`_apply_tombstones` — the
     file layer's plan jail does not accept ``tombstones/`` paths) —
     stage and commit when the worktree differs from HEAD, push through
-    the transport, and on a rejection replay the *same* plan object on
-    the remote tree with bounded retries (:data:`MAX_REPLAY_RETRIES`,
-    then stop and report); the replay re-applies the tombstone writes
-    from the same plan after ``reset --hard`` wiped them.  Only after
+    the transport, and on a rejection rebuild the plan against the
+    remote tree and re-apply it with bounded retries
+    (:data:`MAX_REPLAY_RETRIES`, then stop and report); the replay
+    re-applies the tombstone writes from the rebuilt plan after
+    ``reset --hard`` wiped them.  Only after
     ``push()`` returns True: acknowledge the rows, read HEAD via
     ``git rev-parse``, and write the sync state —
     ``last_synced_commit`` the pushed HEAD, ``exported_projects``
     unioned with the plan's completed full exports, ``last_run``
     stamped here (the sync package's only clock read; :func:`now`
-    injects a fixed one for tests).
+    injects a fixed one for tests.  A crash between the acknowledge
+    and the state write leaves ``last_synced_commit`` stale — harmless:
+    the next pull re-reads the already-synced tree (nothing new to
+    import) and the push plan is idempotent.
 
     Stray rows are acknowledged at once — they write nothing to the
     palace and need no push.  An empty plan (no changes, no strays)
-    makes no commit, no push and no state write (§3.4).  The caller
+    makes no commit, no push and no state write (§3.4).  Upserts a
+    tombstone at HEAD supersedes (review fix — the resurrection hole)
+    are dropped from the plan by :func:`build_push_plan`, and this
+    cycle forgets those local copies (:func:`_forget_superseded`) —
+    before any noop return and on every replay rebuild, regardless of
+    the push outcome: the local copy is stale either way, and the
+    forget's delete rows re-propagate the intent aligned.  The caller
     must have opened the checkout (:meth:`PalaceTransport.open`) — the
     cycle assumes ``.git`` is present and never clones itself.
 
@@ -1040,7 +1337,13 @@ async def run_push(
         palace,
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
+        checkout=checkout,
     )
+    # A tombstone the remote already holds keeps its original
+    # ``deleted_at`` — the delete intent is propagated, not re-churned
+    # under this row's newer timestamp (see :func:`_align_tombstones`).
+    plan = _align_tombstones(checkout, plan)
+    forgotten = await _forget_superseded(store, plan)
     if plan.held_ids:
         # Ids only — never content (design.md §13.6, AGENT.md).
         _LOG.warning(
@@ -1053,7 +1356,7 @@ async def run_push(
         # A held-only plan is a noop for the palace (nothing to write,
         # commit or push) — but the holds are reported, not silent.
         _LOG.debug("push: empty plan — no commit, no push")
-        return PushReport(noop=True, held_ids=plan.held_ids)
+        return PushReport(noop=True, held_ids=plan.held_ids, forgotten_ids=forgotten)
 
     engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
     acknowledged = 0
@@ -1076,14 +1379,7 @@ async def run_push(
     # staging list only when a tombstone directory exists — ``git add``
     # refuses a pathspec that matches nothing, and the removal
     # no-ops without one.
-    roots = sorted(
-        {change.path.split("/", 1)[0] for change in plan.changes}
-        | (
-            {TOMBSTONES_ROOT}
-            if plan.tombstones or (checkout / TOMBSTONES_ROOT).is_dir()
-            else set()
-        )
-    )
+    roots = _staging_roots(plan, checkout)
     # The commit-message count includes the tombstone entries (the
     # coordinator's ruling): one per tombstone write, on top of the
     # memory-file changes.
@@ -1096,12 +1392,35 @@ async def run_push(
         retries += 1
         _LOG.debug("push: rejected — replay %d of %d", retries, MAX_REPLAY_RETRIES)
         await _take_remote_tree(engine_git, palace.branch)
+        # Rebuild the plan against the post-reset tree (review fix):
+        # the first plan was built against the pre-fetch palace index,
+        # and the reset may have moved, added or removed files — a stale
+        # plan would write a second copy of a file the remote relocated.
+        # The rebuild is pure over (rows, memories, index), so it
+        # re-derives the same work at the paths the remote actually
+        # holds; the rows are un-acked until the push lands, so the
+        # rebuild sees exactly the same inputs apart from the index.
+        plan = await build_push_plan(
+            store,
+            outbox,
+            files,
+            palace,
+            source_paths=source_paths,
+            allow_holdbacks=allow_holdbacks,
+            checkout=checkout,
+        )
+        plan = _align_tombstones(checkout, plan)
+        # The reset may have brought tombstones the first plan never
+        # saw — superseded upserts are forgotten there too.
+        forgotten += await _forget_superseded(store, plan)
         applied = await asyncio.to_thread(files.apply_plan, plan.changes)
         # ``reset --hard`` wiped the committed tombstone files — the
-        # same plan object re-writes them, byte-identically.
+        # rebuilt plan re-writes them, byte-identically.
         ts_written, ts_skipped, ts_removed = await asyncio.to_thread(
             _apply_tombstones, checkout, plan
         )
+        roots = _staging_roots(plan, checkout)
+        count = len(plan.changes) + len(plan.tombstones)
         committed = await _commit_if_dirty(engine_git, roots, count) or committed
         pushed = await transport.push()
 
@@ -1122,6 +1441,7 @@ async def run_push(
             retries=retries,
             acknowledged=acknowledged,
             held_ids=plan.held_ids,
+            forgotten_ids=forgotten,
         )
 
     head = (await engine_git.run("rev-parse", ["rev-parse", "HEAD"])).strip()
@@ -1157,4 +1477,5 @@ async def run_push(
         acknowledged=acknowledged,
         state_saved=True,
         held_ids=plan.held_ids,
+        forgotten_ids=forgotten,
     )

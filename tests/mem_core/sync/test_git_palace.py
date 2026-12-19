@@ -29,10 +29,12 @@ from mem_core.ports import PalaceTransport
 from mem_core.sync import git_palace
 from mem_core.sync.git_palace import (
     _STDERR_TAIL_CHARS,
+    DivergedError,
     GitCommandError,
     GitMissingError,
     GitPalaceTransport,
     GitTimeoutError,
+    _stderr_tail,
 )
 
 _REMOTE = "https://example.invalid/palace.git"
@@ -234,6 +236,32 @@ def test_failing_command_raises_typed_error_with_stderr_tail_only(
     assert len(message) < len(stderr)
 
 
+def test_stderr_tail_redacts_url_userinfo() -> None:
+    """Review fix: git failure messages echo the remote URL; a
+    token-bearing remote must not leak into the logs (the loop logs
+    every palace failure's message)."""
+    stderr = (
+        "fatal: unable to access "
+        "'https://alice:sekret-token@host.example/palace.git/': "
+        "The requested URL returned error: 403"
+    )
+    tail = _stderr_tail(stderr)
+    assert "sekret-token" not in tail
+    assert "alice" not in tail
+    assert "https://[redacted]@host.example/palace.git/" in tail
+    assert "returned error: 403" in tail  # the useful part survives
+
+
+def test_stderr_tail_redaction_survives_truncation() -> None:
+    """The userinfo is redacted BEFORE truncation: a tail cut that
+    drops the ``://`` prefix can never expose the token."""
+    token = "T" * 1500
+    stderr = "filler " * 1200 + f"fatal: 'https://u:{token}@h/p.git': boom"
+    tail = _stderr_tail(stderr)
+    assert token not in tail
+    assert "[redacted]@h/p.git" in tail
+
+
 def test_timeout_raises_typed_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -272,6 +300,24 @@ def test_open_is_a_noop_when_checkout_present(
     transport = _transport(tmp_path, fake)
     asyncio.run(transport.open())
     assert _invocations(log) == []
+
+
+def test_open_removes_half_cloned_debris_before_cloning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review fix: a clone killed mid-way leaves a ``.git``-less,
+    non-empty checkout that makes every later clone fail forever;
+    ``open()`` treats it as failed-clone debris (the location is
+    sync-owned) and clones into a clean directory."""
+    fake = _write_fake_git(tmp_path)
+    log = _arm(tmp_path, monkeypatch, {"clone": {"rc": 0}})
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "objects").write_text("half-downloaded")
+    transport = _transport(tmp_path, fake)
+    asyncio.run(transport.open())
+    assert _invocations(log) == [["clone", _REMOTE, str(checkout)]]
+    assert not (checkout / "objects").exists()  # the debris is gone
 
 
 # ---------------------------------------------------------------------------
@@ -345,10 +391,12 @@ def test_fetch_fast_forward_failure_raises_typed_error(
     assert "couldn't find remote ref" in str(excinfo.value)
 
 
-def test_diverged_merge_fails_instead_of_silently_merging(
+def test_diverged_merge_raises_typed_diverged_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A non-zero ``merge --ff-only`` (diverged checkout) raises, never merges."""
+    """A non-zero ``merge --ff-only`` on a diverged checkout raises the
+    typed :class:`DivergedError` (the engine's recovery trigger), never
+    merges."""
     fake = _write_fake_git(tmp_path)
     _arm(
         tmp_path,
@@ -362,9 +410,33 @@ def test_diverged_merge_fails_instead_of_silently_merging(
         },
     )
     transport = _transport(tmp_path, fake)
+    with pytest.raises(DivergedError) as excinfo:
+        asyncio.run(transport.fetch_fast_forward())
+    assert "diverged" in str(excinfo.value)
+
+
+def test_other_merge_failure_stays_a_command_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A merge failure without a divergence marker (a dirty worktree)
+    stays a :class:`GitCommandError` — only divergence is recoverable
+    by taking the remote tree."""
+    fake = _write_fake_git(tmp_path)
+    _arm(
+        tmp_path,
+        monkeypatch,
+        {
+            "default": {"rc": 0},
+            "merge": {
+                "rc": 1,
+                "stderr": "error: Your local changes would be overwritten by merge.\n",
+            },
+        },
+    )
+    transport = _transport(tmp_path, fake)
     with pytest.raises(GitCommandError) as excinfo:
         asyncio.run(transport.fetch_fast_forward())
-    assert "Not possible to fast-forward" in str(excinfo.value)
+    assert "git merge failed" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +687,7 @@ def test_real_git_push_rejection_returns_false(tmp_path: Path) -> None:
     )
     assert sha1 != _git("-C", str(remote), "rev-parse", "main")
 
-    # And the ff-only fetch refuses the diverged tree instead of merging.
-    with pytest.raises(GitCommandError):
+    # And the ff-only fetch refuses the diverged tree instead of merging
+    # — the typed DivergedError the engine recovers from.
+    with pytest.raises(DivergedError):
         asyncio.run(t2.fetch_fast_forward())

@@ -5,13 +5,23 @@ process (invariant 6 — no shell scripts, and mem-core installs no
 cron job; any scheduler can run the CLI instead) that runs a sync
 cycle when either trigger fires:
 
-* the pending outbox count reaches the threshold, or
+* the pending outbox count grows past the threshold — NEW arrivals,
+  not the raw count (a count that never drains, like a held memory's
+  row, stops firing the threshold; see the trigger note below), or
 * the interval elapses since the last clean cycle round.
 
 Threshold scope — coordinator ruling on scout Gotcha 7: the trigger
 uses :meth:`~mem_core.ports.Outbox.pending_count`, the GLOBAL count
 across all projects and palaces.  §3.6 words it "the pending outbox
 count", not a per-palace count, so the assumption is recorded here.
+
+Trigger note (review fix): the threshold fires only when the count
+above the threshold GREW since the last wake — a held memory's row
+stays pending forever (the guard holds it back and the row is never
+acked), and counting it every tick would fire a full cycle every
+tick, forever.  A failed round still retries on the raw count (the
+``failures`` counter), so a stuck push is not mistaken for idle work;
+the interval trigger keeps re-running every palace regardless.
 
 Shape:
 
@@ -144,10 +154,13 @@ async def run_loop(
     """Run the trigger loop until interrupted (plan §3.6).
 
     Each wake-up checks the two triggers — the global pending outbox
-    count against ``threshold`` (coordinator ruling: the global count,
-    see the module docstring) and the elapsed time since the last
-    clean round against ``interval`` — and when either fires, runs
-    every palace's runner with per-palace error isolation.  A round
+    count against ``threshold`` on NEW arrivals (coordinator ruling:
+    the global count, see the module docstring; the review fix: a
+    count that never drains, like a held row, stops firing the
+    threshold, while a failed round retries on the raw count) — and
+    the elapsed time since the last clean round against ``interval``
+    — and when either fires, runs every palace's runner with
+    per-palace error isolation.  A round
     with a failure backs off (exponential from ``backoff_base``, capped
     at ``max_backoff``) and keeps the interval deadline; a clean round
     resets the failure counter, stamps ``last_run`` and waits ``tick``.
@@ -192,12 +205,24 @@ async def run_loop(
     )
     last_run = monotonic()
     failures = 0
+    # Rows present at the last wake.  The threshold trigger fires on
+    # NEW arrivals above the threshold, never on the raw count alone:
+    # a held memory's row stays pending forever (the guard holds it
+    # back and the row is never acked), and counting it every tick
+    # would fire a full cycle every tick — the thrash review fix.
+    # A failed round still retries on the raw count (``failures``), so
+    # a stuck push is not mistaken for idle work.
+    pending_seen = 0
     try:
         while True:
             wait = tick
             try:
                 pending = await outbox.pending_count()
-                if pending >= threshold or (monotonic() - last_run) >= interval:
+                gained = pending > pending_seen
+                pending_seen = pending
+                if (pending >= threshold and (gained or failures)) or (
+                    monotonic() - last_run
+                ) >= interval:
                     failed = 0
                     for name, runner in runners.items():
                         try:

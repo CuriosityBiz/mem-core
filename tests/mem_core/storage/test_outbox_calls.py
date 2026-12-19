@@ -10,7 +10,9 @@ Gates verified here:
    store stays usable.
 3. **Failing record never blocks** — a failing ``record`` never blocks
    the memory write and is logged with the memory id and never the
-   content.
+   content.  The exception is ``op="delete"`` (review fix): the delete
+   row IS the forget intent, so a failing delete record propagates
+   before any store mutation — fail closed.
 4. **build_store wiring** — ``build_store`` constructs the SQLite
    outbox beside the store file and injects it.
 5. **No-outbox path** — a store built without an outbox behaves exactly
@@ -393,6 +395,30 @@ class TestFailingRecordNeverBlocks:
         finally:
             store.close()
         assert "mem-1" in caplog.text
+
+
+class TestDeleteRecordFailsClosed:
+    """Review fix: the delete row IS the forget intent.  A failing
+    delete record propagates BEFORE any store mutation — swallowing it
+    would leave the memory gone locally while its palace file stays
+    forever (no tombstone, no propagation, other members keep the
+    content).  Upsert records keep the never-block convention."""
+
+    def test_forget_propagates_failing_delete_record(self) -> None:
+        """The forget raises and NOTHING is removed — the memory
+        survives to be forgotten again once the outbox is healthy."""
+        store = RelationalStore(":memory:", outbox=_FailingOutbox())
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
+            # The append's upsert record fails too — upserts keep the
+            # never-block convention, so the memory is written.
+            asyncio.run(store.append(_make_memory()))
+            with pytest.raises(RuntimeError, match="outbox down"):
+                asyncio.run(store.forget("mem-1"))
+            # Fail closed: the row is still there.
+            assert asyncio.run(store.find_memory("mem-1")) is not None
+        finally:
+            store.close()
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,8 @@ from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.engine import CycleReport, run_cycle
+from mem_core.sync.errors import PalaceError
+from mem_core.sync.git_palace import GitCommandError, GitPalaceTransport
 from mem_core.sync.loop import parse_interval, run_loop
 from mem_core.sync.palace import PalaceFiles
 from mem_core.sync.state import state_path
@@ -249,6 +251,65 @@ def _palace(projects: list[str], local: str = "local") -> PalaceConfig:
     )
 
 
+def _git_fixture(*args: str, cwd: Path | None = None) -> str:
+    """Run a real git command synchronously for fixture setup (the
+    test_git_palace precedent — test-only code may drive git directly)."""
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    )
+    return result.stdout.strip()
+
+
+def _init_bare_remote(tmp_path: Path) -> Path:
+    """A bare remote whose HEAD names the palace branch."""
+    remote = tmp_path / "remote.git"
+    _git_fixture("init", "--bare", "-b", "main", str(remote))
+    return remote
+
+
+def _clone_with_identity(tmp_path: Path, remote: Path, name: str) -> Path:
+    """Clone *remote* into a working copy carrying a test git identity."""
+    checkout = tmp_path / name
+    _git_fixture("clone", "-q", str(remote), str(checkout))
+    _git_fixture("-C", str(checkout), "config", "user.email", "t@example.invalid")
+    _git_fixture("-C", str(checkout), "config", "user.name", "t")
+    return checkout
+
+
+def _commit_file(clone: Path, file_name: str, content: str) -> None:
+    """Write, stage and commit one file in *clone*."""
+    (clone / file_name).write_text(content, encoding="utf-8")
+    _git_fixture("-C", str(clone), "add", file_name)
+    _git_fixture("-C", str(clone), "commit", "-m", f"add {file_name}")
+
+
+class _PushFailureTransport:
+    """Wraps a real transport; ``push()`` raises while ``failing``.
+
+    Stands in for the network-error case the review's wedge scenario
+    needs — a push that fails before landing, leaving an unpushed local
+    commit behind.
+    """
+
+    def __init__(self, inner: GitPalaceTransport) -> None:
+        self._inner = inner
+        self.failing = False
+
+    async def open(self) -> None:
+        await self._inner.open()
+
+    async def fetch_fast_forward(self) -> None:
+        await self._inner.fetch_fast_forward()
+
+    async def changed_paths(self, since: str | None) -> list[tuple[str, str]]:
+        return await self._inner.changed_paths(since)
+
+    async def push(self) -> bool:
+        if self.failing:
+            raise GitCommandError("git push failed (exit 128): the network is down")
+        return await self._inner.push()
+
+
 def _cycle(
     store: RelationalStore,
     outbox: SQLiteOutbox,
@@ -403,6 +464,7 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     the report carries plan counts with pull/push ``None``."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
+    (checkout / ".git").mkdir()  # the checkout exists (a dry-run never clones)
     m1 = _memory("dry run one", "p1", topic_id="t-p1")
     store = _store_with([m1])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
@@ -446,6 +508,7 @@ def test_dry_run_honours_the_allow_holdbacks_override(tmp_path: Path) -> None:
     override is set."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
+    (checkout / ".git").mkdir()  # the checkout exists (a dry-run never clones)
     secret = _memory("AKIAABCDEFGHIJKLMNOP in a dry run", "p1", topic_id="t-p1")
     store = _store_with([secret])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
@@ -469,6 +532,30 @@ def test_dry_run_honours_the_allow_holdbacks_override(tmp_path: Path) -> None:
     assert pushed.planned_changes == 1
     assert pushed.planned_ack_rows == 1
     # The dry-run wrote nothing: the row is still pending.
+    assert asyncio.run(outbox.pending_count()) == 1
+
+
+def test_dry_run_with_an_absent_checkout_errors_instead_of_cloning(
+    tmp_path: Path,
+) -> None:
+    """Review fix: ``--dry-run`` never clones — an absent checkout is a
+    precondition error, and the transport is never opened (no clone,
+    no write)."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()  # the CLI's convention pre-creates the directory
+    m1 = _memory("dry run one", "p1", topic_id="t-p1")
+    store = _store_with([m1])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(m1.memory_id, "p1", "upsert"))
+    calls: list[str] = []
+    transport = _FakeTransport(calls)
+
+    with pytest.raises(PalaceError, match="existing checkout"):
+        _cycle(store, outbox, transport, checkout, _palace(["p1"]), dry_run=True)
+
+    # Nothing was materialised and the transport never ran.
+    assert not (checkout / ".git").exists()
+    assert calls == []
     assert asyncio.run(outbox.pending_count()) == 1
 
 
@@ -570,6 +657,62 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
     assert {rel.split("/", 1)[0] for rel in remote.tree} == {"wing-a", "wing-b"}
 
 
+@_NEEDS_GIT
+def test_diverged_checkout_recovers_instead_of_wedging(tmp_path: Path) -> None:
+    """The wedge fix (review blocker): a push network error leaves the
+    checkout holding an unpushed local commit; when the remote moves
+    ahead in the meantime, the next cycle's fetch refuses the merge and
+    raises ``DivergedError``.  The engine must recover — reset onto the
+    remote tree and retry the pull — so the memory lands instead of the
+    sync wedging permanently.
+
+    Real git throughout: a bare remote, a seed clone advancing the
+    remote, and one checkout cycling (the test_git_palace precedent).
+    """
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_with_identity(tmp_path, remote, "seed")
+    _commit_file(seed, "b.md", "b\n")
+    _git_fixture("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    palace_cfg = PalaceConfig(
+        remote=str(remote), branch="main", projects=["p1"], local_project="local"
+    )
+    checkout = _clone_with_identity(tmp_path, remote, "checkout")
+    transport = _PushFailureTransport(GitPalaceTransport(palace_cfg, checkout))
+    store = _store_with([_memory("wedge content", "p1", topic_id="t-p1")])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+
+    # Cycle 1: the push fails with a network error — the memory file was
+    # committed locally but never landed; the error propagates.
+    transport.failing = True
+    with pytest.raises(GitCommandError):
+        _cycle(store, outbox, transport, checkout, palace_cfg)
+    assert _git_fixture("-C", str(checkout), "rev-list", "--count", "HEAD") == "2"
+    assert _git_fixture("-C", str(remote), "rev-list", "--count", "HEAD") == "1"
+
+    # The remote moves ahead (another member pushed).
+    _commit_file(seed, "b2.md", "b2\n")
+    _git_fixture("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    # Cycle 2: the fetch refuses the merge (diverged) — the engine takes
+    # the remote tree and the replayed push lands.
+    transport.failing = False
+    report = _cycle(store, outbox, transport, checkout, palace_cfg)
+    assert report.push is not None
+    assert report.push.pushed is True
+    remote_files = _git_fixture(
+        "-C", str(remote), "ls-tree", "-r", "--name-only", "main"
+    ).splitlines()
+    assert "b2.md" in remote_files
+    assert any(rel.startswith("p1/") for rel in remote_files)
+
+    # Cycle 3: converged — an empty plan makes no commit and no push.
+    report3 = _cycle(store, outbox, transport, checkout, palace_cfg)
+    assert report3.push is not None
+    assert report3.push.noop is True
+    assert report3.push.pushed is False
+
+
 # ---------------------------------------------------------------------------
 # The trigger loop
 # ---------------------------------------------------------------------------
@@ -618,6 +761,19 @@ class _CountOutbox:
 
     async def pending_count(self) -> int:
         return self.count
+
+
+class _SequenceOutbox:
+    """Outbox stand-in whose ``pending_count`` walks a scripted list
+    (repeating the last value) — the arrival sequence of a real queue."""
+
+    def __init__(self, counts: list[int]) -> None:
+        self._counts = list(counts)
+        self.calls = 0
+
+    async def pending_count(self) -> int:
+        self.calls += 1
+        return self._counts[min(self.calls - 1, len(self._counts) - 1)]
 
 
 class _RaisingOutbox:
@@ -697,6 +853,52 @@ def test_loop_runs_when_threshold_reached() -> None:
         sleep=sleep,
     )
     assert runner.calls == 1
+
+
+def test_loop_threshold_does_not_thrash_on_a_count_that_never_drains() -> None:
+    """The held-row thrash (review fix on push.py L518): a held memory's
+    row stays pending forever, so the count sits above the threshold
+    for the loop's whole life.  The threshold must fire once (the
+    initial arrivals) and then stay quiet — a full cycle every tick
+    would fetch, pull and plan forever, with a hold WARNING each time.
+    Only new arrivals (or the interval) fire it again."""
+    clock = _Clock()
+    sleep = _FakeSleep(clock, raises_after=5)
+    runner = _Runner()
+    _run(
+        {"pal": runner},
+        _CountOutbox(count=5),  # never drains: the held row stands
+        threshold=2,
+        interval=1_000_000.0,
+        clock=clock,
+        sleep=sleep,
+    )
+    # Five wake-ups (four quiet ticks, then the interrupt): one round,
+    # not five — every wait a plain tick, no backoff (the round was
+    # clean, just idle).
+    assert runner.calls == 1
+    assert sleep.durations == [5.0, 5.0, 5.0, 5.0, 5.0]
+
+
+def test_loop_fires_again_when_new_rows_arrive_above_the_threshold() -> None:
+    """The quiet after the held-row fix is not silence: a new arrival
+    above the threshold grows the count, and the threshold fires the
+    next wake — the trigger counts arrivals, not the raw count."""
+    clock = _Clock()
+    sleep = _FakeSleep(clock, raises_after=4)
+    runner = _Runner()
+    _run(
+        {"pal": runner},
+        # Wake 1: 5 rows (5 > 0, above threshold) — fires.  Wakes 2-3:
+        # still 5 — quiet.  Wake 4: 6 rows (6 > 5) — fires again.
+        _SequenceOutbox([5, 5, 6]),
+        threshold=2,
+        interval=1_000_000.0,
+        clock=clock,
+        sleep=sleep,
+    )
+    assert runner.calls == 2
+    assert sleep.durations == [5.0, 5.0, 5.0, 5.0]
 
 
 def test_loop_runs_when_interval_elapses() -> None:

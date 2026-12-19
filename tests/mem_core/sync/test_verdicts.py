@@ -34,7 +34,6 @@ from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.codec import decode_judgment
 from mem_core.sync.engine import build_judge_pass, run_cycle
-from mem_core.sync.errors import PalaceFormatError
 from mem_core.sync.judge import verdicts as verdicts_module
 from mem_core.sync.judge.fake import FakeJudge
 from mem_core.sync.judge.verdicts import (
@@ -482,23 +481,62 @@ def test_construction_touches_neither_judge_nor_store(tmp_path: Path) -> None:
     assert list(checkout.iterdir()) == []
 
 
-def test_corrupt_judgment_file_fails_the_pass(tmp_path: Path) -> None:
-    """A present but undecodable judgment file is a real palace error:
-    the pass raises (the engine contains it as a judge failure) rather
-    than silently re-judging."""
+def test_corrupt_judgment_file_is_replaced_not_fatal(tmp_path: Path) -> None:
+    """A present but undecodable judgment file reads as absent (review
+    fix): the memory is re-judged and the corrupt record is atomically
+    replaced — one bad file no longer fails the judge pass every cycle
+    (the old raise wedged judgment for every memory until a human
+    deleted the file)."""
     checkout = tmp_path / "checkout"
     (checkout / "judgments").mkdir(parents=True)
     m1 = _memory("one")
+    m2 = _memory("two")
     _judgment_file(checkout, m1.memory_id).write_bytes(b"{not a judgment")
-    store = _store_with([m1])
+    store = _store_with([m1, m2])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(m1.memory_id, "p1", "upsert"))
+    fake = FakeJudge()
     pass_ = _pass(
-        FakeJudge(), store, outbox, _ScriptedIndex([Hit("other", 0.99, 1)]), checkout
+        fake, store, outbox, _ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]), checkout
     )
 
-    with pytest.raises(PalaceFormatError):
-        asyncio.run(pass_.judge())
+    result = asyncio.run(pass_.judge())
+
+    assert result.judged == 1
+    assert fake._judge_calls == 1
+    # The corrupt bytes are gone: the record is the fresh one.
+    record = decode_judgment(_judgment_file(checkout, m1.memory_id).read_bytes())
+    assert record["memory_id"] == m1.memory_id
+
+
+def test_judge_pass_caps_rows_and_defers_the_rest(tmp_path: Path) -> None:
+    """The per-pass row cap (review fix): one judge call per row, so a
+    backlog larger than ``MAX_JUDGE_ROWS_PER_PASS`` judges only the cap
+    this pass and counts the rest as deferred — the next pass resumes
+    (judging never acks the outbox rows; the push pass does)."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    cap = verdicts_module.MAX_JUDGE_ROWS_PER_PASS
+    memories = [_memory(f"memory {i}") for i in range(cap + 5)]
+    store = _store_with(memories)
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    for mem in memories:
+        asyncio.run(outbox.record(mem.memory_id, "p1", "upsert"))
+    fake = FakeJudge()
+    pass_ = _pass(
+        fake,
+        store,
+        outbox,
+        _ScriptedIndex([Hit(m.memory_id, 0.9, 1) for m in memories]),
+        checkout,
+    )
+
+    result = asyncio.run(pass_.judge())
+
+    assert result.judged == cap
+    assert result.deferred == 5
+    assert fake._judge_calls == cap
+    assert result.records_written == cap
 
 
 def test_call_time_judge_failure_propagates_from_the_pass(
