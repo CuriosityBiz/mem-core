@@ -140,7 +140,13 @@ from mem_core.sync.git_palace import (
     GitTimeoutError,
     _stderr_tail,
 )
-from mem_core.sync.palace import MemoryFileChange, PalaceAction, PalaceFiles
+from mem_core.sync.palace import (
+    GITATTRIBUTES_NAME,
+    MANIFEST_NAME,
+    MemoryFileChange,
+    PalaceAction,
+    PalaceFiles,
+)
 from mem_core.sync.state import SyncState, load, save
 from mem_core.types import Memory, OutboxRow
 
@@ -483,14 +489,23 @@ def tombstone_path(memory_id: str) -> str:
 def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
     """The staging roots of *plan* — the wings it writes, plus the
     tombstones root when the plan writes tombstones or the checkout
-    holds one to clean.
+    holds one to clean, plus the bootstrap root-level files when the
+    checkout holds them.
 
     A plain upsert plans its tombstone removal unconditionally
     (idempotent), but the root joins the staging list only when a
     tombstone directory exists — ``git add`` refuses a pathspec that
     matches nothing, and the removal no-ops without one.
+
+    ``palace.json`` and ``.gitattributes`` live at the checkout root,
+    outside every wing (:func:`run_push` bootstraps them before the
+    plan build, so the first push commits them).  They join the list
+    on existence, not on "written this run": a noop push can leave a
+    bootstrap leftover untracked, and the existence check sweeps it
+    into the next commit.  ``git add -A`` on a tracked, unchanged
+    file is a no-op, so there is no churn.
     """
-    return sorted(
+    roots = sorted(
         {change.path.split("/", 1)[0] for change in plan.changes}
         | (
             {TOMBSTONES_ROOT}
@@ -498,6 +513,10 @@ def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
             else set()
         )
     )
+    for name in (MANIFEST_NAME, GITATTRIBUTES_NAME):
+        if (checkout / name).is_file():
+            roots.append(name)
+    return roots
 
 
 def _align_tombstones(checkout: Path, plan: PushPlan) -> PushPlan:
@@ -1276,8 +1295,11 @@ async def run_push(
 ) -> PushReport:
     """Run one push cycle (plan §3.4:3-4) and return its report.
 
-    The cycle: build the plan (:func:`build_push_plan`), apply it to
-    the checkout — memory-file changes through
+    The cycle: bootstrap the root files (:meth:`PalaceFiles.bootstrap`
+    — idempotent by design: an existing manifest is validated and
+    identical bytes are not rewritten, so the call is a no-op once the
+    palace holds them), build the plan (:func:`build_push_plan`), apply
+    it to the checkout — memory-file changes through
     :class:`~mem_core.sync.palace.PalaceFiles` (a sync class: every
     call goes through :func:`asyncio.to_thread`), tombstone work
     written and unlinked directly (:func:`_apply_tombstones` — the
@@ -1330,6 +1352,17 @@ async def run_push(
     Returns:
         The :class:`PushReport` — counts and ids only.
     """
+    # Bootstrap (outcome audit gap 3): a first push into an empty
+    # palace must leave the manifest and the gitattributes behind.
+    # ``bootstrap`` is idempotent by design — an existing manifest is
+    # validated (an unknown layout version raises), identical bytes
+    # are not rewritten — so it runs unconditionally here, before the
+    # plan build; the root-level files it writes join the commit via
+    # :func:`_staging_roots`.  A noop plan leaves them untracked
+    # until the next push commits them (the existence check there
+    # sweeps the leftover).
+    await asyncio.to_thread(files.bootstrap)
+
     plan = await build_push_plan(
         store,
         outbox,

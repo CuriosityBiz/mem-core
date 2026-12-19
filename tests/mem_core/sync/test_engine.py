@@ -651,10 +651,16 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
             found = asyncio.run(store.find_memory(mem.memory_id))
             assert found is not None
             assert found.content == mem.content
-    # Both outboxes drained; the remote holds both wings.
+    # Both outboxes drained; the remote holds both wings — plus the
+    # bootstrap root files each first push committed (audit gap 3).
     assert asyncio.run(outbox_a.pending_count()) == 0
     assert asyncio.run(outbox_b.pending_count()) == 0
-    assert {rel.split("/", 1)[0] for rel in remote.tree} == {"wing-a", "wing-b"}
+    assert {rel.split("/", 1)[0] for rel in remote.tree} == {
+        "wing-a",
+        "wing-b",
+        "palace.json",
+        ".gitattributes",
+    }
 
 
 @_NEEDS_GIT

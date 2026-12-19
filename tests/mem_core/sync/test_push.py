@@ -1034,7 +1034,8 @@ def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
     assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
         "palace: push 2 memories"
     )
-    # Both memory files are on the remote.
+    # Both memory files are on the remote — plus the bootstrap root
+    # files the first push committed (audit gap 3).
     remote_paths = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
     assert set(remote_paths.splitlines()) == {
         layout.memory_path(
@@ -1046,7 +1047,7 @@ def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
             memory_id=m.memory_id,
         )
         for m in (a, b)
-    }
+    } | {"palace.json", ".gitattributes"}
     # Rows acknowledged; state recorded.
     assert asyncio.run(outbox.pending_count()) == 0
     state = load(checkout)
@@ -1096,6 +1097,136 @@ def test_stray_only_acks_without_commit_or_push(tmp_path: Path) -> None:
     assert transport.push_calls == 0
     assert asyncio.run(outbox.pending_count()) == 0
     assert not state_path(checkout).exists()
+
+
+@_NEEDS_GIT
+def test_first_push_bootstraps_the_root_files(tmp_path: Path) -> None:
+    """A first push into an empty palace leaves the manifest and the
+    gitattributes behind (outcome audit gap 3): the remote holds
+    ``palace.json`` and ``.gitattributes`` alongside the memory file,
+    the manifest carries the codec's bytes, and a fresh clone of the
+    remote sees both in its working tree — the first sync of a real
+    palace now produces the §3.2 root files instead of a bare tree."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("bootstrap a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.pushed is True
+    assert report.committed is True
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert "palace.json" in remote_files.splitlines()
+    assert ".gitattributes" in remote_files.splitlines()
+    # The manifest on the remote is the codec's bytes (whitespace aside
+    # — the git plumbing strips the capture).
+    assert _git("-C", str(remote), "show", "main:palace.json") == (
+        codec.encode_manifest().decode("utf-8").strip()
+    )
+    fresh = _clone_checkout(tmp_path, remote, "fresh")
+    assert (fresh / "palace.json").is_file()
+    assert (fresh / ".gitattributes").is_file()
+    store.close()
+
+
+@_NEEDS_GIT
+def test_second_push_bootstraps_idempotently_without_churn(tmp_path: Path) -> None:
+    """The bootstrap is idempotent (audit gap 3): the second sync finds
+    the root files in place — identical bytes are not rewritten (mtimes
+    survive), the plan is empty, and the run is a noop with no new
+    commit on the remote."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("bootstrap b", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    head_before = _git("-C", str(remote), "rev-parse", "main")
+    manifest_mtime = (checkout / "palace.json").stat().st_mtime_ns
+    gitattr_mtime = (checkout / ".gitattributes").stat().st_mtime_ns
+
+    # Nothing pending and p1 fully exported: the plan is empty.
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.noop is True
+    assert second.pushed is False
+    assert _git("-C", str(remote), "rev-parse", "main") == head_before
+    assert (checkout / "palace.json").stat().st_mtime_ns == manifest_mtime
+    assert (checkout / ".gitattributes").stat().st_mtime_ns == gitattr_mtime
+    store.close()
+
+
+@_NEEDS_GIT
+def test_pull_tolerates_a_manifest_less_palace(tmp_path: Path) -> None:
+    """The landed pull behaviour, documented (outcome audit gap 3):
+    pull never reads ``palace.json`` — a palace without the manifest
+    pulls fine, because the import is header-recognised memory files
+    over changed paths and the manifest validation lives in
+    ``PalaceFiles.bootstrap`` (the push side, which now calls it).  A
+    real first sync therefore gets its manifest from the push-side
+    bootstrap; this test pins that its absence never breaks a pull."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    # A valid memory file on the remote — and deliberately no
+    # palace.json/.gitattributes (the seed never ran a push).
+    content = "manifest-less memory"
+    record = {
+        "type": "memory",
+        "key": _hash(content),
+        "content": content,
+        "provenance": {"source_uri": None, "span": None, "observed_at": None},
+        "event_from": None,
+        "event_to": None,
+        "expired_at": None,
+        "topic": "t-p1",
+        "importance": 1.0,
+        "project": "p1",
+    }
+    rel = layout.memory_path(
+        project="p1",
+        category=None,
+        subcategory=None,
+        topic="t-p1",
+        text=content,
+        memory_id=_hash(content),
+    )
+    (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+    (seed / rel).write_bytes(codec.encode_memory_file(record))
+    _git("-C", str(seed), "add", rel)
+    _git("-C", str(seed), "commit", "-m", "seed the memory")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert "palace.json" not in remote_files.splitlines()
+
+    palace = _palace_cfg(str(remote))
+    fresh = _clone_checkout(tmp_path, remote, "fresh")
+    store = RelationalStore(str(tmp_path / "fresh.db"))
+    outbox = SQLiteOutbox(tmp_path / "fresh-outbox.db")
+    report = asyncio.run(
+        run_pull(
+            store,
+            outbox,
+            GitPalaceTransport(palace, fresh),
+            palace,
+            palace_name="palace",
+            checkout=fresh,
+            provider=FakeEmbedder(dim=8),
+            vector_index=_RecordingIndex(),
+            now="2026-12-19T00:00:00+00:00",
+        )
+    )
+    assert report.imported == 1
+    assert asyncio.run(store.find_memory(_hash(content))) is not None
+    store.close()
 
 
 @_NEEDS_GIT
@@ -1373,7 +1504,12 @@ def test_never_synced_delete_pushes_a_harmless_tombstone(tmp_path: Path) -> None
     assert report.written == 0
     assert report.tombstones_written == 1
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
-    assert remote_files.splitlines() == [f"tombstones/{gone}.json"]
+    # The bootstrap root files ride the first commit (audit gap 3).
+    assert remote_files.splitlines() == [
+        ".gitattributes",
+        "palace.json",
+        f"tombstones/{gone}.json",
+    ]
     assert asyncio.run(outbox.pending_count()) == 0
 
 
@@ -1515,9 +1651,10 @@ def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
     # The file lands at its relocated path only — the stale plan's
     # path would have planted a second copy of the same memory id.
-    assert remote_files.splitlines() == [new_path]
+    # The bootstrap root files are on the remote from the first push.
+    assert remote_files.splitlines() == [".gitattributes", new_path, "palace.json"]
     head_files = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
-    assert head_files.splitlines() == [new_path]
+    assert head_files.splitlines() == [".gitattributes", new_path, "palace.json"]
     assert asyncio.run(outbox.pending_count()) == 0
 
 
@@ -2221,7 +2358,8 @@ def test_held_memory_never_reaches_the_remote_and_is_reported_by_id(
 
     assert report.pushed is True
     assert report.held_ids == (secret.memory_id,)
-    # Only the clean file is on the remote.
+    # Only the clean file is on the remote — plus the bootstrap root
+    # files (audit gap 3); the secret's file is nowhere.
     remote_paths = set(
         _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
     )
@@ -2233,7 +2371,9 @@ def test_held_memory_never_reaches_the_remote_and_is_reported_by_id(
             topic=clean.topic_id,
             text=clean.content,
             memory_id=clean.memory_id,
-        )
+        ),
+        "palace.json",
+        ".gitattributes",
     }
     # The secret's content is nowhere in the checkout's working tree.
     leaked = [
@@ -2286,6 +2426,8 @@ def test_override_cycle_pushes_the_held_memory(tmp_path: Path) -> None:
             topic=secret.topic_id,
             text=secret.content,
             memory_id=secret.memory_id,
-        )
+        ),
+        "palace.json",
+        ".gitattributes",
     }
     assert asyncio.run(outbox.pending_count()) == 0
