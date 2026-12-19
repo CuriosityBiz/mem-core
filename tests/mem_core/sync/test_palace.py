@@ -48,6 +48,10 @@ def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_HEX_ID = _sha256_hex("a note")
+"""A valid memory id: 64 lowercase hex characters (the sha256 id rule)."""
+
+
 def _valid_record(content: str = "a note") -> dict:
     """A complete exchange memory record whose key satisfies the id rule."""
     return {
@@ -293,31 +297,31 @@ class TestApplyPlan:
 
     def test_occurrence_shard_assembly(self, tmp_path: Path) -> None:
         lines = [
-            codec.encode_occurrence_line("3fabc", "memcore", "notes.md", None),
+            codec.encode_occurrence_line(_HEX_ID, "memcore", "notes.md", None),
             codec.encode_occurrence_line(
-                "3fabc", "memcore", None, "2026-12-18T00:00:00+00:00"
+                _HEX_ID, "memcore", None, "2026-12-18T00:00:00+00:00"
             ),
         ]
         files = PalaceFiles(tmp_path)
         result = files.apply_plan(
-            [OccurrenceShardChange(PalaceAction.WRITE, "alice", "3fabc", tuple(lines))]
+            [OccurrenceShardChange(PalaceAction.WRITE, "alice", _HEX_ID, tuple(lines))]
         )
-        rel = "occurrences/alice/3f.jsonl"
+        rel = f"occurrences/alice/{_HEX_ID[:2]}.jsonl"
         assert result.written == (rel,)
         planned = ("\n".join(lines) + "\n").encode("utf-8")
         assert (tmp_path / rel).read_bytes() == planned
-        assert rel == f"occurrences/alice/{codec.occurrence_shard_name('3fabc')}"
+        assert rel == f"occurrences/alice/{codec.occurrence_shard_name(_HEX_ID)}"
 
     def test_occurrence_remove(self, tmp_path: Path) -> None:
-        line = codec.encode_occurrence_line("3fabc", "memcore", None, None)
+        line = codec.encode_occurrence_line(_HEX_ID, "memcore", None, None)
         files = PalaceFiles(tmp_path)
         files.apply_plan(
-            [OccurrenceShardChange(PalaceAction.WRITE, "alice", "3fabc", (line,))]
+            [OccurrenceShardChange(PalaceAction.WRITE, "alice", _HEX_ID, (line,))]
         )
         result = files.apply_plan(
-            [OccurrenceShardChange(PalaceAction.REMOVE, "alice", "3fabc")]
+            [OccurrenceShardChange(PalaceAction.REMOVE, "alice", _HEX_ID)]
         )
-        assert result.removed == ("occurrences/alice/3f.jsonl",)
+        assert result.removed == (f"occurrences/alice/{_HEX_ID[:2]}.jsonl",)
         assert not (tmp_path / "occurrences").exists() or not any(
             (tmp_path / "occurrences" / "alice").iterdir()
         )
@@ -333,10 +337,31 @@ class TestApplyPlan:
             )
 
     def test_empty_occurrence_lines_are_refused(self, tmp_path: Path) -> None:
+        # A valid id and observer, so the empty-lines rule is what fires.
         with pytest.raises(PalaceFormatError):
             PalaceFiles(tmp_path).apply_plan(
-                [OccurrenceShardChange(PalaceAction.WRITE, "alice", "3fabc", ())]
+                [OccurrenceShardChange(PalaceAction.WRITE, "alice", _HEX_ID, ())]
             )
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            "",
+            "3fabc",
+            "0" * 63,
+            "0" * 65,
+            "AB" * 32,
+            "g" * 64,
+            "0" * 63 + "g",
+        ],
+    )
+    def test_bad_memory_id_is_refused(self, tmp_path: Path, bad_id: str) -> None:
+        line = codec.encode_occurrence_line(_HEX_ID, "memcore", None, None)
+        with pytest.raises(PalaceFormatError):
+            PalaceFiles(tmp_path).apply_plan(
+                [OccurrenceShardChange(PalaceAction.WRITE, "alice", bad_id, (line,))]
+            )
+        assert _tree_snapshot(tmp_path) == {}
 
     @pytest.mark.parametrize(
         "bad_path",
@@ -373,13 +398,28 @@ class TestApplyPlan:
 
     @pytest.mark.parametrize(
         "observer",
-        ["", "..", ".", "alice/bob", "alice\\bob", "a:b"],
+        [
+            "",
+            "..",
+            ".",
+            "alice/bob",
+            "alice\\bob",
+            "a:b",
+            "Alice",
+            "a b",
+            "alice.",
+            "alice-",
+            "alice--bob",
+            "con",
+            "a" * 61,
+        ],
     )
     def test_bad_observer_is_refused(self, tmp_path: Path, observer: str) -> None:
-        line = codec.encode_occurrence_line("3fabc", "memcore", None, None)
+        # A valid id, so the observer rule is what fires.
+        line = codec.encode_occurrence_line(_HEX_ID, "memcore", None, None)
         with pytest.raises(PalaceError):
             PalaceFiles(tmp_path).apply_plan(
-                [OccurrenceShardChange(PalaceAction.WRITE, observer, "3fabc", (line,))]
+                [OccurrenceShardChange(PalaceAction.WRITE, observer, _HEX_ID, (line,))]
             )
         assert _tree_snapshot(tmp_path) == {}
 
@@ -435,6 +475,63 @@ class TestApplyPlan:
         )
         leftovers = [p.name for p in tmp_path.rglob(".palace-tmp-*")]
         assert leftovers == []
+
+    def test_scan_never_indexes_temp_leftovers(self, tmp_path: Path) -> None:
+        # A crash leftover in a drawer holds valid memory bytes, but it
+        # never carries a .md name, so the index build skips it.
+        record = _valid_record()
+        drawer = _canonical_path(record).rsplit("/", 1)[0]
+        target = tmp_path / drawer
+        target.mkdir(parents=True)
+        (target / ".palace-tmp-abcdef").write_bytes(codec.encode_memory_file(record))
+        index = PalaceFiles(tmp_path).scan()
+        assert index.by_id == {}
+        assert index.skipped == ()
+
+    def test_apply_sweeps_temp_leftovers(self, tmp_path: Path) -> None:
+        record = _valid_record()
+        rel = _canonical_path(record)
+        drawer = rel.rsplit("/", 1)[0]
+        target = tmp_path / drawer
+        target.mkdir(parents=True)
+        leftover = target / ".palace-tmp-abcdef"
+        leftover.write_bytes(codec.encode_memory_file(_valid_record("stale")))
+        result = PalaceFiles(tmp_path).apply_plan(
+            [MemoryFileChange(PalaceAction.WRITE, rel, record)]
+        )
+        assert not leftover.exists()
+        assert result.swept == (f"{drawer}/.palace-tmp-abcdef",)
+        assert result.written == (rel,)
+        assert leftover.name not in result.skipped
+        assert leftover.name not in result.removed
+        assert list(tmp_path.rglob(".palace-tmp-*")) == []
+
+    def test_sweep_failure_is_not_fatal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # An unsweepable leftover is logged and left alone; the plan
+        # still applies.
+        record = _valid_record()
+        rel = _canonical_path(record)
+        drawer = rel.rsplit("/", 1)[0]
+        target = tmp_path / drawer
+        target.mkdir(parents=True)
+        leftover = target / ".palace-tmp-abcdef"
+        leftover.write_bytes(b"stale")
+        real_unlink = Path.unlink
+
+        def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+            if self.name.startswith(".palace-tmp-"):
+                raise PermissionError("denied")
+            real_unlink(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+        result = PalaceFiles(tmp_path).apply_plan(
+            [MemoryFileChange(PalaceAction.WRITE, rel, record)]
+        )
+        assert result.swept == ()
+        assert result.written == (rel,)
+        assert leftover.exists()
 
 
 class TestDeterminism:

@@ -31,10 +31,15 @@ written, so a rejected plan changes nothing at all.
 Writes are atomic (a temporary file in the target's own directory,
 flushed, fsynced, then ``os.replace``d into place) and skipped when the
 file already holds the planned bytes, so re-applying the same plan
-repeatedly leaves byte-identical trees and untouched mtimes.  The git
-commit that follows is the durability boundary; no clock is ever read
-here, so the same plan on the same starting tree always produces the
-same bytes.
+repeatedly leaves byte-identical trees and untouched mtimes.  Only a
+crash can leave a ``.palace-tmp-*`` temporary file behind (the writer
+removes its own on failure); such a leftover is invisible to the scan —
+it never carries a ``.md`` name — and no plan can target it, and
+:meth:`PalaceFiles.apply_plan` sweeps stale leftovers before applying,
+so a successful apply always leaves a tree free of them for the git
+commit that follows.  The commit is the durability boundary; no clock
+is ever read here, so the same plan on the same starting tree always
+produces the same bytes.
 
 This module is a **sync** class, following the ``ExchangeFile``
 precedent: every method does blocking file-system work, and async
@@ -50,13 +55,14 @@ import contextlib
 import enum
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mem_core.sync import codec
+from mem_core.sync import codec, layout
 from mem_core.sync.errors import PalaceError, PalaceFormatError
 
 _LOG = logging.getLogger(__name__)
@@ -81,6 +87,13 @@ GITATTRIBUTES_BYTES = (
 
 _OCCURRENCES_DIR = "occurrences"
 """Root directory of the per-observer occurrence shards."""
+
+_MEMORY_ID_PATTERN = re.compile(r"[0-9a-f]{64}")
+"""The id rule: a sha256 hex digest — 64 lowercase hex characters."""
+
+_TEMP_FILE_PREFIX = ".palace-tmp-"
+"""Prefix of the atomic writer's temporary files (see
+:meth:`PalaceFiles._atomic_write` and :meth:`PalaceFiles._sweep_temp_files`)."""
 
 _MEMORY_PATH_SEGMENTS = 5
 """``wing/hall/room/drawer/file.md`` — what :func:`layout.memory_path`
@@ -135,8 +148,12 @@ class OccurrenceShardChange:
 
     Attributes:
         action: write, replace or remove.
-        observer: the observer's directory name under ``occurrences/``.
-        memory_id: the id whose first two characters name the shard.
+        observer: the observer's directory name under ``occurrences/``;
+            must be exactly one plain slug segment (what
+            :func:`~mem_core.sync.layout.slugify` produces unchanged).
+        memory_id: the id whose first two characters name the shard;
+            must be 64 lowercase hex characters (the sha256 id rule).
+            Both are validated before the shard path is derived.
         lines: pre-encoded occurrence lines (no trailing newlines, as
             :func:`~mem_core.sync.codec.encode_occurrence_line` returns
             them), joined with ``\\n`` and ended with exactly one final
@@ -165,11 +182,14 @@ class ApplyResult:
         skipped: changes that were no-ops — the file already held the
             planned bytes, or a remove found nothing to delete.
         removed: paths that were deleted.
+        swept: stale ``.palace-tmp-*`` crash leftovers removed from the
+            checkout before the plan was applied (paths only).
     """
 
     written: tuple[str, ...] = ()
     skipped: tuple[str, ...] = ()
     removed: tuple[str, ...] = ()
+    swept: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +221,32 @@ def _check_relative_path(rel: str) -> None:
     for part in rel.split("/"):
         if part in (".", "..", ""):
             raise PalaceFormatError(f"plan path escapes the checkout: {rel!r}")
+
+
+def _check_observer(observer: str) -> None:
+    """Refuse anything that is not one plain slug segment.
+
+    The observer names the directory under ``occurrences/`` and must be
+    exactly what :func:`~mem_core.sync.layout.slugify` produces
+    unchanged: non-empty, lowercase, filesystem-safe, within the
+    segment cap and never a Windows reserved name.  Uppercase, spaces,
+    punctuation, separators, doubled or trailing hyphens and emptiness
+    are all rejected before the shard path is derived.
+    """
+    if not observer or layout.slugify(observer) != observer:
+        raise PalaceFormatError(f"observer is not a plain slug segment: {observer!r}")
+
+
+def _check_memory_id(memory_id: str) -> None:
+    """Refuse anything that is not 64 lowercase hex characters.
+
+    The shard path derives from ``memory_id[:2]``, so the id must
+    carry the documented sha256 shape — nothing else may name a shard.
+    """
+    if not _MEMORY_ID_PATTERN.fullmatch(memory_id):
+        raise PalaceFormatError(
+            f"memory_id is not 64 lowercase hex characters: {memory_id!r}"
+        )
 
 
 def _memory_file_bytes(change: MemoryFileChange) -> bytes:
@@ -243,14 +289,13 @@ def _prepare(change: PlanChange) -> tuple[str, bytes | None]:
         )
         return rel, data
     if isinstance(change, OccurrenceShardChange):
+        _check_memory_id(change.memory_id)
+        _check_observer(change.observer)
         shard_name = codec.occurrence_shard_name(change.memory_id)
         rel = f"{_OCCURRENCES_DIR}/{change.observer}/{shard_name}"
+        # The slug and hex checks above guarantee the derived path is
+        # inside the namespace; the path jail stays as a backstop.
         _check_relative_path(rel)
-        parts = rel.split("/")
-        if len(parts) != 3 or not all(parts):
-            raise PalaceFormatError(
-                f"plan path is outside the palace namespace: {rel!r}"
-            )
         data = (
             None
             if change.action is PalaceAction.REMOVE
@@ -358,9 +403,13 @@ class PalaceFiles:
         manifest shape or an invalid record changes nothing at all.
         Files that already hold the planned bytes are not rewritten —
         the same plan applied twice leaves byte-identical trees and
-        untouched mtimes.  Returns an :class:`ApplyResult` of palace-
-        relative paths (never content).
+        untouched mtimes.  Stale ``.palace-tmp-*`` crash leftovers are
+        swept from the checkout before the plan is applied, so a
+        successful apply always leaves a tree free of them for the git
+        commit that follows.  Returns an :class:`ApplyResult` of
+        palace-relative paths (never content).
         """
+        swept = self._sweep_temp_files()
         staged = [_Staged(*(_prepare(change)), change.action) for change in plan]
         resolved = [self._jail(item.rel) for item in staged]
         written: list[str] = []
@@ -382,7 +431,7 @@ class PalaceFiles:
             self._atomic_write(target, item.data)
             written.append(item.rel)
             _LOG.debug("wrote %s", item.rel)
-        return ApplyResult(tuple(written), tuple(skipped), tuple(removed))
+        return ApplyResult(tuple(written), tuple(skipped), tuple(removed), swept)
 
     # -- internals -----------------------------------------------------------
 
@@ -393,6 +442,35 @@ class PalaceFiles:
             for name in file_names:
                 if name.endswith(".md"):
                     yield Path(dir_path) / name
+
+    def _sweep_temp_files(self) -> tuple[str, ...]:
+        """Delete ``.palace-tmp-*`` crash leftovers under the checkout.
+
+        The atomic writer names its temporary files with the
+        :data:`_TEMP_FILE_PREFIX` and removes its own on failure, so
+        only a crash (or a kill) can leave one behind.  A leftover is
+        invisible to :meth:`scan` — it never carries a ``.md`` name and
+        so is never indexed — and no plan can ever target one (the
+        namespace jail refuses those names), but sweeping here
+        guarantees a successful apply leaves none for the commit that
+        follows.  Returns the swept paths, palace-relative.
+        """
+        swept: list[str] = []
+        for dir_path, dir_names, file_names in os.walk(self._root):
+            dir_names[:] = [name for name in dir_names if name != ".git"]
+            for name in file_names:
+                if not name.startswith(_TEMP_FILE_PREFIX):
+                    continue
+                path = Path(dir_path) / name
+                rel = path.relative_to(self._root).as_posix()
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    _LOG.warning("cannot sweep temp file %s: %s", rel, exc)
+                    continue
+                swept.append(rel)
+                _LOG.debug("swept %s", rel)
+        return tuple(swept)
 
     def _jail(self, rel: str) -> Path:
         """Resolve a validated relative path under the checkout root.
@@ -431,10 +509,11 @@ class PalaceFiles:
         on Windows where ``os.rename`` fails if the destination exists
         (AGENT.md invariant 6).  A crash between the temporary write
         and the replace can leave a ``.palace-tmp-`` file behind; the
-        git commit that follows is the durability boundary.
+        scan never indexes such a leftover (no ``.md`` name) and the
+        next :meth:`PalaceFiles.apply_plan` sweeps it.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".palace-tmp-")
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=_TEMP_FILE_PREFIX)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
