@@ -3,8 +3,8 @@
 No business logic. Every command constructs core adapters from
 the same wiring function and calls ``mem_core`` functions.
 
-Commands: ingest, recall, status, sync, sync-status, re-embed, export,
-import, version.
+Commands: ingest, recall, status, forget, sync, sync-status, re-embed,
+export, import, version.
 """
 
 from __future__ import annotations
@@ -254,6 +254,49 @@ def status(
         typer.echo(f"db: {db}")
         typer.echo("store: RelationalStore")
     finally:
+        store.close()
+
+
+@app.command()
+@_cli_exception_handler
+def forget(
+    memory_id: str = typer.Argument(
+        ..., help="Memory id to forget (an unknown id is a silent no-op)"
+    ),
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+    provider: str = typer.Option(
+        "config",
+        "--provider",
+        help="Embedding provider: 'config' (real ST) or 'fake' (offline deterministic)",
+    ),
+) -> None:
+    """Permanently delete a memory and everything derived from it.
+
+    Wires the store through the same ``build_store`` path the sync
+    commands use and calls the core forget method: outbox delete row
+    first (so the deletion propagates through push), then the vector
+    entry, then the store row — the same path a palace tombstone runs
+    on pull.  An unknown id is a silent no-op with exit 0: absence is
+    the goal state.  No palace is involved.  Echoes the id only —
+    never content.
+    """
+    if provider not in ("config", "fake"):
+        raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
+    embedder = _build_provider(provider)
+    dim = asyncio.run(embedder.dim())
+    store, vec_idx, lex_idx = _build_store(db, dim)
+    try:
+        asyncio.run(store.forget(memory_id))
+        typer.echo(f"forget: {memory_id}")
+    finally:
+        if vec_idx is not None:
+            vec_idx.close()
+        if lex_idx is not None:
+            lex_idx.close()
         store.close()
 
 
