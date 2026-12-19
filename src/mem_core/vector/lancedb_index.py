@@ -417,6 +417,40 @@ class LanceDBIndex(VectorIndex):
             # mismatch and rebuild — a safe fallback.
             self._update_fingerprint_meta()
 
+    async def remove(self, memory_id: str) -> None:
+        """Delete one memory's derived vector row from the Lance table.
+
+        Row-level delete of the derived table only; canonical SQLite is
+        never written here.  Removing an id that is not present is a
+        no-op (the predicate matches nothing).  This must stay a row
+        delete and never a filtered ``_replace``: replacing the
+        remaining rows would publish a new fingerprint the caches do
+        not know, forcing a slow-path rebuild from the canonical
+        snapshot that resurrects the row.
+
+        **Provisional until segment 3.15:** the Lance table is a derived
+        snapshot of canonical ``memories``.  The deletion holds while the
+        fast path (unchanged canonical ``data_version`` plus stored
+        fingerprint) holds; any canonical write after the removal
+        triggers the slow-path reconcile, whose count check rebuilds the
+        table from canonical rows and re-derives the entry until
+        ``forget()`` deletes the canonical row.  The window self-heals
+        on the next sync after that delete.
+
+        Args:
+            memory_id: The memory's identifier (matches memories.memory_id).
+        """
+        await asyncio.to_thread(self._remove, memory_id)
+
+    def _remove(self, memory_id: str) -> None:
+        """Row-level derived delete under the canonical write guard."""
+        with self._guard():
+            self._open_existing()
+            if self._table is None:
+                return
+            literal = memory_id.replace("'", "''")
+            self._table.delete(f"memory_id = '{literal}'")
+
     async def indexed(self) -> int:
         """Return the complete recovered vector count, off the event loop."""
         return await asyncio.to_thread(self._indexed)

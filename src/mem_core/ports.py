@@ -226,6 +226,7 @@ class VectorIndex(Protocol):
 
     Methods:
         search: KNN similarity, project-scoped.
+        remove: Delete one memory's vector entry (Stage D delete).
     """
 
     async def search(
@@ -244,6 +245,24 @@ class VectorIndex(Protocol):
 
         Returns:
             Ranked hits (highest similarity first).
+        """
+        ...
+
+    async def remove(self, memory_id: str) -> None:
+        """Remove a memory's vector entry from this backend (Stage D).
+
+        After ``remove`` returns, the memory is absent from subsequent
+        searches on this backend.  Removing an id that is not present is
+        a no-op.
+
+        Adapters own derived state only (vec0/Lance tables); removal is
+        provisional until the canonical ``memories`` row is deleted by
+        ``forget()`` (segment 3.15), because a canonical write may
+        trigger reconciliation that re-derives the entry from the
+        canonical table.
+
+        Args:
+            memory_id: The memory's identifier (matches memories.memory_id).
         """
         ...
 

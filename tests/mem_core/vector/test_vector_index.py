@@ -575,3 +575,122 @@ class TestIndexedCount:
             assert count == 5
         finally:
             idx.close()
+
+
+# ---------------------------------------------------------------------------
+# Test: Stage D remove (exact-scan deletes the canonical row)
+# ---------------------------------------------------------------------------
+class TestExactScanRemove:
+    """ExactScanIndex.remove deletes the memory's canonical row.
+
+    For exact-scan the memory's "vector entry" is the ``memories`` row
+    itself, so removal is a rows-only delete on the adapter's own
+    connection.  Provisional until segment 3.15's forget() owns the
+    full delete semantics (strands, occurrences, outbox tombstone).
+    """
+
+    def _open(self, db_path: str) -> ExactScanIndex:
+        return ExactScanIndex(db_path, dim=_DIM_DEFAULT)
+
+    def test_remove_deletes_row_and_absent_id_is_noop(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """Removing an indexed id drops it from search; absent ids no-op."""
+        db_path = str(tmp_path / "remove.db")
+        _populate_store(db_path)
+
+        idx = self._open(db_path)
+        try:
+            before = asyncio.run(idx.search([0.1] * _DIM_DEFAULT, k=10))
+            assert len(before) == 5
+            assert asyncio.run(idx.indexed()) == 5
+
+            asyncio.run(idx.remove("mem-a"))
+            assert asyncio.run(idx.indexed()) == 4
+            hits = asyncio.run(idx.search([0.1] * _DIM_DEFAULT, k=10))
+            assert "mem-a" not in [hit.memory_id for hit in hits]
+            assert len(hits) == 4
+
+            # Removing an absent id is a no-op.
+            asyncio.run(idx.remove("mem-a"))
+            asyncio.run(idx.remove("never-indexed"))
+            assert asyncio.run(idx.indexed()) == 4
+        finally:
+            idx.close()
+
+    def test_remove_deletes_dependent_strand_rows_first(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """FK-safe order: strands reference memories without ON DELETE,
+        so dependent strand rows are removed before the memory row."""
+        db_path = str(tmp_path / "remove_strands.db")
+        _populate_store(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO strands (strand_id, source_id, target_id, link_type) "
+                "VALUES ('s1', 'mem-b', 'mem-a', 'near')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        idx = self._open(db_path)  # opens with PRAGMA foreign_keys = ON
+        try:
+            asyncio.run(idx.remove("mem-a"))
+            assert asyncio.run(idx.indexed()) == 4
+            conn = sqlite3.connect(db_path)
+            try:
+                strands = conn.execute(
+                    "SELECT COUNT(*) FROM strands WHERE source_id = 'mem-a' "
+                    "OR target_id = 'mem-a'"
+                ).fetchone()
+                memory = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE memory_id = 'mem-a'"
+                ).fetchone()
+                keeper = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE memory_id = 'mem-b'"
+                ).fetchone()
+            finally:
+                conn.close()
+            assert strands[0] == 0
+            assert memory[0] == 0
+            assert keeper[0] == 1
+        finally:
+            idx.close()
+
+    def test_remove_cascades_occurrences(self, tmp_path: pathlib.Path) -> None:
+        """occurrences.memory_id cascades ON DELETE with the memory row."""
+        db_path = str(tmp_path / "remove_occurrences.db")
+        _populate_store(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            # store.append already recorded occurrences for each memory.
+            doomed = conn.execute(
+                "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-a'"
+            ).fetchone()[0]
+            keeper = conn.execute(
+                "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-b'"
+            ).fetchone()[0]
+            assert doomed > 0
+            assert keeper > 0
+        finally:
+            conn.close()
+
+        idx = self._open(db_path)
+        try:
+            asyncio.run(idx.remove("mem-a"))
+            conn = sqlite3.connect(db_path)
+            try:
+                occ = conn.execute(
+                    "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-a'"
+                ).fetchone()[0]
+                other = conn.execute(
+                    "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-b'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            assert occ == 0
+            assert other == keeper
+        finally:
+            idx.close()
