@@ -985,3 +985,81 @@ class RelationalStore:
             raise ValueError(
                 f"update_embedding: memory_id '{memory_id}' not found in store"
             )
+
+    # -- Extra: forget (plan §3.8 / segment 3.15) --------------------------
+
+    async def forget(self, memory_id: str) -> None:
+        """Permanently delete a memory and everything derived from it.
+
+        Ordering (plan §3.8 and §3.1.1):
+
+        1. The outbox ``"delete"`` row is recorded **before anything is
+           removed** — best-effort, following the :meth:`_record_outbox`
+           convention: a failing record is logged (id only) and never
+           blocks the forget.  Recording coalesces with a pending
+           ``"upsert"`` row for the same id (one row per id, op
+           refreshed in place).
+        2. The injected vector adapter's
+           :meth:`~mem_core.ports.VectorIndex.remove` runs next —
+           removal precedes the store delete.  For vec0/Lance the
+           derived entry is provisional until the canonical row goes in
+           step 3 (a reconcile would otherwise re-derive it); for
+           exact-scan the adapter's remove IS the canonical delete on
+           its own connection, making step 3 a no-op for that id.
+           With no vector adapter injected there is no vector entry to
+           remove — the step is skipped silently (a bare store has no
+           derived vector state).
+        3. One store transaction deletes dependent strand rows first
+           (``strands`` reference ``memories`` without ``ON DELETE``),
+           then the ``memories`` row; ``occurrences`` cascade by FK
+           (``ON DELETE CASCADE``).  The FTS5 ``memories_fts_ad``
+           trigger cleans the full-text entry automatically on the row
+           delete — no explicit FTS code (and nothing to clean when the
+           FTS schema was never created).
+
+        An unknown ``memory_id`` is a **silent no-op**: there is no
+        project to record, nothing to remove, and absence is the goal
+        state — no error, no outbox row, no vector work.
+
+        A forget that fails after step 1 (e.g. the vector adapter
+        raises) propagates its exception **before** any store mutation;
+        the store is left unchanged.  The outbox lives in a separate
+        database file and cannot join the store transaction, so a
+        failed forget may leave a stray ``"delete"`` row — allowed by
+        plan §3.1 and dropped as a stray by push (tombstone application
+        is segment 3.16).
+
+        Args:
+            memory_id: The memory to delete.  Unknown ids are ignored.
+        """
+        # The outbox record needs the memory's project — look it up
+        # before removing anything (same pattern as update_embedding).
+        project = await asyncio.to_thread(self._project_of, memory_id)
+        if project is None:
+            return  # unknown id: silent no-op (absence is the goal state)
+        await self._record_outbox(memory_id, project, "delete")
+        if self._vector_index is not None:
+            # remove() is on the VectorIndex port (segment 3.14); a
+            # failing remove propagates before any store mutation.
+            await self._vector_index.remove(memory_id)
+        await asyncio.to_thread(self._forget, memory_id)
+
+    def _forget(self, memory_id: str) -> None:
+        """Sync forget implementation: strands first, then the memory row.
+
+        Runs inside :meth:`tx` — one transaction, commit on exit,
+        rollback on raise.  Raw statements need no per-statement
+        commits (the ``_in_tx`` guard applies to the sanctioned
+        methods only).
+
+        Args:
+            memory_id: The memory to delete.
+        """
+        with self.tx():
+            self._conn.execute(
+                "DELETE FROM strands WHERE source_id = ? OR target_id = ?",
+                (memory_id, memory_id),
+            )
+            self._conn.execute("DELETE FROM memories WHERE memory_id = ?", (memory_id,))
+        # occurrences cascade via the FK (ON DELETE CASCADE, migration 003);
+        # the FTS5 delete trigger fires on the memories-row delete.

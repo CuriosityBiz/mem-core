@@ -320,6 +320,32 @@ class Storer:
 
         return result_ids
 
+    async def forget(self, memory_id: str) -> None:
+        """Forget a memory — thin delegate to the store's ``forget``.
+
+        The store owns the full delete flow: outbox ``"delete"`` row
+        first, then the vector adapter's ``remove`` (the adapter is
+        attached to the store by wiring), then the rows transaction
+        (strands, memory row, cascaded occurrences, FTS trigger).
+        Storer adds no vector step of its own — nothing to duplicate.
+
+        ``forget`` is a sanctioned concrete method on
+        :class:`~mem_core.storage.relational_store.RelationalStore`,
+        not a :class:`~mem_core.ports.MemoryStore` port method, so it
+        is taken via getattr (same concrete-method wiring as the
+        ``embedding_state`` guard below).  Stores without ``forget``
+        (alternate MemoryStore adapters) skip the call — there is no
+        delete support to delegate to.
+
+        Args:
+            memory_id: The memory to delete.  Unknown ids are a silent
+                no-op (delegated).
+        """
+        forget = getattr(self._store, "forget", None)
+        if forget is None:
+            return
+        await forget(memory_id)
+
     # -- Private helpers ---------------------------------------------------
 
     def _settings(self) -> Settings:

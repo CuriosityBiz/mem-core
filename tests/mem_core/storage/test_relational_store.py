@@ -32,12 +32,17 @@ from pathlib import Path
 
 import pytest
 
+from mem_core.lexical.fts5_index import FTS5Index
 from mem_core.ports import MemoryStore
+from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import (
     RelationalStore,
     normalize_embedding,
 )
 from mem_core.types import Memory
+from mem_core.vector.errors import VectorIndexError
+from mem_core.vector.exact_scan_index import ExactScanIndex
+from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1817,3 +1822,382 @@ def test_supersedes_history_uses_stable_breadth_first_cap(
 
     with contextlib.closing(RelationalStore()) as store:
         asyncio.run(check(store))
+
+
+# ---------------------------------------------------------------------------
+# Forget (plan §3.8 / segment 3.15)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingOutbox:
+    """Outbox recording every ``record`` call.
+
+    Optionally runs a *probe* (sync, zero-arg) inside ``record`` — used
+    to observe store state at record time, proving the record happens
+    before anything is removed.
+    """
+
+    def __init__(self, probe: Callable[[], None] | None = None) -> None:
+        self.calls: list[tuple[str, str, str]] = []
+        self._probe = probe
+
+    async def record(self, memory_id: str, project: str, op: str) -> None:
+        self.calls.append((memory_id, project, op))
+        if self._probe is not None:
+            self._probe()
+
+
+class _FailingRemoveVectorIndex:
+    """Vector adapter whose ``remove`` always raises VectorIndexError."""
+
+    def __init__(self) -> None:
+        self.removed: list[str] = []
+
+    async def remove(self, memory_id: str) -> None:
+        self.removed.append(memory_id)
+        raise VectorIndexError(f"cannot remove {memory_id!r}: simulated failure")
+
+
+class _StrandDeleteNoopConn:
+    """Connection proxy that no-ops ``DELETE FROM strands``.
+
+    Simulates live strand rows surviving into the memories-row delete —
+    the real SQLite FK constraint then fires naturally, which is the
+    state ExactScanIndex.remove's ``IntegrityError`` → ``VectorIndexError``
+    branch guards against.  Every other statement passes through.
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
+        if sql.startswith("DELETE FROM strands"):
+            return self._conn.execute("SELECT 1")  # strands stay live
+        return self._conn.execute(sql, parameters)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _build_wired_store(
+    db_path: str,
+    *,
+    with_vector: bool,
+    with_lexical: bool,
+    outbox: object | None = None,
+) -> tuple[RelationalStore, SqliteVecIndex | None, FTS5Index | None]:
+    """Store on a tmp file with real adapters attached like ``build_store``.
+
+    Adapters are constructed after the store (migrations must have run
+    first) and attached to the private attrs, exactly as
+    :func:`mem_core.wiring.build_store` does.
+    """
+    store = RelationalStore(db_path, outbox=outbox)  # type: ignore[arg-type]
+    vec: SqliteVecIndex | None = None
+    lex: FTS5Index | None = None
+    if with_vector:
+        vec = SqliteVecIndex(db_path, dim=10)
+        store._vector_index = vec
+    if with_lexical:
+        lex = FTS5Index(db_path)
+        store._lexical_index = lex
+    return store, vec, lex
+
+
+class TestForget:
+    """RelationalStore.forget — the §3.8 delete (segment 3.15)."""
+
+    def test_forget_removes_row_strands_occurrences_and_indexes(
+        self, tmp_path: Path
+    ) -> None:
+        """All delete sets + all three recall legs + keeper untouched."""
+        db_path = str(tmp_path / "forget.db")
+        store, vec, lex = _build_wired_store(
+            db_path, with_vector=True, with_lexical=True
+        )
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic A"))
+            mem_a = _make_memory(
+                memory_id="mem-a",
+                topic_id="t1",
+                content="zzquantum alpha text",
+                embedding=[0.2] * 10,
+                idempotency_key="idem-a",
+            )
+            mem_b = _make_memory(
+                memory_id="mem-b",
+                topic_id="t1",
+                content="bravo keeper text stays",
+                idempotency_key="idem-b",
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            assert vec is not None
+            asyncio.run(vec.index_memory(mem_a.memory_id, mem_a.embedding))
+            asyncio.run(vec.index_memory(mem_b.memory_id, mem_b.embedding))
+            asyncio.run(store.add_strand("s1", "mem-a", "mem-b", "near"))
+
+            # Preconditions: mem-a present on all three recall legs.
+            assert asyncio.run(store.find_memory("mem-a")) is not None
+            hits = asyncio.run(store.search_vectors(mem_a.embedding, k=10))
+            assert "mem-a" in [h.memory_id for h in hits]
+            hits = asyncio.run(store.search_lexical("zzquantum", k=10))
+            assert "mem-a" in [h.memory_id for h in hits]
+            occ = store._conn.execute(
+                "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-a'"
+            ).fetchone()[0]
+            assert occ == 1
+
+            asyncio.run(store.forget("mem-a"))
+
+            # Leg 1: canonical row gone.
+            assert asyncio.run(store.find_memory("mem-a")) is None
+            # Leg 2: vector entry gone.
+            hits = asyncio.run(store.search_vectors(mem_a.embedding, k=10))
+            assert "mem-a" not in [h.memory_id for h in hits]
+            # Leg 3: full-text entry gone (memories_fts_ad trigger).
+            hits = asyncio.run(store.search_lexical("zzquantum", k=10))
+            assert "mem-a" not in [h.memory_id for h in hits]
+            fts_left = store._conn.execute(
+                "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'zzquantum'"
+            ).fetchone()[0]
+            assert fts_left == 0
+            # Strands and occurrences gone.
+            strands_left = store._conn.execute(
+                "SELECT COUNT(*) FROM strands "
+                "WHERE source_id = 'mem-a' OR target_id = 'mem-a'"
+            ).fetchone()[0]
+            assert strands_left == 0
+            occ_left = store._conn.execute(
+                "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-a'"
+            ).fetchone()[0]
+            assert occ_left == 0
+            # Derived vector entry gone.
+            assert asyncio.run(vec.indexed()) == 1
+
+            # Keeper untouched: verbatim text byte-identical, legs intact.
+            keeper = asyncio.run(store.find_memory("mem-b"))
+            assert keeper is not None
+            assert keeper.content == mem_b.content
+            hits = asyncio.run(store.search_lexical("bravo", k=10))
+            assert "mem-b" in [h.memory_id for h in hits]
+            hits = asyncio.run(store.search_vectors(mem_b.embedding, k=10))
+            assert "mem-b" in [h.memory_id for h in hits]
+            occ_b = store._conn.execute(
+                "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-b'"
+            ).fetchone()[0]
+            assert occ_b == 1
+        finally:
+            store.close()
+            if vec is not None:
+                vec.close()
+            if lex is not None:
+                lex.close()
+
+    def test_forget_records_outbox_delete_before_removal(self, tmp_path: Path) -> None:
+        """The delete row is recorded first — while the row still exists."""
+        db_path = str(tmp_path / "forget_outbox.db")
+        store = RelationalStore(db_path)
+        seen_at_record: list[int] = []
+
+        def probe() -> None:
+            # Runs inside record(): the canonical row must still be
+            # present when the delete is recorded (record-before-remove).
+            row = store._conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE memory_id = 'mem-a'"
+            ).fetchone()
+            seen_at_record.append(int(row[0]))
+
+        spy = _RecordingOutbox(probe=probe)
+        store._outbox = spy
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic A"))
+            mem = _make_memory(
+                memory_id="mem-a", topic_id="t1", idempotency_key="idem-a"
+            )
+            asyncio.run(store.append(mem))  # records the upsert (row absent)
+            spy.calls.clear()
+
+            asyncio.run(store.forget("mem-a"))
+
+            assert spy.calls == [("mem-a", "proj", "delete")]
+            # First probe: append's upsert record, row absent.  Second:
+            # forget's delete record, row still present.
+            assert seen_at_record == [0, 1]
+            assert asyncio.run(store.find_memory("mem-a")) is None
+        finally:
+            store.close()
+
+    def test_forget_coalesces_pending_upsert_row(self, tmp_path: Path) -> None:
+        """One row per id: the delete refreshes a pending upsert in place."""
+        db_path = str(tmp_path / "forget_coalesce.db")
+        outbox = SQLiteOutbox(str(tmp_path / "forget_coalesce.outbox.db"))
+        store = RelationalStore(db_path, outbox=outbox)
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic A"))
+            mem = _make_memory(
+                memory_id="mem-a", topic_id="t1", idempotency_key="idem-a"
+            )
+            asyncio.run(store.append(mem))
+            pending = asyncio.run(outbox.pending(["proj"]))
+            assert [(r.memory_id, r.op) for r in pending] == [("mem-a", "upsert")]
+
+            asyncio.run(store.forget("mem-a"))
+
+            pending = asyncio.run(outbox.pending(["proj"]))
+            assert [(r.memory_id, r.op) for r in pending] == [("mem-a", "delete")]
+            # Coalesced in place — never a second row for the same id.
+            assert asyncio.run(outbox.pending_count()) == 1
+        finally:
+            store.close()
+            outbox.close()
+
+    def test_forget_failing_vector_adapter_leaves_store_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """A vector remove that raises propagates; the store stays intact."""
+        db_path = str(tmp_path / "forget_fail.db")
+        store = RelationalStore(db_path)
+        failing = _FailingRemoveVectorIndex()
+        store._vector_index = failing
+        lex = FTS5Index(db_path)
+        store._lexical_index = lex
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic A"))
+            mem_a = _make_memory(
+                memory_id="mem-a",
+                topic_id="t1",
+                content="zzquantum alpha",
+                idempotency_key="idem-a",
+            )
+            mem_b = _make_memory(
+                memory_id="mem-b", topic_id="t1", idempotency_key="idem-b"
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            asyncio.run(store.add_strand("s1", "mem-a", "mem-b", "near"))
+
+            with pytest.raises(VectorIndexError):
+                asyncio.run(store.forget("mem-a"))
+            assert failing.removed == ["mem-a"]
+
+            # Store unchanged: row, strand, occurrence, lexical leg intact.
+            assert asyncio.run(store.find_memory("mem-a")) is not None
+            hits = asyncio.run(store.search_lexical("zzquantum", k=10))
+            assert "mem-a" in [h.memory_id for h in hits]
+            strands = store._conn.execute(
+                "SELECT COUNT(*) FROM strands WHERE strand_id = 's1'"
+            ).fetchone()[0]
+            assert strands == 1
+            occ = store._conn.execute(
+                "SELECT COUNT(*) FROM occurrences WHERE memory_id = 'mem-a'"
+            ).fetchone()[0]
+            assert occ == 1
+        finally:
+            store.close()
+            lex.close()
+
+    def test_forget_exact_scan_strand_collision_propagates(
+        self, tmp_path: Path
+    ) -> None:
+        """exact_scan_index.py IntegrityError→VectorIndexError branch (3.14).
+
+        ExactScanIndex.remove deletes strands first, so a live reference
+        is unreachable via normal data; the adapter's strand DELETE is
+        sabotaged (strands stay live) and the real SQLite FK constraint
+        fires naturally inside remove.  forget must propagate the typed
+        error and leave the store unchanged.
+        """
+        db_path = str(tmp_path / "forget_exact.db")
+        store = RelationalStore(db_path)
+        idx = ExactScanIndex(db_path, dim=10)
+        store._vector_index = idx
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic A"))
+            mem_a = _make_memory(
+                memory_id="mem-a", topic_id="t1", idempotency_key="idem-a"
+            )
+            mem_b = _make_memory(
+                memory_id="mem-b", topic_id="t1", idempotency_key="idem-b"
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            asyncio.run(store.add_strand("s1", "mem-a", "mem-b", "near"))
+
+            idx._conn = _StrandDeleteNoopConn(idx._conn)  # strands stay live
+
+            with pytest.raises(VectorIndexError):
+                asyncio.run(store.forget("mem-a"))
+
+            # The branch fired on a real FK violation: nothing removed.
+            assert asyncio.run(store.find_memory("mem-a")) is not None
+            assert asyncio.run(store.find_memory("mem-b")) is not None
+            strands = store._conn.execute(
+                "SELECT COUNT(*) FROM strands "
+                "WHERE source_id = 'mem-a' OR target_id = 'mem-a'"
+            ).fetchone()[0]
+            assert strands == 1
+        finally:
+            store.close()
+            idx.close()
+
+    def test_forget_unknown_id_is_silent_noop(self, tmp_path: Path) -> None:
+        """Unknown id: no error, no outbox row, no vector work."""
+        db_path = str(tmp_path / "forget_unknown.db")
+        spy = _RecordingOutbox()
+        store = RelationalStore(db_path, outbox=spy)  # type: ignore[arg-type]
+        failing = _FailingRemoveVectorIndex()
+        store._vector_index = failing
+        try:
+            asyncio.run(store.forget("never-there"))  # must not raise
+            assert spy.calls == []
+            assert failing.removed == []
+            assert store.counts()["memories"] == 0
+        finally:
+            store.close()
+
+    def test_forget_without_vector_index_removes_everything(
+        self, tmp_path: Path
+    ) -> None:
+        """No vector adapter: rows + outbox + FTS still fully removed.
+
+        The vector step is skipped silently — a bare store has no
+        derived vector state to remove (coordinator ruling, 3.15).
+        """
+        db_path = str(tmp_path / "forget_bare.db")
+        spy = _RecordingOutbox()
+        store = RelationalStore(db_path, outbox=spy)  # type: ignore[arg-type]
+        lex = FTS5Index(db_path)
+        store._lexical_index = lex
+        try:
+            asyncio.run(store.upsert_topic("t1", "proj", "Topic A"))
+            mem_a = _make_memory(
+                memory_id="mem-a",
+                topic_id="t1",
+                content="zzquantum alpha",
+                idempotency_key="idem-a",
+            )
+            mem_b = _make_memory(
+                memory_id="mem-b", topic_id="t1", idempotency_key="idem-b"
+            )
+            asyncio.run(store.append(mem_a))
+            asyncio.run(store.append(mem_b))
+            asyncio.run(store.add_strand("s1", "mem-a", "mem-b", "near"))
+
+            asyncio.run(store.forget("mem-a"))  # must not raise (no adapter)
+
+            assert asyncio.run(store.find_memory("mem-a")) is None
+            assert spy.calls[-1] == ("mem-a", "proj", "delete")
+            hits = asyncio.run(store.search_lexical("zzquantum", k=10))
+            assert "mem-a" not in [h.memory_id for h in hits]
+            strands = store._conn.execute(
+                "SELECT COUNT(*) FROM strands WHERE strand_id = 's1'"
+            ).fetchone()[0]
+            assert strands == 0
+            assert asyncio.run(store.find_memory("mem-b")) is not None
+        finally:
+            store.close()
+            lex.close()
