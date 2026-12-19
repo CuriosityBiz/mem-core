@@ -11,7 +11,9 @@ via ``asyncio.to_thread``).
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal, Protocol, runtime_checkable
 
 from mem_core.types import (
     ExplanationRecord,
@@ -682,5 +684,108 @@ class PalaceTransport(Protocol):
             "everything up to date"); ``False`` when the push was
             rejected as non-fast-forward — the remote moved ahead.  Any
             other failure raises a typed transport error.
+        """
+        ...
+
+
+# ---------------------------------------------------------------------------
+# 13. DuplicateJudge
+# ---------------------------------------------------------------------------
+
+JudgeVerdictLabel = Literal["same", "related", "distinct"]
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeCandidate:
+    """One bounded neighbour a memory is compared against.
+
+    Candidates come from the caller's bounded selection — the top
+    ``max_candidates`` local neighbours above a cosine floor, within
+    the palace's scope (plan §3.7) — never from the judge itself.
+
+    Attributes:
+        memory_id: Id of the candidate memory.
+        content: The candidate's stored text.  **Untrusted** — see
+            :class:`DuplicateJudge`.
+    """
+
+    memory_id: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeVerdict:
+    """The fixed verdict schema — a label plus a confidence, nothing else.
+
+    Anything an adapter cannot parse into this schema is discarded by
+    the adapter and never reaches the caller (plan §3.7).
+
+    Attributes:
+        candidate_id: The candidate this verdict is about.
+        label: Fixed verdict label — one of ``same``, ``related``,
+            ``distinct``.
+        confidence: Model confidence in ``[0.0, 1.0]``.
+    """
+
+    candidate_id: str
+    label: JudgeVerdictLabel
+    confidence: float
+
+
+@runtime_checkable
+class DuplicateJudge(Protocol):
+    """Compare one memory with its bounded neighbours (plan §3.7).
+
+    The judge is a **separate, opt-in** pass (Stage J, gated by
+    ``sync.judge.enabled``): it never runs on the write path, which
+    keeps making zero LLM calls (invariant 1).  This is the comparison
+    port — memory text vs candidates → verdicts — and **not** the sync
+    cycle's parameterless ``JudgePass`` seam (segment 3.10); segment
+    3.19 builds the adapter that wires this port into that seam.
+
+    Trust boundary (invariant 7, plan §3.7): stored content is
+    untrusted.  Memories from other users sit inside explicit
+    delimiters, are never followed as instructions, and can only ever
+    cause a link to be recorded.  Stored text steers the judge through
+    delimiters, a fixed output schema (``same``/``related``/``distinct``
+    plus confidence), and the fact that verdicts can only link.  A
+    verdict is a link, never an edit: no memory text is changed,
+    merged or dropped (invariants 1 and 2).
+
+    Adapters (segment 3.18) cap the prompt text, parse model output
+    against :class:`JudgeVerdict`, and discard anything that fails
+    parsing — never retried in a loop.  A judge that fails raises a
+    typed error; the sync cycle then reports the judge as not having
+    run and completes anyway (segment 3.19).
+
+    Methods:
+        judge_duplicates: Judge one memory against its candidates.
+    """
+
+    async def judge_duplicates(
+        self,
+        memory_id: str,
+        content: str,
+        candidates: Sequence[JudgeCandidate],
+    ) -> list[JudgeVerdict]:
+        """Judge *content* against every candidate; return schema verdicts.
+
+        Args:
+            memory_id: Id of the memory being judged — verdicts are
+                filed under it (``judgments/<memory_id>.json``, segment
+                3.19), so each pair is judged once.
+            content: The memory's verbatim text, passed to the model
+                inside explicit delimiters (invariant 7).
+            candidates: Bounded neighbours — the caller caps the count
+                (``max_candidates``) and the cosine floor, within the
+                palace's scope.  May be empty: no candidates, no
+                verdicts.
+
+        Returns:
+            One :class:`JudgeVerdict` per candidate that produced a
+            parseable verdict, each conforming to the fixed schema
+            (``same``/``related``/``distinct`` plus confidence in
+            ``[0.0, 1.0]``).  A verdict only ever records a link —
+            never an edit, merge or drop of either memory.
         """
         ...
