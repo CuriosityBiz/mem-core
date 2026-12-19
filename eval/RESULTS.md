@@ -2344,3 +2344,21 @@ store and correctly reports 0 new truncations.
 Both cache directories remain untouched:
 - `2b081a000f…` — corpus-fingerprint mismatch era (not used by gate-args)
 - `50a0c4b6d3c4…` — correct cache, warm-HIT verified above
+
+
+## Segment 3.20 — Stage gate J
+
+### candidate 1: Lemonade local — `Qwen3.6-35B-A3B-MTP-GGUF-UD-Q4_K_XL` (Lemonade local (http://127.0.0.1:13305/v1), free) — 2026-12-19T15:58:40+00:00
+
+- Fixture: 48 pairs (12 per category), one request per pair
+- Calls: 48 | prompt tokens: 9779 | completion tokens: 55132 | total tokens: 64911
+- **precision(same): 1.0000** (TP=24, FP=0) | **recall(same): 1.0000** (FN=0)
+- same-meaning-different-words: 1.0000 (recall(same))
+- same-fact-different-detail: 1.0000 (recall(same))
+- related-but-distinct: 1.0000 (non-same correct)
+- contradictory: 1.0000 (non-same correct)
+- Parse failures (no schema verdict): 0 | transient retries: 0
+- Cost at plan prices ($0.0/$0.0 per M): $0.0000
+- Cost at generated prices ($0.0/$0.0 per M): $0.0000
+- Floor check (precision >= 0.9, every category >= 0.8): MEETS FLOOR
+
