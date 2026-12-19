@@ -95,9 +95,6 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.10 — sync cycle and trigger loop — done 2026-12-18 (engine.py run_cycle + loop.py run_loop; 27 tests, 1523 tests cov 89.66%, ruff/mypy clean, reviewer PASS round 1; parked: bootstrap no production caller, global pending_count threshold, interval/backoff constants pending settings field)
 - [x] 3.11 — CLI — done 2026-12-18 (mem-core sync/sync-status wired to core entries; 6 e2e real-git commands verified by reviewer; 1534 tests cov 89.84%, ruff/mypy clean, reviewer PASS round 1; --dry-run+--loop rejected exit 1 by worker decision, judged acceptable)
 - [ ] 3.12 — Stage G documentation ← NEXT
-- [ ] 3.10 — sync cycle and trigger loop
-- [ ] 3.11 — CLI
-- [ ] 3.12 — Stage G documentation
 
 ### Stage D — Delete (a tombstone deletes everywhere, decided §7.4)
 

@@ -437,3 +437,239 @@ construction (below) rather than resolved by machinery.
 GitHub, GitLab, self-hosted), `s3` (any S3-compatible endpoint; versioned objects +
 `latest` pointer). All behind `Exchange`; all resolved from the one config
 object per §6's capability rule.
+
+## 13. Palaces — sharing memories over git (Stage G)
+
+A *palace* is a shared git repository: one Markdown file per memory, a
+counts-only sync, and no LLM anywhere in the path. `mem-core sync <palace>`
+runs one cycle — pull, judge (off by default), push — and reports counts,
+never content; two users can share memories in both directions. The
+executable plan is §3 of the active plan (`docs/plan/ACTIVE.md`); this
+section records what landed in segments 3.1–3.11. The §12 exchange format
+stays what it was — a snapshot stream for one-shot export/import — while a
+palace is a live sync target built from the same record fields.
+
+### 13.1 Layout — palace, wing, hall, room, drawer, file
+
+| Level | Source | Rule |
+|---|---|---|
+| palace | git repo | one remote, one branch |
+| wing | project | slug of the local project name, as listed for the palace |
+| hall | category | slug of the memory's category, or `general` when none was given |
+| room | sub-category | slug of the memory's sub-category, or `unsorted` when none was given |
+| drawer | topic | slug of the topic; a folder that holds the memory files of that topic |
+| file | the memory | `<words>-<suffix>.md`: the opening words as a slug, cut at a word boundary within 30 characters, a hyphen, then the first 12 characters of the id |
+
+A memory's location is decided once, when it is first written to the palace;
+a memory already in the palace is updated where it lies, so two members who
+file the same memory under different categories never produce two copies —
+the first writer's hall and room are kept. A record that carries no category
+or sub-category stands in `general/unsorted`. File names are for people:
+the full id lives in the header, and the sync recognises a memory file by
+that header, not by its name; a slug collision (two topics with the same
+slug) merges a folder and loses nothing, because every file name ends in
+part of its id.
+
+```text
+team-tantu/                                  ← remote: git@github.com:acme/team-tantu-memory.git
+├── palace.json                              ← format and layout version; no embedding model
+├── .gitattributes                           ← keeps git from changing line endings in memory files
+├── memcore/general/unsorted/claude/decided-to-keep-sqlite-vec-as-3f9a1c5d90b2.md ← one Markdown file per memory
+├── memcore/work/coding/claude/use-a-single-sqlite-file-per-9b0d4e7f1a2c.md
+├── searches/general/unsorted/…
+├── occurrences/alice/3f.jsonl                ← occurrence lines authored by alice, shard = memory_id[:2]
+├── occurrences/bob/3f.jsonl
+├── judgments/3f9a1c….json                   ← Stage J
+└── tombstones/9b0d….json                    ← Stage D
+```
+
+Why one file per memory: a new memory is a new file, so two members adding
+different memories never touch the same file. The only conflict left is two
+members replacing the same memory file at once, which the conflict rule in
+§13.3 resolves.
+
+### 13.2 Records — Markdown files with a short header
+
+- **One file per memory:** a short header between `---` lines, a blank line,
+  the verbatim text exactly as stored, then one final newline. The header
+  holds the memory's id, topic, category and sub-category, when it was
+  observed, its source file name and its validity dates; a field with no
+  value is left out.
+- **YAML front matter, every value double-quoted** — the writer forces
+  quoting and the reader (PyYAML) rejects any value that is not a quoted
+  string.
+- **The id is `sha256(text)` and files are machine-written.** A file whose
+  text no longer matches its id was changed by hand or by an editor; the
+  sync reports it and does not import it. The text is corrected in the
+  author's local store and synced again, or saved there as a new memory.
+- **A memory is capped at 64 KiB of text** (`MAX_TEXT_BYTES = 65_536`,
+  `sync/codec.py:103`); an oversized or malformed file is skipped and
+  counted, never imported.
+- **`.gitattributes` marks memory files as off limits to line-ending
+  conversion**, so git cannot alter them on any platform; `palace.json`
+  carries the format and layout version — and no embedding model.
+- **No vectors.** Members run different embedding models, and one member
+  changes model over time, so a vector in the repo would fit only some of
+  them and would date quickly. Every member embeds the memories it pulls
+  with its own model, once, in one batch. A record that carries an
+  embedding is treated as invalid.
+- **Occurrences are palace-only and per observer:** each user exports their
+  own store's occurrences into `occurrences/<observer>/`, shard = the first
+  2 characters of the memory id; nobody re-exports what they pulled. The
+  local `occurrences` table stays a record of what the local user saw.
+  (Writing occurrence shards into the palace is not wired yet — §13.7.)
+- **Provenance is minimised:** `source_uri` defaults to its basename
+  (`sync.source_paths: false`) — home-directory paths of other people do
+  not belong in a shared repo; the observer handle defaults to the
+  checkout's git `user.name`.
+- **Nothing outside the namespace is touched:** a README or notes the team
+  keeps in the same repo are left alone.
+
+### 13.3 Sync cycle — pull, judge (off), push
+
+One cycle (`run_cycle`, `sync/engine.py`), returning a report of counts —
+ids and numbers only, never content:
+
+1. **Pull** — fetch and fast-forward; read the paths that changed since the
+   last synced commit (everything on a first sync). Every record is
+   validated as untrusted input: the header id must be `sha256` of its
+   text, the file must be within the 64 KiB cap and well-formed — a
+   rejected path is skipped and reported, never imported. Valid records go
+   through `exchange.import_` (the proven merge), then are embedded locally
+   in one batch with the member's own model and indexed.
+2. **Judge** — an opt-in seam, off by default (Stage J). With no judge
+   configured the step is a no-op; when it lands, its verdict is a link,
+   never an edit (invariants 1 and 2).
+3. **Push** — build the plan from the pending outbox rows, plus any memory
+   of the palace's projects that is missing from the palace (which is all
+   of them on a first sync), write the files, commit with the fixed message
+   form `palace: push {count} memories`, push, then acknowledge the outbox
+   rows. Staging is scoped to the palace's wing roots
+   (`git add -A -- <roots>`), so foreign files are never committed.
+4. **Conflict rule** — if the push is rejected because someone pushed
+   first: fetch, take the remote tree, and replay the local plan on top of
+   it. Every local write is an idempotent upsert derived from the local
+   store, so no palace file needs a three-way merge and no merge driver is
+   needed. Bounded retries (`MAX_REPLAY_RETRIES = 2`, `sync/push.py:443`);
+   then stop and report.
+5. **A sync that changes nothing makes no commit and no push.**
+
+```mermaid
+flowchart LR
+    A["pull — fetch, fast-forward,<br>validate, import, embed + index"] --> B["judge — opt-in, off by default (Stage J)"]
+    B --> C["push — write files, commit,<br>push, acknowledge"]
+    C -- "rejected: someone pushed first" --> D["fetch, take the remote tree,<br>replay the plan (bounded retries)"]
+    D --> C
+    C -- "nothing changed" --> E["no commit, no push"]
+```
+
+Operational facts:
+
+- **Checkout location:** `<platformdirs user_data_dir("mem-core")>/palaces/<palace>`.
+  The state file `<checkout>.sync.json` sits beside the checkout and is
+  never committed.
+- **Git identity is required for pushes:** commits carry the checkout's own
+  git identity — no `-c` identity flags — so git fails until `user.name`
+  and `user.email` are configured.
+- **Per-command git timeout 120 s** (`_GIT_TIMEOUT_SECONDS = 120.0`,
+  `sync/git_palace.py:70`); a command past it is killed.
+- **`--dry-run`** builds the push plan read-only, prints its counts and
+  stops; it writes nothing.
+- **`sync-status`** reads the state file through the core loader; a missing
+  file is a first run; it prints ids and timestamps only.
+
+### 13.4 Routing
+
+- Palaces live in the one settings object: `sync.palaces.<name>` names the
+  `remote` (any git remote — SSH, HTTPS or a local path), the `branch`
+  (default `main`) and the local `projects` pushed to it; each project is a
+  wing in the palace.
+- **One palace = one local scope:** pulled memories land in
+  `local_project` (default: the palace key), a scope that is not in the
+  palace's project list — so **pulls never propagate** back to the same
+  palace.
+- Pulled topics are namespaced `<palace>:<topic_id>`, so two palaces
+  landing in one store never collide on a topic name.
+- A project added to a palace's list later is exported in full once: the
+  push plan carries every memory of a mapped project that is missing from
+  the palace.
+
+### 13.5 Triggers
+
+- **Manual:** `mem-core sync <palace>`; `--dry-run` prints the plan counts
+  and writes nothing.
+- **Threshold and interval:** `mem-core sync <palace> --loop [--interval 15m]
+  [--threshold N]` runs cycles until interrupted — a cycle when the pending
+  outbox count reaches the threshold or the interval elapses. Defaults:
+  `--interval` 15m; `--threshold` the settings value
+  `sync.outbox_threshold` = 200 (`config.py:219`). The threshold counts the
+  **global** pending outbox rows, not per palace. `--dry-run` with `--loop`
+  is rejected (exit 1).
+- The loop's own tunables — tick 5 s, backoff base 30 s, cap 600 s
+  (`DEFAULT_TICK_SECONDS`, `DEFAULT_BACKOFF_SECONDS`,
+  `DEFAULT_MAX_BACKOFF_SECONDS`; `sync/loop.py:81-91`) — are module
+  constants; no settings field yet.
+- **Cron and Task Scheduler:** any scheduler can run one cycle;
+  mem-core installs no scheduler of its own. The README carries a crontab
+  and a Task Scheduler entry.
+
+### 13.6 Privacy stance
+
+- **Opt-in by construction:** nothing syncs until the user runs a sync;
+  mem-core installs no scheduler, daemon or background process (invariant
+  3 — offline by default; the only network activity is the explicit
+  sync's fetch/push).
+- **No vectors in the palace** — model-specific, heavy, and dating.
+- **Minimised provenance** — `source_uri` basename by default; the observer
+  handle is the checkout's git `user.name`.
+- **Logs are ids and counts only, never content** — the cycle report and
+  `sync-status` both follow this.
+- **Untrusted-input validation on every pull** — header id = `sha256(text)`,
+  64 KiB cap, quoted-string headers; rejected paths are skipped and
+  counted.
+- **Judge is opt-in and off by default**; Stage J's verdicts will be links,
+  never edits.
+- **Export guard** — a guard on what may leave the machine is planned
+  (segment 3.21); until it lands, the palace's project list is the gate on
+  what is pushed.
+
+### 13.7 Parked and not yet
+
+Known gaps and later stages, recorded so nothing is silently assumed:
+
+1. **Occurrence shards are not written yet.** Occurrences are palace-only
+   per observer (§13.2); push does not yet write
+   `occurrences/<observer>/*.jsonl`.
+2. **Tombstone application is Stage D (3.16).** Pull skips delete-status
+   paths; the codec encodes tombstones, but nothing deletes a memory file
+   yet.
+3. **Judge is Stage J (3.17+), off by default** — the cycle's judge seam
+   (`sync/engine.py`) is a no-op until it lands.
+4. **Export guard is 3.21** — no code yet.
+5. **`*.jsonl -text` in `.gitattributes`** — recorded at 3.12 (work-status
+   3.7): the attribute line is written at bootstrap only.
+6. **Codec U+FFFE gap.** Codec does not round-trip memory text containing
+   U+FFFE (a Unicode noncharacter): PyYAML rejects the emitted document
+   with PalaceFormatError (unacceptable character #xfffe). Found by the
+   hypothesis round-trip test (a stale .hypothesis example database replays
+   the case; with a fresh Hypothesis storage the test passes, and the same
+   code passes on the landed base). Underlying codec gap is real but out of
+   scope so far; the fix belongs in codec.py (escape/reject noncharacters
+   on encode) or in the test text strategy (exclude U+FFFE). Parked
+   2026-12-18 (3.10/3.11 reviews).
+7. **Git-identity requirement for pushes** — commits run without `-c`
+   identity flags; git fails without `user.name`/`user.email` configured
+   (§13.3 documents this).
+8. **Bootstrap has no production caller.** `PalaceFiles.bootstrap()` writes
+   `palace.json` and `.gitattributes`, but today only tests call it; a
+   first sync against a remote without them proceeds without a manifest.
+   A bootstrap CLI command is a known gap.
+9. **Slug/foreign-dir sweep collision edge:** push staging
+   (`git add -A -- <wing roots>`) stages a foreign directory whose name
+   equals a wing slug. Parked from the 3.8 review.
+10. **State file** `<checkout>.sync.json` beside the checkout, never
+    committed (`sync/state.py`) — documented in §13.3.
+11. **Loop tunables are module constants** (tick 5 s / backoff 30 s /
+    cap 600 s, `sync/loop.py`) — no settings field yet.
+12. **The loop threshold counts the global pending outbox rows**, not
+    per-palace — documented as-is.

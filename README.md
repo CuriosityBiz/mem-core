@@ -101,8 +101,8 @@ connector work in [PR #13](../../pull/13) is preserved as the extraction source.
 
 ```
 mem-core/
-src/mem_core/   storer, recall, fusion, storage, wiring (no UI/transport deps)
-src/mem_cli/    mem-core save | recall | status | export  (used by hooks)
+src/mem_core/   storer, recall, fusion, storage, sync (palaces), wiring (no UI/transport deps)
+src/mem_cli/    mem-core ingest | recall | status | export | sync  (used by hooks)
 app/              Tauri desktop app (topic & strand browser, retrieval inspector)
 ui/               frontend for the Tauri app
 eval/             evaluation harness (imports mem_core directly)
@@ -114,7 +114,7 @@ eval/             evaluation harness (imports mem_core directly)
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
 - **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
-**Storage:** one SQLite file (WAL mode) holds the canonical memories, embeddings, topics, and strands. Full-text search uses FTS5 over verbatim content. Vector search defaults to sqlite-vec with an exact-scan fallback; an optional first-party LanceDB adapter stores a derived vector index in a local directory. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
+**Storage:** one SQLite file (WAL mode) holds the canonical memories, embeddings, topics, and strands. Full-text search uses FTS5 over verbatim content. Vector search defaults to sqlite-vec with an exact-scan fallback; an optional first-party LanceDB adapter stores a derived vector index in a local directory. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file. Cross-machine sharing runs through **palaces** ([docs/design.md](docs/design.md) §13): a shared git repo of one Markdown file per memory — `mem-core sync <palace>` pulls, embeds and pushes with counts-only reports, and no LLM anywhere in the path.
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `mem-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
@@ -132,9 +132,29 @@ mem-core recall "why did we change session auth?"
 mem-core topics             # topic taxonomy browser
 mem-core status             # store stats
 mem-core export --to git     # memories to a git remote / S3 / file
+mem-core sync team-tantu           # one palace cycle: pull, judge (off), push — counts only
+mem-core sync team-tantu --dry-run # print the push plan, write nothing
+mem-core sync-status team-tantu    # the palace checkout's sync state
 ```
 
 MCP tools `loci_status`, `loci_recall`, `loci_save`, `loci_fetch` (live) are served by the `loci` package over the same core; see that repo. Planned: `loci_topics`, `loci_export`.
+
+### Scheduled sync
+
+mem-core installs no scheduler of its own — any scheduler can run one cycle of `mem-core sync <palace>`. A crontab entry:
+
+```cron
+# every 15 minutes; use the full path to mem-core — cron's PATH is minimal
+*/15 * * * * /usr/local/bin/mem-core sync team-tantu
+```
+
+The Windows Task Scheduler equivalent:
+
+```bat
+schtasks /Create /SC MINUTE /MO 15 /TN "MemCore sync" /TR "mem-core sync team-tantu"
+```
+
+Prefer one long-running process over a scheduler? `mem-core sync team-tantu --loop --interval 15m --threshold 200` runs a cycle when the pending outbox count reaches the threshold or the interval elapses, until interrupted.
 
 ## Choose a vector backend
 

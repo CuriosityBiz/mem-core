@@ -16,7 +16,7 @@ backend choices. Upstream version and platform evidence:
 
 ## 0. The port list — the battery slots
 
-Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters live in adapter modules, selected at runtime from config.  This table lists all 10 ports with their adapters and variant back-ends.
+Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters live in adapter modules, selected at runtime from config.  This table lists all 12 ports with their adapters and variant back-ends.
 
 | # | Port (Protocol) | Adapter file | Variant back-ends | Factory | Default |
 |---|---|---|---|---|---|
@@ -30,6 +30,8 @@ Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters li
 | 8 | `SessionSource` | `source/source_pi.py` | Pi (Claude Code transcripts), filesystem, wiki, web | — (direct construction) | PiSessionSource |
 | 9 | `Classifier` | *(pending — eval-gated)* | provenance-derived default, SetFit, nearest-label | — (direct construction) | provenance-derived |
 | 10 | `Exchange` | `exchange.py` | file (NDJSON), git, S3 (future) | — (direct construction) | file NDJSON |
+| 11 | `Outbox` | `storage/outbox_sqlite.py` | local change-record rows, coalesced by memory id (no network call — invariant 3) | — (direct construction) | SQLite outbox |
+| 12 | `PalaceTransport` | `sync/git_palace.py` | stdlib `git` via `asyncio.create_subprocess_exec` — no git library, no shell, credentials left to git | — (direct construction) | subprocess git |
 
 | Port (Protocol in mem_core) | Default (single store) | Swap-in adapters | Verified package (version, updated) |
 |---|---|---|---|
@@ -188,7 +190,7 @@ Every policy must emit the same explanation record (routing scores, boosts, fina
 ## 6a. Interfaces: MCP, CLI, UI
 
 - **fastmcp (2.x — verify at adoption)** — the MCP server framework (asyncio-native; stdio for Claude Code and local clients, Streamable HTTP for the later remote profile, PLAN.md Phase 2). MCP tools (`loci_status`, `loci_enter`, `loci_recall`, `loci_save`, `loci_walk_history`, `loci_tunnel`) stay thin wrappers over `mem_core` (invariants 4/5) — the server now ships in the dedicated `loci` repo, consuming this package's `mem_core.wiring` functional API.
-- **typer 0.27.2** — the CLI surface (`save | recall | status | enter | walk | mine | mcp`), with **rich 15.0.0** for terminal output.
+- **typer 0.27.2** — the CLI surface (`version | ingest | recall | status | sync | sync-status | re-embed | export | import`), with **rich 15.0.0** for terminal output.
 - **FastAPI 0.142.2** — the HTTP transport and the Phase-5 remote zone (rate limits, project allowlist, its own credentials).
 - **Tauri 2** — the desktop app per PLAN.md Phase 3; the Tauri sidecar spawns `mem-core mcp` over stdio — the app is a reader; graph viz in `ui/` with WebGL libs (sigma.js / cytoscape.js — test on Linux webviews early, per PLAN).
 
