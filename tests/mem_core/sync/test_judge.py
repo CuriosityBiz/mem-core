@@ -203,9 +203,14 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
     default-settings judge-off half is pinned in ``test_config.py``
     (``sync.judge.enabled is False``, ``active_preset == ""``,
     ``judge_presets == {}``) and the engine ``judge=None`` no-op in
-    ``test_engine.py``; this scan is the source-level half.  Segment
-    3.19's wiring is the first legitimate import and updates this test
-    deliberately.
+    ``test_engine.py``; this scan is the source-level half.
+
+    Segment 3.19 updated this test deliberately, as its docstring
+    anticipated: the engine's ``build_judge_pass`` hook is the one
+    legitimate import outside the package (coordinator ruling) and is
+    the single allowlisted entry below.  The fake and the OpenAI
+    adapter stay package-internal — no line outside ``sync/judge/``
+    may import them.
     """
     forbidden = (
         "from mem_core.sync.judge",
@@ -213,6 +218,9 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
         "sync.judge.fake",
         "sync.judge.openai",
     )
+    # The 3.19 mechanical hook — the only allowed judge import outside
+    # the package, matched per line so nothing else in engine.py slips.
+    allowed = {"sync/engine.py": "from mem_core.sync.judge.verdicts import"}
     root = Path(mem_core.__file__).parent
     offenders = []
     for path in sorted(root.rglob("*.py")):
@@ -220,8 +228,12 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
         if rel.parts[:2] == ("sync", "judge"):
             continue  # the package itself — 3.18/3.19 live here
         source = path.read_text(encoding="utf-8")
-        if any(pattern in source for pattern in forbidden):
-            offenders.append(str(rel))
+        for line in source.splitlines():
+            if not any(pattern in line for pattern in forbidden):
+                continue
+            if line.lstrip().startswith(allowed.get(rel.as_posix(), "\x00")):
+                continue  # the allowlisted 3.19 hook line
+            offenders.append(f"{rel}: {line.strip()}")
     assert offenders == [], f"judge imported outside the package: {offenders}"
 
 

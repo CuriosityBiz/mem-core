@@ -21,7 +21,10 @@ Cycle decisions, recorded for the review:
   sync state themselves; the engine adds no third state write.
 * **Judge seam** — the judge is injected; ``judge=None`` (the default)
   is Stage J off: the seam is a no-op and the report says so.  Segment
-  3.19 plugs the duplicate judge in here.  A judge that raises never
+  3.19 plugs the duplicate judge in here — :func:`build_judge_pass`
+  below builds the pass from a :class:`~mem_core.ports.DuplicateJudge`
+  and its dependencies (the CLI wires it in a later segment; ``run_cycle``
+  itself keeps its no-settings rule).  A judge that raises never
   fails the cycle: the error is logged (message only — the error
   family carries ids and counts, never content) and the cycle
   completes with the judge reported as ``"failed"`` (3.19's
@@ -56,7 +59,14 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from mem_core.config import PalaceConfig
-from mem_core.ports import EmbeddingProvider, Outbox, PalaceTransport, VectorIndex
+from mem_core.ports import (
+    DuplicateJudge,
+    EmbeddingProvider,
+    Outbox,
+    PalaceTransport,
+    VectorIndex,
+)
+from mem_core.sync.judge.verdicts import DuplicateJudgePass, JudgeStore
 from mem_core.sync.palace import PalaceFiles
 from mem_core.sync.pull import PullReport, PullStore, run_pull
 from mem_core.sync.push import (
@@ -95,6 +105,46 @@ class JudgePass(Protocol):
             Whatever the judge produces — ignored by the cycle.
         """
         ...
+
+
+def build_judge_pass(
+    *,
+    judge: DuplicateJudge,
+    store: JudgeStore,
+    outbox: Outbox,
+    vector_index: VectorIndex,
+    palace: PalaceConfig,
+    checkout: Path,
+) -> JudgePass:
+    """Build the Stage J judge pass for one palace (segment 3.19's hook).
+
+    The mechanical hook segment 3.19 owes the engine: the first
+    legitimate import of the judge package from outside it (the source
+    scan in ``test_judge.py`` allows exactly this line).  The builder
+    is thin on purpose — it takes the judge adapter and the pass's
+    dependencies as arguments and reads no settings (the 3.10 rule
+    stands); the CLI wiring that selects the adapter from
+    ``sync.judge`` config is a later segment.
+
+    Construction happens here, in the caller's context: a judge that
+    fails at construction (e.g. an unconfigured preset raising in its
+    adapter) raises to the caller and is NOT contained by
+    :func:`_run_judge` — only ``judge()`` call-time failures are,
+    reported as ``judge_status == "failed"``.
+
+    Args:
+        judge: The duplicate judge adapter — the caller selects it.
+        store: Reads memories and adds the opt-in ``near`` strands.
+        outbox: The pending rows to judge.
+        vector_index: The local vector index for candidates.
+        palace: The palace config; ``projects`` is the candidate scope.
+        checkout: The palace checkout directory; judgment files live
+            under ``checkout/judgments/``.
+
+    Returns:
+        The judge pass for :func:`run_cycle`'s ``judge`` parameter.
+    """
+    return DuplicateJudgePass(judge, store, outbox, vector_index, palace, checkout)
 
 
 @dataclass(frozen=True, slots=True)
