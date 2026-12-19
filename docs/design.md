@@ -2,6 +2,12 @@
 
 **The active design document.** First and only full design — project stage v0.1.
 
+This revision is brought current to the landed system as of the
+`plan/palaces-git-sync` branch (PR #19): every phase's landed code is
+described, §0 gives the system-wide component map and data flows, and
+§13–§16 cover Phase 3 (palaces), the model stack, operational notes and
+the parked/in-flight list.
+
 **How we got here — the short version.** The original design
 ([archive/design.md](archive/design.md)) proposed a spatial retrieval thesis —
 rooms, strands, walks, "retrieval is a walk, not a query." Before building it, we
@@ -23,6 +29,160 @@ rewrite.
 House rule from Phase 0: every claim in the design that can carry a number must
 carry the number and its source. The evidence base is `eval/RESULTS.md`
 (append-only, rounds 1–7) and six rounds of third-party review.
+
+## 0. The system at a glance — components, phases, data flow
+
+MemCore is a **local-first, cross-platform memory system for AI assistants**,
+plus a thin CLI over it. It stores conversation chunks **verbatim** (no LLM
+in the write path — invariant 1), links memories with typed strands, files
+every memory under a topic, and recalls with the measured hybrid baseline of
+§3. Cross-machine sharing runs through **palaces** (§13): shared git
+repositories holding one Markdown file per memory, synced with a
+counts-only, no-LLM cycle. **Store-first:** the verbatim text in SQLite is
+the source of truth; everything derived — embeddings, vector indexes,
+fused ranks, palace files, judgment links — is regenerable from it and
+never modifies it (invariant 2).
+
+### 0.1 Phases
+
+| Phase | Content | Status |
+|---|---|---|
+| 0 | Evaluation harness (`eval/`): 78 real sessions, 229-chunk corpus, 68 QA pairs, keep/cut gates for every retrieval idea; the spatial layers measured and **cut**, the hybrid baseline won | Landed 2026-10-19 |
+| 1 | `mem_core` MVP: ports, config, store, FTS5, sqlite-vec, RRF, Storer, LocalSearch, Exchange format, re-embed | Landed (PR #2 chain) |
+| 2 | Temporal semantics (`as_of`/`as_known_at`, event/transaction time), occurrences, supersedes history in fetch, LongMemEval adapter; Stage-T gate cut Stage D | Landed 2026-12-08 (PR #5) |
+| 3 | Palaces: outbox, git sync, tombstones, judge (opt-in), export guard | Landed on `plan/palaces-git-sync` (PR #19) |
+| 4–6 | Decision layer (optional), remote access, packaging | Planned, no code |
+
+The MCP server lives in its own repo ([loci](https://github.com/CuriosityBiz/loci))
+over the same `mem_core.wiring` functional API; the Tauri app (`app/`, `ui/`)
+is planned with no code shipped.
+
+### 0.2 Component map
+
+**Core (`src/mem_core/`)**
+
+| File | Responsibility |
+|---|---|
+| `types.py` | Frozen dataclasses for every port shape: `Provenance`, `Memory`, `Hit`, `ExplanationRecord`, `Scope`, `VerbatimRecord`, `OutboxOp`/`OutboxRow`. |
+| `ports.py` | The porting contract — 13 runtime-checkable Protocols, all `async def`: `EmbeddingProvider`, `MemoryStore`, `LexicalIndex`, `VectorIndex`, `FusionPolicy`, `QueryPreProcessor`, `Reranker` (optional, no default adapter — cut Phase 0), `SessionSource`, `Classifier` (optional refinement), `Exchange`, `Outbox`, `PalaceTransport`, `DuplicateJudge` (+ `JudgeCandidate`/`JudgeVerdict`). Zero engine imports. |
+| `config.py` + `settings.yaml` | Dynaconf load (package YAML + optional platformdirs user file, shallow top-level merge) + `DYNACONF_` env overrides + pydantic validation. Every tunable lives here: named embedding presets (mxbai default), `batch_size: 32`, `fusion.k: 61`, `retrieval.k: 3` + fetch caps, `vector_index.backend`, `window_policy`, `chunk_cap: 8192`, source→topic map, `sync:` block, `judge_presets`. |
+| `wiring.py` | Construction helpers shared by every transport: `build_store` (outbox at `<db>.outbox.db` — a failing outbox never blocks a save), store + vector + lexical indexes attached), `build_provider` (`"config"`/`"fake"`). |
+| `storer.py` | The write path ("the loom"): chunk → provenance-derived topic → batched embed → idempotent append → vector index. `memory_id = sha256(content)`; replay is a cheap `find_memory` pre-check; `EmbeddingMismatchError` refuses incompatible provider/model before any mutation; `forget()` thin-delegates to the store. |
+| `search.py` | `LocalSearch` — the read path: optional prefix → `embed_query` → vector leg + lexical leg (per-leg k = 2×top-k) → RRF fuse → top-k + `ExplanationRecord`. Temporal args `as_of`/`as_known_at` normalized (date-only = end-of-day snapshot, all to UTC) and pushed into both legs. |
+| `chunking.py` | Deterministic turn-based chunker; `effective_chunk_cap` clamps the configured cap to the preset's `window_tokens`. |
+| `taxonomy.py` | `assign_topic`: config key as case-insensitive substring of `source_uri` (first key wins); fallback `default_topic` — every memory always has a topic. |
+| `exchange.py` | `mem-core-export/1` NDJSON format + port functions (byte-identical output for unchanged state; vectors excluded by default; import merges by content-derived key). `Exchange.sync` is a stub, superseded by the palace transport. |
+| `reembed.py` | Re-embed maintenance run: reload verbatim texts, validate model consistency, rebuild the vector table on dim change, batch-embed, update; content untouched. |
+| `source/source_pi.py` | `SessionSource` adapter over pi transcripts (JSONL + exporter JSON), yielding verbatim records with provenance. |
+
+**Storage (`src/mem_core/storage/`)**
+
+| File | Responsibility |
+|---|---|
+| `relational_store.py` | `RelationalStore` — SQLite `MemoryStore` adapter: WAL, busy timeout, short transactions, stdlib `sqlite3` via `to_thread`. Idempotent append, scoped search (delegated to attached index adapters), strand CRUD + `find_supersedes_history` (BFS ≤128, id tie-break), occurrences, `embedding_state`, `update_embedding`, `forget` (§13.7 tombstones). Outbox call sites fire on `append`/`add_occurrence`/`update_embedding` (`upsert`) and `forget` (`delete`): upsert failures never block the write, a **delete**-row failure propagates (fail-closed — the delete row is the forget intent). Embeddings L2-normalized on write so vec0 L2 ≡ cosine ranking. |
+| `migrations/` | Numbered SQL migrations via a flock-serialized runner: `001_init` (topics, memories with `idempotency_key UNIQUE`, strands), `002_temporal`, `003_occurrences`, `004_strand_lookup`. Never edit an applied migration. |
+| `outbox_sqlite.py` | `SQLiteOutbox` — the `Outbox` port over its **own** file (`<store>.outbox.db`): one table, `record` coalesces per memory id (both directions upsert↔delete), commits before returning. |
+| `exchange_file.py` | `ExchangeFile` — the `file` adapter behind `Exchange` (reference NDJSON export/import). |
+
+**Recall**
+
+| Component | Responsibility |
+|---|---|
+| `embedding/` | `EmbeddingProvider` adapters, engine-keyed dispatch from `preset.engine`: `sentence_transformers` (HF in-process; pinned default mxbai, dim 1024, window 512) or `openai` (any OpenAI-compatible endpoint, e.g. Lemonade GGUF). Fixed batch 32 enforced inside the provider (unbatched corpus embed once peaked 58.8 GB RSS). Documents unprefixed; queries via `embed_query` with the preset's `query_prefix`. `fake_provider.py` is test-only, not factory-registered. |
+| `vector/` | `VectorIndex` adapters: `sqlite_vec_index.py` (default vec0), `lancedb_index.py` (optional extra, local dir only, exact search, reconciled from SQLite at startup), `exact_scan_index.py` (fallback brute-force cosine). sqlite-vec measured bit-identical to exact scan (segment 0.15). LanceDB changes the vector index only. |
+| `lexical/fts5_index.py` | `LexicalIndex` over a contentless FTS5 table, kept in sync by AFTER triggers on `memories`, BM25 rank negated, scope pushed into the join. |
+| `fusion/rrf_fusion.py` | `FusionPolicy`: RRF `score = Σ 1/(k + rank)`, `k=61`; rank-based, never score-mixed; deterministic tie-breaks. |
+| `rank/` | `Reranker` port + `openai_reranker.py` adapter — **cut in Phase 0**; exists, nothing on the default path uses it. |
+
+**Sync / palaces (`src/mem_core/sync/`) — §13.** `git_palace.py` (transport: clone, fast-forward — divergence → `DivergedError`, never merges —, changed paths, push; subprocess argument lists, 120 s timeout, URL userinfo redacted in error tails), `codec.py` (pure byte-level encode/decode for every palace file shape; `key = sha256(text)`, 64 KiB cap, forced double-quoted YAML), `layout.py` (wing/hall/room/drawer/file path functions, cross-platform slug sanitization), `palace.py` (checkout filesystem layer: bootstrap, header-based scan, atomic jailed apply), `state.py` (`<checkout>.sync.json` beside the checkout, never committed), `push.py` (plan from outbox rows + backfill; update-where-it-lies; replay **rebuilds** the plan on the post-reset tree, ≤2 retries; tombstone-at-HEAD supersedes a stale upsert and the cycle forgets the local copy), `pull.py` (tombstones first, header recognition, project/topic rewrite, one-batch embed + index, ack after durable import), `engine.py` (`run_cycle`: pull → judge → push; divergence recovery; counts-only report), `loop.py` (`--loop` triggers: threshold on **new arrivals**, global count; per-palace isolation, exponential backoff 30 s→600 s), `guard.py` (export guard: vendor-anchored credential scan of content + the serialized record as it leaves + the derived file path; held ids reported by id; `--allow-holdbacks`), `judge/` (§13.8).
+
+**CLI (`src/mem_cli/cli.py`)** — thin typer wrapper, no business logic: `ingest`, `recall` (`--k`, `--project`, `--explain`, `--as-of`, `--as-known-at`), `status`, `forget`, `sync` (`--dry-run`, `--allow-holdbacks`, `--loop [--interval] [--threshold]`; exit 2 on rejected push / failed judge / quarantined files), `sync-status`, `re-embed`; `export`/`import` are exit-2 stubs (wiring parked). Typed core exceptions print `error: {msg}` and exit 1.
+
+**Eval harness (`eval/`)** — the Phase-0 machinery that decided this design and the measurement instrument for any retrieval change: `run_eval.py`, `layer1–7.py`, `bench_vector.py`, `metrics.py`, `analysis.py` (stale-hit/miss taxonomy), `qa_heldout.py`, `adapter_longmemeval.py` + `run_lmes_temporal.py` + `slice_temporal.py` (LongMemEval; the Stage-T gate that cut Stage D), `judge.py`/`judge_dedup.py`, `chunking.py`/`chunking_semantic.py`, `export_transcripts.py`. Data flow: real transcripts → export → corpus (git-ignored) → QA pairs → runner → append-only `eval/RESULTS.md` (thresholds pinned before any measured run).
+
+### 0.3 Data flows
+
+Write path (no LLM anywhere; §9 details it):
+
+```mermaid
+flowchart LR
+    S["SessionSource adapter"] --> C["chunk (turn-based, deterministic)"]
+    C --> R{"sha256(content)
+already stored?"}
+    R -- yes --> X["replay no-op"]
+    R -- no --> E["embed — ONE call, batched 32,
+no prefix; dim/model guard first"]
+    E --> A["append — ON CONFLICT DO NOTHING"]
+    A --> O["outbox 'upsert' row"]
+    A --> V["vec0 index + FTS5 trigger"]
+```
+
+Recall path (§3):
+
+```mermaid
+flowchart LR
+    Q["query (+ --as-of / --as-known-at)"] --> E["embed_query (preset prefix)"]
+    E --> V["VectorIndex.search (KNN)"]
+    Q --> L["FTS5 BM25"]
+    V --> F["RRF fuse (k=61, per-leg k = 2×top-k)"]
+    L --> F
+    F --> H["top-k + ExplanationRecord"]
+```
+
+Sync cycle (§13.3 details each step):
+
+```mermaid
+flowchart TD
+    P["PULL: fetch + fast-forward
+(diverged → remote-tree reset, retry once)
+tombstones first → validate → import
+→ one-batch embed + index → ack → state"] --> J["JUDGE: opt-in seam
+(no judge → no-op; error → logged,
+cycle continues)"]
+    J --> G["GUARD: credential scan
+(content + record + file path;
+held by id; --allow-holdbacks)"]
+    G --> U["PUSH: outbox rows + backfill;
+tombstone at HEAD supersedes a stale
+upsert → local copy forgotten;
+stage wing roots → commit → push"]
+    U -- "rejected" --> RP["fetch, remote tree,
+REBUILD plan, re-apply (≤2)"]
+    RP --> U
+    U -- "clean worktree" --> NC["no commit, no push"]
+```
+
+Delete / tombstone propagation (§13.7):
+
+```mermaid
+flowchart LR
+    F["forget(id)"] --> O["outbox 'delete' row first
+(failure propagates — fail-closed)"]
+    O --> V["VectorIndex.remove"]
+    O --> T["tx: strands → row →
+cascaded occurrences → FTS trigger"]
+    O --> P["push: tombstones/<id>.json
++ file removed"]
+    P --> M["every member's pull:
+forget before imports"]
+```
+
+Judge pass (opt-in, §13.8):
+
+```mermaid
+flowchart LR
+    M["pending upsert rows
+(≤20 per pass; rest defer)"] --> C["top-5 neighbours
+above cosine 0.80, per wing"]
+    C --> J["OpenAIJudge — one request,
+texts delimited + capped + neutralised,
+HTTP status-only errors"]
+    J --> V["verdicts vs fixed schema;
+unparseable discarded"]
+    V --> W["judgments/<id>.json
+(judged-once; corrupt → re-judged)"]
+    V -- "same + opt-in" --> ST["near strand — link only"]
+```
 
 ## 1. What this design changes
 
@@ -437,3 +597,400 @@ construction (below) rather than resolved by machinery.
 GitHub, GitLab, self-hosted), `s3` (any S3-compatible endpoint; versioned objects +
 `latest` pointer). All behind `Exchange`; all resolved from the one config
 object per §6's capability rule.
+
+## 13. Palaces — sharing memories over git (Stages O–J)
+
+A *palace* is a shared git repository: one Markdown file per memory, a
+counts-only sync, and no LLM anywhere in the path. `mem-core sync <palace>`
+runs one cycle — pull, judge (off by default), push — and reports counts,
+never content; two users can share memories in both directions. The
+executable plan is §3 of the active plan (`docs/plan/ACTIVE.md`); this
+section records what landed in segments 3.1–3.21 (Stages O, G, D and J),
+plus the 14-commit review-fix wave at the branch tip. The §12 exchange format
+stays what it was — a snapshot stream for one-shot export/import — while a
+palace is a live sync target built from the same record fields.
+
+### 13.1 Layout — palace, wing, hall, room, drawer, file
+
+| Level | Source | Rule |
+|---|---|---|
+| palace | git repo | one remote, one branch |
+| wing | project | slug of the local project name, as listed for the palace |
+| hall | category | slug of the memory's category, or `general` when none was given |
+| room | sub-category | slug of the memory's sub-category, or `unsorted` when none was given |
+| drawer | topic | slug of the topic; a folder that holds the memory files of that topic |
+| file | the memory | `<words>-<suffix>.md`: the opening words as a slug, cut at a word boundary within 30 characters, a hyphen, then the first 12 characters of the id |
+
+A memory's location is decided once, when it is first written to the palace;
+a memory already in the palace is updated where it lies, so two members who
+file the same memory under different categories never produce two copies —
+the first writer's hall and room are kept. A record that carries no category
+or sub-category stands in `general/unsorted`. File names are for people:
+the full id lives in the header, and the sync recognises a memory file by
+that header, not by its name; a slug collision (two topics with the same
+slug) merges a folder and loses nothing, because every file name ends in
+part of its id.
+
+```text
+team-tantu/                                  ← remote: git@github.com:acme/team-tantu-memory.git
+├── palace.json                              ← format and layout version; no embedding model
+├── .gitattributes                           ← keeps git from changing line endings in memory files
+├── memcore/general/unsorted/claude/decided-to-keep-sqlite-vec-as-3f9a1c5d90b2.md ← one Markdown file per memory
+├── memcore/work/coding/claude/use-a-single-sqlite-file-per-9b0d4e7f1a2c.md
+├── searches/general/unsorted/…
+├── occurrences/alice/3f.jsonl                ← occurrence lines authored by alice, shard = memory_id[:2]
+├── occurrences/bob/3f.jsonl
+├── judgments/3f9a1c….json                   ← Stage J
+└── tombstones/9b0d….json                    ← Stage D
+```
+
+Why one file per memory: a new memory is a new file, so two members adding
+different memories never touch the same file. The only conflict left is two
+members replacing the same memory file at once, which the conflict rule in
+§13.3 resolves.
+
+### 13.2 Records — Markdown files with a short header
+
+- **One file per memory:** a short header between `---` lines, a blank line,
+  the verbatim text exactly as stored, then one final newline. The header
+  holds the memory's id, topic, category and sub-category, when it was
+  observed, its source file name and its validity dates; a field with no
+  value is left out.
+- **YAML front matter, every value double-quoted** — the writer forces
+  quoting and the reader (PyYAML) rejects any value that is not a quoted
+  string.
+- **The id is `sha256(text)` and files are machine-written.** A file whose
+  text no longer matches its id was changed by hand or by an editor; the
+  sync reports it and does not import it. The text is corrected in the
+  author's local store and synced again, or saved there as a new memory.
+- **A memory is capped at 64 KiB of text** (`MAX_TEXT_BYTES = 65_536`,
+  `sync/codec.py:103`); an oversized or malformed file is skipped and
+  counted, never imported.
+- **`.gitattributes` marks memory files as off limits to line-ending
+  conversion**, so git cannot alter them on any platform; `palace.json`
+  carries the format and layout version — and no embedding model.
+- **No vectors.** Members run different embedding models, and one member
+  changes model over time, so a vector in the repo would fit only some of
+  them and would date quickly. Every member embeds the memories it pulls
+  with its own model, once, in one batch. A record that carries an
+  embedding is treated as invalid.
+- **Occurrences are palace-only and per observer:** each user exports their
+  own store's occurrences into `occurrences/<observer>/`, shard = the first
+  2 characters of the memory id; nobody re-exports what they pulled. The
+  local `occurrences` table stays a record of what the local user saw.
+  (Writing occurrence shards into the palace is not wired yet — §13.9.)
+- **Provenance is minimised:** `source_uri` defaults to its basename
+  (`sync.source_paths: false`) — home-directory paths of other people do
+  not belong in a shared repo; the observer handle defaults to the
+  checkout's git `user.name`.
+- **Nothing outside the namespace is touched:** a README or notes the team
+  keeps in the same repo are left alone.
+
+### 13.3 Sync cycle — pull, judge (off), push
+
+One cycle (`run_cycle`, `sync/engine.py`), returning a report of counts —
+ids and numbers only, never content:
+
+1. **Pull** — fetch and fast-forward; read the paths that changed since the
+   last synced commit (everything on a first sync). Every record is
+   validated as untrusted input: the header id must be `sha256` of its
+   text, the file must be within the 64 KiB cap and well-formed — a
+   rejected path is skipped and reported, never imported. Valid records go
+   through `exchange.import_` (the proven merge), then are embedded locally
+   in one batch with the member's own model and indexed. Tombstones are
+   applied **first**: a changed `tombstones/<id>.json` runs
+   `store.forget(id)` before any memory file is imported, and a memory
+   file carrying a tombstoned id in the same batch is excluded. A diverged
+   checkout no longer wedges the cycle: the engine takes the remote tree
+   (fetch + `reset --hard`) and retries the pull once.
+2. **Judge** — an opt-in seam, off by default (Stage J, §13.8). With no
+   judge injected the step is a no-op; a judge that raises is logged
+   (ids/counts only) and the cycle completes with the judge reported
+   failed. A verdict is a link, never an edit (invariants 1 and 2).
+3. **Push** — build the plan from the pending outbox rows, plus any memory
+   of the palace's projects that is missing from the palace (which is all
+   of them on a first sync), pass it through the export guard (§13.6),
+   write the files, commit with the fixed message form
+   `palace: push {count} memories`, push, then acknowledge the outbox
+   rows. Staging is scoped to the palace's wing roots
+   (`git add -A -- <roots>`), so foreign files are never committed. A
+   tombstone at HEAD **supersedes a stale upsert**: an id whose local
+   `created_at` does not postdate the tombstone is dropped from the plan
+   and the push cycle forgets the local copy — deleted content is never
+   resurrected.
+4. **Conflict rule** — if the push is rejected because someone pushed
+   first: fetch, take the remote tree, **rebuild the plan against the
+   post-reset tree** and re-apply it. Every local write is an idempotent
+   upsert derived from the local store, so no palace file needs a
+   three-way merge and no merge driver is needed. Bounded retries
+   (`MAX_REPLAY_RETRIES = 2`, `sync/push.py`); then stop and report.
+5. **A sync that changes nothing makes no commit and no push.**
+
+```mermaid
+flowchart LR
+    A["pull — fetch, fast-forward,<br>validate, import, embed + index"] --> B["judge — opt-in, off by default (Stage J)"]
+    B --> C["push — write files, commit,<br>push, acknowledge"]
+    C -- "rejected: someone pushed first" --> D["fetch, take the remote tree,<br>replay the plan (bounded retries)"]
+    D --> C
+    C -- "nothing changed" --> E["no commit, no push"]
+```
+
+Operational facts:
+
+- **Checkout location:** `<platformdirs user_data_dir("mem-core")>/palaces/<palace>`.
+  The state file `<checkout>.sync.json` sits beside the checkout and is
+  never committed.
+- **Git identity is required for pushes:** commits carry the checkout's own
+  git identity — no `-c` identity flags — so git fails until `user.name`
+  and `user.email` are configured.
+- **Per-command git timeout 120 s** (`_GIT_TIMEOUT_SECONDS = 120.0`,
+  `sync/git_palace.py:70`); a command past it is killed.
+- **`--dry-run`** builds the push plan read-only, prints its counts and
+  stops; it writes nothing.
+- **`sync-status`** reads the state file through the core loader; a missing
+  file is a first run; it prints ids and timestamps only.
+
+### 13.4 Routing
+
+- Palaces live in the one settings object: `sync.palaces.<name>` names the
+  `remote` (any git remote — SSH, HTTPS or a local path), the `branch`
+  (default `main`) and the local `projects` pushed to it; each project is a
+  wing in the palace.
+- **One palace = one local scope:** pulled memories land in
+  `local_project` (default: the palace key), a scope that is not in the
+  palace's project list — so **pulls never propagate** back to the same
+  palace.
+- Pulled topics are namespaced `<palace>:<topic_id>`, so two palaces
+  landing in one store never collide on a topic name.
+- A project added to a palace's list later is exported in full once: the
+  push plan carries every memory of a mapped project that is missing from
+  the palace.
+
+### 13.5 Triggers
+
+- **Manual:** `mem-core sync <palace>`; `--dry-run` prints the plan counts
+  and writes nothing.
+- **Threshold and interval:** `mem-core sync <palace> --loop [--interval 15m]
+  [--threshold N]` runs cycles until interrupted — a cycle when the pending
+  outbox count grows past the threshold (new arrivals, not the raw count —
+  a held row that never drains cannot thrash every tick) or the interval
+  elapses. Defaults:
+  `--interval` 15m; `--threshold` the settings value
+  `sync.outbox_threshold` = 200 (`config.py:219`). The threshold counts the
+  **global** pending outbox rows, not per palace. `--dry-run` with `--loop`
+  is rejected (exit 1).
+- The loop's own tunables — tick 5 s, backoff base 30 s, cap 600 s
+  (`DEFAULT_TICK_SECONDS`, `DEFAULT_BACKOFF_SECONDS`,
+  `DEFAULT_MAX_BACKOFF_SECONDS`; `sync/loop.py:81-91`) — are module
+  constants; no settings field yet.
+- **Cron and Task Scheduler:** any scheduler can run one cycle;
+  mem-core installs no scheduler of its own. The README carries a crontab
+  and a Task Scheduler entry.
+
+### 13.6 Privacy stance
+
+- **Opt-in by construction:** nothing syncs until the user runs a sync;
+  mem-core installs no scheduler, daemon or background process (invariant
+  3 — offline by default; the only network activity is the explicit
+  sync's fetch/push).
+- **No vectors in the palace** — model-specific, heavy, and dating.
+- **Minimised provenance** — `source_uri` basename by default; the observer
+  handle is the checkout's git `user.name`.
+- **Logs are ids and counts only, never content** — the cycle report and
+  `sync-status` both follow this.
+- **Untrusted-input validation on every pull** — header id = `sha256(text)`,
+  64 KiB cap, quoted-string headers; rejected paths are skipped and
+  counted.
+- **Judge is opt-in and off by default**; verdicts are links, never edits
+  (§13.8).
+- **Export guard** — landed (segment 3.21): a pure text scan of the push
+  plan against vendor-anchored credential patterns (AWS/GitHub/Slack/
+  Google/Stripe/OpenAI keys, private-key blocks, JWTs, bearer tokens,
+  `user:password@` URIs, and context-keyword secret assignments where the
+  keyword may sit inside a longer identifier — `AWS_SECRET_ACCESS_KEY=`,
+  `SECRET_KEY=`, `API_TOKEN=` all match). It scans the memory's verbatim
+  content, the serialized record exactly as it leaves (minimised the same
+  way the file layer writes it) and the derived file path; placeholders
+  (documentation examples, templates, whole-token placeholder words) are
+  excluded, and there is no naked-entropy scan. A held memory is reported
+  by **id only** and held from the push — never deleted — and can be
+  pushed deliberately via `mem-core sync --allow-holdbacks`.
+
+### 13.7 Delete — a tombstone deletes everywhere (Stage D)
+
+`RelationalStore.forget(memory_id)` owns the whole delete flow (unknown ids
+are a silent no-op):
+
+1. The outbox `"delete"` row is recorded **before anything is removed** —
+   and a failing delete record propagates (fail-closed): the delete row IS
+   the forget intent, so the memory is never gone locally while its palace
+   file lingers; it survives to be forgotten again once the outbox is
+   healthy.
+2. The injected vector adapter's `remove(memory_id)` runs next (port method
+   on all three adapters).
+3. One transaction: strands first, then the memory row, cascaded
+   occurrences; the FTS5 trigger removes the lexical entry.
+
+Propagation: a `"delete"` outbox row becomes `tombstones/<id>.json` (id and
+delete time, never content) in the palace and removes the memory file; the
+pull side applies tombstones before any memory import, so a forget deletes
+everywhere. A re-saved memory (local `created_at` newer than the row's
+`updated_at`) takes the upsert path and clears its tombstone residue;
+conversely a tombstone at HEAD supersedes a stale upsert (§13.3). When the
+checkout already holds a decodable tombstone for an id, the plan carries its
+original `deleted_at` so a pull-side forget does not echo the delete to
+every member.
+
+### 13.8 Judge — bounded duplicate detection (Stage J, opt-in)
+
+The judge is the only LLM anywhere in the system, and it is opt-in
+(`sync.judge.enabled: false` by default — invariant 3). One pass judges
+pending upsert rows, capped at `MAX_JUDGE_ROWS_PER_PASS = 20` — rows past
+the cap defer to the next pass for free, because judging never acks the
+outbox row (the push pass does).
+
+- **Candidates** come from the vector index within the palace's wing
+  projects: top `MAX_CANDIDATES = 5` neighbours above `COSINE_FLOOR = 0.80`,
+  searched per project and merged by id, deterministic order.
+  `local_project` is excluded (it would cross palaces).
+- **Adapter** (`judge/openai_judge.py`): any OpenAI-compatible endpoint from
+  the preset table; one request per memory, prompt texts capped, memory and
+  candidate text inside explicit delimiters with delimiter and
+  `CANDIDATE id=` literals neutralised (invariant 7 — a forged delimiter can
+  never close a slot), no retries, unparseable verdicts discarded;
+  `EngineRequestError` carries the HTTP status only, never the endpoint
+  body (which can echo the prompt).
+- **Verdicts** are a fixed schema — `same`/`related`/`distinct` plus a
+  confidence in [0, 1] — and only ever link: `judgments/<memory_id>.json`
+  is written byte-deterministically into the checkout (its existence is
+  the judged-once marker, reused not re-judged; a corrupt file reads as
+  absent and is replaced), and a `same` verdict optionally adds a `near`
+  strand (off by default). No memory text is changed, merged or dropped.
+  Judged-once is per-member local; cross-member propagation is parked.
+- **Calibration** (gate J, segment 3.20): 48-pair fixture — glm-5.3-flash
+  P1.00/R0.96 PASS, gpt-oss:20b FAIL, gemma4:31b P1.00/R0.92 PASS at
+  $0.0019 per run; the recommended preset is `gemma4-31b` (cheapest
+  passing cloud candidate), enabled stays false. The pin is a
+  recommendation, not a rule.
+
+### 13.9 Parked and not yet
+
+Known gaps and later stages, recorded so nothing is silently assumed:
+
+1. **Occurrence shards are not written yet.** Occurrences are palace-only
+   per observer (§13.2); push does not yet write
+   `occurrences/<observer>/*.jsonl`.
+2. **The judge is not wired into the CLI.** `run_cycle` accepts an injected
+   judge pass and `build_judge_pass` exists in the engine, but
+   `mem-core sync` passes no judge — settings-driven construction is
+   pending (see §16, in flight).
+3. **`*.jsonl -text` in `.gitattributes`** — recorded at 3.12 (work-status
+   3.7): the attribute line is written at bootstrap only.
+4. **Codec U+FFFE gap.** Codec does not round-trip memory text containing
+   U+FFFE (a Unicode noncharacter): PyYAML rejects the emitted document
+   with PalaceFormatError (unacceptable character #xfffe). Found by the
+   hypothesis round-trip test (a stale .hypothesis example database replays
+   the case; with a fresh Hypothesis storage the test passes, and the same
+   code passes on the landed base). Underlying codec gap is real but out of
+   scope so far; the fix belongs in codec.py (escape/reject noncharacters
+   on encode) or in the test text strategy (exclude U+FFFE). Parked
+   2026-12-18 (3.10/3.11 reviews).
+5. **Git-identity requirement for pushes** — commits run without `-c`
+   identity flags; git fails without `user.name`/`user.email` configured
+   (§13.3 documents this).
+8. **Bootstrap has no production caller.** `PalaceFiles.bootstrap()` writes
+   `palace.json` and `.gitattributes`, but today only tests call it; a
+   first sync against a remote without them proceeds without a manifest.
+   A bootstrap CLI command is a known gap.
+6. **Slug/foreign-dir sweep collision edge:** push staging
+   (`git add -A -- <wing roots>`) stages a foreign directory whose name
+   equals a wing slug. Parked from the 3.8 review.
+    committed (`sync/state.py`) — documented in §13.3.
+7. **Loop tunables are module constants** (tick 5 s / backoff 30 s /
+    cap 600 s, `sync/loop.py`) — no settings field yet.
+8. **The loop threshold counts the global pending outbox rows**, not
+    per-palace — documented as-is. The trigger fires on **new arrivals**
+    (the count above the threshold grew since the last wake), so a held
+    row that never drains cannot thrash a cycle every tick.
+
+## 14. Model stack
+
+- **Local embedding (default):** HuggingFace models in-process via the
+  `sentence_transformers` engine — pinned default preset `mxbai`
+  (`mixedbread-ai/mxbai-embed-large-v1`, dim 1024, window 512). Shipped
+  presets also include minilm, arctic, gemma (`embeddinggemma-300m`) and
+  the OpenAI-engine presets `lemonade-embed` (`Qwen3-Embedding-0.6B-GGUF`)
+  and `embeddinggemma-2` (GGUF Q4_K_XL), both served by Lemonade at
+  `http://127.0.0.1:13305`.
+- **Cloud models (opt-in):** any OpenAI-compatible endpoint through the
+  `openai` engine key; the judge preset table uses the same pattern, and
+  dynaconf `@format {env[...]}` templates resolve endpoint/key from the
+  environment (a template on an unset variable raises at load time —
+  templates belong in the user settings file, never the package file).
+- **Pin conventions:** models are **configuration, not pins** — id, dim,
+  window and query prefix are settings keys, `EMBEDDING_DIM` is never a
+  constant outside config, and a model switch is reconfig plus a re-embed
+  run. GGUF-quantized embeddings are **not** bit-identical to the fp32
+  sentence-transformers embed — switching presets requires a full re-embed.
+  The judge pin `gemma4-31b` is a recommended default recorded with its
+  gate evidence (§13.8), not a hard requirement.
+- **Eval judges:** `eval/judge.py` uses a frozen prompt with a
+  deterministic offline FakeJudge; the opt-in LLM judge in the harness was
+  pinned glm-5.3.
+
+## 15. Operational notes
+
+- **State file:** `<checkout>.sync.json` beside each palace checkout (last
+  synced commit, last run, exported-in-full projects) — never committed;
+  missing = first run; corrupt fields fall back individually; atomic
+  writes. `last_synced_commit` is the pull checkpoint (incremental diffs);
+  "exported in full" is the push backfill checkpoint.
+- **Outbox durability:** every record commits before returning; rows survive
+  a killed process; a held (guarded) memory's row stays pending until
+  pushed or overridden via `--allow-holdbacks`.
+- **CLI exit codes:** 0 success; 1 typed/translated errors (including
+  `--dry-run` combined with `--loop`); 2 for a push rejected after bounded
+  replays, a failed judge pass, or quarantined palace files (`sync`), and
+  for the export/import stubs.
+- **Logs policy:** ids, counts, paths and timestamps only — never memory
+  content at any level. Cycle reports and `sync-status` are counts/ids
+  only; the guard reports pattern names only; git errors carry a
+  redacted stderr tail; judge HTTP errors carry the status code only.
+  `mem-core sync` configures WARNING logging so failed palace rounds are
+  visible by default.
+- **Gate history:** every segment landed through the scout→worker→reviewer
+  protocol with a reviewer PASS gate; Phase 3 = 21 segments (3.1–3.21,
+  Stages O/G/D/J) closed 2026-12-19, followed by a 14-commit review-fix
+  wave at the branch tip. Full record: `docs/plan/work-status.md`;
+  evidence: `eval/RESULTS.md`.
+- **Tests:** ~1,700+ tests, coverage ≥80% enforced via `--cov-fail-under`;
+  vec0 ≡ exact-scan rank equivalence is a standing battery; CI runs
+  Linux/macOS/Windows with the default and LanceDB extras separately.
+
+## 16. Parked and in flight (system-wide)
+
+Palace-level gaps are §13.9; broader parked items (also in
+`docs/PARKED.md` and `docs/plan/work-status.md`):
+
+1. **CLI export/import are stubs** (exit 2) — core `ExchangeFile` landed,
+   wiring parked (segment 1.29).
+2. **`Classifier` port has no adapter** — topic assignment is
+   provenance-derivation only, by design until a classifier beats it on
+   the project-labeled corpus (§11's eval gate).
+3. **Reranker cut** (Phase 0) — port and adapter exist, nothing uses them
+   by default.
+4. **Temporal frontier** (§7) — validity windows are written, never
+   computed; supersession/validity design stays gated on the held-out QA
+   set, the abstention metric and the stale-hit breakdown.
+5. **`app/` + `ui/` (Tauri) and remote access (Phase 5)** — planned, no code.
+6. **Rust port** — deferred by plan; the ports in `ports.py` are the
+   translation contract.
+
+**In flight (outcome-audit fixes):** work is underway on branches
+`fix-outcome-audit-a` / `fix-outcome-audit-b` to close several §13.9 gaps —
+judge construction from settings in the CLI (`build_judge_pass`), a
+bootstrap caller on first push (`palace.json` + `.gitattributes`
+committed), judgment staging on push with cross-member reuse, and tracker
+clean-up. As of this writing those branches carry **no commits beyond the
+review-fix wave** (`fix-review-findings` @ `97b40ec`, merged into the branch
+tip `8883297`), so none of it is described as landed above.
