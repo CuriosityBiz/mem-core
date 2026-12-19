@@ -98,7 +98,7 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 
 ### Stage D — Delete (a tombstone deletes everywhere, decided §7.4)
 
-- [ ] 3.14 — vector removal on the index adapters *contract-wide (≤4 files)*
+- [ ] 3.14 — vector removal on the index adapters *contract-wide (≤4 files)* ← NEXT
 - [ ] 3.15 — forget
 - [ ] 3.16 — tombstones
 
