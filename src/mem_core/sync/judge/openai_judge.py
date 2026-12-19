@@ -414,7 +414,7 @@ def _cap(text: str) -> str:
 
 
 def _neutralise(text: str) -> str:
-    """Break up the prompt's delimiter literals in untrusted text.
+    """Break up the prompt's delimiter and header literals in untrusted text.
 
     The delimiters are fixed literals (``<<<MEMORY>>>`` etc.) and the
     embedded text is untrusted (invariant 7): a memory containing
@@ -424,8 +424,18 @@ def _neutralise(text: str) -> str:
     ``<<<``/``>>>`` triples to HTML entities makes every delimiter
     literal unreproducible inside the data slots, while ordinary text
     — single and double angle brackets included — stays untouched.
+
+    The candidate header literal ``CANDIDATE id=`` is broken up the
+    same way (follow-up review nit): with every delimiter neutralised
+    a data slot holding that text could still be read as a forged
+    candidate declaration, so the space becomes an entity and the
+    header can no longer be reproduced verbatim.
     """
-    return text.replace("<<<", "&lt;&lt;&lt;").replace(">>>", "&gt;&gt;&gt;")
+    return (
+        text.replace("<<<", "&lt;&lt;&lt;")
+        .replace(">>>", "&gt;&gt;&gt;")
+        .replace("CANDIDATE id=", "CANDIDATE&#32;id=")
+    )
 
 
 def _build_prompt(content: str, candidates: Sequence[JudgeCandidate]) -> str:
