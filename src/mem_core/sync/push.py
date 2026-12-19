@@ -140,6 +140,7 @@ from mem_core.sync.git_palace import (
     GitTimeoutError,
     _stderr_tail,
 )
+from mem_core.sync.judge.verdicts import JUDGMENTS_ROOT
 from mem_core.sync.palace import (
     GITATTRIBUTES_NAME,
     MANIFEST_NAME,
@@ -486,10 +487,27 @@ def tombstone_path(memory_id: str) -> str:
     return f"{TOMBSTONES_ROOT}/{memory_id}.json"
 
 
+def _judgment_files_exist(checkout: Path) -> bool:
+    """Whether the checkout's ``judgments/`` root holds at least one
+    file — the condition for the root joining the staging list.
+
+    ``git add -A`` refuses a pathspec that matches nothing (exit 128),
+    so a MISSING root must never join the staging list; an existing
+    EMPTY directory exits 0 but stages nothing either way, so the root
+    joins only when files exist.  The tombstone root's ``is_dir()``
+    check is looser because this module writes into that directory
+    itself; judgment files are written by the judge pass, outside the
+    file layer's jail (segment 3.19), so the check lives here.
+    """
+    root = checkout / JUDGMENTS_ROOT
+    return root.is_dir() and any(root.iterdir())
+
+
 def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
     """The staging roots of *plan* — the wings it writes, plus the
     tombstones root when the plan writes tombstones or the checkout
-    holds one to clean, plus the bootstrap root-level files when the
+    holds one to clean, the judgments root when the checkout holds
+    judgment files, and the bootstrap root-level files when the
     checkout holds them.
 
     A plain upsert plans its tombstone removal unconditionally
@@ -504,6 +522,18 @@ def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
     bootstrap leftover untracked, and the existence check sweeps it
     into the next commit.  ``git add -A`` on a tracked, unchanged
     file is a no-op, so there is no churn.
+
+    The judgments root (``judgments/<id>.json`` — the layout owned by
+    :data:`~mem_core.sync.judge.verdicts.JUDGMENTS_ROOT`, imported so
+    the two sides can never drift, the ``tombstone_path`` precedent)
+    joins the same way whenever the directory holds files: the judge
+    pass writes judgment files outside the file layer's write jail, so
+    they need the same scoped staging the tombstones got.  Carrying
+    them is what makes one member's judgment reach the palace and
+    every member reuse it instead of re-judging (plan §3.7 judged-
+    once, cross-member — outcome-audit gap 2).  Judgments are NOT
+    plan changes: the commit-message count stays the memory-only form
+    (see :func:`_commit_if_dirty`).
     """
     roots = sorted(
         {change.path.split("/", 1)[0] for change in plan.changes}
@@ -512,6 +542,7 @@ def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
             if plan.tombstones or (checkout / TOMBSTONES_ROOT).is_dir()
             else set()
         )
+        | ({JUDGMENTS_ROOT} if _judgment_files_exist(checkout) else set())
     )
     for name in (MANIFEST_NAME, GITATTRIBUTES_NAME):
         if (checkout / name).is_file():
@@ -1132,12 +1163,17 @@ async def _commit_if_dirty(git: _CheckoutGit, roots: Sequence[str], count: int) 
     non-empty ``git status --porcelain`` means the palace may have
     something to commit — the apply's writes and removals, plus any
     untracked leftover a crashed run left behind.  Staging is scoped to
-    *roots* (the plan's wing roots), so a foreign untracked file in the
-    checkout is never swept into the palace commit:
-    ``git add -A -- <roots>`` stages every change under those
-    directories only, and the scoped re-check skips the commit when the
-    namespace itself is unchanged — the tree is dirty only from foreign
-    files.  The message is the fixed count-only form — never content.
+    *roots* (the plan's wing roots, the conditional tombstones root and
+    the conditional judgments root from :func:`_staging_roots`), so a
+    foreign untracked file in the checkout is never swept into the
+    palace commit: ``git add -A -- <roots>`` stages every change under
+    those directories only, and the scoped re-check skips the commit
+    when the namespace itself is unchanged — the tree is dirty only
+    from foreign files.  Judgment files may ride along in such a commit
+    (the judge pass's output, staged by the root), but *count* never
+    includes them — judgments are not plan changes, and the message is
+    the fixed count-only form over memory-file changes and tombstones —
+    never content, never a judgment.
 
     Returns:
         True when a commit was created, False otherwise.
@@ -1405,10 +1441,14 @@ async def run_push(
     ts_written, ts_skipped, ts_removed = await asyncio.to_thread(
         _apply_tombstones, checkout, plan
     )
-    # Stage only the palace namespace — the wings the plan writes, plus
-    # the tombstones root when the plan writes tombstones or the
-    # checkout holds one to clean.  A plain upsert plans its tombstone
-    # removal unconditionally (idempotent), but the root joins the
+    # Stage only the palace namespace — the wings the plan writes, the
+    # tombstones root when the plan writes tombstones or the checkout
+    # holds one to clean, and the judgments root when the checkout holds
+    # judgment files (the judge pass's output — staged so a member's
+    # judgments reach the palace and every member reuses them; they are
+    # not plan changes, so the commit-message count below excludes
+    # them).  A plain upsert plans its tombstone removal
+    # unconditionally (idempotent), but the tombstone root joins the
     # staging list only when a tombstone directory exists — ``git add``
     # refuses a pathspec that matches nothing, and the removal
     # no-ops without one.

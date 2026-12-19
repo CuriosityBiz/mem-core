@@ -211,20 +211,22 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
     ``test_engine.py``; this scan is the source-level half.
 
     Segment 3.19 updated this test deliberately, as its docstring
-    anticipated: the engine's ``build_judge_pass`` hook is the one
-    legitimate import outside the package (coordinator ruling) and is
-    the single allowlisted entry below.  The fake and the OpenAI
-    adapter stay package-internal — no line outside ``sync/judge/``
-    may import them.
-
-    The outcome audit (gap 1) extended the scan to the CLI package:
+    anticipated: the engine's ``build_judge_pass`` hook is a legitimate
+    import outside the package (coordinator ruling) — the first
+    allowlisted entry below.  The outcome audit added two further
+    legitimate entries.  Gap 1 extended the scan to the CLI package:
     ``sync.judge`` config is now reachable, so the CLI's lazy
     OpenAI-adapter import (inside the enabled branch of ``sync``) is
-    the second allowlisted entry.  While the judge is disabled that
-    line never executes — the judge stays absent from every path —
-    and the behavioural half of the rule (disabled → zero
-    construction, ``judge=None`` into the cycle) is pinned in
-    ``test_cli.py``.
+    allowlisted; while the judge is disabled that line never executes —
+    the judge stays absent from every path — and the behavioural half
+    of the rule (disabled → zero construction, ``judge=None`` into the
+    cycle) is pinned in ``test_cli.py``.  Gap 2 made the push engine
+    the third entry: it imports
+    :data:`~mem_core.sync.judge.verdicts.JUDGMENTS_ROOT` so the staging
+    roots carry the judgments root without re-deriving the layout (the
+    ``tombstone_path`` anti-drift precedent).  The fake and the OpenAI
+    adapter stay package-internal — no line outside ``sync/judge/``
+    may import them.
     """
     forbidden = (
         "from mem_core.sync.judge",
@@ -233,9 +235,13 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
         "sync.judge.openai",
     )
     # The allowlisted judge imports outside the package, matched per
-    # line so nothing else in the file slips through.
+    # line so nothing else in the file slips through: the 3.19
+    # mechanical hook in engine.py, the push engine's JUDGMENTS_ROOT
+    # import (audit gap 2), and the CLI's enabled-branch adapter
+    # import (audit gap 1).
     allowed = {
         ("mem_core", "sync/engine.py"): "from mem_core.sync.judge.verdicts import",
+        ("mem_core", "sync/push.py"): "from mem_core.sync.judge.verdicts import",
         ("mem_cli", "cli.py"): "from mem_core.sync.judge.openai_judge import",
     }
     roots = {

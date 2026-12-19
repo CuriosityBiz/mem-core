@@ -1088,3 +1088,64 @@ def test_real_git_first_sync_applies_tombstones(tmp_path: Path) -> None:
     assert load(pull_checkout).last_synced_commit == _git(
         "-C", str(pull_checkout), "rev-parse", "HEAD"
     )
+
+
+@_NEEDS_GIT
+def test_real_git_pull_leaves_judgment_files_in_the_checkout(
+    tmp_path: Path,
+) -> None:
+    """A judgment file on the remote is not a memory file (the codec
+    recognises by header, and ``judgments/<id>.json`` is JSON): the
+    pull leaves it in the worktree untouched — the fast-forward has
+    already checked it out, and run_pull is read-only on the worktree —
+    never counts it as read or imported, and nothing deletes it.  That
+    is what lets every member's judged-once reuse
+    (:func:`~mem_core.sync.judge.verdicts.read_judgment`) find it
+    (outcome-audit gap 2)."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    mid = _hash("the judged memory")
+    judgment_bytes = codec.encode_judgment(mid, _hash("its candidate"), "same", 0.9)
+    rel = f"judgments/{mid}.json"
+    (seed / "judgments").mkdir()
+    (seed / rel).write_bytes(judgment_bytes)
+    _git("-C", str(seed), "add", rel)
+    _git("-C", str(seed), "commit", "-m", "seed judgment")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    pull_checkout = _clone_checkout(tmp_path, remote, "pull-checkout")
+    store = RelationalStore(":memory:")
+    outbox = SQLiteOutbox(tmp_path / "o.db")
+    palace = PalaceConfig(
+        remote=str(remote), branch="main", projects=["wing-a"], local_project="local"
+    )
+    transport = GitPalaceTransport(palace, pull_checkout)
+
+    report = asyncio.run(
+        run_pull(
+            store,
+            outbox,
+            transport,
+            palace,
+            palace_name="palace",
+            checkout=pull_checkout,
+            provider=FakeEmbedder(dim=8),
+            vector_index=_RecordingIndex(),
+            now=_NOW,
+        )
+    )
+
+    # The judgment is never treated as a memory file — and never as a
+    # tombstone either (its root is not ``tombstones/``).
+    assert report.read == 0
+    assert report.imported == 0
+    assert report.forgotten == 0
+    assert report.unreadable == 0
+    assert report.skipped_invalid == 0
+    # The file is in the checkout, byte-identical — the fetch's checkout
+    # is what landed it; the pull neither touched nor removed it.
+    assert (pull_checkout / rel).read_bytes() == judgment_bytes
+    # The run still records the head — the judgment is durable state.
+    assert load(pull_checkout).last_synced_commit == _git(
+        "-C", str(pull_checkout), "rev-parse", "HEAD"
+    )
