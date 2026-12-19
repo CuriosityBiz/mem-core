@@ -1,15 +1,22 @@
-"""Tests for mem_core.sync.state — the sync state file (segment 3.8).
+"""Tests for mem_core.sync.state and mem_core.sync.push (segment 3.8).
 
 Segment 3.8 verify clauses carried here: the sync state (last synced
 commit, last run, the projects already exported in full) is a small
 file kept beside the checkout and never committed — the state path is
 a sibling of the checkout, the write is atomic, a missing file is a
 first run, and a corrupt file warns and falls back without raising.
-The push-engine clauses live further down this file once push.py lands.
+The push-plan clauses — first sync exports every memory of the mapped
+projects, pending rows resolved against the store, strays dropped,
+indexed-path reuse, backfill, provenance per ``source_paths``, no
+embeddings, projects outside the push set never exported — follow in
+the plan-building section.  The commit/push/replay cycle clauses land
+with the cycle itself.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import tempfile
@@ -19,8 +26,15 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from mem_core.config import PalaceConfig
+from mem_core.storage.outbox_sqlite import SQLiteOutbox
+from mem_core.storage.relational_store import RelationalStore
+from mem_core.sync import layout
 from mem_core.sync import state as state_module
+from mem_core.sync.palace import PalaceAction, PalaceFiles
+from mem_core.sync.push import PushPlan, build_plan, build_push_plan
 from mem_core.sync.state import SyncState, load, save, state_path
+from mem_core.types import Memory, OutboxRow
 
 # ---------------------------------------------------------------------------
 # Fixtures and helpers
@@ -264,3 +278,484 @@ def test_roundtrip_property(
         assert loaded.last_synced_commit == state.last_synced_commit
         assert loaded.last_run == state.last_run
         assert loaded.exported_projects == tuple(sorted(set(state.exported_projects)))
+
+
+# ---------------------------------------------------------------------------
+# Push-plan fixtures and helpers
+# ---------------------------------------------------------------------------
+
+_TS = "2026-12-18T00:00:00+00:00"
+
+
+def _hash(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _memory(
+    content: str,
+    project: str = "p1",
+    *,
+    memory_id: str | None = None,
+    topic_id: str = "t1",
+    category: str | None = None,
+    subcategory: str | None = None,
+    source_uri: str | None = "file:///home/alice/notes.md",
+) -> Memory:
+    """A store memory with the fixture embedding and provenance shape."""
+    mid = memory_id if memory_id is not None else _hash(content)
+    return Memory(
+        memory_id=mid,
+        project=project,
+        topic_id=topic_id,
+        content=content,
+        embedding=[0.1, 0.2, 0.3],
+        idempotency_key=mid,
+        embedding_model_id="fake-model",
+        source_uri=source_uri,
+        category=category,
+        subcategory=subcategory,
+    )
+
+
+def _row(memory_id: str, project: str = "p1", op: str = "upsert") -> OutboxRow:
+    return OutboxRow(
+        memory_id=memory_id,
+        project=project,
+        op=op,  # type: ignore[arg-type]
+        enqueued_at=_TS,
+        updated_at=_TS,
+    )
+
+
+def _plan(
+    rows: list[OutboxRow],
+    memories: list[Memory],
+    index: dict[str, str] | None = None,
+    *,
+    push: tuple[str, ...] = ("p1", "p2"),
+    source_paths: bool = False,
+) -> PushPlan:
+    return build_plan(
+        rows, memories, index or {}, push_projects=push, source_paths=source_paths
+    )
+
+
+def _ids(plan: PushPlan) -> list[str]:
+    """The memory ids of the plan's changes, in plan order."""
+    return [change.record["key"] for change in plan.changes]  # type: ignore[index]
+
+
+# ---------------------------------------------------------------------------
+# First sync and pending rows
+# ---------------------------------------------------------------------------
+
+
+def test_first_sync_exports_every_memory_of_the_mapped_projects() -> None:
+    """A first sync (empty index, no rows) plans one WRITE per memory."""
+    memories = [_memory("one"), _memory("two"), _memory("three", project="p2")]
+    plan = _plan([], memories)
+    assert len(plan.changes) == 3
+    by_key = {change.record["key"]: change for change in plan.changes}  # type: ignore[index]
+    assert set(by_key) == {mem.memory_id for mem in memories}
+    for mem in memories:
+        change = by_key[mem.memory_id]
+        assert change.action is PalaceAction.WRITE
+        assert change.path == layout.memory_path(
+            project=mem.project,
+            category=mem.category,
+            subcategory=mem.subcategory,
+            topic=mem.topic_id,
+            text=mem.content,
+            memory_id=mem.memory_id,
+        )
+        assert change.category == mem.category
+        assert change.subcategory == mem.subcategory
+    assert plan.ack_ids == ()
+    assert plan.stray_ids == ()
+    assert plan.fully_exported_projects == ("p1", "p2")
+
+
+def test_upsert_row_of_a_memory_missing_from_palace_is_a_write() -> None:
+    """An upsert row whose memory exists becomes a WRITE at its path."""
+    mem = _memory("row write")
+    plan = _plan([_row(mem.memory_id)], [mem])
+    assert len(plan.changes) == 1
+    change = plan.changes[0]
+    assert change.action is PalaceAction.WRITE
+    assert change.path == layout.memory_path(
+        project=mem.project,
+        category=None,
+        subcategory=None,
+        topic=mem.topic_id,
+        text=mem.content,
+        memory_id=mem.memory_id,
+    )
+    assert plan.ack_ids == (mem.memory_id,)
+    assert plan.stray_ids == ()
+
+
+def test_upsert_row_of_a_memory_in_palace_updates_where_it_lies() -> None:
+    """An indexed memory is REPLACED at its indexed path — never a second
+    copy (§3.2:158)."""
+    mem = _memory("row replace")
+    lying = "p1/general/unsorted/t1/moved-by-an-editor.md"
+    plan = _plan([_row(mem.memory_id)], [mem], {mem.memory_id: lying})
+    assert len(plan.changes) == 1
+    change = plan.changes[0]
+    assert change.action is PalaceAction.REPLACE
+    assert change.path == lying
+    assert plan.ack_ids == (mem.memory_id,)
+
+
+def test_backfill_of_a_missing_memory_is_a_write() -> None:
+    """A memory of a push-set project the palace lacks gets a WRITE."""
+    mem = _memory("backfill me")
+    plan = _plan([], [mem])
+    assert len(plan.changes) == 1
+    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.ack_ids == ()
+
+
+def test_row_and_backfill_dedupe_to_one_change_per_memory() -> None:
+    """A row whose memory is also missing from the palace yields one change."""
+    mem = _memory("dedupe")
+    plan = _plan([_row(mem.memory_id)], [mem])
+    assert _ids(plan) == [mem.memory_id]
+    assert len(plan.changes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Stray rows — dropped, no palace write
+# ---------------------------------------------------------------------------
+
+
+def test_upsert_row_of_an_absent_memory_is_stray() -> None:
+    """An upsert row whose memory the store no longer knows is dropped."""
+    gone = _hash("no such memory")
+    plan = _plan([_row(gone)], [])
+    assert plan.changes == ()
+    assert plan.stray_ids == (gone,)
+    assert plan.ack_ids == ()
+
+
+def test_delete_row_with_memory_present_is_stray_but_the_memory_backfills() -> None:
+    """A delete row never touches the palace here (ruling 3: tombstones
+    are stage 3.16) — the row is dropped and writes nothing itself.
+    The memory the row references still gets its backfill change when
+    the palace lacks it: the store is the source of truth and the
+    memory is in it."""
+    mem = _memory("delete present")
+    plan = _plan([_row(mem.memory_id, op="delete")], [mem])
+    assert plan.stray_ids == (mem.memory_id,)
+    assert plan.ack_ids == ()
+    assert _ids(plan) == [mem.memory_id]  # from the backfill, not the row
+    assert plan.changes[0].action is PalaceAction.WRITE
+
+
+def test_delete_row_with_memory_absent_is_stray() -> None:
+    """A delete row for a memory the store no longer knows is dropped."""
+    gone = _hash("delete absent")
+    plan = _plan([_row(gone, op="delete")], [])
+    assert plan.changes == ()
+    assert plan.stray_ids == (gone,)
+
+
+def test_row_whether_stray_or_real_is_resolved_exactly_once() -> None:
+    """Every row id lands in ack_ids or stray_ids, never both; a
+    duplicate row for one memory is resolved by its first occurrence."""
+    real = _memory("once real")
+    ghost = _hash("once ghost")
+    plan = _plan(
+        [_row(real.memory_id), _row(ghost), _row(real.memory_id, op="delete")],
+        [real],
+    )
+    assert set(plan.ack_ids) == {real.memory_id}
+    assert set(plan.stray_ids) == {ghost}
+    assert not set(plan.ack_ids) & set(plan.stray_ids)
+
+
+# ---------------------------------------------------------------------------
+# Push set — projects outside it are never exported
+# ---------------------------------------------------------------------------
+
+
+def test_local_project_memories_are_never_exported() -> None:
+    """local_project is excluded from the push set (§3.5:291)."""
+    local = _memory("local only", project="local")
+    remote = _memory("remote only", project="p2")
+    plan = _plan([], [local, remote], push=("p2",))
+    assert _ids(plan) == [remote.memory_id]
+
+
+def test_row_for_a_memory_outside_the_push_set_is_stray() -> None:
+    """A row whose memory's project left the push set is never exported."""
+    mem = _memory("moved out", project="p1")
+    plan = _plan([_row(mem.memory_id, project="p1")], [mem], push=("p2",))
+    assert plan.changes == ()
+    assert plan.stray_ids == (mem.memory_id,)
+
+
+def test_project_added_later_is_backfilled_once() -> None:
+    """A palace already holding p1 backfills only the new project's
+    memories — the full export of p2 happens once."""
+    a = _memory("already there", project="p1")
+    b = _memory("new project", project="p2")
+    index = {a.memory_id: "p1/general/unsorted/t1/some-file.md"}
+    plan = _plan([], [a, b], index, push=("p1", "p2"))
+    assert _ids(plan) == [b.memory_id]
+    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.fully_exported_projects == ("p1", "p2")
+
+
+def test_empty_project_counts_as_exported_in_full() -> None:
+    """A push-set project with no memories is vacuously fully exported."""
+    mem = _memory("only one")
+    plan = _plan([], [mem], push=("p1", "empty"))
+    assert plan.fully_exported_projects == ("empty", "p1")
+
+
+# ---------------------------------------------------------------------------
+# Records — no embeddings, provenance per source_paths
+# ---------------------------------------------------------------------------
+
+
+def test_no_record_ever_carries_an_embedding() -> None:
+    """The planned record drops the embedding and keeps the exchange
+    record shape (§3.3 — the palace stores no vectors)."""
+    mem = _memory("no vectors")
+    plan = _plan([], [mem])
+    record = plan.changes[0].record
+    assert record is not None
+    assert "embedding" not in record
+    assert set(record) == {
+        "type",
+        "key",
+        "content",
+        "provenance",
+        "event_from",
+        "event_to",
+        "expired_at",
+        "topic",
+        "importance",
+        "project",
+    }
+    assert record["key"] == mem.memory_id
+    assert record["content"] == mem.content
+
+
+def test_source_paths_false_minimises_the_uri_to_its_basename() -> None:
+    """source_uri defaults to its basename (§3.3:176)."""
+    mem = _memory("minimised")
+    plan = _plan([], [mem], source_paths=False)
+    record = plan.changes[0].record
+    assert record is not None
+    assert record["provenance"]["source_uri"] == "notes.md"
+
+
+def test_source_paths_true_shares_the_uri_verbatim() -> None:
+    """source_paths=True shares provenance.source_uri verbatim."""
+    mem = _memory("verbatim")
+    plan = _plan([], [mem], source_paths=True)
+    record = plan.changes[0].record
+    assert record is not None
+    assert record["provenance"]["source_uri"] == "file:///home/alice/notes.md"
+
+
+def test_missing_source_uri_stays_missing() -> None:
+    """A memory without a source_uri keeps None under both settings."""
+    mem = _memory("no uri", source_uri=None)
+    for flag in (False, True):
+        plan = _plan([], [mem], source_paths=flag)
+        record = plan.changes[0].record
+        assert record is not None
+        assert record["provenance"]["source_uri"] is None
+
+
+def test_plan_order_is_rows_then_backfill_sorted_by_id() -> None:
+    """Row changes keep the outbox order; backfill follows, id-sorted."""
+    a, b, c = _memory("aaa"), _memory("bbb"), _memory("ccc")
+    rows = [_row(b.memory_id), _row(a.memory_id)]
+    plan = _plan(rows, [c, b, a])
+    assert _ids(plan) == [b.memory_id, a.memory_id, c.memory_id]
+
+
+# ---------------------------------------------------------------------------
+# Hypothesis — plan invariants over random rows, memories and index
+# ---------------------------------------------------------------------------
+
+_MEMORIES = st.lists(
+    st.tuples(
+        st.text(alphabet="abcdef0123456789", min_size=8, max_size=8),
+        st.sampled_from(["p1", "p2", "local"]),
+        st.text(min_size=1, max_size=24),
+    ),
+    min_size=0,
+    max_size=6,
+)
+
+
+@given(
+    specs=_MEMORIES,
+    n_rows=st.integers(min_value=0, max_value=4),
+)
+def test_plan_invariants_property(
+    specs: list[tuple[str, str, str]], n_rows: int
+) -> None:
+    """Every plan obeys: one change per id, strays/acks partition the
+    rows, no embeddings, paths match the index or the layout."""
+    memories = [
+        _memory(content, project, memory_id=mid, topic_id="t1")
+        for mid, project, content in specs
+    ]
+    unique = {mem.memory_id: mem for mem in memories}
+    if len(unique) != len(memories):  # dedupe keeps ids unique for the plan
+        memories = list(unique.values())
+    push = ("p1", "p2")
+    index = {
+        mem.memory_id: "p1/general/unsorted/t1/f-" + mem.memory_id[:6] + ".md"
+        for mem in memories[:1]
+    }
+    # The outbox coalesces by memory id — model that by resolving each
+    # id once, with the op decided by the index.
+    row_specs: dict[str, tuple[str | None, str]] = {}
+    for i in range(n_rows):
+        mem = memories[i % len(memories)] if memories else None
+        mid = mem.memory_id if mem and i % 2 == 0 else _hash(f"ghost-{i}")
+        row_specs[mid] = (
+            mem.project if mem else "p1",
+            "delete" if i % 3 == 0 else "upsert",
+        )
+    rows = [
+        _row(mid, project=project, op=op) for mid, (project, op) in row_specs.items()
+    ]
+    plan = build_plan(rows, memories, index, push_projects=push, source_paths=False)
+
+    ids = _ids(plan)
+    assert len(ids) == len(set(ids))  # at most one change per memory
+    assert set(ids) <= set(unique)  # every change is a real memory
+    assert not set(plan.ack_ids) & set(plan.stray_ids)
+    assert sorted(plan.ack_ids + plan.stray_ids) == sorted(row_specs)
+    for change in plan.changes:
+        record = change.record
+        assert record is not None and "embedding" not in record
+        mem = unique[record["key"]]
+        if mem.memory_id in index:
+            assert change.path == index[mem.memory_id]
+            assert change.action is PalaceAction.REPLACE
+        else:
+            assert change.action is PalaceAction.WRITE
+            assert change.path == layout.memory_path(
+                project=mem.project,
+                category=mem.category,
+                subcategory=mem.subcategory,
+                topic=mem.topic_id,
+                text=mem.content,
+                memory_id=mem.memory_id,
+            )
+    assert set(plan.fully_exported_projects) <= set(push)
+
+
+# ---------------------------------------------------------------------------
+# The async builder — real in-memory store, real outbox, real scan
+# ---------------------------------------------------------------------------
+
+
+def _store_with(memories: list[Memory]) -> RelationalStore:
+    """A store holding *memories*, one topic per project upserted first
+    (the schema enforces the topic foreign key)."""
+    store = RelationalStore(":memory:")
+    for project in sorted({mem.project for mem in memories}):
+        asyncio.run(store.upsert_topic(f"t-{project}", project, project.title()))
+    for mem in memories:
+        asyncio.run(store.append(mem))
+    return store
+
+
+def test_wrapper_empty_everything_is_an_empty_plan(tmp_path: Path) -> None:
+    """No rows, no memories, empty checkout: the plan is empty."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    plan = asyncio.run(
+        build_push_plan(
+            RelationalStore(":memory:"),
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(remote="x", branch="main", projects=[], local_project="p"),
+            source_paths=False,
+        )
+    )
+    assert plan == PushPlan()
+
+
+def test_wrapper_pending_row_plus_backfill(tmp_path: Path) -> None:
+    """A pending row and a second missing memory both reach the plan;
+    the row is acked, the backfill is not a row."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    a = _memory("wrapper a", project="p1", topic_id="t-p1")
+    b = _memory("wrapper b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    plan = asyncio.run(
+        build_push_plan(
+            store,
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(
+                remote="x", branch="main", projects=["p1"], local_project="local"
+            ),
+            source_paths=False,
+        )
+    )
+    assert _ids(plan) == [a.memory_id, b.memory_id]  # row first, then backfill
+    assert plan.ack_ids == (a.memory_id,)
+    assert plan.stray_ids == ()
+
+
+def test_wrapper_row_for_local_project_never_reaches_the_plan(tmp_path: Path) -> None:
+    """The outbox query is scoped to the push set, so a local_project
+    row is not returned — and its memory is never exported."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    local = _memory("wrapper local", project="local", topic_id="t-local")
+    store = _store_with([local])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(local.memory_id, "local", "upsert"))
+    plan = asyncio.run(
+        build_push_plan(
+            store,
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(
+                remote="x", branch="main", projects=["p1"], local_project="local"
+            ),
+            source_paths=False,
+        )
+    )
+    assert plan.changes == ()
+    assert plan.ack_ids == ()
+    assert plan.stray_ids == ()
+
+
+def test_wrapper_stray_row_for_an_unknown_memory(tmp_path: Path) -> None:
+    """A row for a memory no store knows comes back as a stray."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    ghost = _hash("wrapper ghost")
+    asyncio.run(outbox.record(ghost, "p1", "upsert"))
+    plan = asyncio.run(
+        build_push_plan(
+            RelationalStore(":memory:"),
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(
+                remote="x", branch="main", projects=["p1"], local_project="local"
+            ),
+            source_paths=False,
+        )
+    )
+    assert plan.changes == ()
+    assert plan.stray_ids == (ghost,)
