@@ -91,7 +91,8 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.6 — palace transport and the git adapter — done 2026-12-18 (PalaceTransport port + subprocess git adapter, 23 tests, 1368 tests cov 89.22%, ruff/mypy clean, reviewer PASS round 1 on glm-5.3 (owner-approved deviation, glm-5.4 pin rejected by Orca launch env))
 - [x] 3.7 — palace files — done 2026-12-18 (palace.py + 44 tests, palace.py cov 100%, 1412 tests cov 88.93%, ruff/mypy clean, reviewer PASS round 1; *.jsonl -text accepted, record at 3.12; 3 hygiene nits follow up separately: observer/memory-id validation, tmp-file sweep)
 - [x] 3.8 — push — done 2026-12-18 (push engine: state + plan builder + cycle w/ bounded replay; 47 push tests, 1477 tests cov 89.28%, ruff/mypy clean; reviewer FAIL round 1 -> FIX round 1 (staging scoped to wing roots, git add -A -- paths; foreign files never committed) -> PASS round 2; edge note: project slug colliding with a foreign repo dir swept too — parked)
-- [ ] 3.9 — pull ← NEXT
+- [x] 3.9 — pull — done 2026-12-18 (pull.py: fetch ff, incremental paths, decode skip+count, project/topic rewrite, namespaced topics, one-batch embed+index, ack-after-durable, state head; 19 tests, CI cov 90.78%, ruff/mypy clean, reviewer PASS round 1; 3 non-blocking notes parked: crash-before-ack row window when local_project in push set, dup-memory re-embed, _read_head None-on-any-git-failure)
+- [ ] 3.10 — sync cycle and trigger loop ← NEXT
 - [ ] 3.10 — sync cycle and trigger loop
 - [ ] 3.11 — CLI
 - [ ] 3.12 — Stage G documentation
