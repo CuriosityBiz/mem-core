@@ -40,6 +40,7 @@ from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.engine import CycleReport, run_cycle
+from mem_core.sync.errors import PalaceError
 from mem_core.sync.git_palace import GitCommandError, GitPalaceTransport
 from mem_core.sync.loop import parse_interval, run_loop
 from mem_core.sync.palace import PalaceFiles
@@ -463,6 +464,7 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     the report carries plan counts with pull/push ``None``."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
+    (checkout / ".git").mkdir()  # the checkout exists (a dry-run never clones)
     m1 = _memory("dry run one", "p1", topic_id="t-p1")
     store = _store_with([m1])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
@@ -506,6 +508,7 @@ def test_dry_run_honours_the_allow_holdbacks_override(tmp_path: Path) -> None:
     override is set."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
+    (checkout / ".git").mkdir()  # the checkout exists (a dry-run never clones)
     secret = _memory("AKIAABCDEFGHIJKLMNOP in a dry run", "p1", topic_id="t-p1")
     store = _store_with([secret])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
@@ -529,6 +532,30 @@ def test_dry_run_honours_the_allow_holdbacks_override(tmp_path: Path) -> None:
     assert pushed.planned_changes == 1
     assert pushed.planned_ack_rows == 1
     # The dry-run wrote nothing: the row is still pending.
+    assert asyncio.run(outbox.pending_count()) == 1
+
+
+def test_dry_run_with_an_absent_checkout_errors_instead_of_cloning(
+    tmp_path: Path,
+) -> None:
+    """Review fix: ``--dry-run`` never clones — an absent checkout is a
+    precondition error, and the transport is never opened (no clone,
+    no write)."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()  # the CLI's convention pre-creates the directory
+    m1 = _memory("dry run one", "p1", topic_id="t-p1")
+    store = _store_with([m1])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(m1.memory_id, "p1", "upsert"))
+    calls: list[str] = []
+    transport = _FakeTransport(calls)
+
+    with pytest.raises(PalaceError, match="existing checkout"):
+        _cycle(store, outbox, transport, checkout, _palace(["p1"]), dry_run=True)
+
+    # Nothing was materialised and the transport never ran.
+    assert not (checkout / ".git").exists()
+    assert calls == []
     assert asyncio.run(outbox.pending_count()) == 1
 
 

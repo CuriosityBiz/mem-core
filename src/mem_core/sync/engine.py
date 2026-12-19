@@ -39,7 +39,9 @@ Cycle decisions, recorded for the review:
   (§3.6 "prints the plan and stops"): the checkout is opened and
   refreshed from the remote (a read-side refresh — the plan must
   reflect the remote), then
-  :func:`mem_core.sync.push.build_push_plan` runs read-only.  Nothing
+  :func:`mem_core.sync.push.build_push_plan` runs read-only.  An
+  absent checkout is a precondition error, never a clone (review
+  fix): a dry-run writes nothing, and a clone is a write.  Nothing
   is imported, acknowledged, committed, pushed or state-written, and
   the judge does not run.  The report carries plan counts only.
 * **Bootstrap** — ``PalaceFiles.bootstrap()`` is deliberately NOT
@@ -73,6 +75,7 @@ from mem_core.ports import (
     PalaceTransport,
     VectorIndex,
 )
+from mem_core.sync.errors import PalaceError
 from mem_core.sync.git_palace import DivergedError
 from mem_core.sync.judge.verdicts import DuplicateJudgePass, JudgeStore
 from mem_core.sync.palace import PalaceFiles
@@ -246,9 +249,12 @@ async def run_cycle(
     ``dry_run=True`` takes the §3.6 path instead: open, refresh the
     checkout from the remote, build the push plan read-only
     (:func:`~mem_core.sync.push.build_push_plan`) and return its
-    counts.  Nothing is imported, acknowledged, committed, pushed or
-    state-written, and the judge does not run — the report is
-    ``dry_run=True`` with the plan counts and ``pull``/``push`` ``None``.
+    counts.  An absent checkout raises :class:`PalaceError` instead
+    of being cloned (review fix — a dry-run writes nothing, and a
+    clone is a write).  Nothing is imported, acknowledged, committed,
+    pushed or state-written, and the judge does not run — the report
+    is ``dry_run=True`` with the plan counts and ``pull``/``push``
+    ``None``.
 
     This is the single core entry the CLI and any future MCP tool call
     invoke (invariants 4 and 5): it takes everything it needs as
@@ -297,6 +303,16 @@ async def run_cycle(
             propagates.  The judge is the one step whose failures are
             contained here.
     """
+    if dry_run and not (checkout / ".git").exists():
+        # Review fix: a dry-run never CLONES.  ``transport.open()``
+        # materialises an absent checkout (a full palace copy on
+        # disk), which is exactly what §3.6's "nothing is written"
+        # forbids — an absent checkout is a precondition error.
+        raise PalaceError(
+            f"dry-run requires an existing checkout at {checkout} — "
+            "run a real sync first (it clones the remote)"
+        )
+
     await transport.open()
 
     if dry_run:

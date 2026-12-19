@@ -893,10 +893,11 @@ def test_sync_status_shows_state(
 
 
 @_NEEDS_GIT
-def test_sync_dry_run_clones_and_plans(
+def test_sync_dry_run_errors_on_an_absent_checkout(
     work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--dry-run clones through the CLI's convention and writes nothing."""
+    """--dry-run never clones (review fix): an absent checkout is a
+    precondition error — exit 1 with the message, nothing materialised."""
     remote = _init_bare_remote(work_settings)
     _seed_empty_commit(remote, tmp_path)
     checkout = tmp_path / "checkout"
@@ -914,9 +915,39 @@ def test_sync_dry_run_clones_and_plans(
             "fake",
         ],
     )
+    assert result.exit_code == 1
+    assert "dry-run requires an existing checkout" in result.stderr
+    assert not (checkout / ".git").exists()  # nothing was cloned
+
+
+@_NEEDS_GIT
+def test_sync_dry_run_plans_against_an_existing_checkout(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--dry-run refreshes an existing clone and plans, writing nothing."""
+    remote = _init_bare_remote(work_settings)
+    _seed_empty_commit(remote, tmp_path)
+    checkout = tmp_path / "checkout"
+    _git("clone", "-q", str(remote), str(checkout))
+    _git("-C", str(checkout), "config", "user.email", "t@example.invalid")
+    _git("-C", str(checkout), "config", "user.name", "t")
+    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+
+    result = runner.invoke(
+        app,
+        [
+            "sync",
+            "work",
+            "--dry-run",
+            "--db",
+            str(tmp_path / "mem-core.db"),
+            "--provider",
+            "fake",
+        ],
+    )
     assert result.exit_code == 0, result.stdout + result.stderr
     assert "dry-run: planned_changes=" in result.stdout
-    assert (checkout / ".git").exists()  # the CLI's convention cloned it
+    assert (checkout / ".git").exists()
     # Dry-run writes no state (the state file is a checkout sibling).
     assert not (tmp_path / "checkout.sync.json").exists()
 
