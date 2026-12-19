@@ -1149,3 +1149,62 @@ class TestCreatorCategory:
         assert found is not None
         assert found.category == "recipes"
         assert found.subcategory == "pasta"
+
+
+# ---------------------------------------------------------------------------
+# Test: Forget (segment 3.15)
+# ---------------------------------------------------------------------------
+
+
+class TestStorerForget:
+    """Storer.forget delegates to the store; the store owns the vector step."""
+
+    def test_forget_removes_ingested_memory(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """After forget, the id is gone from the store and the vector leg;
+        other ingested memories are untouched."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        # Production wiring (build_store) attaches the vector adapter to
+        # the store — forget's vector step runs there, not on the Storer.
+        store._vector_index = vec_index
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 2
+        target, keeper = ids
+
+        mem = asyncio.run(store.find_memory(target))
+        assert mem is not None
+        hits = asyncio.run(vec_index.search(mem.embedding, k=10))
+        assert any(h.memory_id == target for h in hits)
+
+        asyncio.run(storer.forget(target))
+
+        assert asyncio.run(store.find_memory(target)) is None
+        hits = asyncio.run(vec_index.search(mem.embedding, k=10))
+        assert all(h.memory_id != target for h in hits)
+        assert asyncio.run(store.find_memory(keeper)) is not None
+
+    def test_forget_unknown_id_is_noop(
+        self, store: RelationalStore, fake_embedder: FakeEmbedder
+    ) -> None:
+        """Unknown ids delegate the store's silent no-op — no error."""
+        storer = Storer([], store, fake_embedder, project=_PROJECT)
+        asyncio.run(storer.forget("never-ingested"))  # must not raise
+        assert store.counts()["memories"] == 0
+
+    def test_forget_store_without_forget_skips(
+        self, fake_embedder: FakeEmbedder
+    ) -> None:
+        """Alternate MemoryStore adapters without ``forget`` skip the call."""
+
+        class _BareStore:
+            """Minimal alternate store — no ``forget`` method."""
+
+        storer = Storer([], _BareStore(), fake_embedder, project=_PROJECT)  # type: ignore[arg-type]
+        asyncio.run(storer.forget("anything"))  # must not raise
