@@ -70,11 +70,12 @@ def test_help_output() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     assert "Local-first AI memory system" in result.stdout
-    # Verify all 8 core commands appear (typer normalizes names)
+    # Verify all 9 core commands appear (typer normalizes names)
     for cmd in [
         "ingest",
         "recall",
         "status",
+        "forget",
         "sync",
         "sync-status",
         "re-embed",
@@ -115,6 +116,13 @@ def test_help_status() -> None:
     result = runner.invoke(app, ["status", "--help"])
     assert result.exit_code == 0
     assert "memory store statistics" in result.stdout
+
+
+def test_help_forget() -> None:
+    """forget --help shows help text."""
+    result = runner.invoke(app, ["forget", "--help"])
+    assert result.exit_code == 0
+    assert "Permanently delete a memory" in result.stdout
 
 
 def test_help_re_embed() -> None:
@@ -396,6 +404,100 @@ def test_e2e_recall_no_matches(tmp_path: Path, transcript_file: Path) -> None:
     assert result.exit_code == 0
     assert "Traceback" not in result.stdout
     assert "Traceback" not in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: forget (segment 3.16)
+# ---------------------------------------------------------------------------
+
+
+def _memories_count(db_path: Path) -> int:
+    """The memories line of ``status`` as an int (test helper)."""
+    result = runner.invoke(app, ["status", "--db", str(db_path)])
+    assert result.exit_code == 0
+    line = next(
+        line for line in result.stdout.splitlines() if line.startswith("memories:")
+    )
+    return int(line.split(":")[1].strip())
+
+
+def test_e2e_forget_removes_memory(tmp_path: Path, transcript_file: Path) -> None:
+    """Ingest → recall → forget the top hit → the id is gone from
+    recall and the status count drops by one; an unknown id is a
+    silent no-op with exit 0."""
+    db_path = tmp_path / "mem-core.db"
+
+    runner.invoke(
+        app,
+        [
+            "ingest",
+            str(transcript_file),
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "--project",
+            "test",
+        ],
+    )
+
+    # -- recall: take the top hit's id from the CLI surface ----------------
+    result = runner.invoke(
+        app,
+        [
+            "recall",
+            "authenticate",
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "-k",
+            "5",
+        ],
+    )
+    assert result.exit_code == 0, f"recall failed: {result.stdout}\n{result.stderr}"
+    first_line = result.stdout.strip().splitlines()[0]
+    memory_id = first_line.split()[1]
+    assert re.fullmatch(r"[0-9a-f]{64}", memory_id)
+    before = _memories_count(db_path)
+
+    # -- forget -------------------------------------------------------------
+    result = runner.invoke(
+        app,
+        ["forget", memory_id, "--db", str(db_path), "--provider", "fake"],
+    )
+    assert result.exit_code == 0, f"forget failed: {result.stdout}\n{result.stderr}"
+    assert memory_id in result.stdout
+    assert "Traceback" not in result.stdout
+
+    # -- status: the count dropped by exactly one --------------------------
+    assert _memories_count(db_path) == before - 1
+
+    # -- recall: the forgotten id no longer surfaces -----------------------
+    result = runner.invoke(
+        app,
+        [
+            "recall",
+            "authenticate",
+            "--db",
+            str(db_path),
+            "--provider",
+            "fake",
+            "-k",
+            "5",
+        ],
+    )
+    assert result.exit_code == 0
+    assert memory_id not in result.stdout
+
+    # -- unknown id: silent no-op, exit 0, nothing changes ------------------
+    result = runner.invoke(
+        app,
+        ["forget", "0" * 64, "--db", str(db_path), "--provider", "fake"],
+    )
+    assert result.exit_code == 0
+    assert "Traceback" not in result.stdout
+    assert _memories_count(db_path) == before - 1
 
 
 # ---------------------------------------------------------------------------

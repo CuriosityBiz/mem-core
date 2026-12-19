@@ -26,6 +26,14 @@ Segment 3.9 verify clauses carried here:
 * the checkout's head is recorded as synced — including the unborn
   branch (no commits), which records ``None`` instead of crashing.
 
+Segment 3.16 (tombstones) adds: a tombstone path runs ``store.forget``
+for its id (the payload id must match the path name; undecodable or
+mismatched tombstones are skipped, counted and logged path-only);
+tombstone ids are collected from the batch FIRST, so a memory file for
+a tombstoned id is never imported or embedded in the same batch; a
+D-status tombstone is skipped (a resurrection removed it); and a first
+sync (since=None) applies tombstones like any other tracked file.
+
 Fixtures follow the 3.8 precedent: small deterministic palace files
 built with ``codec.encode_memory_file``, ``FakeEmbedder`` (no model
 download), real in-memory/temp stores, and a real-git two-checkout
@@ -54,6 +62,7 @@ from mem_core.sync import pull as pull_module
 from mem_core.sync.git_palace import GitPalaceTransport
 from mem_core.sync.pull import PullReport, run_pull
 from mem_core.sync.state import SyncState, load, save
+from mem_core.types import Memory
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # ---------------------------------------------------------------------------
@@ -289,7 +298,8 @@ def test_incremental_pull_asks_since_the_recorded_head(tmp_path: Path) -> None:
 
 
 def test_deleted_paths_are_skipped(tmp_path: Path) -> None:
-    """A D status is tombstone territory (3.16) — pull skips it, imports nothing."""
+    """A deleted memory file is not a deletion order — the tombstone
+    carries that; pull skips the D status and imports nothing."""
     checkout = _git_checkout(tmp_path)
     transport = _FakeTransport([("D", "wing-a/general/unsorted/t1/gone.md")])
 
@@ -304,6 +314,156 @@ def test_deleted_paths_are_skipped(tmp_path: Path) -> None:
     assert report.skipped_invalid == 0
     assert report.imported == 0
     assert report.acknowledged == 0
+
+
+# ---------------------------------------------------------------------------
+# Tombstones (segment 3.16)
+# ---------------------------------------------------------------------------
+
+
+def test_deleted_tombstone_path_is_skipped(tmp_path: Path) -> None:
+    """A D-status tombstone means a resurrection removed it — pull
+    skips it, applies nothing, counts nothing."""
+    checkout = _git_checkout(tmp_path)
+    mid = _hash("resurrected")
+    transport = _FakeTransport([("D", f"tombstones/{mid}.json")])
+
+    report = _run(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "o.db"),
+        transport,
+        checkout,
+    )
+
+    assert report.forgotten == 0
+    assert report.tombstones_skipped == 0
+    assert report.read == 0
+    assert report.imported == 0
+
+
+def test_tombstone_forgets_the_memory_it_names(tmp_path: Path) -> None:
+    """A tombstone runs store.forget for its id — the memory disappears
+    whether it was a previously pulled copy or the local leg's own
+    source copy (forget is by id, not by project)."""
+    checkout = _git_checkout(tmp_path)
+    content = "tombstoned memory"
+    mid = _hash(content)
+    rel = "wing-a/general/unsorted/t1/aaa.md"
+    rel_tomb = f"tombstones/{mid}.json"
+    (checkout / "tombstones").mkdir()
+    (checkout / rel_tomb).write_bytes(codec.encode_tombstone(mid, _NOW))
+
+    # A previously pulled copy: imported by the first run, forgotten
+    # by the second when the palace tombstones it.
+    store = RelationalStore(":memory:")
+    outbox = SQLiteOutbox(tmp_path / "o.db")
+    _write_memory(checkout, rel, content)
+    _run(store, outbox, _FakeTransport([("A", rel)]), checkout)
+    assert _memory(store, mid).project == "local"
+
+    report = _run(store, outbox, _FakeTransport([("A", rel_tomb)]), checkout)
+    assert report.forgotten == 1
+    assert report.read == 0
+    assert report.imported == 0
+    assert asyncio.run(store.find_memory(mid)) is None
+
+    # The local leg's own source copy: stored directly under its own
+    # project, forgotten by the same rule.
+    asyncio.run(store.upsert_topic("t-own", "wing-a", "Own"))
+    own = Memory(
+        memory_id=mid,
+        project="wing-a",
+        topic_id="t-own",
+        content=content,
+        embedding=[0.1, 0.2, 0.3],
+        idempotency_key=mid,
+        embedding_model_id="fake-model",
+    )
+    asyncio.run(store.append(own))
+    report = _run(store, outbox, _FakeTransport([("A", rel_tomb)]), checkout)
+    assert report.forgotten == 1
+    assert asyncio.run(store.find_memory(mid)) is None
+
+
+def test_undecodable_tombstone_is_skipped_and_counted(tmp_path: Path) -> None:
+    """A tombstone that fails to decode is skipped, counted and logged
+    path-only — and the rest of the batch still runs."""
+    checkout = _git_checkout(tmp_path)
+    mid = _hash("malformed tombstone")
+    rel_tomb = f"tombstones/{mid}.json"
+    (checkout / "tombstones").mkdir()
+    (checkout / rel_tomb).write_bytes(b"{not json at all")
+    rel = "wing-a/general/unsorted/t1/aaa.md"
+    _write_memory(checkout, rel, "still imports")
+
+    report = _run(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "o.db"),
+        _FakeTransport([("A", rel_tomb), ("A", rel)]),
+        checkout,
+    )
+
+    assert report.tombstones_skipped == 1
+    assert report.forgotten == 0
+    assert report.imported == 1
+
+
+def test_tombstone_payload_id_mismatch_is_skipped_and_counted(
+    tmp_path: Path,
+) -> None:
+    """A tombstone whose payload id does not match the path name is
+    skipped, counted and logged path-only — never applied to the
+    path's id."""
+    checkout = _git_checkout(tmp_path)
+    mid = _hash("mismatch target")
+    other = _hash("other id")
+    rel_tomb = f"tombstones/{mid}.json"
+    (checkout / "tombstones").mkdir()
+    (checkout / rel_tomb).write_bytes(codec.encode_tombstone(other, _NOW))
+
+    report = _run(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "o.db"),
+        _FakeTransport([("A", rel_tomb)]),
+        checkout,
+    )
+
+    assert report.tombstones_skipped == 1
+    assert report.forgotten == 0
+
+
+def test_memory_file_with_a_tombstone_in_the_same_batch_is_not_imported(
+    tmp_path: Path,
+) -> None:
+    """A pathological batch carrying a memory file AND a tombstone for
+    the same id resolves to the tombstone: the file is never imported
+    or embedded, whatever order the batch lists them in — the
+    tombstone ids are collected first."""
+    checkout = _git_checkout(tmp_path)
+    content = "pathological pair"
+    mid = _hash(content)
+    rel = "wing-a/general/unsorted/t1/aaa.md"
+    rel_tomb = f"tombstones/{mid}.json"
+    _write_memory(checkout, rel, content)
+    (checkout / "tombstones").mkdir()
+    (checkout / rel_tomb).write_bytes(codec.encode_tombstone(mid, _NOW))
+
+    index = _RecordingIndex()
+    # The memory file listed FIRST — the naive inline read would
+    # import it; the collect-first ruling excludes it.
+    report = _run(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "o.db"),
+        _FakeTransport([("A", rel), ("A", rel_tomb)]),
+        checkout,
+        vector_index=index,
+    )
+
+    assert report.forgotten == 1
+    assert report.read == 0
+    assert report.imported == 0
+    assert report.embedded == 0
+    assert index.indexed == []
 
 
 def test_rename_reports_destination_and_reads_the_working_tree(tmp_path: Path) -> None:
@@ -833,3 +993,55 @@ def test_real_git_second_pull_is_incremental(tmp_path: Path) -> None:
     assert second.read == 0  # nothing moved since the recorded head
     assert second.imported == 0
     assert second.state_saved is True
+
+
+@_NEEDS_GIT
+def test_real_git_first_sync_applies_tombstones(tmp_path: Path) -> None:
+    """A first sync (since=None) reports every tracked file —
+    tombstones included: a cloned checkout applies the remote's
+    tombstone on its first run, and the memory file for the same id
+    in the same batch is excluded."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    content = "first-sync tombstone"
+    mid = _hash(content)
+    rel = "wing-a/general/unsorted/t1/aaa.md"
+    path = seed / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_memory_bytes(content))
+    (seed / "tombstones").mkdir()
+    (seed / f"tombstones/{mid}.json").write_bytes(codec.encode_tombstone(mid, _NOW))
+    _git("-C", str(seed), "add", "-A")
+    _git("-C", str(seed), "commit", "-m", "seed memory + tombstone")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    pull_checkout = _clone_checkout(tmp_path, remote, "pull-checkout")
+    store = RelationalStore(":memory:")
+    outbox = SQLiteOutbox(tmp_path / "o.db")
+    palace = PalaceConfig(
+        remote=str(remote), branch="main", projects=["wing-a"], local_project="local"
+    )
+    transport = GitPalaceTransport(palace, pull_checkout)
+
+    report = asyncio.run(
+        run_pull(
+            store,
+            outbox,
+            transport,
+            palace,
+            palace_name="palace",
+            checkout=pull_checkout,
+            provider=FakeEmbedder(dim=8),
+            vector_index=_RecordingIndex(),
+            now=_NOW,
+        )
+    )
+
+    assert report.forgotten == 1
+    assert report.read == 0  # the memory file is excluded by the tombstone
+    assert report.imported == 0
+    assert asyncio.run(store.find_memory(mid)) is None
+    # The run still records the head — tombstone work is durable state.
+    assert load(pull_checkout).last_synced_commit == _git(
+        "-C", str(pull_checkout), "rev-parse", "HEAD"
+    )

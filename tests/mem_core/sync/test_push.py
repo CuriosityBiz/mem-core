@@ -15,6 +15,17 @@ a crash between commit and acknowledge repeats the plan as no-ops, an
 empty plan makes no commit and no push, a foreign untracked file stays
 uncommitted and off the remote, the fixed commit-message form, the
 bounded replay and the sync-state write — follow in the cycle section.
+
+Segment 3.16 (tombstones) adds the delete-row clauses: a stale delete
+pushes a REMOVE plus ``tombstones/<id>.json`` and acknowledges the row;
+a never-synced delete tombstones harmlessly; a fresh re-save
+resurrects the memory and clears the tombstone; and the bounded replay
+re-writes the tombstone the ``reset --hard`` wiped.
+The reviewer fix adds the real-store forget clauses: a delete row
+removes the indexed file even when the store no longer knows the
+memory (a real forget deletes the row), and an upsert plans the
+tombstone removal alongside the change so a re-save re-propagates —
+both proven end to end in the real-store section.
 """
 
 from __future__ import annotations
@@ -27,6 +38,7 @@ import logging
 import shutil
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -34,13 +46,15 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from mem_core.config import PalaceConfig
+from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
-from mem_core.sync import layout
+from mem_core.sync import codec, layout
 from mem_core.sync import push as push_module
 from mem_core.sync import state as state_module
 from mem_core.sync.git_palace import GitPalaceTransport
 from mem_core.sync.palace import PalaceAction, PalaceFiles
+from mem_core.sync.pull import run_pull
 from mem_core.sync.push import PushPlan, build_plan, build_push_plan, run_push
 from mem_core.sync.state import SyncState, load, save, state_path
 from mem_core.types import Memory, OutboxRow
@@ -433,6 +447,20 @@ def test_row_and_backfill_dedupe_to_one_change_per_memory() -> None:
     assert len(plan.changes) == 1
 
 
+def test_upsert_row_also_plans_the_tombstone_removal() -> None:
+    """An upsert plans the id's tombstone removal alongside the file
+    change — a tombstone left standing at HEAD (a forget pushed before
+    the re-save) would make a fresh member's first-pull tombstone pass
+    exclude the re-saved file; the removal is idempotent when no
+    tombstone exists."""
+    mem = _memory("resaved upsert")
+    plan = _plan([_row(mem.memory_id)], [mem])
+    assert plan.tombstone_removals == (f"tombstones/{mem.memory_id}.json",)
+    assert plan.tombstones == ()
+    assert plan.ack_ids == (mem.memory_id,)
+    assert _ids(plan) == [mem.memory_id]
+
+
 # ---------------------------------------------------------------------------
 # Stray rows — dropped, no palace write
 # ---------------------------------------------------------------------------
@@ -447,26 +475,114 @@ def test_upsert_row_of_an_absent_memory_is_stray() -> None:
     assert plan.ack_ids == ()
 
 
-def test_delete_row_with_memory_present_is_stray_but_the_memory_backfills() -> None:
-    """A delete row never touches the palace here (ruling 3: tombstones
-    are stage 3.16) — the row is dropped and writes nothing itself.
-    The memory the row references still gets its backfill change when
-    the palace lacks it: the store is the source of truth and the
-    memory is in it."""
-    mem = _memory("delete present")
+# ---------------------------------------------------------------------------
+# Tombstones (segment 3.16) — delete rows at plan level
+# ---------------------------------------------------------------------------
+
+
+def test_stale_delete_row_with_indexed_memory_removes_and_tombstones() -> None:
+    """A delete row whose memory is stale against the delete event
+    carries the deletion intent: the indexed file becomes a REMOVE and
+    ``tombstones/<id>.json`` is planned — bytes exactly
+    ``encode_tombstone(memory_id, row.updated_at)``, id and time only,
+    never content.  The id is planned, so the backfill never re-exports
+    the memory; the row is real work, acknowledged after the push."""
+    mem = replace(_memory("delete present"), created_at="2026-12-17T00:00:00+00:00")
+    lying = "p1/general/unsorted/t1/moved-by-an-editor.md"
+    plan = _plan([_row(mem.memory_id, op="delete")], [mem], {mem.memory_id: lying})
+    assert plan.stray_ids == ()
+    assert plan.ack_ids == (mem.memory_id,)
+    assert len(plan.changes) == 1
+    change = plan.changes[0]
+    assert change.action is PalaceAction.REMOVE
+    assert change.path == lying
+    assert change.record is None
+    assert len(plan.tombstones) == 1
+    tombstone = plan.tombstones[0]
+    assert tombstone.memory_id == mem.memory_id
+    assert tombstone.path == f"tombstones/{mem.memory_id}.json"
+    assert tombstone.data == codec.encode_tombstone(mem.memory_id, _TS)
+
+
+def test_stale_delete_row_without_indexed_memory_tombstones_only() -> None:
+    """A delete row whose memory the palace does not hold plans the
+    tombstone alone — no REMOVE, no backfill re-export."""
+    mem = replace(_memory("delete unindexed"), created_at="2026-12-17T00:00:00+00:00")
     plan = _plan([_row(mem.memory_id, op="delete")], [mem])
-    assert plan.stray_ids == (mem.memory_id,)
-    assert plan.ack_ids == ()
-    assert _ids(plan) == [mem.memory_id]  # from the backfill, not the row
-    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.changes == ()
+    assert plan.ack_ids == (mem.memory_id,)
+    assert plan.tombstone_removals == ()
+    assert len(plan.tombstones) == 1
+    assert plan.tombstones[0].data == codec.encode_tombstone(mem.memory_id, _TS)
 
 
-def test_delete_row_with_memory_absent_is_stray() -> None:
-    """A delete row for a memory the store no longer knows is dropped."""
+def test_delete_row_of_a_forgotten_memory_tombstones_harmlessly() -> None:
+    """A delete row for a memory the store no longer knows (already
+    forgotten, or never synced) still writes a tombstone — harmless,
+    acknowledged, with no memory file anywhere."""
     gone = _hash("delete absent")
     plan = _plan([_row(gone, op="delete")], [])
     assert plan.changes == ()
-    assert plan.stray_ids == (gone,)
+    assert plan.stray_ids == ()
+    assert plan.ack_ids == (gone,)
+    assert len(plan.tombstones) == 1
+    tombstone = plan.tombstones[0]
+    assert tombstone.memory_id == gone
+    assert tombstone.path == f"tombstones/{gone}.json"
+    assert tombstone.data == codec.encode_tombstone(gone, _TS)
+
+
+def test_forgotten_memory_with_an_indexed_file_removes_and_tombstones() -> None:
+    """The real forget shape: ``store.forget`` leaves the store WITHOUT
+    the memory while the palace still holds its file — the delete row
+    plans the REMOVE regardless (there is no ``mem is not None``
+    guard) plus the tombstone, acknowledged."""
+    gone = _hash("forgotten but indexed")
+    kept = "p1/general/unsorted/t1/kept-by-an-editor.md"
+    plan = _plan([_row(gone, op="delete")], [], {gone: kept})
+    assert plan.stray_ids == ()
+    assert plan.ack_ids == (gone,)
+    assert len(plan.changes) == 1
+    change = plan.changes[0]
+    assert change.action is PalaceAction.REMOVE
+    assert change.path == kept
+    assert change.record is None
+    assert len(plan.tombstones) == 1
+    assert plan.tombstones[0].memory_id == gone
+    assert plan.tombstones[0].data == codec.encode_tombstone(gone, _TS)
+
+
+def test_delete_row_of_a_re_saved_memory_upserts_and_clears_the_tombstone() -> None:
+    """A delete row whose memory postdates the delete event is a fresh
+    re-save after the forget: the upsert path writes the file again and
+    the tombstone residue is planned for removal — the tombstone is
+    NOT written."""
+    mem = replace(_memory("resurrect"), created_at="2026-12-18T00:00:01+00:00")
+    plan = _plan([_row(mem.memory_id, op="delete")], [mem])
+    assert plan.stray_ids == ()
+    assert plan.ack_ids == (mem.memory_id,)
+    assert len(plan.changes) == 1
+    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.tombstones == ()
+    assert plan.tombstone_removals == (f"tombstones/{mem.memory_id}.json",)
+
+
+def test_delete_row_for_a_memory_outside_the_push_set_is_stray() -> None:
+    """A delete row whose memory's project left the push set is never
+    exported — no tombstone, the row is dropped."""
+    mem = _memory("delete moved out", project="p1")
+    plan = _plan([_row(mem.memory_id, op="delete", project="p1")], [mem], push=("p2",))
+    assert plan.changes == ()
+    assert plan.tombstones == ()
+    assert plan.stray_ids == (mem.memory_id,)
+
+
+def test_tombstone_path_rejects_escaping_ids() -> None:
+    """The tombstone path is built without the file layer's jail, so a
+    non-segment id is refused before any write (AGENT.md invariant 7)."""
+    for bad in ("", ".", "..", "a/b", "a\\b", "a:b"):
+        with pytest.raises(Exception, match="plain path segment"):
+            push_module.tombstone_path(bad)
 
 
 def test_row_whether_stray_or_real_is_resolved_exactly_once() -> None:
@@ -612,8 +728,17 @@ def test_plan_invariants_property(
 ) -> None:
     """Every plan obeys: one change per id, strays/acks partition the
     rows, no embeddings, paths match the index or the layout."""
+    # A created_at pinned after every fixture row's updated_at (_TS):
+    # delete rows then deterministically take the resurrection branch
+    # (upsert change + tombstone removal), so the plan shape is stable
+    # regardless of the wall clock; the stale delete branch has its own
+    # tests above.
+    pinned = "2026-12-19T00:00:00+00:00"
     memories = [
-        _memory(content, project, memory_id=mid, topic_id="t1")
+        replace(
+            _memory(content, project, memory_id=mid, topic_id="t1"),
+            created_at=pinned,
+        )
         for mid, project, content in specs
     ]
     unique = {mem.memory_id: mem for mem in memories}
@@ -1164,6 +1289,338 @@ def test_replay_stops_after_two_retries_and_reports(tmp_path: Path) -> None:
     assert transport.push_calls == 3  # initial push + two replays
     assert asyncio.run(outbox.pending_count()) == 1  # rows stay pending
     assert not state_path(checkout).exists()
+
+
+# ---------------------------------------------------------------------------
+# The cycle — tombstones (segment 3.16)
+# ---------------------------------------------------------------------------
+
+
+@_NEEDS_GIT
+def test_delete_cycle_removes_file_pushes_tombstone_and_acks(
+    tmp_path: Path,
+) -> None:
+    """The full delete path against real git: the memory file is
+    removed, the tombstone (id + delete time, never content) lands on
+    the remote under ``tombstones/``, the commit message counts the
+    tombstone entry, and the row is acknowledged."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("delete cycle a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    assert first.committed is True
+
+    # The forget: the delete row is recorded, and the next cycle pushes
+    # the deletion — the file out, the tombstone in.
+    asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
+    deleted_at = asyncio.run(outbox.pending(["p1"]))[0].updated_at
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert second.pushed is True
+    assert second.committed is True
+    assert second.removed == 1
+    assert second.tombstones_written == 1
+    memory_path = layout.memory_path(
+        project=a.project,
+        category=None,
+        subcategory=None,
+        topic=a.topic_id,
+        text=a.content,
+        memory_id=a.memory_id,
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path not in remote_files.splitlines()
+    assert f"tombstones/{a.memory_id}.json" in remote_files.splitlines()
+    # The tombstone carries id and delete time — and never content.
+    tombstone_bytes = (checkout / "tombstones" / f"{a.memory_id}.json").read_bytes()
+    assert codec.decode_tombstone(tombstone_bytes) == {
+        "memory_id": a.memory_id,
+        "deleted_at": deleted_at,
+    }
+    assert a.content.encode("utf-8") not in tombstone_bytes
+    # The commit counts the tombstone entry: REMOVE + tombstone = 2.
+    assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
+        "palace: push 2 memories"
+    )
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_never_synced_delete_pushes_a_harmless_tombstone(tmp_path: Path) -> None:
+    """A delete row for a memory the store never held still tombstones
+    — no memory file anywhere, the tombstone lands on the remote, the
+    row is acknowledged, and the cycle is otherwise uneventful."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    store = RelationalStore(":memory:")
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    gone = _hash("never synced")
+    asyncio.run(outbox.record(gone, "p1", "delete"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.pushed is True
+    assert report.committed is True
+    assert report.written == 0
+    assert report.tombstones_written == 1
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert remote_files.splitlines() == [f"tombstones/{gone}.json"]
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_resurrected_memory_rewrites_the_file_and_clears_the_tombstone(
+    tmp_path: Path,
+) -> None:
+    """A memory re-saved after the forget (created_at newer than the
+    pending delete row) resurrects through the upsert path: the file is
+    written again and the tombstone from the earlier delete is removed
+    from the checkout and the remote."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    palace = _palace_cfg(str(remote))
+
+    # The first forget: a stale delete row tombstones the memory.
+    old = replace(
+        _memory("resurrect cycle", project="p1", topic_id="t-p1"),
+        created_at="2000-01-01T00:00:00+00:00",
+    )
+    store1 = _store_with([old])
+    asyncio.run(outbox.record(old.memory_id, "p1", "delete"))
+    first = _run_cycle(
+        store1, outbox, checkout, GitPalaceTransport(palace, checkout), palace
+    )
+    assert first.pushed is True
+    assert (checkout / "tombstones" / f"{old.memory_id}.json").is_file()
+
+    # The re-save: the same id stored again, postdating the delete row.
+    fresh = replace(old, created_at="2999-01-01T00:00:00+00:00")
+    store2 = _store_with([fresh])
+    asyncio.run(outbox.record(fresh.memory_id, "p1", "delete"))
+    second = _run_cycle(
+        store2, outbox, checkout, GitPalaceTransport(palace, checkout), palace
+    )
+
+    assert second.pushed is True
+    assert second.tombstones_removed == 1
+    memory_path = layout.memory_path(
+        project=fresh.project,
+        category=None,
+        subcategory=None,
+        topic=fresh.topic_id,
+        text=fresh.content,
+        memory_id=fresh.memory_id,
+    )
+    head_files = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
+    assert memory_path in head_files.splitlines()
+    assert f"tombstones/{old.memory_id}.json" not in head_files.splitlines()
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert f"tombstones/{old.memory_id}.json" not in remote_files.splitlines()
+    assert memory_path in remote_files.splitlines()
+
+
+@_NEEDS_GIT
+def test_replay_after_reset_rewrites_the_tombstone(tmp_path: Path) -> None:
+    """The replay's ``reset --hard`` wipes the committed tombstone
+    file; the replay re-applies it from the same plan object, and the
+    push lands with the tombstone on the remote tree."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")  # at a.md
+    _commit_and_push(seed, "b.md")  # the remote moves ahead
+    remote_tip = _git("-C", str(remote), "rev-parse", "main")
+
+    a = _memory("replay tombstone a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
+    transport = _FakeTransport([False, True])
+
+    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+
+    assert report.pushed is True
+    assert report.retries == 1
+    assert transport.push_calls == 2
+    assert report.tombstones_written == 1
+    # The replay commit sits directly on the remote tree and carries
+    # the re-written tombstone.
+    assert _git("-C", str(checkout), "rev-parse", "HEAD~1") == remote_tip
+    tree = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
+    assert set(tree.splitlines()) == {
+        "a.md",
+        "b.md",
+        f"tombstones/{a.memory_id}.json",
+    }
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+# ---------------------------------------------------------------------------
+# The real-store forget flows (reviewer fix) — forget deletes the store
+# row; the re-save lands an upsert row
+# ---------------------------------------------------------------------------
+
+
+class _RecordingIndex:
+    """Minimal vector-index stand-in recording indexed ids (pull side)."""
+
+    def __init__(self) -> None:
+        self.indexed: list[str] = []
+
+    async def index_memory(self, memory_id: str, embedding: list[float]) -> None:
+        self.indexed.append(memory_id)
+
+
+def _file_store(db_path: Path, outbox: SQLiteOutbox) -> RelationalStore:
+    """A file-backed store wired to *outbox* the way production wires
+    it — ``store.append``/``store.forget`` record their rows through
+    the same outbox the cycle reads (the FK topic is upserted by the
+    caller)."""
+    return RelationalStore(str(db_path), outbox=outbox)
+
+
+@_NEEDS_GIT
+def test_forget_then_push_removes_the_file_despite_the_store_losing_it(
+    tmp_path: Path,
+) -> None:
+    """The real forget flow: ``store.forget`` deletes the store row and
+    records the delete row through the wired outbox — the palace still
+    indexes the file, so the next cycle plans the REMOVE regardless of
+    the store no longer knowing the memory, and pushes the tombstone;
+    the remote ends up holding the tombstone only."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    store = _file_store(tmp_path / "mem.db", outbox)
+    asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
+    mem = _memory("forget me", project="p1", topic_id="t-p1")
+    asyncio.run(store.append(mem))  # records the upsert row
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    assert first.written == 1
+
+    # The real forget: the store row is gone and the pending row is a
+    # delete — no hand-recorded row, no memory left stored.
+    asyncio.run(store.forget(mem.memory_id))
+    assert asyncio.run(store.find_memory(mem.memory_id)) is None
+    pending = asyncio.run(outbox.pending(["p1"]))
+    assert [(r.memory_id, r.op) for r in pending] == [(mem.memory_id, "delete")]
+
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.pushed is True
+    assert second.removed == 1
+    assert second.tombstones_written == 1
+    memory_path = layout.memory_path(
+        project=mem.project,
+        category=None,
+        subcategory=None,
+        topic=mem.topic_id,
+        text=mem.content,
+        memory_id=mem.memory_id,
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path not in remote_files.splitlines()
+    assert f"tombstones/{mem.memory_id}.json" in remote_files.splitlines()
+    # REMOVE + tombstone — the count-only commit form.
+    assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
+        "palace: push 2 memories"
+    )
+    assert asyncio.run(outbox.pending_count()) == 0
+    store.close()
+
+
+@_NEEDS_GIT
+def test_forget_then_resave_then_push_repropagates_and_clears_the_tombstone(
+    tmp_path: Path,
+) -> None:
+    """The re-propagation flow: a forget pushes the tombstone (file
+    out), the re-save lands a single upsert row through the store, and
+    the next cycle re-adds the file AND removes the tombstone from
+    checkout and remote — so a fresh member's first pull imports the
+    memory instead of its tombstone pass excluding it."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    store = _file_store(tmp_path / "mem.db", outbox)
+    asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
+    mem = _memory("resave me", project="p1", topic_id="t-p1")
+    asyncio.run(store.append(mem))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    # Push 1: the file lands.
+    assert _run_cycle(store, outbox, checkout, transport, palace).pushed is True
+
+    # Forget + push 2: file out, tombstone in (checkout and remote).
+    asyncio.run(store.forget(mem.memory_id))
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.removed == 1
+    assert second.tombstones_written == 1
+    tombstone_rel = f"tombstones/{mem.memory_id}.json"
+    assert (checkout / tombstone_rel).exists()
+
+    # The re-save: the store appends the memory again and the pending
+    # row is a single upsert — the op the outbox records for a re-save.
+    asyncio.run(store.append(mem))
+    pending = asyncio.run(outbox.pending(["p1"]))
+    assert [(r.memory_id, r.op) for r in pending] == [(mem.memory_id, "upsert")]
+
+    # Push 3: the file is back and the tombstone is gone — from the
+    # checkout and from the remote.
+    third = _run_cycle(store, outbox, checkout, transport, palace)
+    assert third.pushed is True
+    assert third.written == 1
+    assert third.tombstones_removed == 1
+    assert not (checkout / tombstone_rel).exists()
+    memory_path = layout.memory_path(
+        project=mem.project,
+        category=None,
+        subcategory=None,
+        topic=mem.topic_id,
+        text=mem.content,
+        memory_id=mem.memory_id,
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path in remote_files.splitlines()
+    assert tombstone_rel not in remote_files.splitlines()
+    assert asyncio.run(outbox.pending_count()) == 0
+
+    # A fresh member's first pull imports the memory — the tombstone no
+    # longer stands in the way of its file.
+    fresh = _clone_checkout(tmp_path, remote, "fresh")
+    fresh_store = RelationalStore(str(tmp_path / "fresh.db"))
+    fresh_outbox = SQLiteOutbox(tmp_path / "fresh-outbox.db")
+    fresh_report = asyncio.run(
+        run_pull(
+            fresh_store,
+            fresh_outbox,
+            GitPalaceTransport(palace, fresh),
+            palace,
+            palace_name="palace",
+            checkout=fresh,
+            provider=FakeEmbedder(dim=8),
+            vector_index=_RecordingIndex(),
+            now="2026-12-19T00:00:00+00:00",
+        )
+    )
+    assert fresh_report.imported == 1
+    assert fresh_report.forgotten == 0
+    assert asyncio.run(fresh_store.find_memory(mem.memory_id)) is not None
+    fresh_store.close()
+    store.close()
 
 
 # ---------------------------------------------------------------------------

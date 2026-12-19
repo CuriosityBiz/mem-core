@@ -12,11 +12,25 @@ The cycle (:func:`run_pull`), shaped after :func:`mem_core.sync.push.run_push`:
   pull's.
 * **Changed paths** — ``transport.changed_paths(since)`` where *since*
   is the sync state's ``last_synced_commit``: ``None`` on a first sync
-  reports every tracked file (all read), otherwise the incremental
-  ``<since>..HEAD`` diff.  A ``D`` status (file deleted in the palace)
-  is skipped — tombstone application is the Delete stage (3.16), not
-  this segment.  A rename/copy reports its destination only; the
-  working tree at that path is the source of truth.
+  reports every tracked file (all read — tombstones included),
+  otherwise the incremental ``<since>..HEAD`` diff.  A ``D`` status is
+  skipped: a deleted memory file is not a deletion order (the
+  tombstone carries that), and a deleted tombstone means a
+  resurrection removed it.  A rename/copy reports its destination
+  only; the working tree at that path is the source of truth.
+* **Tombstones** (segment 3.16) — a changed path that is exactly
+  ``tombstones/<id>.json``, validated through the push side's
+  :func:`~mem_core.sync.push.tombstone_path` so the two sides can
+  never drift on the layout, is applied before any memory file: the
+  bytes decode (:func:`mem_core.sync.codec.decode_tombstone`), the
+  payload id must match the path name (mismatch or undecodable →
+  skipped, counted, logged path-only), and ``store.forget(id)`` runs —
+  unknown ids are a silent no-op in the store.  Tombstone ids are
+  collected from the batch FIRST and any memory file carrying one of
+  them is excluded from import/embed in the same batch — a
+  pathological file+tombstone pair for one id resolves to the
+  tombstone.  Tombstone work never touches the worktree: pull stays
+  read-only on the checkout.
 * **Read + decode** — each changed path is read from the checkout and
   recognised by header (:func:`mem_core.sync.codec.is_memory_file`),
   never by name: a README or notes file is left alone and never
@@ -104,9 +118,15 @@ from mem_core.config import PalaceConfig
 from mem_core.exchange import ExchangeStore, build_topic_record, import_
 from mem_core.ports import EmbeddingProvider, Outbox, PalaceTransport, VectorIndex
 from mem_core.sync import codec
-from mem_core.sync.errors import PalaceError
+from mem_core.sync.errors import PalaceError, PalaceFormatError
 from mem_core.sync.git_palace import _stderr_tail
-from mem_core.sync.push import _GIT_TIMEOUT, _CheckoutGit, _utc_now
+from mem_core.sync.push import (
+    _GIT_TIMEOUT,
+    TOMBSTONES_ROOT,
+    _CheckoutGit,
+    _utc_now,
+    tombstone_path,
+)
 from mem_core.sync.state import SyncState, load, save
 
 _LOG = logging.getLogger(__name__)
@@ -119,10 +139,12 @@ class PullStore(ExchangeStore, Protocol):
     """Narrow structural protocol for the store the pull cycle writes.
 
     Extends :class:`mem_core.exchange.ExchangeStore` — the protocol
-    ``import_`` writes through — with the two members the embed step
-    needs: ``update_embedding`` replaces the zero-vector placeholder,
-    and ``tx`` groups those updates in one transaction (the re-embed
-    precedent).  :class:`~mem_core.storage.relational_store.RelationalStore`
+    ``import_`` writes through — with the members the cycle needs
+    beyond import: ``update_embedding`` replaces the zero-vector
+    placeholder, ``tx`` groups those updates in one transaction (the
+    re-embed precedent), and ``forget`` (segment 3.16) removes a
+    memory the palace tombstoned.
+    :class:`~mem_core.storage.relational_store.RelationalStore`
     satisfies it structurally; nothing imports the concrete store.
     """
 
@@ -147,6 +169,20 @@ class PullStore(ExchangeStore, Protocol):
         """
         ...
 
+    async def forget(self, memory_id: str) -> None:
+        """Delete a memory the palace tombstoned (segment 3.16).
+
+        Unknown ids are a silent no-op — absence is the goal state.
+        The store's own convention applies (outbox delete row first,
+        then vector, then store row), so a tombstone for an id whose
+        project sits in a push set also queues the id for the next
+        push cycle to honour downstream.
+
+        Args:
+            memory_id: The tombstoned memory to delete.
+        """
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class PullReport:
@@ -159,6 +195,13 @@ class PullReport:
             skipped, counted and logged (path and error only, never
             content); the rest of the batch still imports.
         unreadable: Changed paths that could not be read at all.
+        forgotten: Tombstones applied — ``store.forget`` calls for ids
+            whose tombstone decoded and whose payload id matched the
+            path (segment 3.16).
+        tombstones_skipped: Tombstone paths skipped — undecodable
+            payload or payload id not matching the path name; counted
+            and logged (path only, never content), like
+            ``skipped_invalid``.
         imported: New memories inserted by ``import_`` (the counts diff,
             not ids — pull tracks the ids it fed in).
         skipped_dupes: Memories the import skipped as duplicates
@@ -178,6 +221,8 @@ class PullReport:
     read: int = 0
     skipped_invalid: int = 0
     unreadable: int = 0
+    forgotten: int = 0
+    tombstones_skipped: int = 0
     imported: int = 0
     skipped_dupes: int = 0
     embedded: int = 0
@@ -249,6 +294,30 @@ async def _read_head(git: _CheckoutGit) -> str | None:
     return stdout.strip()
 
 
+def _tombstone_id(path: str) -> str | None:
+    """The memory id a changed path tombstones, or ``None``.
+
+    A tombstone path is exactly ``tombstones/<id>.json`` — the layout
+    owned by the push side, so the id is validated through
+    :func:`~mem_core.sync.push.tombstone_path` (same package,
+    imported rather than re-derived, so the two sides can never drift
+    on the layout) and a path that does not round-trip is not a
+    tombstone at all.  Anything else — a README, a stray file under
+    ``tombstones/``, a traversal shape — is ``None`` and takes the
+    memory-file path instead.
+    """
+    prefix = f"{TOMBSTONES_ROOT}/"
+    if not path.startswith(prefix) or not path.endswith(".json"):
+        return None
+    candidate = path[len(prefix) : -len(".json")]
+    try:
+        if tombstone_path(candidate) != path:
+            return None
+    except PalaceFormatError:
+        return None
+    return candidate
+
+
 async def run_pull(
     store: PullStore,
     outbox: Outbox,
@@ -266,9 +335,12 @@ async def run_pull(
     """Run one pull cycle (plan §3.4:3, §3.9) and return its report.
 
     The cycle: fast-forward the checkout, list the changed paths since
-    the recorded sync state (a first sync reads all), read and decode
-    the memory files (invalid ones skipped and counted, the rest still
-    import), rewrite each record into the local scope (project →
+    the recorded sync state (a first sync reads all — tombstones
+    included), apply the tombstones (their ids collected from the
+    batch first, so a memory file for a tombstoned id is never
+    imported in the same batch), read and decode the memory files
+    (invalid ones skipped and counted, the rest still import), rewrite
+    each record into the local scope (project →
     ``palace.local_project``, topic → ``<palace_name>:<topic_id>``),
     synthesize a topic record per namespaced topic, import through
     :func:`mem_core.exchange.import_` (offloaded with
@@ -285,7 +357,8 @@ async def run_pull(
     ``run_push`` states.
 
     Args:
-        store: The local memory store (import target and embed writer).
+        store: The local memory store (import target, embed writer and
+            tombstone remover).
         outbox: The sync outbox — acknowledge the rows the import and
             embed steps recorded.
         transport: The palace git transport (fetch + changed paths).
@@ -328,12 +401,60 @@ async def run_pull(
     read = 0
     skipped_invalid = 0
     unreadable = 0
+    forgotten = 0
+    tombstones_skipped = 0
+
+    # Tombstones first: collect the ids this batch tombstones BEFORE
+    # anything imports, so a memory file carrying one of them is
+    # excluded from the same batch — a pathological file+tombstone
+    # pair for one id resolves to the tombstone.  A D-status tombstone
+    # is a resurrection (the tombstone itself was removed) and excludes
+    # nothing.
+    tombstoned: set[str] = set()
+    for status, path in changes:
+        mid = _tombstone_id(path)
+        if mid is not None and not status.startswith("D"):
+            tombstoned.add(mid)
 
     for status, path in changes:
+        mid = _tombstone_id(path)
+        if mid is not None:
+            if status.startswith("D"):
+                # The tombstone itself was deleted — a resurrection
+                # removed it; nothing to apply.
+                _LOG.debug("pull: skipping deleted tombstone path %s", path)
+                continue
+            try:
+                data = await asyncio.to_thread((checkout / path).read_bytes)
+            except OSError as exc:
+                _LOG.warning("pull: cannot read tombstone %s: %s", path, exc)
+                unreadable += 1
+                continue
+            try:
+                tomb = codec.decode_tombstone(data)
+            except PalaceError as exc:
+                # Undecodable tombstone: skip, count, log path only.
+                _LOG.warning("pull: skipping malformed tombstone %s: %s", path, exc)
+                tombstones_skipped += 1
+                continue
+            if tomb["memory_id"] != mid:
+                # Payload/path mismatch — the file is not the
+                # tombstone its name claims: skip, count, log path
+                # only, never apply it to the path's id.
+                _LOG.warning(
+                    "pull: skipping tombstone %s — payload id does not match the path",
+                    path,
+                )
+                tombstones_skipped += 1
+                continue
+            await store.forget(mid)
+            forgotten += 1
+            _LOG.debug("pull: tombstoned memory %s", mid)
+            continue
         if status.startswith("D"):
-            # Deleted in the palace — tombstone application is the
-            # Delete stage (3.16), not pull.
-            _LOG.debug("pull: skipping deleted path %s (tombstones are 3.16)", path)
+            # Deleted memory file — not a deletion order (the
+            # tombstone carries that); pull never removes on a bare D.
+            _LOG.debug("pull: skipping deleted path %s", path)
             continue
         try:
             data = await asyncio.to_thread((checkout / path).read_bytes)
@@ -353,6 +474,15 @@ async def run_pull(
             # path + error only, never content.
             _LOG.warning("pull: skipping malformed memory file %s: %s", path, exc)
             skipped_invalid += 1
+            continue
+        if decoded.memory_id in tombstoned:
+            # The same batch tombstones this id — the tombstone wins
+            # (the pathological file+tombstone pair resolves to the
+            # deletion); the file is never imported or embedded.
+            _LOG.debug(
+                "pull: memory %s is tombstoned by the same batch — not imported",
+                decoded.memory_id,
+            )
             continue
         read += 1
         namespaced_topic = f"{palace_name}:{decoded.topic}"
@@ -445,6 +575,8 @@ async def run_pull(
         read=read,
         skipped_invalid=skipped_invalid,
         unreadable=unreadable,
+        forgotten=forgotten,
+        tombstones_skipped=tombstones_skipped,
         imported=imported,
         skipped_dupes=skipped_dupes,
         embedded=embedded,
