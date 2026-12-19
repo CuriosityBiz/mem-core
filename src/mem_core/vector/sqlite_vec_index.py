@@ -500,6 +500,37 @@ class SqliteVecIndex(VectorIndex):
                 )
         self._conn.commit()
 
+    # -- Concrete: remove -------------------------------------------------
+
+    async def remove(self, memory_id: str) -> None:
+        """Remove a memory's row from the vec0 table (Stage D delete).
+
+        Deletes the row keyed by ``memory_id``; removing an id that is
+        not present is a no-op (zero rows).  The sync DELETE runs via
+        :func:`asyncio.to_thread`, the same statement already used by
+        the ``INSERT OR REPLACE`` fallback in :meth:`_index_memory`.
+
+        **Provisional until segment 3.15:** the vec0 table is derived
+        from the canonical ``memories`` table, and ``synchronize()``
+        rebuilds it from canonical rows whenever the indexed count and
+        the canonical row count disagree.  A removed entry is
+        re-derived at the next ``synchronize()`` (startup reconcile)
+        while the canonical row still exists; removal becomes durable
+        once ``forget()`` deletes the canonical row first.
+
+        Args:
+            memory_id: The memory's identifier (matches memories.memory_id).
+        """
+        await asyncio.to_thread(self._remove, memory_id)
+
+    def _remove(self, memory_id: str) -> None:
+        """Sync remove implementation (called via ``to_thread``)."""
+        self._conn.execute(
+            "DELETE FROM memories_vec WHERE memory_id = ?",
+            (memory_id,),
+        )
+        self._conn.commit()
+
     async def indexed(self) -> int:
         """Return the number of indexed memories.
 

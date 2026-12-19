@@ -9,9 +9,11 @@ Rankings are **bit-identical** to the vec0 adapter because both
 operate on the same normalized embeddings with the same score
 ordering (cosine similarity).
 
-**Read-only:** this adapter queries the ``memories`` table directly
-(owned by :class:`~mem_core.storage.relational_store.RelationalStore`
-via migration-1).  It never writes to that table.
+**Read-only (searches):** this adapter queries the ``memories`` table
+directly (owned by :class:`~mem_core.storage.relational_store.RelationalStore`
+via migration-1).  It never writes to that table for indexing; the
+Stage D :meth:`ExactScanIndex.remove` delete is the one documented
+exception (its "vector entry" *is* the canonical row).
 
 Score convention: raw cosine similarity in ``[-1, 1]``, higher is
 better. Zero-norm vectors produce ``0.0`` score. NULL (length
@@ -40,6 +42,7 @@ import typing
 
 from mem_core.ports import VectorIndex
 from mem_core.types import Hit, Scope
+from mem_core.vector.errors import VectorIndexError
 
 if typing.TYPE_CHECKING:
     pass
@@ -110,9 +113,11 @@ class ExactScanIndex(VectorIndex):
     via migration-1).  Computes cosine similarity against every
     stored embedding, then ranks and limits.
 
-    **Read-only:** this adapter never writes to the ``memories``
-    table.  The ``index_memory()`` method is a documented no-op
-    (there is nothing to precompute — similarity is computed on-the-fly).
+    **Read-only (searches):** this adapter never writes to the
+    ``memories`` table for indexing.  The ``index_memory()`` method is
+    a documented no-op (there is nothing to precompute — similarity is
+    computed on-the-fly).  The Stage D ``remove()`` method deletes the
+    canonical row (the memory's vector entry); see its docstring.
 
     The constructor opens its own connection (not shared with
     :class:`~mem_core.storage.relational_store.RelationalStore`);
@@ -268,6 +273,46 @@ class ExactScanIndex(VectorIndex):
             ``None``.
         """
         return None
+
+    # -- Port: remove ------------------------------------------------------
+
+    async def remove(self, memory_id: str) -> None:
+        """Delete the memory's canonical row — its vector entry (Stage D).
+
+        For exact-scan there is no separate index: the memory's "vector
+        entry" *is* the ``memories`` row (its embedding BLOB column), so
+        removal deletes the canonical row on this adapter's connection.
+        Removing an id that is not present is a no-op (zero rows).
+
+        Foreign-key-safe order: ``occurrences`` cascade on delete, but
+        ``strands`` reference memories without ``ON DELETE``, so
+        dependent strand rows are deleted first.  Any live reference
+        that still collides surfaces as a typed
+        :class:`~mem_core.vector.errors.VectorIndexError`, never a
+        silent cascade.
+
+        **Provisional until segment 3.15:** ``forget()`` owns the full
+        delete semantics (memory, strands, occurrences, outbox
+        tombstone row).  This rows-only delete covers the vector entry
+        alone and must not grow beyond it.
+
+        Args:
+            memory_id: The memory's identifier (matches memories.memory_id).
+        """
+        try:
+            self._conn.execute(
+                "DELETE FROM strands WHERE source_id = ? OR target_id = ?",
+                (memory_id, memory_id),
+            )
+            self._conn.execute(
+                "DELETE FROM memories WHERE memory_id = ?",
+                (memory_id,),
+            )
+            self._conn.commit()
+        except sqlite3.IntegrityError as exc:
+            raise VectorIndexError(
+                f"Cannot remove memory {memory_id!r}: live references remain"
+            ) from exc
 
     async def indexed(self) -> int:
         """Return the number of memories in the underlying table.
