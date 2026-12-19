@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 from pathlib import Path
 
 from mem_core.config import PalaceConfig
@@ -241,9 +242,19 @@ class GitPalaceTransport:
         fast-forwards the unborn branch onto the remote's branch; the
         local branch name never matters because every push uses the
         explicit ``HEAD:refs/heads/<branch>`` refspec.
+
+        A ``.git``-less, non-empty checkout is removed before cloning
+        (review fix): a clone killed mid-way used to leave such debris
+        behind, and ``git clone`` refuses a non-empty target — every
+        later clone would fail forever.  The checkout location is
+        sync-owned (plan §3.8: the CLI pre-creates the directory), so
+        debris there can only come from a failed clone; a ``.git``
+        checkout is never touched.
         """
         if (self._checkout / ".git").exists():
             return
+        if self._checkout.exists() and any(self._checkout.iterdir()):
+            shutil.rmtree(self._checkout)
         await self._run("clone", ["clone", self._remote, str(self._checkout)])
 
     async def fetch_fast_forward(self) -> None:

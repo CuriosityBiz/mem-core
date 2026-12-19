@@ -302,6 +302,24 @@ def test_open_is_a_noop_when_checkout_present(
     assert _invocations(log) == []
 
 
+def test_open_removes_half_cloned_debris_before_cloning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review fix: a clone killed mid-way leaves a ``.git``-less,
+    non-empty checkout that makes every later clone fail forever;
+    ``open()`` treats it as failed-clone debris (the location is
+    sync-owned) and clones into a clean directory."""
+    fake = _write_fake_git(tmp_path)
+    log = _arm(tmp_path, monkeypatch, {"clone": {"rc": 0}})
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "objects").write_text("half-downloaded")
+    transport = _transport(tmp_path, fake)
+    asyncio.run(transport.open())
+    assert _invocations(log) == [["clone", _REMOTE, str(checkout)]]
+    assert not (checkout / "objects").exists()  # the debris is gone
+
+
 # ---------------------------------------------------------------------------
 # fetch_fast_forward: explicit refspec, then the atomic ff-only merge
 # ---------------------------------------------------------------------------
