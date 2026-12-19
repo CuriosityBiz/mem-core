@@ -3,7 +3,8 @@
 No business logic. Every command constructs core adapters from
 the same wiring function and calls ``mem_core`` functions.
 
-Commands: ingest, recall, status, re-embed, export, import, version.
+Commands: ingest, recall, status, sync, sync-status, re-embed, export,
+import, version.
 """
 
 from __future__ import annotations
@@ -15,10 +16,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import platformdirs
 import typer
 
 from mem_core import __version__ as __version__
-from mem_core.config import get_settings
+from mem_core.config import PalaceConfig, get_settings
 from mem_core.embedding.factory import build_embedding_provider
 from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.fusion.rrf_fusion import RRFFusionPolicy
@@ -27,8 +29,14 @@ from mem_core.reembed import ReEmbedResult
 from mem_core.reembed import run as reembed_run
 from mem_core.search import LocalSearch
 from mem_core.source.source_pi import PiSessionSource
+from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.storer import Storer
+from mem_core.sync.engine import CycleReport, run_cycle
+from mem_core.sync.git_palace import GitPalaceTransport
+from mem_core.sync.loop import parse_interval, run_loop
+from mem_core.sync.palace import PalaceFiles
+from mem_core.sync.state import load as load_sync_state
 from mem_core.types import Scope
 from mem_core.vector.factory import build_vector_index
 from mem_core.wiring import build_provider as _build_provider
@@ -247,6 +255,236 @@ def status(
         typer.echo("store: RelationalStore")
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# Palace sync helpers (3.11 — checkout convention and report echoing)
+# ---------------------------------------------------------------------------
+
+
+def _palace_config(palace_name: str) -> PalaceConfig:
+    """Look up one palace in ``settings.sync.palaces``.
+
+    Args:
+        palace_name: The palace name — the ``settings.sync.palaces``
+            dict key, exactly as typed on the command line.
+
+    Returns:
+        The palace's configuration.
+
+    Raises:
+        ValueError: No palace carries that name — the error style the
+            CLI translates to ``error: ...`` and exit 1 (never a bare
+            ``KeyError``).
+    """
+    palaces = get_settings().sync.palaces
+    palace = palaces.get(palace_name)
+    if palace is None:
+        known = ", ".join(sorted(palaces)) or "none"
+        raise ValueError(f"unknown palace: '{palace_name}' (configured: {known})")
+    return palace
+
+
+def _palace_checkout(palace_name: str) -> Path:
+    """Resolve the local checkout directory for a palace.
+
+    The 3.11 convention: ``<platformdirs user_data_dir>/mem-core/
+    palaces/<palace_name>`` — platformdirs keeps it off Unix-only paths
+    (invariant 6).  The sync state file lands beside it as
+    ``<checkout>.sync.json`` (segment 3.8), so it is never committed.
+
+    Args:
+        palace_name: The palace name — the ``settings.sync.palaces``
+            dict key.
+
+    Returns:
+        The checkout path (its parent directory is created by the
+        caller before the transport clones).
+    """
+    return Path(platformdirs.user_data_dir("mem-core")) / "palaces" / palace_name
+
+
+def _echo_cycle_report(report: CycleReport) -> None:
+    """Echo one cycle's report — counts and ids only, never content.
+
+    Args:
+        report: The cycle report from
+            :func:`mem_core.sync.engine.run_cycle`.
+    """
+    if report.dry_run:
+        typer.echo(
+            f"dry-run: planned_changes={report.planned_changes} "
+            f"planned_ack_rows={report.planned_ack_rows} "
+            f"planned_stray_rows={report.planned_stray_rows}"
+        )
+        return
+    pull = report.pull
+    if pull is not None:
+        typer.echo(
+            f"pull: read={pull.read} skipped_invalid={pull.skipped_invalid} "
+            f"unreadable={pull.unreadable} imported={pull.imported} "
+            f"skipped_dupes={pull.skipped_dupes} embedded={pull.embedded} "
+            f"indexed={pull.indexed} acknowledged={pull.acknowledged} "
+            f"head={pull.head or '-'}"
+        )
+    push = report.push
+    if push is not None:
+        typer.echo(
+            f"push: noop={push.noop} written={push.written} "
+            f"skipped={push.skipped} removed={push.removed} "
+            f"committed={push.committed} pushed={push.pushed} "
+            f"retries={push.retries} acknowledged={push.acknowledged} "
+            f"head={push.head or '-'}"
+        )
+    typer.echo(f"judge: {report.judge_status}")
+
+
+@app.command()
+@_cli_exception_handler
+def sync(
+    palace: str = typer.Argument(..., help="Palace name from settings sync.palaces"),
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+    provider: str = typer.Option(
+        "config",
+        "--provider",
+        help="Embedding provider: 'config' (real ST) or 'fake' (offline deterministic)",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Print the push-plan counts and stop; write nothing",
+    ),
+    loop: bool = typer.Option(
+        False,
+        "--loop",
+        help="Run the trigger loop until interrupted (Ctrl-C stops it cleanly)",
+    ),
+    interval: str | None = typer.Option(
+        None,
+        "--interval",
+        help="Loop interval: seconds or an s/m/h value (default: 15m)",
+    ),
+    threshold: int | None = typer.Option(
+        None,
+        "--threshold",
+        help="Loop threshold on the global pending outbox count "
+        "(default: settings sync.outbox_threshold)",
+    ),
+) -> None:
+    """Sync a palace: one cycle of pull, judge and push.
+
+    With ``--dry-run`` the cycle builds the push plan read-only, prints
+    its counts and stops.  With ``--loop`` the trigger loop runs instead
+    (a cycle when the pending outbox count reaches ``--threshold`` or
+    ``--interval`` elapses, until interrupted).  Reports are counts
+    only — never memory content.
+    """
+    if provider not in ("config", "fake"):
+        raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
+    if dry_run and loop:
+        raise ValueError("--dry-run cannot be combined with --loop")
+    palace_config = _palace_config(palace)
+    settings = get_settings()
+
+    embedder = _build_provider(provider)
+    dim = asyncio.run(embedder.dim())
+    store, vec_idx, lex_idx = _build_store(db, dim)
+    # The outbox handle the cycle and the loop ack through (wiring's own
+    # handle is private to the store; the CLI builds its own beside it).
+    outbox = SQLiteOutbox(f"{db}.outbox.db")
+    try:
+        checkout = _palace_checkout(palace)
+        # ``git clone`` creates only the final directory — the parent
+        # must exist before the transport opens (plan §3.8).
+        checkout.mkdir(parents=True, exist_ok=True)
+        transport = GitPalaceTransport(palace_config, checkout)
+        files = PalaceFiles(checkout)
+
+        if loop:
+            interval_seconds = parse_interval(
+                interval if interval is not None else "15m"
+            )
+            loop_threshold = (
+                threshold if threshold is not None else settings.sync.outbox_threshold
+            )
+
+            async def _run_palace_cycle() -> None:
+                report = await run_cycle(
+                    store,
+                    outbox,
+                    transport,
+                    files,
+                    palace_config,
+                    palace_name=palace,
+                    checkout=checkout,
+                    provider=embedder,
+                    vector_index=vec_idx,
+                    source_paths=settings.sync.source_paths,
+                )
+                _echo_cycle_report(report)
+
+            typer.echo(
+                f"sync: looping palace '{palace}' "
+                f"(interval={interval_seconds:g}s threshold={loop_threshold})"
+            )
+            asyncio.run(
+                run_loop(
+                    {palace: _run_palace_cycle},
+                    outbox,
+                    threshold=loop_threshold,
+                    interval=interval_seconds,
+                )
+            )
+        else:
+            report = asyncio.run(
+                run_cycle(
+                    store,
+                    outbox,
+                    transport,
+                    files,
+                    palace_config,
+                    palace_name=palace,
+                    checkout=checkout,
+                    provider=embedder,
+                    vector_index=vec_idx,
+                    source_paths=settings.sync.source_paths,
+                    dry_run=dry_run,
+                )
+            )
+            _echo_cycle_report(report)
+    finally:
+        outbox.close()
+        if vec_idx is not None:
+            vec_idx.close()
+        if lex_idx is not None:
+            lex_idx.close()
+        store.close()
+
+
+@app.command("sync-status")
+@_cli_exception_handler
+def sync_status(
+    palace: str = typer.Argument(..., help="Palace name from settings sync.palaces"),
+) -> None:
+    """Show the sync state of a palace checkout.
+
+    Reads the state file beside the checkout (``<checkout>.sync.json``)
+    through the core state loader — a missing file is a first run.  The
+    loader lives in ``mem_core`` (invariant 4); this command translates
+    only.  Prints ids and timestamps only — never memory content.
+    """
+    _palace_config(palace)
+    checkout = _palace_checkout(palace)
+    state = load_sync_state(checkout)
+    typer.echo(f"palace: {palace}")
+    typer.echo(f"checkout: {checkout}")
+    typer.echo(f"last_synced_commit: {state.last_synced_commit or '-'}")
+    typer.echo(f"last_run: {state.last_run or '-'}")
+    typer.echo(f"exported_projects: {', '.join(state.exported_projects) or '-'}")
 
 
 @app.command("re-embed")

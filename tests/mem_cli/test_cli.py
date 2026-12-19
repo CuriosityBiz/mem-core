@@ -8,14 +8,21 @@ and the version command.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 from mem_cli import app
 from mem_cli.cli import _build_provider
+from mem_core.config import PalaceConfig
 from mem_core.storage.relational_store import RelationalStore
+from mem_core.sync.engine import CycleReport
+from mem_core.sync.state import SyncState
+from mem_core.sync.state import save as save_sync_state
 
 runner = CliRunner()
 
@@ -63,8 +70,17 @@ def test_help_output() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     assert "Local-first AI memory system" in result.stdout
-    # Verify all 6 core commands appear (typer normalizes names)
-    for cmd in ["ingest", "recall", "status", "re-embed", "export", "import"]:
+    # Verify all 8 core commands appear (typer normalizes names)
+    for cmd in [
+        "ingest",
+        "recall",
+        "status",
+        "sync",
+        "sync-status",
+        "re-embed",
+        "export",
+        "import",
+    ]:
         assert cmd in result.stdout, f"Command '{cmd}' missing from --help"
 
 
@@ -485,3 +501,364 @@ def test_recall_as_of(tmp_path: Path, transcript_file: Path) -> None:
     )
     assert after.exit_code == 0
     assert [ln for ln in after.stdout.splitlines() if "score=" in ln] == hits
+
+
+# ---------------------------------------------------------------------------
+# Sync commands (3.11)
+# ---------------------------------------------------------------------------
+
+
+_HAS_GIT = shutil.which("git") is not None
+
+_NEEDS_GIT = pytest.mark.skipif(
+    not _HAS_GIT, reason="git executable not found; sync tests need real git"
+)
+
+
+def _git(*args: str, cwd: Path | None = None) -> str:
+    """Run a real git command synchronously for fixture setup.
+
+    Test-only fixture code may drive git directly; the adapters under
+    test are the only things held to create_subprocess_exec.
+    """
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    )
+    return result.stdout
+
+
+def _init_bare_remote(path: Path) -> Path:
+    """Create a bare remote at *path* whose HEAD names the palace branch."""
+    _git("init", "--bare", "-b", "main", str(path))
+    return path
+
+
+def _seed_empty_commit(remote: Path, tmp_path: Path) -> str:
+    """Push one empty commit to *remote* so a fetch has a ref to follow.
+
+    The palace layout needs no files for a first sync; an empty commit
+    gives ``refs/heads/main`` a tip without planting memory files.
+    """
+    seed = tmp_path / "seed"
+    _git("clone", "-q", str(remote), str(seed))
+    _git("-C", str(seed), "config", "user.email", "t@example.invalid")
+    _git("-C", str(seed), "config", "user.name", "t")
+    _git("-C", str(seed), "commit", "-q", "--allow-empty", "-m", "seed")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+    return _git("-C", str(seed), "rev-parse", "HEAD").strip()
+
+
+@pytest.fixture()
+def work_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Configure palace 'work' at a local bare remote; no network.
+
+    The CLI reads settings through ``mem_cli.cli.get_settings``; the
+    fake keeps the palace table deterministic (the cached real settings
+    must not depend on the host's user config file).  Returns the
+    remote's path — git tests initialise it themselves.
+    """
+    remote = tmp_path / "remote.git"
+    fake = SimpleNamespace(
+        sync=SimpleNamespace(
+            palaces={
+                "work": PalaceConfig(
+                    remote=str(remote), branch="main", projects=["default"]
+                )
+            },
+            outbox_threshold=200,
+            source_paths=False,
+        )
+    )
+    monkeypatch.setattr("mem_cli.cli.get_settings", lambda: fake)
+    return remote
+
+
+def _empty_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point the CLI at a settings object with no palaces configured."""
+    fake = SimpleNamespace(
+        sync=SimpleNamespace(palaces={}, outbox_threshold=200, source_paths=False)
+    )
+    monkeypatch.setattr("mem_cli.cli.get_settings", lambda: fake)
+
+
+def test_help_sync() -> None:
+    """sync --help lists every trigger flag."""
+    result = runner.invoke(app, ["sync", "--help"])
+    assert result.exit_code == 0
+    # CI runners color-force the rich console (ANSI inside hyphenated
+    # option names); strip ANSI so the assertion is render-stable.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+    assert "Sync a palace" in plain
+    for flag in [
+        "--db",
+        "--provider",
+        "--dry-run",
+        "--loop",
+        "--interval",
+        "--threshold",
+    ]:
+        assert flag in plain, f"{flag} missing from sync --help"
+
+
+def test_help_sync_status() -> None:
+    """sync-status --help shows help text."""
+    result = runner.invoke(app, ["sync-status", "--help"])
+    assert result.exit_code == 0
+    assert "sync state" in result.stdout
+
+
+def test_sync_unknown_palace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unknown palace exits 1 in the handler's error style."""
+    _empty_settings(monkeypatch)
+    result = runner.invoke(app, ["sync", "nowhere"])
+    assert result.exit_code == 1
+    assert "error: unknown palace: 'nowhere'" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_sync_status_unknown_palace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """sync-status rejects an unknown palace in the same error style."""
+    _empty_settings(monkeypatch)
+    result = runner.invoke(app, ["sync-status", "nowhere"])
+    assert result.exit_code == 1
+    assert "error: unknown palace: 'nowhere'" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_sync_unopenable_db(work_settings: Path) -> None:
+    """A --db whose parent cannot be opened exits 1 in the error style."""
+    db_path = work_settings.parent / "no" / "such" / "dir" / "x.db"
+    result = runner.invoke(
+        app, ["sync", "work", "--db", str(db_path), "--provider", "fake"]
+    )
+    assert result.exit_code == 1
+    assert "error:" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_sync_dry_run_and_loop_rejected(work_settings: Path) -> None:
+    """--dry-run with --loop is rejected (dry-run is a one-shot path)."""
+    result = runner.invoke(
+        app, ["sync", "work", "--dry-run", "--loop", "--provider", "fake"]
+    )
+    assert result.exit_code == 1
+    assert "error: --dry-run cannot be combined with --loop" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_sync_loop_passes_flags_and_defaults(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--loop hands run_loop the flag values, defaulting to 15m/200."""
+    captured: dict[str, object] = {}
+
+    async def _fake_loop(
+        runners: object, outbox: object, *, threshold: int, interval: float
+    ) -> None:
+        captured["runners"] = dict(runners)  # type: ignore[arg-type]
+        captured["threshold"] = threshold
+        captured["interval"] = interval
+
+    monkeypatch.setattr("mem_cli.cli.run_loop", _fake_loop)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+
+    explicit = runner.invoke(
+        app,
+        [
+            "sync",
+            "work",
+            "--loop",
+            "--interval",
+            "5",
+            "--threshold",
+            "7",
+            "--db",
+            str(tmp_path / "explicit.db"),
+            "--provider",
+            "fake",
+        ],
+    )
+    assert explicit.exit_code == 0, explicit.stdout + explicit.stderr
+    assert set(captured["runners"]) == {"work"}  # type: ignore[union-attr]
+    assert captured["threshold"] == 7
+    assert captured["interval"] == 5.0
+
+    defaulted = runner.invoke(
+        app,
+        [
+            "sync",
+            "work",
+            "--loop",
+            "--db",
+            str(tmp_path / "default.db"),
+            "--provider",
+            "fake",
+        ],
+    )
+    assert defaulted.exit_code == 0, defaulted.stdout + defaulted.stderr
+    assert captured["threshold"] == 200  # settings sync.outbox_threshold
+    assert captured["interval"] == 900.0  # parse_interval("15m")
+
+
+def test_sync_loop_runner_calls_run_cycle(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loop's runner closure calls run_cycle with the wired args."""
+    captured: dict[str, object] = {}
+
+    async def _fake_loop(runners: dict, outbox: object, **kwargs: object) -> None:
+        await runners["work"]()
+
+    async def _fake_cycle(
+        store: object,
+        outbox: object,
+        transport: object,
+        files: object,
+        palace: object,
+        **kwargs: object,
+    ) -> CycleReport:
+        captured["palace"] = palace
+        captured["kwargs"] = kwargs
+        return CycleReport(dry_run=True, planned_changes=1)
+
+    monkeypatch.setattr("mem_cli.cli.run_loop", _fake_loop)
+    monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+    monkeypatch.setattr(
+        "mem_cli.cli._echo_cycle_report", lambda report: captured.update(echoed=report)
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "sync",
+            "work",
+            "--loop",
+            "--db",
+            str(tmp_path / "runner.db"),
+            "--provider",
+            "fake",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert captured["kwargs"]["palace_name"] == "work"  # type: ignore[index]
+    assert captured["kwargs"]["checkout"] == tmp_path / "checkout"  # type: ignore[index]
+    assert captured["kwargs"]["source_paths"] is False  # type: ignore[index]
+    assert captured["kwargs"].get("dry_run", False) is False  # type: ignore[union-attr]
+    assert isinstance(captured.get("echoed"), CycleReport)
+
+
+def test_sync_status_first_run(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No state file is a first run: every field prints as '-'."""
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+    result = runner.invoke(app, ["sync-status", "work"])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert "palace: work" in result.stdout
+    assert "last_synced_commit: -" in result.stdout
+    assert "last_run: -" in result.stdout
+    assert "exported_projects: -" in result.stdout
+
+
+def test_sync_status_shows_state(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A saved state file's fields print as ids/timestamps only."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    save_sync_state(
+        checkout,
+        SyncState(
+            last_synced_commit="abc1234",
+            last_run="2026-06-01T00:00:00+00:00",
+            exported_projects=("proj-a", "proj-b"),
+        ),
+    )
+    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+    result = runner.invoke(app, ["sync-status", "work"])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert "last_synced_commit: abc1234" in result.stdout
+    assert "last_run: 2026-06-01T00:00:00+00:00" in result.stdout
+    assert "exported_projects: proj-a, proj-b" in result.stdout
+
+
+@_NEEDS_GIT
+def test_sync_dry_run_clones_and_plans(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--dry-run clones through the CLI's convention and writes nothing."""
+    remote = _init_bare_remote(work_settings)
+    _seed_empty_commit(remote, tmp_path)
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+
+    result = runner.invoke(
+        app,
+        [
+            "sync",
+            "work",
+            "--dry-run",
+            "--db",
+            str(tmp_path / "mem-core.db"),
+            "--provider",
+            "fake",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert "dry-run: planned_changes=" in result.stdout
+    assert (checkout / ".git").exists()  # the CLI's convention cloned it
+    # Dry-run writes no state (the state file is a checkout sibling).
+    assert not (tmp_path / "checkout.sync.json").exists()
+
+
+@_NEEDS_GIT
+def test_sync_push_e2e(
+    work_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transcript_file: Path,
+) -> None:
+    """Ingest then sync: memories land in the remote, counts only."""
+    remote = _init_bare_remote(work_settings)
+    seed_sha = _seed_empty_commit(remote, tmp_path)
+
+    # Pre-create the checkout with a git identity so the push can commit.
+    checkout = tmp_path / "checkout"
+    _git("clone", "-q", str(remote), str(checkout))
+    _git("-C", str(checkout), "config", "user.email", "t@example.invalid")
+    _git("-C", str(checkout), "config", "user.name", "t")
+    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+
+    db_path = tmp_path / "mem-core.db"
+    ingested = runner.invoke(
+        app,
+        ["ingest", str(transcript_file), "--db", str(db_path), "--provider", "fake"],
+    )
+    assert ingested.exit_code == 0, ingested.stdout + ingested.stderr
+
+    result = runner.invoke(
+        app, ["sync", "work", "--db", str(db_path), "--provider", "fake"]
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert "committed=True" in result.stdout
+    assert "pushed=True" in result.stdout
+
+    # The remote advanced and the palace's wing holds the memories.
+    assert _git("-C", str(remote), "rev-parse", "main").strip() != seed_sha
+    assert list((checkout / "default").rglob("*.md")), "no memory files in palace"
+
+    # Counts and ids only — never memory content (plan §3.4).
+    assert "authenticate" not in result.stdout
+
+    # A second sync: the rows are already acked, the push is a noop.
+    again = runner.invoke(
+        app, ["sync", "work", "--db", str(db_path), "--provider", "fake"]
+    )
+    assert again.exit_code == 0, again.stdout + again.stderr
+    assert "noop=True" in again.stdout
