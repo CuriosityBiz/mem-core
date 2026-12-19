@@ -4,17 +4,22 @@ The push step of one sync cycle (plan §3.4:3) builds its plan from two
 sources and nothing else:
 
 * the **pending outbox rows** for the push set, resolved against the
-  store — an ``upsert`` row whose memory exists becomes a file change;
+  store — an ``upsert`` row whose memory exists becomes a file change
+  and plans the id's tombstone removal alongside it (a missing
+  tombstone is a no-op, but one left standing at HEAD would make a
+  fresh member's first-pull tombstone pass exclude the re-saved file);
   a ``delete`` row (segment 3.16) becomes a **tombstone**: the indexed
-  memory file is removed when the palace holds one, and
-  ``tombstones/<memory_id>.json`` is written — the id and the delete
-  time (the row's ``updated_at``), never content.  A delete row whose
-  memory was stored again after the delete event (``created_at`` newer
-  than the row's ``updated_at``) is a fresh occurrence: it takes the
-  upsert path and clears the tombstone residue instead.  Everything
-  else (an ``upsert`` whose memory is gone, a row whose project left
-  the push set) is a **stray** and is dropped: acknowledged without any
-  palace write, leaving no file behind.
+  memory file is removed when the palace holds one — regardless of
+  whether the store still knows the memory, because a real forget
+  leaves the store without it — and ``tombstones/<memory_id>.json``
+  is written: the id and the delete time (the row's ``updated_at``),
+  never content.  A delete row whose memory was stored again after the
+  delete event (``created_at`` newer than the row's ``updated_at``) is
+  a fresh occurrence: it takes the upsert path and clears the
+  tombstone residue instead.  Everything else (an ``upsert`` whose
+  memory is gone, a row whose project left the push set) is a
+  **stray** and is dropped: acknowledged without any palace write,
+  leaving no file behind.
 * the **backfill** — any memory of a push-set project that is missing
   from the palace (which is all of them on a first sync, and all of
   them for a project added to a palace afterwards).
@@ -432,17 +437,22 @@ def build_plan(
     Returns:
         The :class:`PushPlan`.  An ``upsert`` row becomes a file change
         only when its memory exists **and** its project is in the push
-        set.  A ``delete`` row whose project is in the push set carries
-        the deletion intent (segment 3.16): when the memory exists and
-        is stale against the delete event, the plan removes the indexed
-        file (when the palace holds one) and writes a
-        :class:`TombstoneWrite` whose ``deleted_at`` is the row's
-        ``updated_at``; when the memory was stored again after the
-        delete event, the row takes the upsert path and plans a
-        tombstone-removal instead; a delete row for a memory the store
-        no longer knows tombstones harmlessly — the memory was never
-        synced.  Tombstoned ids are planned, so the backfill never
-        re-exports them.  Every other row is a stray, dropped without a
+        set — and it plans the id's tombstone removal alongside the
+        change (idempotent: a missing tombstone is a no-op), so a
+        re-save after a pushed forget re-propagates instead of being
+        excluded by a fresh member's first-pull tombstone pass.  A
+        ``delete`` row whose project is in the push set carries the
+        deletion intent (segment 3.16): the indexed file (when the
+        palace holds one) is planned REMOVE **regardless of whether
+        the store still knows the memory** — a real forget leaves the
+        store without it — and the row writes a :class:`TombstoneWrite`
+        whose ``deleted_at`` is the row's ``updated_at``, unless the
+        memory was stored again after the delete event (a fresh
+        re-save), which takes the upsert path and plans the
+        tombstone-removal instead.  A delete row for a memory the
+        palace does not hold tombstones harmlessly — the delete intent
+        still propagates.  Tombstoned ids are planned, so the backfill
+        never re-exports them.  Every other row is a stray, dropped without a
         palace write.  The backfill then adds one change per remaining
         memory of a push-set project the palace does not hold,
         deduplicated against the row changes, so a memory id appears in
@@ -473,6 +483,13 @@ def build_plan(
         if row.op == "upsert" and mem is not None and project in push_set:
             changes.append(_change_for(mem, palace_index, source_paths=source_paths))
             planned.add(mem.memory_id)
+            # A tombstone for this id may stand at HEAD (a forget was
+            # pushed before the re-save): plan its removal alongside
+            # the upsert so the re-saved file re-propagates — a fresh
+            # member's first pull collects tombstone ids before
+            # importing and would otherwise exclude the file.  The
+            # removal is idempotent: a missing tombstone is a no-op.
+            tombstone_removals.append(tombstone_path(mem.memory_id))
             ack_ids.append(row.memory_id)
         elif row.op == "delete" and project in push_set:
             if mem is not None and _memory_postdates_delete(mem, row):
@@ -488,14 +505,16 @@ def build_plan(
                 ack_ids.append(row.memory_id)
             else:
                 # The delete intent stands: stale against the delete
-                # event, or the memory is already forgotten (never
-                # synced) — the tombstone is harmless either way.
-                if mem is not None:
-                    indexed = palace_index.get(mem.memory_id)
-                    if indexed is not None:
-                        changes.append(
-                            MemoryFileChange(action=PalaceAction.REMOVE, path=indexed)
-                        )
+                # event, or the memory is already forgotten — a real
+                # forget leaves the store WITHOUT it, and the delete
+                # row must still remove the indexed file.  The indexed
+                # file — present or not in the store — is planned
+                # REMOVE, and the tombstone is harmless either way.
+                indexed = palace_index.get(row.memory_id)
+                if indexed is not None:
+                    changes.append(
+                        MemoryFileChange(action=PalaceAction.REMOVE, path=indexed)
+                    )
                 mid = row.memory_id
                 tombstones.append(
                     TombstoneWrite(
@@ -947,10 +966,19 @@ async def run_push(
         _apply_tombstones, checkout, plan
     )
     # Stage only the palace namespace — the wings the plan writes, plus
-    # the tombstones root when the plan carries tombstone work.
+    # the tombstones root when the plan writes tombstones or the
+    # checkout holds one to clean.  A plain upsert plans its tombstone
+    # removal unconditionally (idempotent), but the root joins the
+    # staging list only when a tombstone directory exists — ``git add``
+    # refuses a pathspec that matches nothing, and the removal
+    # no-ops without one.
     roots = sorted(
         {change.path.split("/", 1)[0] for change in plan.changes}
-        | ({TOMBSTONES_ROOT} if has_tombstone_work else set())
+        | (
+            {TOMBSTONES_ROOT}
+            if plan.tombstones or (checkout / TOMBSTONES_ROOT).is_dir()
+            else set()
+        )
     )
     # The commit-message count includes the tombstone entries (the
     # coordinator's ruling): one per tombstone write, on top of the

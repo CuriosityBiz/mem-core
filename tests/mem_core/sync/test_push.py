@@ -21,6 +21,11 @@ pushes a REMOVE plus ``tombstones/<id>.json`` and acknowledges the row;
 a never-synced delete tombstones harmlessly; a fresh re-save
 resurrects the memory and clears the tombstone; and the bounded replay
 re-writes the tombstone the ``reset --hard`` wiped.
+The reviewer fix adds the real-store forget clauses: a delete row
+removes the indexed file even when the store no longer knows the
+memory (a real forget deletes the row), and an upsert plans the
+tombstone removal alongside the change so a re-save re-propagates —
+both proven end to end in the real-store section.
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from mem_core.config import PalaceConfig
+from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync import codec, layout
@@ -48,6 +54,7 @@ from mem_core.sync import push as push_module
 from mem_core.sync import state as state_module
 from mem_core.sync.git_palace import GitPalaceTransport
 from mem_core.sync.palace import PalaceAction, PalaceFiles
+from mem_core.sync.pull import run_pull
 from mem_core.sync.push import PushPlan, build_plan, build_push_plan, run_push
 from mem_core.sync.state import SyncState, load, save, state_path
 from mem_core.types import Memory, OutboxRow
@@ -440,6 +447,20 @@ def test_row_and_backfill_dedupe_to_one_change_per_memory() -> None:
     assert len(plan.changes) == 1
 
 
+def test_upsert_row_also_plans_the_tombstone_removal() -> None:
+    """An upsert plans the id's tombstone removal alongside the file
+    change — a tombstone left standing at HEAD (a forget pushed before
+    the re-save) would make a fresh member's first-pull tombstone pass
+    exclude the re-saved file; the removal is idempotent when no
+    tombstone exists."""
+    mem = _memory("resaved upsert")
+    plan = _plan([_row(mem.memory_id)], [mem])
+    assert plan.tombstone_removals == (f"tombstones/{mem.memory_id}.json",)
+    assert plan.tombstones == ()
+    assert plan.ack_ids == (mem.memory_id,)
+    assert _ids(plan) == [mem.memory_id]
+
+
 # ---------------------------------------------------------------------------
 # Stray rows — dropped, no palace write
 # ---------------------------------------------------------------------------
@@ -509,6 +530,26 @@ def test_delete_row_of_a_forgotten_memory_tombstones_harmlessly() -> None:
     assert tombstone.memory_id == gone
     assert tombstone.path == f"tombstones/{gone}.json"
     assert tombstone.data == codec.encode_tombstone(gone, _TS)
+
+
+def test_forgotten_memory_with_an_indexed_file_removes_and_tombstones() -> None:
+    """The real forget shape: ``store.forget`` leaves the store WITHOUT
+    the memory while the palace still holds its file — the delete row
+    plans the REMOVE regardless (there is no ``mem is not None``
+    guard) plus the tombstone, acknowledged."""
+    gone = _hash("forgotten but indexed")
+    kept = "p1/general/unsorted/t1/kept-by-an-editor.md"
+    plan = _plan([_row(gone, op="delete")], [], {gone: kept})
+    assert plan.stray_ids == ()
+    assert plan.ack_ids == (gone,)
+    assert len(plan.changes) == 1
+    change = plan.changes[0]
+    assert change.action is PalaceAction.REMOVE
+    assert change.path == kept
+    assert change.record is None
+    assert len(plan.tombstones) == 1
+    assert plan.tombstones[0].memory_id == gone
+    assert plan.tombstones[0].data == codec.encode_tombstone(gone, _TS)
 
 
 def test_delete_row_of_a_re_saved_memory_upserts_and_clears_the_tombstone() -> None:
@@ -1422,6 +1463,164 @@ def test_replay_after_reset_rewrites_the_tombstone(tmp_path: Path) -> None:
         f"tombstones/{a.memory_id}.json",
     }
     assert asyncio.run(outbox.pending_count()) == 0
+
+
+# ---------------------------------------------------------------------------
+# The real-store forget flows (reviewer fix) — forget deletes the store
+# row; the re-save lands an upsert row
+# ---------------------------------------------------------------------------
+
+
+class _RecordingIndex:
+    """Minimal vector-index stand-in recording indexed ids (pull side)."""
+
+    def __init__(self) -> None:
+        self.indexed: list[str] = []
+
+    async def index_memory(self, memory_id: str, embedding: list[float]) -> None:
+        self.indexed.append(memory_id)
+
+
+def _file_store(db_path: Path, outbox: SQLiteOutbox) -> RelationalStore:
+    """A file-backed store wired to *outbox* the way production wires
+    it — ``store.append``/``store.forget`` record their rows through
+    the same outbox the cycle reads (the FK topic is upserted by the
+    caller)."""
+    return RelationalStore(str(db_path), outbox=outbox)
+
+
+@_NEEDS_GIT
+def test_forget_then_push_removes_the_file_despite_the_store_losing_it(
+    tmp_path: Path,
+) -> None:
+    """The real forget flow: ``store.forget`` deletes the store row and
+    records the delete row through the wired outbox — the palace still
+    indexes the file, so the next cycle plans the REMOVE regardless of
+    the store no longer knowing the memory, and pushes the tombstone;
+    the remote ends up holding the tombstone only."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    store = _file_store(tmp_path / "mem.db", outbox)
+    asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
+    mem = _memory("forget me", project="p1", topic_id="t-p1")
+    asyncio.run(store.append(mem))  # records the upsert row
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    assert first.written == 1
+
+    # The real forget: the store row is gone and the pending row is a
+    # delete — no hand-recorded row, no memory left stored.
+    asyncio.run(store.forget(mem.memory_id))
+    assert asyncio.run(store.find_memory(mem.memory_id)) is None
+    pending = asyncio.run(outbox.pending(["p1"]))
+    assert [(r.memory_id, r.op) for r in pending] == [(mem.memory_id, "delete")]
+
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.pushed is True
+    assert second.removed == 1
+    assert second.tombstones_written == 1
+    memory_path = layout.memory_path(
+        project=mem.project,
+        category=None,
+        subcategory=None,
+        topic=mem.topic_id,
+        text=mem.content,
+        memory_id=mem.memory_id,
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path not in remote_files.splitlines()
+    assert f"tombstones/{mem.memory_id}.json" in remote_files.splitlines()
+    # REMOVE + tombstone — the count-only commit form.
+    assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
+        "palace: push 2 memories"
+    )
+    assert asyncio.run(outbox.pending_count()) == 0
+    store.close()
+
+
+@_NEEDS_GIT
+def test_forget_then_resave_then_push_repropagates_and_clears_the_tombstone(
+    tmp_path: Path,
+) -> None:
+    """The re-propagation flow: a forget pushes the tombstone (file
+    out), the re-save lands a single upsert row through the store, and
+    the next cycle re-adds the file AND removes the tombstone from
+    checkout and remote — so a fresh member's first pull imports the
+    memory instead of its tombstone pass excluding it."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    store = _file_store(tmp_path / "mem.db", outbox)
+    asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
+    mem = _memory("resave me", project="p1", topic_id="t-p1")
+    asyncio.run(store.append(mem))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    # Push 1: the file lands.
+    assert _run_cycle(store, outbox, checkout, transport, palace).pushed is True
+
+    # Forget + push 2: file out, tombstone in (checkout and remote).
+    asyncio.run(store.forget(mem.memory_id))
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.removed == 1
+    assert second.tombstones_written == 1
+    tombstone_rel = f"tombstones/{mem.memory_id}.json"
+    assert (checkout / tombstone_rel).exists()
+
+    # The re-save: the store appends the memory again and the pending
+    # row is a single upsert — the op the outbox records for a re-save.
+    asyncio.run(store.append(mem))
+    pending = asyncio.run(outbox.pending(["p1"]))
+    assert [(r.memory_id, r.op) for r in pending] == [(mem.memory_id, "upsert")]
+
+    # Push 3: the file is back and the tombstone is gone — from the
+    # checkout and from the remote.
+    third = _run_cycle(store, outbox, checkout, transport, palace)
+    assert third.pushed is True
+    assert third.written == 1
+    assert third.tombstones_removed == 1
+    assert not (checkout / tombstone_rel).exists()
+    memory_path = layout.memory_path(
+        project=mem.project,
+        category=None,
+        subcategory=None,
+        topic=mem.topic_id,
+        text=mem.content,
+        memory_id=mem.memory_id,
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path in remote_files.splitlines()
+    assert tombstone_rel not in remote_files.splitlines()
+    assert asyncio.run(outbox.pending_count()) == 0
+
+    # A fresh member's first pull imports the memory — the tombstone no
+    # longer stands in the way of its file.
+    fresh = _clone_checkout(tmp_path, remote, "fresh")
+    fresh_store = RelationalStore(str(tmp_path / "fresh.db"))
+    fresh_outbox = SQLiteOutbox(tmp_path / "fresh-outbox.db")
+    fresh_report = asyncio.run(
+        run_pull(
+            fresh_store,
+            fresh_outbox,
+            GitPalaceTransport(palace, fresh),
+            palace,
+            palace_name="palace",
+            checkout=fresh,
+            provider=FakeEmbedder(dim=8),
+            vector_index=_RecordingIndex(),
+            now="2026-12-19T00:00:00+00:00",
+        )
+    )
+    assert fresh_report.imported == 1
+    assert fresh_report.forgotten == 0
+    assert asyncio.run(fresh_store.find_memory(mem.memory_id)) is not None
+    fresh_store.close()
+    store.close()
 
 
 # ---------------------------------------------------------------------------
