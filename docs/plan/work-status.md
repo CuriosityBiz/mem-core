@@ -104,7 +104,8 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.17 — judge port and fake — done 2026-12-18 (DuplicateJudge port + verdict surface in ports.py, MD5-seeded FakeJudge, invariant-7 contract verbatim; 12 tests, 1610 tests cov 92.12%, ruff/mypy clean, reviewer PASS round 1; nothing wired into run_cycle)
 - [x] 3.18 — judge adapter for an OpenAI-compatible endpoint — done 2026-12-18 (OpenAIJudge via httpx, one request per memory, discard-on-failure no-retry, injection fixture, JudgeCounts surface, 2000-char cap; 19 tests, 1628 tests cov 92.23% (branch), ruff/mypy clean, reviewer PASS round 1; error-body-in-exception note parked (endpoint text, not stored content))
 - [x] 3.19 — candidates and verdicts — done 2026-12-18 (per-wing Scope candidates COSINE_FLOOR=0.80/MAX_CANDIDATES=5 const, judgments byte-deterministic + per-memory reuse, DuplicateJudgePass adapter, build_judge_pass hook no-settings-read, near strand off by default; 24 new tests, 1654 tests cov 92.29%, ruff/mypy clean, reviewer PASS round 1; cross-member judgment propagation parked; low notes: k-cap costs self-hit slot, engine warning logs raw exception)
-- [ ] 3.20 — stage gate J — calibration and the recommended default ← NEXT
+- [x] 3.20 — stage gate J — calibration and the recommended default — done 2026-12-19 (live calibration owner-approved: 48-pair fixture; results glm-5.3-flash P1.00/R0.96 PASS, gpt-oss:20b sfdd 0.67 FAIL, gemma4:31b P1.00/R0.92 PASS, local Loom P1.00/R1.00 EXCLUDED per owner steer; reference glm-5.3; PINNED gemma4-31b cheapest passing cloud at live generated prices, enabled=false; $0.088 total; zero failures 1671 tests cov 91.78%; reviewer PASS round 1, 3 minor notes parked)
+- [ ] 3.21 — export guard (approved 2026-12-13, §7.5) ← NEXT
 
 ### Stage J — Judge (LLM, opt-in, gated)
 
