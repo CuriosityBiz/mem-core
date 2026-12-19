@@ -7,6 +7,7 @@ and the version command.
 
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import subprocess
@@ -17,10 +18,12 @@ import pytest
 from typer.testing import CliRunner
 
 from mem_cli import app
+from mem_cli import cli as cli_module
 from mem_cli.cli import _build_provider
-from mem_core.config import PalaceConfig
+from mem_core.config import JudgePreset, PalaceConfig
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.engine import CycleReport
+from mem_core.sync.judge.verdicts import DuplicateJudgePass
 from mem_core.sync.pull import PullReport
 from mem_core.sync.push import PushReport
 from mem_core.sync.state import SyncState
@@ -671,7 +674,9 @@ def work_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             },
             outbox_threshold=200,
             source_paths=False,
-        )
+            judge=SimpleNamespace(enabled=False, active_preset=""),
+        ),
+        judge_presets={},
     )
     monkeypatch.setattr("mem_cli.cli.get_settings", lambda: fake)
     return remote
@@ -680,7 +685,13 @@ def work_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _empty_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Point the CLI at a settings object with no palaces configured."""
     fake = SimpleNamespace(
-        sync=SimpleNamespace(palaces={}, outbox_threshold=200, source_paths=False)
+        sync=SimpleNamespace(
+            palaces={},
+            outbox_threshold=200,
+            source_paths=False,
+            judge=SimpleNamespace(enabled=False, active_preset=""),
+        ),
+        judge_presets={},
     )
     monkeypatch.setattr("mem_cli.cli.get_settings", lambda: fake)
 
@@ -854,6 +865,192 @@ def test_sync_loop_runner_calls_run_cycle(
     assert captured["kwargs"]["source_paths"] is False  # type: ignore[index]
     assert captured["kwargs"].get("dry_run", False) is False  # type: ignore[union-attr]
     assert isinstance(captured.get("echoed"), CycleReport)
+
+
+# ---------------------------------------------------------------------------
+# Stage J wiring — the sync.judge config reaches the cycle (audit gap 1)
+# ---------------------------------------------------------------------------
+
+
+def _forbidden_judge(*args: object, **kwargs: object) -> None:
+    raise AssertionError("OpenAIJudge must not be constructed on this path")
+
+
+def test_sync_judge_disabled_builds_no_judge(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage J off (the default): no judge object is constructed — the
+    OpenAI adapter is poisoned, so any construction attempt fails the
+    test — and run_cycle receives ``judge=None``."""
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        "mem_core.sync.judge.openai_judge.OpenAIJudge", _forbidden_judge
+    )
+
+    async def _fake_cycle(*args: object, **kwargs: object) -> CycleReport:
+        captured["judge"] = kwargs.get("judge")
+        return CycleReport(dry_run=True)
+
+    monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+
+    result = runner.invoke(
+        app,
+        ["sync", "work", "--db", str(tmp_path / "judge.db"), "--provider", "fake"],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert captured["judge"] is None
+
+
+def test_sync_judge_enabled_empty_preset_warns_and_runs_judge_free(
+    work_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Enabled but no active preset: a WARNING ("enabled but no
+    preset"), a judge-free cycle, no crash (audit gap 1)."""
+    fake = cli_module.get_settings()
+    fake.sync.judge = SimpleNamespace(enabled=True, active_preset="")
+    monkeypatch.setattr(
+        "mem_core.sync.judge.openai_judge.OpenAIJudge", _forbidden_judge
+    )
+    captured: dict[str, object] = {}
+
+    async def _fake_cycle(*args: object, **kwargs: object) -> CycleReport:
+        captured["judge"] = kwargs.get("judge")
+        return CycleReport(dry_run=True)
+
+    monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = runner.invoke(
+            app,
+            [
+                "sync",
+                "work",
+                "--db",
+                str(tmp_path / "judge.db"),
+                "--provider",
+                "fake",
+            ],
+        )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert captured["judge"] is None
+    assert any("no active preset" in rec.getMessage() for rec in caplog.records)
+
+
+def test_sync_judge_enabled_with_preset_builds_the_pass(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enabled with a resolvable preset: the CLI constructs the OpenAI
+    adapter from the preset, wraps it through the engine's
+    ``build_judge_pass`` and hands the pass to ``run_cycle`` (audit gap
+    1 — the single-shot path)."""
+    fake = cli_module.get_settings()
+    preset = JudgePreset(model_id="test-model", base_url="http://judge.invalid/v1")
+    fake.sync.judge = SimpleNamespace(enabled=True, active_preset="test-preset")
+    fake.judge_presets = {"test-preset": preset}
+    constructed: list[object] = []
+
+    class _SentinelJudge:
+        def __init__(self, preset_arg: object) -> None:
+            constructed.append(preset_arg)
+
+    monkeypatch.setattr("mem_core.sync.judge.openai_judge.OpenAIJudge", _SentinelJudge)
+    captured: dict[str, object] = {}
+
+    async def _fake_cycle(*args: object, **kwargs: object) -> CycleReport:
+        captured["judge"] = kwargs.get("judge")
+        return CycleReport(dry_run=True)
+
+    monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+
+    result = runner.invoke(
+        app,
+        ["sync", "work", "--db", str(tmp_path / "judge.db"), "--provider", "fake"],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert isinstance(captured["judge"], DuplicateJudgePass)
+    assert constructed == [preset]
+
+
+def test_sync_loop_passes_the_judge_pass(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loop runner closure carries the same judge pass (audit gap
+    1 — the loop path, not only the one-shot path)."""
+    fake = cli_module.get_settings()
+    fake.sync.judge = SimpleNamespace(enabled=True, active_preset="test-preset")
+    fake.judge_presets = {
+        "test-preset": JudgePreset(
+            model_id="test-model", base_url="http://judge.invalid/v1"
+        )
+    }
+
+    class _SentinelJudge:
+        def __init__(self, preset_arg: object) -> None:
+            return None
+
+    monkeypatch.setattr("mem_core.sync.judge.openai_judge.OpenAIJudge", _SentinelJudge)
+    captured: dict[str, object] = {}
+
+    async def _fake_loop(runners: dict, outbox: object, **kwargs: object) -> None:
+        await runners["work"]()
+
+    async def _fake_cycle(*args: object, **kwargs: object) -> CycleReport:
+        captured["judge"] = kwargs.get("judge")
+        return CycleReport(dry_run=True)
+
+    monkeypatch.setattr("mem_cli.cli.run_loop", _fake_loop)
+    monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
+    monkeypatch.setattr(
+        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+    )
+
+    result = runner.invoke(
+        app,
+        [
+            "sync",
+            "work",
+            "--loop",
+            "--db",
+            str(tmp_path / "judge-loop.db"),
+            "--provider",
+            "fake",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert isinstance(captured["judge"], DuplicateJudgePass)
+
+
+def test_sync_judge_enabled_unknown_preset_errors(
+    work_settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enabled with an unresolvable preset name: the CLI's error exit
+    (a config error surfaces to the caller, never a bare KeyError)."""
+    fake = cli_module.get_settings()
+    fake.sync.judge = SimpleNamespace(enabled=True, active_preset="missing")
+    fake.judge_presets = {}
+    monkeypatch.setattr(
+        "mem_core.sync.judge.openai_judge.OpenAIJudge", _forbidden_judge
+    )
+
+    result = runner.invoke(
+        app,
+        ["sync", "work", "--db", str(tmp_path / "judge.db"), "--provider", "fake"],
+    )
+    assert result.exit_code == 1
+    assert "error: unknown judge preset: 'missing'" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_sync_status_first_run(

@@ -658,3 +658,63 @@ def test_cycle_completes_when_the_judge_fails(tmp_path: Path) -> None:
     assert transport.push_calls == 1
     # The failed memory left no judgment behind.
     assert not (checkout / judgment_path(m1.memory_id)).exists()
+
+
+@_NEEDS_GIT
+def test_cycle_runs_the_judge_pass_built_with_the_fake(tmp_path: Path) -> None:
+    """The success twin of the failure test above (outcome audit gap 1):
+    a judge pass built through :func:`build_judge_pass` around a
+    :class:`FakeJudge` runs inside a real cycle — the pass's
+    ``judge()`` is called between pull and push, the one pending row is
+    judged (one ``judge_duplicates`` call) and its judgment record is
+    written, with the cycle reporting ``judge_status == "ok"``.
+
+    This is the production shape the CLI wiring builds (minus the
+    OpenAI adapter): the pass is constructed by the caller's hook and
+    handed to :func:`run_cycle` — the engine reads no settings."""
+    checkout = _git_checkout(tmp_path, "checkout")
+    m1 = _memory("one")
+    m2 = _memory("two")
+    store = _store_with([m1, m2])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(m1.memory_id, "p1", "upsert"))
+    transport = _QuietTransport()
+    fake = FakeJudge()
+    pass_ = build_judge_pass(
+        judge=fake,
+        store=store,
+        outbox=outbox,
+        vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
+        palace=PalaceConfig(remote="shared", branch="main", projects=["p1"]),
+        checkout=checkout,
+    )
+
+    report = asyncio.run(
+        run_cycle(
+            store,
+            outbox,
+            transport,
+            PalaceFiles(checkout),
+            PalaceConfig(remote="shared", branch="main", projects=["p1"]),
+            palace_name="pal",
+            checkout=checkout,
+            provider=FakeEmbedder(dim=8),
+            vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
+            source_paths=False,
+            judge=pass_,
+            now=_NOW,
+        )
+    )
+
+    assert report.judge_status == "ok"
+    assert report.dry_run is False
+    # The one pending upsert row was judged exactly once ...
+    assert fake._judge_calls == 1
+    # ... and its judgment record landed under the checkout's
+    # judgments/ root (staging of judgments for the remote is a
+    # separate, parked outcome — this test pins the pass itself).
+    assert read_judgment(checkout, m1.memory_id) is not None
+    assert (checkout / judgment_path(m1.memory_id)).exists()
+    # The cycle still completed the push around the judge.
+    assert report.push is not None
+    assert report.push.pushed is True

@@ -13,7 +13,10 @@ Verifies the segment's gate, clause by clause:
    (``same``/``related``/``distinct``), confidence stays in
    ``[0.0, 1.0]``, and only candidate ids the caller passed come back.
 5. **Judge absent while not configured** — no production module
-   outside ``mem_core.sync.judge`` references the package.  The
+   outside ``mem_core.sync.judge`` references the package beyond the
+   two allowlisted wiring lines (the engine's ``build_judge_pass``
+   hook and the CLI's enabled-branch adapter import; the audit-gap-1
+   extension of the scan below).  The
    default-settings judge-off half is pinned in ``test_config.py``
    and the engine ``judge=None`` no-op in ``test_engine.py``; this
    file adds the source-level half.
@@ -30,6 +33,7 @@ import asyncio
 import inspect
 from pathlib import Path
 
+import mem_cli
 import mem_core
 from mem_core.ports import (
     DuplicateJudge,
@@ -212,6 +216,15 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
     the single allowlisted entry below.  The fake and the OpenAI
     adapter stay package-internal — no line outside ``sync/judge/``
     may import them.
+
+    The outcome audit (gap 1) extended the scan to the CLI package:
+    ``sync.judge`` config is now reachable, so the CLI's lazy
+    OpenAI-adapter import (inside the enabled branch of ``sync``) is
+    the second allowlisted entry.  While the judge is disabled that
+    line never executes — the judge stays absent from every path —
+    and the behavioural half of the rule (disabled → zero
+    construction, ``judge=None`` into the cycle) is pinned in
+    ``test_cli.py``.
     """
     forbidden = (
         "from mem_core.sync.judge",
@@ -219,22 +232,30 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
         "sync.judge.fake",
         "sync.judge.openai",
     )
-    # The 3.19 mechanical hook — the only allowed judge import outside
-    # the package, matched per line so nothing else in engine.py slips.
-    allowed = {"sync/engine.py": "from mem_core.sync.judge.verdicts import"}
-    root = Path(mem_core.__file__).parent
+    # The allowlisted judge imports outside the package, matched per
+    # line so nothing else in the file slips through.
+    allowed = {
+        ("mem_core", "sync/engine.py"): "from mem_core.sync.judge.verdicts import",
+        ("mem_cli", "cli.py"): "from mem_core.sync.judge.openai_judge import",
+    }
+    roots = {
+        "mem_core": Path(mem_core.__file__).parent,
+        "mem_cli": Path(mem_cli.__file__).parent,
+    }
     offenders = []
-    for path in sorted(root.rglob("*.py")):
-        rel = path.relative_to(root)
-        if rel.parts[:2] == ("sync", "judge"):
-            continue  # the package itself — 3.18/3.19 live here
-        source = path.read_text(encoding="utf-8")
-        for line in source.splitlines():
-            if not any(pattern in line for pattern in forbidden):
-                continue
-            if line.lstrip().startswith(allowed.get(rel.as_posix(), "\x00")):
-                continue  # the allowlisted 3.19 hook line
-            offenders.append(f"{rel}: {line.strip()}")
+    for package, root in sorted(roots.items()):
+        for path in sorted(root.rglob("*.py")):
+            rel = path.relative_to(root)
+            if package == "mem_core" and rel.parts[:2] == ("sync", "judge"):
+                continue  # the package itself — 3.18/3.19 live here
+            source = path.read_text(encoding="utf-8")
+            for line in source.splitlines():
+                if not any(pattern in line for pattern in forbidden):
+                    continue
+                allowlisted = allowed.get((package, rel.as_posix()), "\x00")
+                if line.lstrip().startswith(allowlisted):
+                    continue  # the allowlisted wiring line
+                offenders.append(f"{package}/{rel}: {line.strip()}")
     assert offenders == [], f"judge imported outside the package: {offenders}"
 
 

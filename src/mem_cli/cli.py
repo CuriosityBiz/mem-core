@@ -33,7 +33,7 @@ from mem_core.source.source_pi import PiSessionSource
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.storer import Storer
-from mem_core.sync.engine import CycleReport, run_cycle
+from mem_core.sync.engine import CycleReport, build_judge_pass, run_cycle
 from mem_core.sync.git_palace import GitPalaceTransport
 from mem_core.sync.loop import parse_interval, run_loop
 from mem_core.sync.palace import PalaceFiles
@@ -459,6 +459,43 @@ def sync(
         transport = GitPalaceTransport(palace_config, checkout)
         files = PalaceFiles(checkout)
 
+        # Stage J wiring (outcome audit gap 1): the judge is opt-in via
+        # ``settings.sync.judge``.  While disabled no judge object is
+        # built on any path — the engine seam is a no-op with
+        # ``judge=None`` — and the judge package is imported only inside
+        # the enabled branch, so a disabled sync never even loads it.
+        # ``active_preset`` empty means enabled-but-unconfigured: warn
+        # and run judge-free, never crash.  Construction errors (an
+        # empty preset base_url) surface to the caller as the CLI error
+        # exit; the engine itself still reads no settings — the CLI
+        # hands it the constructed pass.
+        judge_pass = None
+        judge_config = settings.sync.judge
+        if judge_config.enabled:
+            preset_name = judge_config.active_preset
+            if not preset_name:
+                logging.warning(
+                    "sync: judge enabled but no active preset — "
+                    "running the cycle judge-free"
+                )
+            else:
+                from mem_core.sync.judge.openai_judge import OpenAIJudge
+
+                preset = settings.judge_presets.get(preset_name)
+                if preset is None:
+                    known = ", ".join(sorted(settings.judge_presets)) or "none"
+                    raise ValueError(
+                        f"unknown judge preset: '{preset_name}' (configured: {known})"
+                    )
+                judge_pass = build_judge_pass(
+                    judge=OpenAIJudge(preset),
+                    store=store,
+                    outbox=outbox,
+                    vector_index=vec_idx,
+                    palace=palace_config,
+                    checkout=checkout,
+                )
+
         if loop:
             interval_seconds = parse_interval(
                 interval if interval is not None else "15m"
@@ -480,6 +517,7 @@ def sync(
                     vector_index=vec_idx,
                     source_paths=settings.sync.source_paths,
                     allow_holdbacks=allow_holdbacks,
+                    judge=judge_pass,
                 )
                 _echo_cycle_report(report)
 
@@ -510,6 +548,7 @@ def sync(
                     source_paths=settings.sync.source_paths,
                     dry_run=dry_run,
                     allow_holdbacks=allow_holdbacks,
+                    judge=judge_pass,
                 )
             )
             _echo_cycle_report(report)
