@@ -9,16 +9,23 @@ The push-plan clauses — first sync exports every memory of the mapped
 projects, pending rows resolved against the store, strays dropped,
 indexed-path reuse, backfill, provenance per ``source_paths``, no
 embeddings, projects outside the push set never exported — follow in
-the plan-building section.  The commit/push/replay cycle clauses land
-with the cycle itself.
+the plan-building section.  The push-cycle clauses — a rejected push
+replays the same plan on the remote tree and succeeds (fake transport),
+a crash between commit and acknowledge repeats the plan as no-ops, an
+empty plan makes no commit and no push, the fixed commit-message form,
+the bounded replay and the sync-state write — follow in the cycle
+section.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -30,9 +37,11 @@ from mem_core.config import PalaceConfig
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync import layout
+from mem_core.sync import push as push_module
 from mem_core.sync import state as state_module
+from mem_core.sync.git_palace import GitPalaceTransport
 from mem_core.sync.palace import PalaceAction, PalaceFiles
-from mem_core.sync.push import PushPlan, build_plan, build_push_plan
+from mem_core.sync.push import PushPlan, build_plan, build_push_plan, run_push
 from mem_core.sync.state import SyncState, load, save, state_path
 from mem_core.types import Memory, OutboxRow
 
@@ -759,3 +768,374 @@ def test_wrapper_stray_row_for_an_unknown_memory(tmp_path: Path) -> None:
     )
     assert plan.changes == ()
     assert plan.stray_ids == (ghost,)
+
+
+# ---------------------------------------------------------------------------
+# Push-cycle fixtures — real git (skipif), scripted fake transport
+# ---------------------------------------------------------------------------
+
+_HAS_GIT = shutil.which("git") is not None
+
+_NEEDS_GIT = pytest.mark.skipif(
+    not _HAS_GIT, reason="git executable not found; cycle tests need real git"
+)
+
+
+def _git(*args: str, cwd: Path | None = None) -> str:
+    """Run a real git command synchronously for fixture setup.
+
+    Test-only fixture code may drive git directly; the engine under
+    test is the only thing held to create_subprocess_exec.
+    """
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    )
+    return result.stdout.strip()
+
+
+def _init_bare_remote(tmp_path: Path) -> Path:
+    remote = tmp_path / "remote.git"
+    _git("init", "--bare", "-b", "main", str(remote))
+    return remote
+
+
+def _clone_checkout(tmp_path: Path, remote: Path, name: str) -> Path:
+    """Clone the remote with a git identity; return the checkout path."""
+    checkout = tmp_path / name
+    _git("clone", "-q", str(remote), str(checkout))
+    _git("-C", str(checkout), "config", "user.email", "t@example.invalid")
+    _git("-C", str(checkout), "config", "user.name", "t")
+    return checkout
+
+
+def _commit_and_push(seed: Path, file_name: str) -> str:
+    """Write, commit and push one file from the seed; return the commit id."""
+    (seed / file_name).write_text(f"{file_name} content\n", encoding="utf-8")
+    _git("-C", str(seed), "add", file_name)
+    _git("-C", str(seed), "commit", "-m", f"add {file_name}")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+    return _git("-C", str(seed), "rev-parse", "HEAD")
+
+
+class _FakeTransport:
+    """Scripted PalaceTransport — ``push()`` pops the next result.
+
+    An empty result list makes any push call an error, so a test that
+    expects *no* push proves it by the transport never being asked.
+    """
+
+    def __init__(self, push_results: list[bool]) -> None:
+        self._results = list(push_results)
+        self.push_calls = 0
+
+    async def open(self) -> None:
+        return None
+
+    async def fetch_fast_forward(self) -> None:
+        return None
+
+    async def changed_paths(self, since: str | None) -> list[tuple[str, str]]:
+        return []
+
+    async def push(self) -> bool:
+        self.push_calls += 1
+        if not self._results:
+            raise AssertionError("unexpected push call")
+        return self._results.pop(0)
+
+
+def _palace_cfg(remote: str) -> PalaceConfig:
+    return PalaceConfig(
+        remote=remote, branch="main", projects=["p1"], local_project="local"
+    )
+
+
+def _run_cycle(
+    store: RelationalStore,
+    outbox: SQLiteOutbox,
+    checkout: Path,
+    transport: object,
+    palace: PalaceConfig,
+) -> object:
+    return asyncio.run(
+        run_push(
+            store,
+            outbox,
+            PalaceFiles(checkout),
+            transport,
+            palace,
+            checkout=checkout,
+            source_paths=False,
+            now="2026-12-18T00:00:00+00:00",
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# The cycle — first sync, empty plan, strays
+# ---------------------------------------------------------------------------
+
+
+@_NEEDS_GIT
+def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
+    """The full happy path against real git: files land on the remote
+    with the fixed count-only message, rows are acknowledged, and the
+    state file records the pushed HEAD, the run stamp and the union of
+    exported projects."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("cycle a", project="p1", topic_id="t-p1")
+    b = _memory("cycle b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    save(checkout, SyncState(exported_projects=("legacy",)))  # union source
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.noop is False
+    assert report.pushed is True
+    assert report.committed is True
+    assert report.written == 2
+    # Only row `a` was recorded; `b` backfills with no row to ack.
+    assert report.acknowledged == 1
+    assert report.state_saved is True
+    assert report.retries == 0
+    head = _git("-C", str(checkout), "rev-parse", "HEAD")
+    assert report.head == head
+    # The fixed commit-message form — a count only, never content.
+    assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
+        "palace: push 2 memories"
+    )
+    # Both memory files are on the remote.
+    remote_paths = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert set(remote_paths.splitlines()) == {
+        layout.memory_path(
+            project=m.project,
+            category=None,
+            subcategory=None,
+            topic=m.topic_id,
+            text=m.content,
+            memory_id=m.memory_id,
+        )
+        for m in (a, b)
+    }
+    # Rows acknowledged; state recorded.
+    assert asyncio.run(outbox.pending_count()) == 0
+    state = load(checkout)
+    assert state.last_synced_commit == head
+    assert state.last_run == "2026-12-18T00:00:00+00:00"
+    assert state.exported_projects == ("legacy", "p1")
+
+
+def test_empty_plan_makes_no_commit_and_no_push(tmp_path: Path) -> None:
+    """No changes and no strays: nothing is applied, committed, pushed
+    or written — §3.4 "a sync that changes nothing makes no commit and
+    no push".  The checkout is not even a git repo, so any git call
+    would fail the test."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    transport = _FakeTransport([])
+    report = _run_cycle(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "outbox.db"),
+        checkout,
+        transport,
+        _palace_cfg("unused"),
+    )
+    assert report.noop is True
+    assert transport.push_calls == 0
+    assert not state_path(checkout).exists()
+
+
+def test_stray_only_acks_without_commit_or_push(tmp_path: Path) -> None:
+    """A stray row is dropped and acknowledged at once — it writes
+    nothing to the palace, so there is no commit and no push."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    transport = _FakeTransport([])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    ghost = _hash("cycle ghost")
+    asyncio.run(outbox.record(ghost, "p1", "upsert"))
+
+    report = _run_cycle(
+        RelationalStore(":memory:"), outbox, checkout, transport, _palace_cfg("x")
+    )
+
+    assert report.noop is False
+    assert report.acknowledged == 1
+    assert report.committed is False
+    assert report.pushed is False
+    assert transport.push_calls == 0
+    assert asyncio.run(outbox.pending_count()) == 0
+    assert not state_path(checkout).exists()
+
+
+# ---------------------------------------------------------------------------
+# The cycle — crash replay and rejection replay
+# ---------------------------------------------------------------------------
+
+
+@_NEEDS_GIT
+def test_crash_between_commit_and_ack_replays_as_noop(tmp_path: Path) -> None:
+    """A row still pending after a successful push (the acknowledge
+    was lost to a crash) repeats the same plan as no-ops: the apply
+    skips identical bytes, no commit is made, the push is up-to-date
+    and the rows are acknowledged."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("crash a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    assert first.committed is True
+    head = _git("-C", str(checkout), "rev-parse", "HEAD")
+    count = _git("-C", str(checkout), "rev-list", "--count", "HEAD")
+
+    # The crash: the push landed, the acknowledge did not.
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert second.pushed is True
+    assert second.committed is False
+    assert second.written == 0
+    assert second.skipped == 1
+    assert second.head == head
+    assert _git("-C", str(checkout), "rev-list", "--count", "HEAD") == count
+    assert asyncio.run(outbox.pending_count()) == 0
+    assert load(checkout).last_synced_commit == head
+
+
+@_NEEDS_GIT
+def test_replay_after_rejection_succeeds_fake_transport(tmp_path: Path) -> None:
+    """A rejected push (fake transport, first push False) replays the
+    same plan object on the remote tree: fetch + reset land the
+    checkout on the remote tip, the plan is re-applied on top, and the
+    second push succeeds — one retry, two push calls."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")  # at a.md
+    _commit_and_push(seed, "b.md")  # the remote moves ahead
+    remote_tip = _git("-C", str(remote), "rev-parse", "main")
+
+    a = _memory("replay a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    transport = _FakeTransport([False, True])
+
+    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+
+    assert report.pushed is True
+    assert report.retries == 1
+    assert transport.push_calls == 2
+    # The replay commit sits directly on the remote tree, and the
+    # checkout holds the remote's files plus the re-applied plan.
+    assert _git("-C", str(checkout), "rev-parse", "HEAD~1") == remote_tip
+    tree = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
+    assert set(tree.splitlines()) == {
+        "a.md",
+        "b.md",
+        layout.memory_path(
+            project=a.project,
+            category=None,
+            subcategory=None,
+            topic=a.topic_id,
+            text=a.content,
+            memory_id=a.memory_id,
+        ),
+    }
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_real_rejection_replays_same_plan_and_succeeds(tmp_path: Path) -> None:
+    """The §3.8 clause against real git: a push rejected because the
+    remote moved replays the same plan on the remote tree and lands —
+    the remote ends up with both the other member's file and the
+    memory."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")  # at a.md
+    _commit_and_push(seed, "b.md")  # the remote moves after the clone
+
+    a = _memory("real replay a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.pushed is True
+    assert report.retries == 1
+    remote_paths = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    memory_path = layout.memory_path(
+        project=a.project,
+        category=None,
+        subcategory=None,
+        topic=a.topic_id,
+        text=a.content,
+        memory_id=a.memory_id,
+    )
+    assert set(remote_paths.splitlines()) == {"a.md", "b.md", memory_path}
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_replay_stops_after_two_retries_and_reports(tmp_path: Path) -> None:
+    """A rejection that never resolves exhausts the bounded replay
+    (two retries, three pushes), stops, and leaves the rows pending —
+    no acknowledge, no state write."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    _commit_and_push(seed, "b.md")  # every real push would be rejected too
+
+    a = _memory("giveup a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    transport = _FakeTransport([False, False, False, False])
+
+    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+
+    assert report.pushed is False
+    assert report.retries == 2
+    assert transport.push_calls == 3  # initial push + two replays
+    assert asyncio.run(outbox.pending_count()) == 1  # rows stay pending
+    assert not state_path(checkout).exists()
+
+
+# ---------------------------------------------------------------------------
+# The cycle — invariant 6: argv only, never a shell
+# ---------------------------------------------------------------------------
+
+
+def test_push_source_uses_subprocess_exec_with_argument_lists() -> None:
+    """The engine launches git only via create_subprocess_exec — never
+    a shell, never a subprocess shortcut (invariant 6)."""
+    source = inspect.getsource(push_module)
+    assert "asyncio.create_subprocess_exec(" in source
+    for forbidden in (
+        "shell=True",
+        "shell = True",
+        "os.system(",
+        "os.popen(",
+        "subprocess.run(",
+        "subprocess.Popen(",
+        "subprocess.call(",
+        "check_output(",
+    ):
+        assert forbidden not in source

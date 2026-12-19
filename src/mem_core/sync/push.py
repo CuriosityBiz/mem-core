@@ -30,15 +30,50 @@ Provenance follows ``sync.source_paths``: ``False`` minimises
 other people do not belong in a shared repo), ``True`` shares it
 verbatim.
 
-Scope of this module: building the plan and fetching its inputs.
-Applying the plan, committing, pushing, the bounded replay on
-rejection and the sync-state mutation are the push cycle's job, which
-consumes the :class:`PushPlan` value object this module exports.
+Scope of this module: the whole push side of one sync cycle — building
+the plan (:func:`build_plan` / :func:`build_push_plan`) and running it
+(:func:`run_push`): apply, stage and commit when the worktree differs
+from HEAD, push through the transport, the bounded replay on rejection
+(§3.4:4), the acknowledge-after-success, and the sync-state write.  The
+pull side and the trigger loop are later segments.
+
+Cycle decisions, recorded for the review:
+
+* **Commit message** — the fixed count-only form in
+  :data:`_COMMIT_MESSAGE` (coordinator ruling on scout Gotcha 9):
+  never memory content, never even a memory id.
+* **Commit condition** — the worktree, not the plan's shape: a
+  non-empty ``git status --porcelain`` means something to commit (the
+  apply's writes and removals, plus any untracked leftover a crashed
+  run left behind); a clean tree makes no commit (§3.4: "a sync that
+  changes nothing makes no commit and no push").
+* **Replay** — on a rejection the engine fetches and resets onto the
+  remote tree with **its own** git plumbing, then re-applies the *same*
+  plan object: every local write is an idempotent upsert the pure plan
+  re-derives from the store, so no three-way merge is needed (§3.4:4).
+  ``transport.fetch_fast_forward`` is deliberately not used there — it
+  refuses a diverged checkout, and divergence is exactly what a
+  rejected push leaves behind.  Bounded to
+  :data:`MAX_REPLAY_RETRIES`, then stop and report.
+* **Acknowledge** — only after ``push()`` returns True; stray rows are
+  acknowledged at once (they write nothing and need no push).
+* **State** — written only after a successful push: ``last_run`` is
+  stamped here, the one clock read in the sync package.
+* **Observer** — not wired into the commit: commits carry the
+  checkout's own git identity.  The observer handle belongs to the
+  occurrence-shard export (a later stage), out of this segment's scope.
+* **Known window** — an empty plan never pushes, so a backfill commit
+  orphaned by a crash between commit and push with zero pending rows
+  is flushed only by the next run that has changes.  Accepted per §3.4;
+  flagged for the 3.10 loop review.
+
 Occurrence shards are out of this segment's scope (coordinator ruling
 on scout Gotcha 7) — ``OccurrenceShardChange`` is left unused here.
 
-Logging carries ids, paths and counts only, never memory content
-(AGENT.md security rules).
+The engine's own git calls run through ``asyncio.create_subprocess_exec``
+with an argument list — never a shell (invariant 6) — and share the
+transport's typed error family.  Logging carries ids, paths and counts
+only, never memory content (AGENT.md security rules).
 """
 
 from __future__ import annotations
@@ -48,13 +83,22 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 from mem_core.config import PalaceConfig
 from mem_core.exchange import build_memory_record
-from mem_core.ports import Outbox
+from mem_core.ports import Outbox, PalaceTransport
 from mem_core.sync import layout
+from mem_core.sync.git_palace import (
+    GitCommandError,
+    GitMissingError,
+    GitTimeoutError,
+    _stderr_tail,
+)
 from mem_core.sync.palace import MemoryFileChange, PalaceAction, PalaceFiles
+from mem_core.sync.state import SyncState, load, save
 from mem_core.types import Memory, OutboxRow
 
 _LOG = logging.getLogger(__name__)
@@ -386,3 +430,299 @@ async def build_push_plan(
         len(plan.stray_ids),
     )
     return plan
+
+
+# ---------------------------------------------------------------------------
+# The push cycle — apply, commit, push, acknowledge, state
+# ---------------------------------------------------------------------------
+
+MAX_REPLAY_RETRIES = 2
+"""Bounded replay budget for a rejected push (plan §3.4:4 "bounded
+retries"; coordinator ruling — mirrors the review-round bound)."""
+
+_COMMIT_MESSAGE = "palace: push {count} memories"
+"""The fixed commit-message form (coordinator ruling on scout Gotcha 9).
+
+A count only — never memory content, never even a memory id: the
+message must not leak what the palace gained.  Worker-picked; fixed
+for good.
+"""
+
+_GIT_TIMEOUT = 120.0
+"""Per-command timeout in seconds for the engine's own git calls;
+mirrors ``git_palace``'s default."""
+
+
+@dataclass(frozen=True, slots=True)
+class PushReport:
+    """What one push run did — counts and ids only, never content.
+
+    Attributes:
+        noop: The plan was empty — no changes, no strays.  Nothing was
+            applied, committed, pushed or acknowledged (§3.4: a sync
+            that changes nothing makes no commit and no push).
+        written: Files whose bytes were (re)placed by the last apply.
+        skipped: Changes that were no-ops — the file already held the
+            planned bytes (an idempotent replay), or a remove found
+            nothing to delete.
+        removed: Files deleted by the last apply.
+        committed: A commit was created by this run.
+        head: The commit id the push landed on (``git rev-parse HEAD``
+            after a successful push), or ``None`` when nothing was
+            pushed.
+        pushed: ``transport.push()`` returned True.
+        retries: Replay attempts made after a rejection (0 when the
+            first push succeeded or nothing was pushed).
+        acknowledged: Outbox rows dropped — strays at once, ``ack_ids``
+            after a successful push.
+        state_saved: The sync state file was written (only after a
+            successful push).
+    """
+
+    noop: bool = False
+    written: int = 0
+    skipped: int = 0
+    removed: int = 0
+    committed: bool = False
+    head: str | None = None
+    pushed: bool = False
+    retries: int = 0
+    acknowledged: int = 0
+    state_saved: bool = False
+
+
+def _utc_now() -> str:
+    """The current UTC time as ISO-8601 — the sync package's only clock."""
+    return datetime.now(UTC).isoformat()
+
+
+class _CheckoutGit:
+    """The push engine's own git plumbing against one checkout.
+
+    The transport owns the remote side (clone, ff-fetch, push); staging,
+    committing, the worktree status check and the HEAD read are the
+    engine's job (§3.6 module docstring).  Every call runs through
+    ``asyncio.create_subprocess_exec`` with an argument list — never a
+    shell (invariant 6) — and reuses the transport's typed error
+    family, including its stderr-tail-only messages.  ``git`` is
+    injectable so tests can point it at a fake executable.
+    """
+
+    def __init__(
+        self, checkout: Path, *, git: str = "git", timeout: float = _GIT_TIMEOUT
+    ) -> None:
+        self._argv_prefix = ["-C", str(checkout)]
+        self._git = git
+        self._timeout = timeout
+
+    async def raw(self, name: str, args: Sequence[str]) -> tuple[int, str, str]:
+        """Run git with *args*; return ``(returncode, stdout, stderr)``.
+
+        A missing git executable raises :class:`GitMissingError`; a
+        command that runs past the timeout is killed and raises
+        :class:`GitTimeoutError`.
+        """
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._git,
+                *self._argv_prefix,
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise GitMissingError(f"git executable not found: {self._git!r}") from exc
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), self._timeout)
+        except TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise GitTimeoutError(
+                f"git {name} timed out after {self._timeout:g}s and was killed"
+            ) from None
+        returncode = proc.returncode if proc.returncode is not None else -1
+        return (
+            returncode,
+            out.decode("utf-8", "replace"),
+            err.decode("utf-8", "replace"),
+        )
+
+    async def run(self, name: str, args: Sequence[str]) -> str:
+        """Run git with *args*, raising a typed error on any failure.
+
+        Returns stdout (decoded, replacement characters for invalid
+        bytes); a non-zero exit raises :class:`GitCommandError` carrying
+        the stderr tail only.
+        """
+        returncode, stdout, stderr = await self.raw(name, args)
+        if returncode != 0:
+            raise GitCommandError(
+                f"git {name} failed (exit {returncode}): {_stderr_tail(stderr)}"
+            )
+        return stdout
+
+
+async def _commit_if_dirty(git: _CheckoutGit, count: int) -> bool:
+    """Stage and commit the worktree when it differs from HEAD.
+
+    The commit condition is the worktree state, not the plan's shape:
+    a non-empty ``git status --porcelain`` means something to commit —
+    the apply's writes and removals, plus any untracked leftover a
+    crashed run left behind.  A clean tree makes no commit (§3.4), and
+    ``git add -A`` stages deletions as well as writes.  The message is
+    the fixed count-only form — never content.
+
+    Returns:
+        True when a commit was created, False when the tree was clean.
+    """
+    status = await git.run("status", ["status", "--porcelain"])
+    if not status.strip():
+        return False
+    await git.run("add", ["add", "-A"])
+    await git.run("commit", ["commit", "-m", _COMMIT_MESSAGE.format(count=count)])
+    return True
+
+
+async def _take_remote_tree(git: _CheckoutGit, branch: str) -> None:
+    """Fetch the palace branch and reset the checkout onto it (§3.4:4).
+
+    The replay's fetch is the engine's own — not
+    :meth:`~mem_core.sync.git_palace.GitPalaceTransport.fetch_fast_forward`
+    — because that refuses a diverged checkout, and a diverged checkout
+    is exactly what a rejected push leaves behind.  ``fetch`` records
+    the remote tip in ``FETCH_HEAD``; ``reset --hard`` takes it,
+    discarding the local divergence — safe because every local write is
+    an idempotent upsert the pure plan re-derives from the store, so
+    nothing beyond the plan's own files can be lost.
+    """
+    await git.run("fetch", ["fetch", "--no-tags", "origin", f"refs/heads/{branch}"])
+    await git.run("reset", ["reset", "--hard", "FETCH_HEAD"])
+
+
+async def run_push(
+    store: PushStore,
+    outbox: Outbox,
+    files: PalaceFiles,
+    transport: PalaceTransport,
+    palace: PalaceConfig,
+    *,
+    checkout: Path,
+    source_paths: bool,
+    now: str | None = None,
+    git: str = "git",
+    timeout: float = _GIT_TIMEOUT,
+) -> PushReport:
+    """Run one push cycle (plan §3.4:3-4) and return its report.
+
+    The cycle: build the plan (:func:`build_push_plan`), apply it to
+    the checkout (:class:`~mem_core.sync.palace.PalaceFiles` is a sync
+    class — every call goes through :func:`asyncio.to_thread`), stage
+    and commit when the worktree differs from HEAD, push through the
+    transport, and on a rejection replay the *same* plan object on the
+    remote tree with bounded retries (:data:`MAX_REPLAY_RETRIES`, then
+    stop and report).  Only after ``push()`` returns True:
+    acknowledge the rows, read HEAD via ``git rev-parse``, and write
+    the sync state — ``last_synced_commit`` the pushed HEAD,
+    ``exported_projects`` unioned with the plan's completed full
+    exports, ``last_run`` stamped here (the sync package's only clock
+    read; :func:`now` injects a fixed one for tests).
+
+    Stray rows are acknowledged at once — they write nothing to the
+    palace and need no push.  An empty plan (no changes, no strays)
+    makes no commit, no push and no state write (§3.4).  The caller
+    must have opened the checkout (:meth:`PalaceTransport.open`) — the
+    cycle assumes ``.git`` is present and never clones itself.
+
+    Args:
+        store: The local memory store.
+        outbox: The sync outbox.
+        files: The palace checkout's file layer.
+        transport: The palace git transport (the push).
+        palace: The palace configuration (branch, projects, scopes).
+        checkout: The palace checkout directory; the sync state file
+            lives beside it (``<checkout>.sync.json``).
+        source_paths: Share provenance URIs verbatim or minimised.
+        now: ISO-8601 timestamp for ``last_run``; defaults to the
+            current UTC time.
+        git: Git executable for the engine's own calls — ``"git"`` by
+            default; tests may point it at a fake executable.
+        timeout: Per-command timeout, in seconds.
+
+    Returns:
+        The :class:`PushReport` — counts and ids only.
+    """
+    plan = await build_push_plan(
+        store, outbox, files, palace, source_paths=source_paths
+    )
+    if not plan.changes and not plan.stray_ids:
+        _LOG.debug("push: empty plan — no commit, no push")
+        return PushReport(noop=True)
+
+    engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
+    acknowledged = 0
+    if plan.stray_ids:
+        await outbox.acknowledge(list(plan.stray_ids))
+        acknowledged += len(plan.stray_ids)
+        _LOG.debug("push: dropped %d stray rows", len(plan.stray_ids))
+    if not plan.changes:
+        # Strays only: nothing to write, commit or push.
+        return PushReport(acknowledged=acknowledged)
+
+    applied = await asyncio.to_thread(files.apply_plan, plan.changes)
+    committed = await _commit_if_dirty(engine_git, len(plan.changes))
+
+    retries = 0
+    pushed = await transport.push()
+    while not pushed and retries < MAX_REPLAY_RETRIES:
+        retries += 1
+        _LOG.debug("push: rejected — replay %d of %d", retries, MAX_REPLAY_RETRIES)
+        await _take_remote_tree(engine_git, palace.branch)
+        applied = await asyncio.to_thread(files.apply_plan, plan.changes)
+        committed = await _commit_if_dirty(engine_git, len(plan.changes)) or committed
+        pushed = await transport.push()
+
+    if not pushed:
+        _LOG.warning(
+            "push: still rejected after %d replays — stopping; rows stay pending",
+            retries,
+        )
+        return PushReport(
+            written=len(applied.written),
+            skipped=len(applied.skipped),
+            removed=len(applied.removed),
+            committed=committed,
+            pushed=False,
+            retries=retries,
+            acknowledged=acknowledged,
+        )
+
+    head = (await engine_git.run("rev-parse", ["rev-parse", "HEAD"])).strip()
+    await outbox.acknowledge(list(plan.ack_ids))
+    acknowledged += len(plan.ack_ids)
+
+    stamp = now if now is not None else _utc_now()
+    previous = load(checkout)
+    save(
+        checkout,
+        SyncState(
+            last_synced_commit=head,
+            last_run=stamp,
+            exported_projects=tuple(
+                sorted(
+                    set(previous.exported_projects) | set(plan.fully_exported_projects)
+                )
+            ),
+        ),
+    )
+    _LOG.debug("push: landed %s — %d rows acknowledged", head, acknowledged)
+    return PushReport(
+        written=len(applied.written),
+        skipped=len(applied.skipped),
+        removed=len(applied.removed),
+        committed=committed,
+        head=head,
+        pushed=True,
+        retries=retries,
+        acknowledged=acknowledged,
+        state_saved=True,
+    )
