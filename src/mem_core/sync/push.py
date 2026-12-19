@@ -46,7 +46,11 @@ Cycle decisions, recorded for the review:
   non-empty ``git status --porcelain`` means something to commit (the
   apply's writes and removals, plus any untracked leftover a crashed
   run left behind); a clean tree makes no commit (§3.4: "a sync that
-  changes nothing makes no commit and no push").
+  changes nothing makes no commit and no push").  Staging is scoped to
+  the plan's wing roots — ``git add -A -- <roots>`` — so a foreign
+  untracked file in the checkout is never swept into the palace commit;
+  a scoped re-check then skips the commit when the palace namespace
+  itself is unchanged (the tree is dirty only from foreign files).
 * **Replay** — on a rejection the engine fetches and resets onto the
   remote tree with **its own** git plumbing, then re-applies the *same*
   plan object: every local write is an idempotent upsert the pure plan
@@ -562,23 +566,33 @@ class _CheckoutGit:
         return stdout
 
 
-async def _commit_if_dirty(git: _CheckoutGit, count: int) -> bool:
-    """Stage and commit the worktree when it differs from HEAD.
+async def _commit_if_dirty(git: _CheckoutGit, roots: Sequence[str], count: int) -> bool:
+    """Stage the palace namespace and commit when it differs from HEAD.
 
-    The commit condition is the worktree state, not the plan's shape:
-    a non-empty ``git status --porcelain`` means something to commit —
-    the apply's writes and removals, plus any untracked leftover a
-    crashed run left behind.  A clean tree makes no commit (§3.4), and
-    ``git add -A`` stages deletions as well as writes.  The message is
-    the fixed count-only form — never content.
+    The commit condition is the worktree state, not the plan's shape: a
+    non-empty ``git status --porcelain`` means the palace may have
+    something to commit — the apply's writes and removals, plus any
+    untracked leftover a crashed run left behind.  Staging is scoped to
+    *roots* (the plan's wing roots), so a foreign untracked file in the
+    checkout is never swept into the palace commit:
+    ``git add -A -- <roots>`` stages every change under those
+    directories only, and the scoped re-check skips the commit when the
+    namespace itself is unchanged — the tree is dirty only from foreign
+    files.  The message is the fixed count-only form — never content.
 
     Returns:
-        True when a commit was created, False when the tree was clean.
+        True when a commit was created, False otherwise.
     """
     status = await git.run("status", ["status", "--porcelain"])
     if not status.strip():
         return False
-    await git.run("add", ["add", "-A"])
+    if not roots:
+        # No palace namespace in the plan — whatever is dirty is foreign.
+        return False
+    await git.run("add", ["add", "-A", "--", *roots])
+    scoped = await git.run("status", ["status", "--porcelain", "--", *roots])
+    if not scoped.strip():
+        return False
     await git.run("commit", ["commit", "-m", _COMMIT_MESSAGE.format(count=count)])
     return True
 
@@ -669,7 +683,9 @@ async def run_push(
         return PushReport(acknowledged=acknowledged)
 
     applied = await asyncio.to_thread(files.apply_plan, plan.changes)
-    committed = await _commit_if_dirty(engine_git, len(plan.changes))
+    # Stage only the palace namespace — the wings the plan writes.
+    roots = sorted({change.path.split("/", 1)[0] for change in plan.changes})
+    committed = await _commit_if_dirty(engine_git, roots, len(plan.changes))
 
     retries = 0
     pushed = await transport.push()
@@ -678,7 +694,9 @@ async def run_push(
         _LOG.debug("push: rejected — replay %d of %d", retries, MAX_REPLAY_RETRIES)
         await _take_remote_tree(engine_git, palace.branch)
         applied = await asyncio.to_thread(files.apply_plan, plan.changes)
-        committed = await _commit_if_dirty(engine_git, len(plan.changes)) or committed
+        committed = (
+            await _commit_if_dirty(engine_git, roots, len(plan.changes)) or committed
+        )
         pushed = await transport.push()
 
     if not pushed:

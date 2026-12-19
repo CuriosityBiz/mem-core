@@ -12,9 +12,9 @@ embeddings, projects outside the push set never exported — follow in
 the plan-building section.  The push-cycle clauses — a rejected push
 replays the same plan on the remote tree and succeeds (fake transport),
 a crash between commit and acknowledge repeats the plan as no-ops, an
-empty plan makes no commit and no push, the fixed commit-message form,
-the bounded replay and the sync-state write — follow in the cycle
-section.
+empty plan makes no commit and no push, a foreign untracked file stays
+uncommitted and off the remote, the fixed commit-message form, the
+bounded replay and the sync-state write — follow in the cycle section.
 """
 
 from __future__ import annotations
@@ -971,6 +971,54 @@ def test_stray_only_acks_without_commit_or_push(tmp_path: Path) -> None:
     assert transport.push_calls == 0
     assert asyncio.run(outbox.pending_count()) == 0
     assert not state_path(checkout).exists()
+
+
+@_NEEDS_GIT
+def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> None:
+    """A foreign untracked file in the checkout is never swept into the
+    palace commit — staging is scoped to the plan's wing roots, so the
+    file stays untracked and absent from the remote after a successful
+    push.  A later run whose plan is fully skipped (the tree dirty only
+    from the foreign file) makes no commit either."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    (checkout / "team-notes.txt").write_text("secret team notes\n", encoding="utf-8")
+    a = _memory("foreign a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    assert first.committed is True
+    # The foreign file is still untracked; the memory landed, the notes
+    # did not.
+    assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
+    memory_path = layout.memory_path(
+        project=a.project,
+        category=None,
+        subcategory=None,
+        topic=a.topic_id,
+        text=a.content,
+        memory_id=a.memory_id,
+    )
+    head_files = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
+    assert memory_path in head_files.splitlines()
+    assert "team-notes.txt" not in head_files.splitlines()
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert "team-notes.txt" not in remote_files.splitlines()
+    assert memory_path in remote_files.splitlines()
+
+    # The crash replay: the row is pending again and the plan is fully
+    # skipped — the tree is dirty only from the foreign file, so this
+    # run commits nothing and pushes nothing new.
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.pushed is True
+    assert second.committed is False
+    assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
 
 
 # ---------------------------------------------------------------------------
