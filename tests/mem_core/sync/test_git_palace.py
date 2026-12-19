@@ -29,6 +29,7 @@ from mem_core.ports import PalaceTransport
 from mem_core.sync import git_palace
 from mem_core.sync.git_palace import (
     _STDERR_TAIL_CHARS,
+    DivergedError,
     GitCommandError,
     GitMissingError,
     GitPalaceTransport,
@@ -345,10 +346,12 @@ def test_fetch_fast_forward_failure_raises_typed_error(
     assert "couldn't find remote ref" in str(excinfo.value)
 
 
-def test_diverged_merge_fails_instead_of_silently_merging(
+def test_diverged_merge_raises_typed_diverged_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A non-zero ``merge --ff-only`` (diverged checkout) raises, never merges."""
+    """A non-zero ``merge --ff-only`` on a diverged checkout raises the
+    typed :class:`DivergedError` (the engine's recovery trigger), never
+    merges."""
     fake = _write_fake_git(tmp_path)
     _arm(
         tmp_path,
@@ -362,9 +365,33 @@ def test_diverged_merge_fails_instead_of_silently_merging(
         },
     )
     transport = _transport(tmp_path, fake)
+    with pytest.raises(DivergedError) as excinfo:
+        asyncio.run(transport.fetch_fast_forward())
+    assert "diverged" in str(excinfo.value)
+
+
+def test_other_merge_failure_stays_a_command_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A merge failure without a divergence marker (a dirty worktree)
+    stays a :class:`GitCommandError` — only divergence is recoverable
+    by taking the remote tree."""
+    fake = _write_fake_git(tmp_path)
+    _arm(
+        tmp_path,
+        monkeypatch,
+        {
+            "default": {"rc": 0},
+            "merge": {
+                "rc": 1,
+                "stderr": "error: Your local changes would be overwritten by merge.\n",
+            },
+        },
+    )
+    transport = _transport(tmp_path, fake)
     with pytest.raises(GitCommandError) as excinfo:
         asyncio.run(transport.fetch_fast_forward())
-    assert "Not possible to fast-forward" in str(excinfo.value)
+    assert "git merge failed" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +642,7 @@ def test_real_git_push_rejection_returns_false(tmp_path: Path) -> None:
     )
     assert sha1 != _git("-C", str(remote), "rev-parse", "main")
 
-    # And the ff-only fetch refuses the diverged tree instead of merging.
-    with pytest.raises(GitCommandError):
+    # And the ff-only fetch refuses the diverged tree instead of merging
+    # — the typed DivergedError the engine recovers from.
+    with pytest.raises(DivergedError):
         asyncio.run(t2.fetch_fast_forward())

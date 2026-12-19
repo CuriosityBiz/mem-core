@@ -14,9 +14,15 @@ Cycle decisions, recorded for the review:
 * **Order** — pull before push.  Pull imports what the remote gained
   and acknowledges the rows it records, so pulled memories never
   propagate onward (§3.5); push then builds its plan from what
-  remains.  ``run_pull``'s fast-forward refuses a diverged checkout
-  and that failure is the push replay's concern (§3.4:4) — bounded
-  inside ``run_push``, not re-tried here.
+  remains.  A diverged checkout — ``run_pull``'s fast-forward raising
+  :class:`~mem_core.sync.git_palace.DivergedError` — is recovered here,
+  before the push step: the engine takes the remote tree (the same
+  fetch + ``reset --hard`` recovery the push replay uses, safe because
+  every local write is an idempotent upsert the pure plan re-derives
+  from the store) and retries the pull once (§3.4:4).  Without this,
+  the fetch refusal would wedge the cycle permanently — the push
+  replay's reset would never run.  A rejected *push* stays the replay's
+  concern inside ``run_push``.
 * **State** — ``run_pull`` and ``run_push`` each write the checkout's
   sync state themselves; the engine adds no third state write.
 * **Judge seam** — the judge is injected; ``judge=None`` (the default)
@@ -44,7 +50,8 @@ Cycle decisions, recorded for the review:
 * **Errors** — transport and record errors propagate to the caller:
   the loop (``mem_core.sync.loop``) isolates them per palace and backs
   off; the CLI surfaces them.  The engine retries nothing beyond the
-  push replay already inside ``run_push``.
+  divergence recovery above and the push replay already inside
+  ``run_push``.
 
 Logging carries ids, counts and paths only, never memory content
 (AGENT.md security rules).  No git or subprocess calls of its own live
@@ -66,6 +73,7 @@ from mem_core.ports import (
     PalaceTransport,
     VectorIndex,
 )
+from mem_core.sync.git_palace import DivergedError
 from mem_core.sync.judge.verdicts import DuplicateJudgePass, JudgeStore
 from mem_core.sync.palace import PalaceFiles
 from mem_core.sync.pull import PullReport, PullStore, run_pull
@@ -73,6 +81,8 @@ from mem_core.sync.push import (
     _GIT_TIMEOUT,
     PushReport,
     PushStore,
+    _CheckoutGit,
+    _take_remote_tree,
     build_push_plan,
     run_push,
 )
@@ -282,8 +292,10 @@ async def run_cycle(
         Exception: Whatever the transport or the callees raise (typed
             git errors, :class:`~mem_core.sync.errors.PalaceError`) —
             the caller isolates per palace (the loop backs off; the CLI
-            surfaces the error).  The judge is the one step whose
-            failures are contained here.
+            surfaces the error).  A diverged checkout is recovered here
+            (remote-tree reset + one pull retry); only a second failure
+            propagates.  The judge is the one step whose failures are
+            contained here.
     """
     await transport.open()
 
@@ -313,19 +325,41 @@ async def run_cycle(
             planned_stray_rows=len(plan.stray_ids),
         )
 
-    pull_report = await run_pull(
-        store,
-        outbox,
-        transport,
-        palace,
-        palace_name=palace_name,
-        checkout=checkout,
-        provider=provider,
-        vector_index=vector_index,
-        now=now,
-        git=git,
-        timeout=timeout,
-    )
+    async def _pull() -> PullReport:
+        return await run_pull(
+            store,
+            outbox,
+            transport,
+            palace,
+            palace_name=palace_name,
+            checkout=checkout,
+            provider=provider,
+            vector_index=vector_index,
+            now=now,
+            git=git,
+            timeout=timeout,
+        )
+
+    try:
+        pull_report = await _pull()
+    except DivergedError:
+        # §3.4:4 recovery, lifted from the push replay (review fix):
+        # a diverged checkout used to wedge the cycle permanently —
+        # the fetch refusal raised here before run_push's reset ever
+        # ran.  Take the remote tree (fetch + ``reset --hard``, the
+        # replay's own recovery — safe because every local write is an
+        # idempotent upsert the pure plan re-derives from the store)
+        # and retry the pull once; a second failure propagates and the
+        # loop backs off.
+        _LOG.warning(
+            "cycle: palace %s — checkout diverged from origin/%s; "
+            "resetting onto the remote tree and retrying the pull",
+            palace_name,
+            palace.branch,
+        )
+        engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
+        await _take_remote_tree(engine_git, palace.branch)
+        pull_report = await _pull()
     judge_status = await _run_judge(judge)
     push_report = await run_push(
         store,

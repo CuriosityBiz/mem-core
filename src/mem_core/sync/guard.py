@@ -21,8 +21,9 @@ Detection scope — common credential patterns only:
   token, Google API key, Stripe secret key, OpenAI-style secret key),
 * private key blocks (``-----BEGIN … PRIVATE KEY-----``),
 * JWTs (three base64url segments), bearer tokens,
-* context-keyword secret assignments (``api_key = …`` and friends,
-  value ≥16 chars, placeholder values excluded),
+* context-keyword secret assignments (``api_key = …``,
+  ``AWS_SECRET_ACCESS_KEY=…`` and friends — the keyword may sit inside
+  a longer identifier; value ≥16 chars, placeholder values excluded),
 * ``scheme://user:password@`` URIs — the leak path when provenance
   ``source_uri`` is shared verbatim (``sync.source_paths=True``).
 
@@ -83,8 +84,14 @@ _RULES: tuple[_Rule, ...] = (
     _Rule(
         "secret_assignment",
         re.compile(
-            r"(?i)\b(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd)"
-            r"\b\s*[:=]\s*['\"]?([A-Za-z0-9\-._~+/]{16,})"
+            # Vendor-tolerant keyword: the keyword may sit inside a
+            # longer identifier — ``AWS_SECRET_ACCESS_KEY=``,
+            # ``SECRET_KEY=``, ``API_TOKEN=`` and friends all match
+            # (review fix: the old ``\b`` anchors around the bare
+            # keyword missed every vendor-qualified name).  The value
+            # class admits ``=`` for base64 padding.
+            r"(?i)\b[A-Za-z0-9_]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd)"
+            r"[A-Za-z0-9_]*\b\s*[:=]\s*['\"]?([A-Za-z0-9\-._~+/=]{16,})"
         ),
         group=1,
     ),
@@ -105,9 +112,20 @@ _RULES: tuple[_Rule, ...] = (
 _KNOWN_DOC_EXAMPLES = frozenset({"AKIAIOSFODNN7EXAMPLE"})
 
 #: Substrings marking a captured value as a template rather than a
-#: real secret.  Kept tight: a false hold is recoverable (the user
-#: overrides), but the guard should not hold clean memories back.
+#: real secret.  Matched as whole tokens or leading runs only (see
+#: :func:`_is_placeholder`): a false hold is recoverable (the user
+#: overrides), but the guard should not hold clean memories back — and
+#: a real value merely *containing* a placeholder word must still hold.
 _PLACEHOLDER_WORDS = ("example", "dummy", "changeme", "placeholder", "redacted")
+
+_PLACEHOLDER_WORD = re.compile(
+    r"(?:^|[^a-z0-9])(?:example|dummy|changeme|placeholder|redacted)(?:[^a-z0-9]|$)"
+)
+"""A placeholder word as a whole token — delimited by the value's start,
+end or a non-alphanumeric character.  ``my-example-key`` carries one;
+``myexamplekey123`` (a real value whose letters happen to spell
+``example``) does not.
+"""
 
 
 def _is_placeholder(value: str) -> bool:
@@ -115,18 +133,19 @@ def _is_placeholder(value: str) -> bool:
 
     Excludes all-same-char runs, ``xxxx``-style padding, angle-bracket
     or shell-substitution templates (``<your-key>``, ``${TOKEN}``),
-    the placeholder words above, and values that lead with
-    ``test``/``sample``/``fake``/``your``.  Applied only to capture
-    groups — vendor-prefixed matches carry their own signal.
+    values leading with ``test``/``sample``/``fake``/``your`` or a
+    placeholder word, and placeholder words as whole tokens.  Applied
+    only to capture groups — vendor-prefixed matches carry their own
+    signal.
     """
     if len(set(value)) == 1:
         return True
     lowered = value.lower()
     if "xxxx" in lowered or "<" in value or "${" in value or "$(" in value:
         return True
-    if any(word in lowered for word in _PLACEHOLDER_WORDS):
+    if lowered.startswith(("test", "sample", "fake", "your", *_PLACEHOLDER_WORDS)):
         return True
-    return lowered.startswith(("test", "sample", "fake", "your"))
+    return bool(_PLACEHOLDER_WORD.search(lowered))
 
 
 def scan(text: str) -> tuple[str, ...]:
@@ -145,9 +164,12 @@ def scan(text: str) -> tuple[str, ...]:
     hits: list[str] = []
     for rule in _RULES:
         for match in rule.pattern.finditer(text):
-            if rule.group is not None and _is_placeholder(match.group(rule.group)):
+            value = (
+                match.group(rule.group) if rule.group is not None else match.group(0)
+            )
+            if value in _KNOWN_DOC_EXAMPLES:
                 continue
-            if match.group(0) in _KNOWN_DOC_EXAMPLES:
+            if rule.group is not None and _is_placeholder(value):
                 continue
             hits.append(rule.name)
             break
