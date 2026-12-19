@@ -736,6 +736,19 @@ class _CountOutbox:
         return self.count
 
 
+class _SequenceOutbox:
+    """Outbox stand-in whose ``pending_count`` walks a scripted list
+    (repeating the last value) — the arrival sequence of a real queue."""
+
+    def __init__(self, counts: list[int]) -> None:
+        self._counts = list(counts)
+        self.calls = 0
+
+    async def pending_count(self) -> int:
+        self.calls += 1
+        return self._counts[min(self.calls - 1, len(self._counts) - 1)]
+
+
 class _RaisingOutbox:
     """Outbox stand-in whose ``pending_count`` always raises."""
 
@@ -813,6 +826,52 @@ def test_loop_runs_when_threshold_reached() -> None:
         sleep=sleep,
     )
     assert runner.calls == 1
+
+
+def test_loop_threshold_does_not_thrash_on_a_count_that_never_drains() -> None:
+    """The held-row thrash (review fix on push.py L518): a held memory's
+    row stays pending forever, so the count sits above the threshold
+    for the loop's whole life.  The threshold must fire once (the
+    initial arrivals) and then stay quiet — a full cycle every tick
+    would fetch, pull and plan forever, with a hold WARNING each time.
+    Only new arrivals (or the interval) fire it again."""
+    clock = _Clock()
+    sleep = _FakeSleep(clock, raises_after=5)
+    runner = _Runner()
+    _run(
+        {"pal": runner},
+        _CountOutbox(count=5),  # never drains: the held row stands
+        threshold=2,
+        interval=1_000_000.0,
+        clock=clock,
+        sleep=sleep,
+    )
+    # Five wake-ups (four quiet ticks, then the interrupt): one round,
+    # not five — every wait a plain tick, no backoff (the round was
+    # clean, just idle).
+    assert runner.calls == 1
+    assert sleep.durations == [5.0, 5.0, 5.0, 5.0, 5.0]
+
+
+def test_loop_fires_again_when_new_rows_arrive_above_the_threshold() -> None:
+    """The quiet after the held-row fix is not silence: a new arrival
+    above the threshold grows the count, and the threshold fires the
+    next wake — the trigger counts arrivals, not the raw count."""
+    clock = _Clock()
+    sleep = _FakeSleep(clock, raises_after=4)
+    runner = _Runner()
+    _run(
+        {"pal": runner},
+        # Wake 1: 5 rows (5 > 0, above threshold) — fires.  Wakes 2-3:
+        # still 5 — quiet.  Wake 4: 6 rows (6 > 5) — fires again.
+        _SequenceOutbox([5, 5, 6]),
+        threshold=2,
+        interval=1_000_000.0,
+        clock=clock,
+        sleep=sleep,
+    )
+    assert runner.calls == 2
+    assert sleep.durations == [5.0, 5.0, 5.0, 5.0]
 
 
 def test_loop_runs_when_interval_elapses() -> None:
