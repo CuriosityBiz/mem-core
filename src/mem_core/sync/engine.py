@@ -318,7 +318,9 @@ async def run_cycle(
     if dry_run:
         # §3.6: print the plan and stop.  The remote refresh is a
         # read-side update of the checkout so the plan reflects it;
-        # build_push_plan is read-only (no apply, no ack, no state).
+        # build_push_plan is read-only (no apply, no ack, no state) —
+        # the tombstone-superseded drops it reports are counted, never
+        # executed (forgetting is the push cycle's job).
         await transport.fetch_fast_forward()
         plan = await build_push_plan(
             store,
@@ -327,6 +329,7 @@ async def run_cycle(
             palace,
             source_paths=source_paths,
             allow_holdbacks=allow_holdbacks,
+            checkout=checkout,
         )
         _LOG.debug(
             "cycle dry-run: %d changes, %d ack rows, %d stray rows planned",
