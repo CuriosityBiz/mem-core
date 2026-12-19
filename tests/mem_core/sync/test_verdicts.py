@@ -789,10 +789,12 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
         "-C", str(remote), "ls-tree", "-r", "--name-only", "main"
     ).splitlines()
     # The judgment is on the remote; the secret memory is not — the two
-    # clean memories (the clean row + the candidate backfill) plus the
-    # judgment are all the remote holds.
+    # clean memories (the clean row + the candidate backfill), the
+    # judgment, and the bootstrap root files (palace.json +
+    # .gitattributes, committed by the outcome-audit bootstrap wiring)
+    # are all the remote holds.
     assert judgment_rel in remote_files
-    assert len(remote_files) == 3
+    assert len(remote_files) == 5
     # The count-only message form — 2 memories; the judgment is NOT
     # counted (judgments are not plan changes).
     assert _git("-C", str(a_checkout), "log", "-1", "--format=%s") == (
