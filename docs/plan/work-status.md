@@ -99,8 +99,8 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 ### Stage D — Delete (a tombstone deletes everywhere, decided §7.4)
 
 - [x] 3.14 — vector removal on the index adapters *contract-wide (≤4 files)* — done 2026-12-18 (remove() on port + 3 adapters, FK-safe exact-scan rows delete per coordinator ruling; Lance verified with real extra; 1567 tests cov 92.02%, ruff/mypy clean, reviewer PASS round 1; note for 3.15: cover the unreachable VectorIndexError path in exact_scan forget)
-- [ ] 3.15 — forget ← NEXT
-- [ ] 3.16 — tombstones
+- [x] 3.15 — forget — done 2026-12-18 (RelationalStore.forget + thin Storer delegate; delete-row-before-removal, strands-first tx, vector entry via port remove, unknown-id no-op, None-adapter tolerated; 10 tests, 1577 tests cov 92.07%, ruff/mypy clean, reviewer PASS round 1; 2 low notes parked: vector-removed-before-store-tx window, exact-scan error test via conn proxy)
+- [ ] 3.16 — tombstones ← NEXT
 
 ### Stage J — Judge (LLM, opt-in, gated)
 
