@@ -259,6 +259,7 @@ def _cycle(
     palace_name: str = "pal",
     provider: FakeEmbedder | None = None,
     dry_run: bool = False,
+    allow_holdbacks: bool = False,
     judge: Any = None,
 ) -> CycleReport:
     """Drive run_cycle with the test defaults."""
@@ -275,6 +276,7 @@ def _cycle(
             vector_index=_RecordingIndex(),
             source_paths=False,
             dry_run=dry_run,
+            allow_holdbacks=allow_holdbacks,
             judge=judge,
             now=_NOW,
         )
@@ -361,6 +363,35 @@ def test_judge_failure_does_not_fail_the_cycle(tmp_path: Path) -> None:
     assert report.push.noop is True
 
 
+@_NEEDS_GIT
+def test_cycle_override_pushes_a_guard_held_memory(tmp_path: Path) -> None:
+    """run_cycle threads ``allow_holdbacks`` through to the push (the
+    3.21 plumbing): with the override the guard-held memory is pushed
+    and acknowledged like any other."""
+    calls: list[str] = []
+    checkout = _git_checkout(tmp_path, "checkout")
+    secret = _memory("AKIAABCDEFGHIJKLMNOP cycle secret", "p1", topic_id="t-p1")
+    store = _store_with([secret])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
+    transport = _FakeTransport(calls, push_results=[True])
+
+    report = _cycle(
+        store,
+        outbox,
+        transport,
+        checkout,
+        _palace(["p1"]),
+        allow_holdbacks=True,
+    )
+
+    assert report.push is not None
+    assert report.push.pushed is True
+    assert report.push.held_ids == ()
+    assert report.push.written == 1
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
 # ---------------------------------------------------------------------------
 # Dry-run — the plan, and nothing written
 # ---------------------------------------------------------------------------
@@ -407,6 +438,38 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     found = asyncio.run(store.find_memory(m1.memory_id))
     assert found is not None
     assert found.content == "dry run one"
+
+
+def test_dry_run_honours_the_allow_holdbacks_override(tmp_path: Path) -> None:
+    """The dry-run leg threads the override too (3.21 plumbing): the
+    guard-held memory is not planned by default and counts once the
+    override is set."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    secret = _memory("AKIAABCDEFGHIJKLMNOP in a dry run", "p1", topic_id="t-p1")
+    store = _store_with([secret])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
+    transport = _FakeTransport([])
+
+    held = _cycle(store, outbox, transport, checkout, _palace(["p1"]), dry_run=True)
+    assert held.dry_run is True
+    assert held.planned_changes == 0
+    assert held.planned_ack_rows == 0
+
+    pushed = _cycle(
+        store,
+        outbox,
+        transport,
+        checkout,
+        _palace(["p1"]),
+        dry_run=True,
+        allow_holdbacks=True,
+    )
+    assert pushed.planned_changes == 1
+    assert pushed.planned_ack_rows == 1
+    # The dry-run wrote nothing: the row is still pending.
+    assert asyncio.run(outbox.pending_count()) == 1
 
 
 def test_no_embed_call_on_a_pull_with_nothing_new(tmp_path: Path) -> None:

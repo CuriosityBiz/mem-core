@@ -216,6 +216,7 @@ async def run_cycle(
     vector_index: VectorIndex,
     source_paths: bool,
     dry_run: bool = False,
+    allow_holdbacks: bool = False,
     judge: JudgePass | None = None,
     now: str | None = None,
     git: str = "git",
@@ -265,6 +266,8 @@ async def run_cycle(
         source_paths: Share provenance URIs verbatim or minimised
             (``settings.sync.source_paths``).
         dry_run: Build the push plan and write nothing (§3.6).
+        allow_holdbacks: Override — push memories the export guard
+            would hold back (segment 3.21).
         judge: The judge seam (Stage J); ``None`` keeps it a no-op.
             Segment 3.19 plugs the duplicate judge in here.
         now: ISO-8601 timestamp for ``last_run``; defaults to the
@@ -290,7 +293,12 @@ async def run_cycle(
         # build_push_plan is read-only (no apply, no ack, no state).
         await transport.fetch_fast_forward()
         plan = await build_push_plan(
-            store, outbox, files, palace, source_paths=source_paths
+            store,
+            outbox,
+            files,
+            palace,
+            source_paths=source_paths,
+            allow_holdbacks=allow_holdbacks,
         )
         _LOG.debug(
             "cycle dry-run: %d changes, %d ack rows, %d stray rows planned",
@@ -327,6 +335,7 @@ async def run_cycle(
         palace,
         checkout=checkout,
         source_paths=source_paths,
+        allow_holdbacks=allow_holdbacks,
         now=now,
         git=git,
         timeout=timeout,

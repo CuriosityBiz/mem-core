@@ -1644,3 +1644,244 @@ def test_push_source_uses_subprocess_exec_with_argument_lists() -> None:
         "check_output(",
     ):
         assert forbidden not in source
+
+
+# ---------------------------------------------------------------------------
+# The export guard (segment 3.21)
+# ---------------------------------------------------------------------------
+
+_SECRET = "deploy with AKIAABCDEFGHIJKLMNOP and nothing else"
+
+
+def test_guard_holds_secret_memory_out_of_the_backfill() -> None:
+    """A secret memory is held: no change is planned for it, its id is
+    reported, and its project is never marked fully-exported while the
+    hold stands (the held id stays out of ``covered``)."""
+    secret = _memory(_SECRET)
+    clean = _memory("a clean memory")
+    plan = _plan([], [clean, secret])
+    assert plan.held_ids == (secret.memory_id,)
+    assert _ids(plan) == [clean.memory_id]
+    assert plan.ack_ids == ()
+    assert plan.stray_ids == ()
+    # p1 is not fully exported (the hold is not covered); p2 holds no
+    # memories and stays fully exported.
+    assert plan.fully_exported_projects == ("p2",)
+
+
+def test_held_upsert_row_stays_pending_and_is_never_acked() -> None:
+    """A held row is not acknowledged — it stays pending so a later
+    override or a cleaned store re-plans it.  The id appears once even
+    though the backfill loop meets the memory again (deduplicated)."""
+    secret = _memory(_SECRET)
+    row = _row(secret.memory_id)
+    plan = _plan([row], [secret])
+    assert plan.held_ids == (secret.memory_id,)
+    assert plan.changes == ()
+    assert plan.ack_ids == ()
+    assert plan.stray_ids == ()
+    assert plan.tombstones == ()
+    assert plan.tombstone_removals == ()
+
+
+def test_override_plans_the_held_memory() -> None:
+    """``allow_holdbacks=True`` is the deliberate override: the secret
+    memory is planned and acknowledged like any other (3.21)."""
+    secret = _memory(_SECRET)
+    row = _row(secret.memory_id)
+    plan = build_plan(
+        [row],
+        [secret],
+        {},
+        push_projects=["p1"],
+        source_paths=False,
+        allow_holdbacks=True,
+    )
+    assert plan.held_ids == ()
+    assert _ids(plan) == [secret.memory_id]
+    assert plan.ack_ids == (secret.memory_id,)
+
+
+def test_clean_store_syncs_unchanged_with_the_guard_on() -> None:
+    """Zero pattern matches: the guard changes nothing — the plan is
+    identical to the override's (guard independence)."""
+    memories = [_memory("one"), _memory("two", project="p2")]
+    rows = [_row(mem.memory_id) for mem in memories]
+    guarded = _plan(rows, memories)
+    overridden = build_plan(
+        rows,
+        memories,
+        {},
+        push_projects=["p1", "p2"],
+        source_paths=False,
+        allow_holdbacks=True,
+    )
+    assert guarded == overridden
+    assert guarded.held_ids == ()
+
+
+def test_secret_in_source_uri_held_only_when_shared_verbatim() -> None:
+    """The provenance leak path (scout Gotcha 3): with
+    ``source_paths=True`` a ``user:password@`` URI is held too; with
+    minimised provenance the URI never leaves, so it is not scanned."""
+    mem_clean = _memory(
+        "a clean memory",
+        source_uri="postgres://admin:hunter2secret@db.internal:5432/m",
+    )
+    verbatim = _plan([], [mem_clean], source_paths=True)
+    assert verbatim.held_ids == (mem_clean.memory_id,)
+    minimised = _plan([], [mem_clean], source_paths=False)
+    assert minimised.held_ids == ()
+    assert len(minimised.changes) == 1
+
+
+def test_resurrected_secret_memory_is_held_too() -> None:
+    """A fresh re-save after a forget (the resurrection branch) is
+    held through the same guard — a secret must not leave via the
+    upsert path."""
+    secret = _memory(_SECRET)
+    resurrected = replace(secret, created_at="2026-12-18T00:00:01+00:00")
+    row = _row(secret.memory_id, op="delete")
+    plan = _plan([row], [resurrected])
+    assert plan.held_ids == (secret.memory_id,)
+    assert plan.changes == ()
+    assert plan.tombstones == ()
+    assert plan.ack_ids == ()
+
+
+def test_held_only_plan_is_a_noop_that_reports_the_hold(tmp_path: Path) -> None:
+    """A plan whose only work is a hold is a noop for the palace (no
+    commit, no push) — but the hold is reported by id, not silent
+    (scout Gotcha 6)."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    transport = _FakeTransport([])  # any push call asserts
+    secret = _memory(_SECRET, topic_id="t-p1")
+    store = _store_with([secret])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
+
+    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg("unused"))
+
+    assert report.noop is True
+    assert report.held_ids == (secret.memory_id,)
+    assert transport.push_calls == 0
+    assert asyncio.run(outbox.pending_count()) == 1
+    assert not state_path(checkout).exists()
+
+
+def test_held_memory_content_never_reaches_the_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The hold is logged by id only — the secret's text never appears
+    in any log record, even at DEBUG (design.md §13.6; AGENT.md:
+    palace content is never logged)."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    transport = _FakeTransport([])
+    secret = _memory(_SECRET, topic_id="t-p1")
+    store = _store_with([secret])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
+
+    with caplog.at_level(logging.DEBUG):
+        report = _run_cycle(store, outbox, checkout, transport, _palace_cfg("unused"))
+
+    assert report.held_ids == (secret.memory_id,)
+    assert caplog.records  # the hold is actually logged
+    for record in caplog.records:
+        message = record.getMessage()
+        assert _SECRET not in message
+        assert "AKIAABCDEFGHIJKLMNOP" not in message
+
+
+@_NEEDS_GIT
+def test_held_memory_never_reaches_the_remote_and_is_reported_by_id(
+    tmp_path: Path,
+) -> None:
+    """The full cycle with a secret: the clean memory is pushed, the
+    secret's file never reaches the remote or the checkout, its row
+    stays pending, and the report carries the held id (ids only)."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    clean = _memory("cycle clean", project="p1", topic_id="t-p1")
+    secret = _memory(_SECRET, project="p1", topic_id="t-p1")
+    store = _store_with([clean, secret])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(clean.memory_id, "p1", "upsert"))
+    asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.pushed is True
+    assert report.held_ids == (secret.memory_id,)
+    # Only the clean file is on the remote.
+    remote_paths = set(
+        _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    )
+    assert remote_paths == {
+        layout.memory_path(
+            project=clean.project,
+            category=None,
+            subcategory=None,
+            topic=clean.topic_id,
+            text=clean.content,
+            memory_id=clean.memory_id,
+        )
+    }
+    # The secret's content is nowhere in the checkout's working tree.
+    leaked = [
+        path
+        for path in checkout.rglob("*.md")
+        if _SECRET in path.read_text(encoding="utf-8")
+    ]
+    assert leaked == []
+    # The secret's row stays pending; the clean row is acknowledged.
+    assert asyncio.run(outbox.pending_count()) == 1
+
+
+@_NEEDS_GIT
+def test_override_cycle_pushes_the_held_memory(tmp_path: Path) -> None:
+    """With ``allow_holdbacks=True`` the same cycle pushes the secret
+    too — the override is deliberate and complete."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    secret = _memory(_SECRET, project="p1", topic_id="t-p1")
+    store = _store_with([secret])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = asyncio.run(
+        run_push(
+            store,
+            outbox,
+            PalaceFiles(checkout),
+            transport,
+            palace,
+            checkout=checkout,
+            source_paths=False,
+            allow_holdbacks=True,
+            now=_TS,
+        )
+    )
+
+    assert report.pushed is True
+    assert report.held_ids == ()
+    remote_paths = set(
+        _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    )
+    assert remote_paths == {
+        layout.memory_path(
+            project=secret.project,
+            category=None,
+            subcategory=None,
+            topic=secret.topic_id,
+            text=secret.content,
+            memory_id=secret.memory_id,
+        )
+    }
+    assert asyncio.run(outbox.pending_count()) == 0
