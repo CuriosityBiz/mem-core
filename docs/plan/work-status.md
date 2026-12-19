@@ -94,7 +94,7 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.9 — pull — done 2026-12-18 (pull.py: fetch ff, incremental paths, decode skip+count, project/topic rewrite, namespaced topics, one-batch embed+index, ack-after-durable, state head; 19 tests, CI cov 90.78%, ruff/mypy clean, reviewer PASS round 1; 3 non-blocking notes parked: crash-before-ack row window when local_project in push set, dup-memory re-embed, _read_head None-on-any-git-failure)
 - [x] 3.10 — sync cycle and trigger loop — done 2026-12-18 (engine.py run_cycle + loop.py run_loop; 27 tests, 1523 tests cov 89.66%, ruff/mypy clean, reviewer PASS round 1; parked: bootstrap no production caller, global pending_count threshold, interval/backoff constants pending settings field)
 - [x] 3.11 — CLI — done 2026-12-18 (mem-core sync/sync-status wired to core entries; 6 e2e real-git commands verified by reviewer; 1534 tests cov 89.84%, ruff/mypy clean, reviewer PASS round 1; --dry-run+--loop rejected exit 1 by worker decision, judged acceptable)
-- [ ] 3.12 — Stage G documentation ← NEXT
+- [x] 3.12 — Stage G documentation — done 2026-12-18 (design.md §13 with all 12 parked lines + stack/README/AGENT/PLAN updates; documented commands verified to run by the reviewer; 1534 tests, ruff/mypy clean; reviewer PASS round 1; base-side failures confirmed env; docs-cleanup parked: design §6 port rows, README save/topics)
 
 ### Stage D — Delete (a tombstone deletes everywhere, decided §7.4)
 
