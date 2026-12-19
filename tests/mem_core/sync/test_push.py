@@ -1,0 +1,1189 @@
+"""Tests for mem_core.sync.state and mem_core.sync.push (segment 3.8).
+
+Segment 3.8 verify clauses carried here: the sync state (last synced
+commit, last run, the projects already exported in full) is a small
+file kept beside the checkout and never committed — the state path is
+a sibling of the checkout, the write is atomic, a missing file is a
+first run, and a corrupt file warns and falls back without raising.
+The push-plan clauses — first sync exports every memory of the mapped
+projects, pending rows resolved against the store, strays dropped,
+indexed-path reuse, backfill, provenance per ``source_paths``, no
+embeddings, projects outside the push set never exported — follow in
+the plan-building section.  The push-cycle clauses — a rejected push
+replays the same plan on the remote tree and succeeds (fake transport),
+a crash between commit and acknowledge repeats the plan as no-ops, an
+empty plan makes no commit and no push, a foreign untracked file stays
+uncommitted and off the remote, the fixed commit-message form, the
+bounded replay and the sync-state write — follow in the cycle section.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import logging
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from mem_core.config import PalaceConfig
+from mem_core.storage.outbox_sqlite import SQLiteOutbox
+from mem_core.storage.relational_store import RelationalStore
+from mem_core.sync import layout
+from mem_core.sync import push as push_module
+from mem_core.sync import state as state_module
+from mem_core.sync.git_palace import GitPalaceTransport
+from mem_core.sync.palace import PalaceAction, PalaceFiles
+from mem_core.sync.push import PushPlan, build_plan, build_push_plan, run_push
+from mem_core.sync.state import SyncState, load, save, state_path
+from mem_core.types import Memory, OutboxRow
+
+# ---------------------------------------------------------------------------
+# Fixtures and helpers
+# ---------------------------------------------------------------------------
+
+
+def _checkout(tmp_path: Path) -> Path:
+    """A checkout directory that exists but is not a git repo."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    return checkout
+
+
+# ---------------------------------------------------------------------------
+# state_path — beside the checkout, never inside it
+# ---------------------------------------------------------------------------
+
+
+def test_state_path_is_sibling_never_inside(tmp_path: Path) -> None:
+    """The state file sits beside the checkout, never inside it."""
+    checkout = _checkout(tmp_path)
+    path = state_path(checkout)
+    assert path.parent == checkout.parent
+    assert path.name == "palace.sync.json"
+    assert not path.is_relative_to(checkout)
+
+
+def test_state_path_trailing_slash_normalises(tmp_path: Path) -> None:
+    """A trailing slash on the checkout never doubles the separator."""
+    path = state_path(Path(str(tmp_path / "palace") + "/"))
+    assert path == tmp_path / "palace.sync.json"
+
+
+def test_saved_state_is_never_inside_the_checkout(tmp_path: Path) -> None:
+    """After a save, no state file exists inside the checkout tree."""
+    checkout = _checkout(tmp_path)
+    save(checkout, SyncState(last_synced_commit="abc123"))
+    inside = [p.name for p in checkout.rglob("*.sync.json")]
+    assert inside == []
+    assert state_path(checkout).is_file()
+
+
+# ---------------------------------------------------------------------------
+# load — first run, round-trip, corrupt files
+# ---------------------------------------------------------------------------
+
+
+def test_load_missing_file_is_fresh_state(tmp_path: Path) -> None:
+    """A missing state file is a first run: fresh state, no complaint."""
+    checkout = _checkout(tmp_path)
+    state = load(checkout)
+    assert state == SyncState()
+    assert state.last_synced_commit is None
+    assert state.last_run is None
+    assert state.exported_projects == ()
+
+
+def test_save_load_roundtrip(tmp_path: Path) -> None:
+    """Every field survives a save/load round-trip."""
+    checkout = _checkout(tmp_path)
+    state = SyncState(
+        last_synced_commit="0123456789abcdef",
+        last_run="2026-12-18T12:00:00+00:00",
+        exported_projects=("alpha", "beta"),
+    )
+    save(checkout, state)
+    assert load(checkout) == state
+
+
+def test_saved_file_holds_the_three_documented_fields(tmp_path: Path) -> None:
+    """The file carries exactly last synced commit, last run, projects."""
+    checkout = _checkout(tmp_path)
+    save(
+        checkout,
+        SyncState(last_synced_commit="c1", last_run="r1", exported_projects=("p",)),
+    )
+    payload = json.loads(state_path(checkout).read_text(encoding="utf-8"))
+    assert payload == {
+        "last_synced_commit": "c1",
+        "last_run": "r1",
+        "exported_projects": ["p"],
+    }
+
+
+def test_exported_projects_sorted_on_save(tmp_path: Path) -> None:
+    """The project list is written sorted, so saves are deterministic."""
+    checkout = _checkout(tmp_path)
+    save(checkout, SyncState(exported_projects=("zeta", "alpha", "mid")))
+    payload = json.loads(state_path(checkout).read_text(encoding="utf-8"))
+    assert payload["exported_projects"] == ["alpha", "mid", "zeta"]
+    assert load(checkout).exported_projects == ("alpha", "mid", "zeta")
+
+
+def test_save_is_deterministic_and_replaces(tmp_path: Path) -> None:
+    """The same state saves identical bytes; a new state replaces."""
+    checkout = _checkout(tmp_path)
+    state = SyncState(last_synced_commit="c1", exported_projects=("p",))
+    save(checkout, state)
+    first = state_path(checkout).read_bytes()
+    save(checkout, state)
+    assert state_path(checkout).read_bytes() == first
+    save(checkout, SyncState(last_synced_commit="c2"))
+    assert load(checkout).last_synced_commit == "c2"
+
+
+def test_save_leaves_no_temp_files(tmp_path: Path) -> None:
+    """A completed save leaves no ``.sync-tmp-`` leftover behind."""
+    checkout = _checkout(tmp_path)
+    save(checkout, SyncState(last_run="r"))
+    leftovers = list(state_path(checkout).parent.glob(".sync-tmp-*"))
+    assert leftovers == []
+
+
+def test_failed_save_removes_its_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing replace raises and leaves no temp file behind."""
+    checkout = _checkout(tmp_path)
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(state_module.os, "replace", _boom)
+    with pytest.raises(OSError, match="disk full"):
+        save(checkout, SyncState(last_run="r"))
+    assert list(state_path(checkout).parent.glob(".sync-tmp-*")) == []
+    assert not state_path(checkout).exists()
+
+
+def test_unreadable_state_file_warns_and_returns_fresh_state(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable state file warns and falls back without raising."""
+    checkout = _checkout(tmp_path)
+    save(checkout, SyncState(last_synced_commit="c1"))
+
+    def _boom(self: Path, *args: object, **kwargs: object) -> str:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_text", _boom)
+    with caplog.at_level(logging.WARNING):
+        state = load(checkout)
+    assert state == SyncState()
+    assert any("starting fresh" in record.message for record in caplog.records)
+
+
+def test_corrupt_file_warns_and_returns_fresh_state(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A non-JSON state file warns and falls back to a fresh state."""
+    checkout = _checkout(tmp_path)
+    state_path(checkout).write_text("not json at all", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        state = load(checkout)
+    assert state == SyncState()
+    assert any("not valid JSON" in record.message for record in caplog.records)
+
+
+def test_json_scalar_warns_and_returns_fresh_state(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A JSON file that is not an object warns and falls back."""
+    checkout = _checkout(tmp_path)
+    state_path(checkout).write_text("[1, 2, 3]", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        state = load(checkout)
+    assert state == SyncState()
+    assert any("not a JSON object" in record.message for record in caplog.records)
+
+
+def test_wrong_field_types_warn_and_keep_valid_fields(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A wrong-typed field falls back; the valid fields survive."""
+    checkout = _checkout(tmp_path)
+    state_path(checkout).write_text(
+        json.dumps(
+            {
+                "last_synced_commit": 5,
+                "last_run": 7,
+                "exported_projects": "alpha",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        state = load(checkout)
+    assert state == SyncState()
+    messages = " ".join(record.message for record in caplog.records)
+    assert "last_synced_commit is not a string" in messages
+    assert "last_run is not a string" in messages
+    assert "exported_projects is not a string list" in messages
+
+
+def test_partial_payload_fills_defaults(tmp_path: Path) -> None:
+    """Absent fields take their defaults."""
+    checkout = _checkout(tmp_path)
+    state_path(checkout).write_text(
+        json.dumps({"last_synced_commit": "c1"}), encoding="utf-8"
+    )
+    assert load(checkout) == SyncState(last_synced_commit="c1")
+
+
+# ---------------------------------------------------------------------------
+# Hypothesis — save/load round-trip over arbitrary state values
+# ---------------------------------------------------------------------------
+
+_PROJECTS = st.lists(
+    st.text(
+        alphabet=st.characters(blacklist_categories=("Cs",)), min_size=1, max_size=8
+    ),
+    max_size=5,
+)
+
+_OptionalText = st.none() | st.text(
+    alphabet=st.characters(blacklist_categories=("Cs",)), max_size=16
+)
+
+
+@given(
+    commit=_OptionalText,
+    last_run=_OptionalText,
+    projects=_PROJECTS,
+)
+def test_roundtrip_property(
+    commit: str | None, last_run: str | None, projects: list[str]
+) -> None:
+    """Any state value survives save/load with the sorted-projects rule."""
+    with tempfile.TemporaryDirectory() as work:
+        checkout = Path(work) / "palace"
+        checkout.mkdir()
+        state = SyncState(
+            last_synced_commit=commit,
+            last_run=last_run,
+            exported_projects=tuple(projects),
+        )
+        save(checkout, state)
+        loaded = load(checkout)
+        assert loaded.last_synced_commit == state.last_synced_commit
+        assert loaded.last_run == state.last_run
+        assert loaded.exported_projects == tuple(sorted(set(state.exported_projects)))
+
+
+# ---------------------------------------------------------------------------
+# Push-plan fixtures and helpers
+# ---------------------------------------------------------------------------
+
+_TS = "2026-12-18T00:00:00+00:00"
+
+
+def _hash(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _memory(
+    content: str,
+    project: str = "p1",
+    *,
+    memory_id: str | None = None,
+    topic_id: str = "t1",
+    category: str | None = None,
+    subcategory: str | None = None,
+    source_uri: str | None = "file:///home/alice/notes.md",
+) -> Memory:
+    """A store memory with the fixture embedding and provenance shape."""
+    mid = memory_id if memory_id is not None else _hash(content)
+    return Memory(
+        memory_id=mid,
+        project=project,
+        topic_id=topic_id,
+        content=content,
+        embedding=[0.1, 0.2, 0.3],
+        idempotency_key=mid,
+        embedding_model_id="fake-model",
+        source_uri=source_uri,
+        category=category,
+        subcategory=subcategory,
+    )
+
+
+def _row(memory_id: str, project: str = "p1", op: str = "upsert") -> OutboxRow:
+    return OutboxRow(
+        memory_id=memory_id,
+        project=project,
+        op=op,  # type: ignore[arg-type]
+        enqueued_at=_TS,
+        updated_at=_TS,
+    )
+
+
+def _plan(
+    rows: list[OutboxRow],
+    memories: list[Memory],
+    index: dict[str, str] | None = None,
+    *,
+    push: tuple[str, ...] = ("p1", "p2"),
+    source_paths: bool = False,
+) -> PushPlan:
+    return build_plan(
+        rows, memories, index or {}, push_projects=push, source_paths=source_paths
+    )
+
+
+def _ids(plan: PushPlan) -> list[str]:
+    """The memory ids of the plan's changes, in plan order."""
+    return [change.record["key"] for change in plan.changes]  # type: ignore[index]
+
+
+# ---------------------------------------------------------------------------
+# First sync and pending rows
+# ---------------------------------------------------------------------------
+
+
+def test_first_sync_exports_every_memory_of_the_mapped_projects() -> None:
+    """A first sync (empty index, no rows) plans one WRITE per memory."""
+    memories = [_memory("one"), _memory("two"), _memory("three", project="p2")]
+    plan = _plan([], memories)
+    assert len(plan.changes) == 3
+    by_key = {change.record["key"]: change for change in plan.changes}  # type: ignore[index]
+    assert set(by_key) == {mem.memory_id for mem in memories}
+    for mem in memories:
+        change = by_key[mem.memory_id]
+        assert change.action is PalaceAction.WRITE
+        assert change.path == layout.memory_path(
+            project=mem.project,
+            category=mem.category,
+            subcategory=mem.subcategory,
+            topic=mem.topic_id,
+            text=mem.content,
+            memory_id=mem.memory_id,
+        )
+        assert change.category == mem.category
+        assert change.subcategory == mem.subcategory
+    assert plan.ack_ids == ()
+    assert plan.stray_ids == ()
+    assert plan.fully_exported_projects == ("p1", "p2")
+
+
+def test_upsert_row_of_a_memory_missing_from_palace_is_a_write() -> None:
+    """An upsert row whose memory exists becomes a WRITE at its path."""
+    mem = _memory("row write")
+    plan = _plan([_row(mem.memory_id)], [mem])
+    assert len(plan.changes) == 1
+    change = plan.changes[0]
+    assert change.action is PalaceAction.WRITE
+    assert change.path == layout.memory_path(
+        project=mem.project,
+        category=None,
+        subcategory=None,
+        topic=mem.topic_id,
+        text=mem.content,
+        memory_id=mem.memory_id,
+    )
+    assert plan.ack_ids == (mem.memory_id,)
+    assert plan.stray_ids == ()
+
+
+def test_upsert_row_of_a_memory_in_palace_updates_where_it_lies() -> None:
+    """An indexed memory is REPLACED at its indexed path — never a second
+    copy (§3.2:158)."""
+    mem = _memory("row replace")
+    lying = "p1/general/unsorted/t1/moved-by-an-editor.md"
+    plan = _plan([_row(mem.memory_id)], [mem], {mem.memory_id: lying})
+    assert len(plan.changes) == 1
+    change = plan.changes[0]
+    assert change.action is PalaceAction.REPLACE
+    assert change.path == lying
+    assert plan.ack_ids == (mem.memory_id,)
+
+
+def test_backfill_of_a_missing_memory_is_a_write() -> None:
+    """A memory of a push-set project the palace lacks gets a WRITE."""
+    mem = _memory("backfill me")
+    plan = _plan([], [mem])
+    assert len(plan.changes) == 1
+    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.ack_ids == ()
+
+
+def test_row_and_backfill_dedupe_to_one_change_per_memory() -> None:
+    """A row whose memory is also missing from the palace yields one change."""
+    mem = _memory("dedupe")
+    plan = _plan([_row(mem.memory_id)], [mem])
+    assert _ids(plan) == [mem.memory_id]
+    assert len(plan.changes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Stray rows — dropped, no palace write
+# ---------------------------------------------------------------------------
+
+
+def test_upsert_row_of_an_absent_memory_is_stray() -> None:
+    """An upsert row whose memory the store no longer knows is dropped."""
+    gone = _hash("no such memory")
+    plan = _plan([_row(gone)], [])
+    assert plan.changes == ()
+    assert plan.stray_ids == (gone,)
+    assert plan.ack_ids == ()
+
+
+def test_delete_row_with_memory_present_is_stray_but_the_memory_backfills() -> None:
+    """A delete row never touches the palace here (ruling 3: tombstones
+    are stage 3.16) — the row is dropped and writes nothing itself.
+    The memory the row references still gets its backfill change when
+    the palace lacks it: the store is the source of truth and the
+    memory is in it."""
+    mem = _memory("delete present")
+    plan = _plan([_row(mem.memory_id, op="delete")], [mem])
+    assert plan.stray_ids == (mem.memory_id,)
+    assert plan.ack_ids == ()
+    assert _ids(plan) == [mem.memory_id]  # from the backfill, not the row
+    assert plan.changes[0].action is PalaceAction.WRITE
+
+
+def test_delete_row_with_memory_absent_is_stray() -> None:
+    """A delete row for a memory the store no longer knows is dropped."""
+    gone = _hash("delete absent")
+    plan = _plan([_row(gone, op="delete")], [])
+    assert plan.changes == ()
+    assert plan.stray_ids == (gone,)
+
+
+def test_row_whether_stray_or_real_is_resolved_exactly_once() -> None:
+    """Every row id lands in ack_ids or stray_ids, never both; a
+    duplicate row for one memory is resolved by its first occurrence."""
+    real = _memory("once real")
+    ghost = _hash("once ghost")
+    plan = _plan(
+        [_row(real.memory_id), _row(ghost), _row(real.memory_id, op="delete")],
+        [real],
+    )
+    assert set(plan.ack_ids) == {real.memory_id}
+    assert set(plan.stray_ids) == {ghost}
+    assert not set(plan.ack_ids) & set(plan.stray_ids)
+
+
+# ---------------------------------------------------------------------------
+# Push set — projects outside it are never exported
+# ---------------------------------------------------------------------------
+
+
+def test_local_project_memories_are_never_exported() -> None:
+    """local_project is excluded from the push set (§3.5:291)."""
+    local = _memory("local only", project="local")
+    remote = _memory("remote only", project="p2")
+    plan = _plan([], [local, remote], push=("p2",))
+    assert _ids(plan) == [remote.memory_id]
+
+
+def test_row_for_a_memory_outside_the_push_set_is_stray() -> None:
+    """A row whose memory's project left the push set is never exported."""
+    mem = _memory("moved out", project="p1")
+    plan = _plan([_row(mem.memory_id, project="p1")], [mem], push=("p2",))
+    assert plan.changes == ()
+    assert plan.stray_ids == (mem.memory_id,)
+
+
+def test_project_added_later_is_backfilled_once() -> None:
+    """A palace already holding p1 backfills only the new project's
+    memories — the full export of p2 happens once."""
+    a = _memory("already there", project="p1")
+    b = _memory("new project", project="p2")
+    index = {a.memory_id: "p1/general/unsorted/t1/some-file.md"}
+    plan = _plan([], [a, b], index, push=("p1", "p2"))
+    assert _ids(plan) == [b.memory_id]
+    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.fully_exported_projects == ("p1", "p2")
+
+
+def test_empty_project_counts_as_exported_in_full() -> None:
+    """A push-set project with no memories is vacuously fully exported."""
+    mem = _memory("only one")
+    plan = _plan([], [mem], push=("p1", "empty"))
+    assert plan.fully_exported_projects == ("empty", "p1")
+
+
+# ---------------------------------------------------------------------------
+# Records — no embeddings, provenance per source_paths
+# ---------------------------------------------------------------------------
+
+
+def test_no_record_ever_carries_an_embedding() -> None:
+    """The planned record drops the embedding and keeps the exchange
+    record shape (§3.3 — the palace stores no vectors)."""
+    mem = _memory("no vectors")
+    plan = _plan([], [mem])
+    record = plan.changes[0].record
+    assert record is not None
+    assert "embedding" not in record
+    assert set(record) == {
+        "type",
+        "key",
+        "content",
+        "provenance",
+        "event_from",
+        "event_to",
+        "expired_at",
+        "topic",
+        "importance",
+        "project",
+    }
+    assert record["key"] == mem.memory_id
+    assert record["content"] == mem.content
+
+
+def test_source_paths_false_minimises_the_uri_to_its_basename() -> None:
+    """source_uri defaults to its basename (§3.3:176)."""
+    mem = _memory("minimised")
+    plan = _plan([], [mem], source_paths=False)
+    record = plan.changes[0].record
+    assert record is not None
+    assert record["provenance"]["source_uri"] == "notes.md"
+
+
+def test_source_paths_true_shares_the_uri_verbatim() -> None:
+    """source_paths=True shares provenance.source_uri verbatim."""
+    mem = _memory("verbatim")
+    plan = _plan([], [mem], source_paths=True)
+    record = plan.changes[0].record
+    assert record is not None
+    assert record["provenance"]["source_uri"] == "file:///home/alice/notes.md"
+
+
+def test_missing_source_uri_stays_missing() -> None:
+    """A memory without a source_uri keeps None under both settings."""
+    mem = _memory("no uri", source_uri=None)
+    for flag in (False, True):
+        plan = _plan([], [mem], source_paths=flag)
+        record = plan.changes[0].record
+        assert record is not None
+        assert record["provenance"]["source_uri"] is None
+
+
+def test_plan_order_is_rows_then_backfill_sorted_by_id() -> None:
+    """Row changes keep the outbox order; backfill follows, id-sorted."""
+    a, b, c = _memory("aaa"), _memory("bbb"), _memory("ccc")
+    rows = [_row(b.memory_id), _row(a.memory_id)]
+    plan = _plan(rows, [c, b, a])
+    assert _ids(plan) == [b.memory_id, a.memory_id, c.memory_id]
+
+
+# ---------------------------------------------------------------------------
+# Hypothesis — plan invariants over random rows, memories and index
+# ---------------------------------------------------------------------------
+
+_MEMORIES = st.lists(
+    st.tuples(
+        st.text(alphabet="abcdef0123456789", min_size=8, max_size=8),
+        st.sampled_from(["p1", "p2", "local"]),
+        st.text(min_size=1, max_size=24),
+    ),
+    min_size=0,
+    max_size=6,
+)
+
+
+@given(
+    specs=_MEMORIES,
+    n_rows=st.integers(min_value=0, max_value=4),
+)
+def test_plan_invariants_property(
+    specs: list[tuple[str, str, str]], n_rows: int
+) -> None:
+    """Every plan obeys: one change per id, strays/acks partition the
+    rows, no embeddings, paths match the index or the layout."""
+    memories = [
+        _memory(content, project, memory_id=mid, topic_id="t1")
+        for mid, project, content in specs
+    ]
+    unique = {mem.memory_id: mem for mem in memories}
+    if len(unique) != len(memories):  # dedupe keeps ids unique for the plan
+        memories = list(unique.values())
+    push = ("p1", "p2")
+    index = {
+        mem.memory_id: "p1/general/unsorted/t1/f-" + mem.memory_id[:6] + ".md"
+        for mem in memories[:1]
+    }
+    # The outbox coalesces by memory id — model that by resolving each
+    # id once, with the op decided by the index.
+    row_specs: dict[str, tuple[str | None, str]] = {}
+    for i in range(n_rows):
+        mem = memories[i % len(memories)] if memories else None
+        mid = mem.memory_id if mem and i % 2 == 0 else _hash(f"ghost-{i}")
+        row_specs[mid] = (
+            mem.project if mem else "p1",
+            "delete" if i % 3 == 0 else "upsert",
+        )
+    rows = [
+        _row(mid, project=project, op=op) for mid, (project, op) in row_specs.items()
+    ]
+    plan = build_plan(rows, memories, index, push_projects=push, source_paths=False)
+
+    ids = _ids(plan)
+    assert len(ids) == len(set(ids))  # at most one change per memory
+    assert set(ids) <= set(unique)  # every change is a real memory
+    assert not set(plan.ack_ids) & set(plan.stray_ids)
+    assert sorted(plan.ack_ids + plan.stray_ids) == sorted(row_specs)
+    for change in plan.changes:
+        record = change.record
+        assert record is not None and "embedding" not in record
+        mem = unique[record["key"]]
+        if mem.memory_id in index:
+            assert change.path == index[mem.memory_id]
+            assert change.action is PalaceAction.REPLACE
+        else:
+            assert change.action is PalaceAction.WRITE
+            assert change.path == layout.memory_path(
+                project=mem.project,
+                category=mem.category,
+                subcategory=mem.subcategory,
+                topic=mem.topic_id,
+                text=mem.content,
+                memory_id=mem.memory_id,
+            )
+    assert set(plan.fully_exported_projects) <= set(push)
+
+
+# ---------------------------------------------------------------------------
+# The async builder — real in-memory store, real outbox, real scan
+# ---------------------------------------------------------------------------
+
+
+def _store_with(memories: list[Memory]) -> RelationalStore:
+    """A store holding *memories*, one topic per project upserted first
+    (the schema enforces the topic foreign key)."""
+    store = RelationalStore(":memory:")
+    for project in sorted({mem.project for mem in memories}):
+        asyncio.run(store.upsert_topic(f"t-{project}", project, project.title()))
+    for mem in memories:
+        asyncio.run(store.append(mem))
+    return store
+
+
+def test_wrapper_empty_everything_is_an_empty_plan(tmp_path: Path) -> None:
+    """No rows, no memories, empty checkout: the plan is empty."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    plan = asyncio.run(
+        build_push_plan(
+            RelationalStore(":memory:"),
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(remote="x", branch="main", projects=[], local_project="p"),
+            source_paths=False,
+        )
+    )
+    assert plan == PushPlan()
+
+
+def test_wrapper_pending_row_plus_backfill(tmp_path: Path) -> None:
+    """A pending row and a second missing memory both reach the plan;
+    the row is acked, the backfill is not a row."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    a = _memory("wrapper a", project="p1", topic_id="t-p1")
+    b = _memory("wrapper b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    plan = asyncio.run(
+        build_push_plan(
+            store,
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(
+                remote="x", branch="main", projects=["p1"], local_project="local"
+            ),
+            source_paths=False,
+        )
+    )
+    assert _ids(plan) == [a.memory_id, b.memory_id]  # row first, then backfill
+    assert plan.ack_ids == (a.memory_id,)
+    assert plan.stray_ids == ()
+
+
+def test_wrapper_row_for_local_project_never_reaches_the_plan(tmp_path: Path) -> None:
+    """The outbox query is scoped to the push set, so a local_project
+    row is not returned — and its memory is never exported."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    local = _memory("wrapper local", project="local", topic_id="t-local")
+    store = _store_with([local])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(local.memory_id, "local", "upsert"))
+    plan = asyncio.run(
+        build_push_plan(
+            store,
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(
+                remote="x", branch="main", projects=["p1"], local_project="local"
+            ),
+            source_paths=False,
+        )
+    )
+    assert plan.changes == ()
+    assert plan.ack_ids == ()
+    assert plan.stray_ids == ()
+
+
+def test_wrapper_stray_row_for_an_unknown_memory(tmp_path: Path) -> None:
+    """A row for a memory no store knows comes back as a stray."""
+    checkout = tmp_path / "palace"
+    checkout.mkdir()
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    ghost = _hash("wrapper ghost")
+    asyncio.run(outbox.record(ghost, "p1", "upsert"))
+    plan = asyncio.run(
+        build_push_plan(
+            RelationalStore(":memory:"),
+            outbox,
+            PalaceFiles(checkout),
+            PalaceConfig(
+                remote="x", branch="main", projects=["p1"], local_project="local"
+            ),
+            source_paths=False,
+        )
+    )
+    assert plan.changes == ()
+    assert plan.stray_ids == (ghost,)
+
+
+# ---------------------------------------------------------------------------
+# Push-cycle fixtures — real git (skipif), scripted fake transport
+# ---------------------------------------------------------------------------
+
+_HAS_GIT = shutil.which("git") is not None
+
+_NEEDS_GIT = pytest.mark.skipif(
+    not _HAS_GIT, reason="git executable not found; cycle tests need real git"
+)
+
+
+def _git(*args: str, cwd: Path | None = None) -> str:
+    """Run a real git command synchronously for fixture setup.
+
+    Test-only fixture code may drive git directly; the engine under
+    test is the only thing held to create_subprocess_exec.
+    """
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    )
+    return result.stdout.strip()
+
+
+def _init_bare_remote(tmp_path: Path) -> Path:
+    remote = tmp_path / "remote.git"
+    _git("init", "--bare", "-b", "main", str(remote))
+    return remote
+
+
+def _clone_checkout(tmp_path: Path, remote: Path, name: str) -> Path:
+    """Clone the remote with a git identity; return the checkout path."""
+    checkout = tmp_path / name
+    _git("clone", "-q", str(remote), str(checkout))
+    _git("-C", str(checkout), "config", "user.email", "t@example.invalid")
+    _git("-C", str(checkout), "config", "user.name", "t")
+    return checkout
+
+
+def _commit_and_push(seed: Path, file_name: str) -> str:
+    """Write, commit and push one file from the seed; return the commit id."""
+    (seed / file_name).write_text(f"{file_name} content\n", encoding="utf-8")
+    _git("-C", str(seed), "add", file_name)
+    _git("-C", str(seed), "commit", "-m", f"add {file_name}")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+    return _git("-C", str(seed), "rev-parse", "HEAD")
+
+
+class _FakeTransport:
+    """Scripted PalaceTransport — ``push()`` pops the next result.
+
+    An empty result list makes any push call an error, so a test that
+    expects *no* push proves it by the transport never being asked.
+    """
+
+    def __init__(self, push_results: list[bool]) -> None:
+        self._results = list(push_results)
+        self.push_calls = 0
+
+    async def open(self) -> None:
+        return None
+
+    async def fetch_fast_forward(self) -> None:
+        return None
+
+    async def changed_paths(self, since: str | None) -> list[tuple[str, str]]:
+        return []
+
+    async def push(self) -> bool:
+        self.push_calls += 1
+        if not self._results:
+            raise AssertionError("unexpected push call")
+        return self._results.pop(0)
+
+
+def _palace_cfg(remote: str) -> PalaceConfig:
+    return PalaceConfig(
+        remote=remote, branch="main", projects=["p1"], local_project="local"
+    )
+
+
+def _run_cycle(
+    store: RelationalStore,
+    outbox: SQLiteOutbox,
+    checkout: Path,
+    transport: object,
+    palace: PalaceConfig,
+) -> object:
+    return asyncio.run(
+        run_push(
+            store,
+            outbox,
+            PalaceFiles(checkout),
+            transport,
+            palace,
+            checkout=checkout,
+            source_paths=False,
+            now="2026-12-18T00:00:00+00:00",
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# The cycle — first sync, empty plan, strays
+# ---------------------------------------------------------------------------
+
+
+@_NEEDS_GIT
+def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
+    """The full happy path against real git: files land on the remote
+    with the fixed count-only message, rows are acknowledged, and the
+    state file records the pushed HEAD, the run stamp and the union of
+    exported projects."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("cycle a", project="p1", topic_id="t-p1")
+    b = _memory("cycle b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    save(checkout, SyncState(exported_projects=("legacy",)))  # union source
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.noop is False
+    assert report.pushed is True
+    assert report.committed is True
+    assert report.written == 2
+    # Only row `a` was recorded; `b` backfills with no row to ack.
+    assert report.acknowledged == 1
+    assert report.state_saved is True
+    assert report.retries == 0
+    head = _git("-C", str(checkout), "rev-parse", "HEAD")
+    assert report.head == head
+    # The fixed commit-message form — a count only, never content.
+    assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
+        "palace: push 2 memories"
+    )
+    # Both memory files are on the remote.
+    remote_paths = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert set(remote_paths.splitlines()) == {
+        layout.memory_path(
+            project=m.project,
+            category=None,
+            subcategory=None,
+            topic=m.topic_id,
+            text=m.content,
+            memory_id=m.memory_id,
+        )
+        for m in (a, b)
+    }
+    # Rows acknowledged; state recorded.
+    assert asyncio.run(outbox.pending_count()) == 0
+    state = load(checkout)
+    assert state.last_synced_commit == head
+    assert state.last_run == "2026-12-18T00:00:00+00:00"
+    assert state.exported_projects == ("legacy", "p1")
+
+
+def test_empty_plan_makes_no_commit_and_no_push(tmp_path: Path) -> None:
+    """No changes and no strays: nothing is applied, committed, pushed
+    or written — §3.4 "a sync that changes nothing makes no commit and
+    no push".  The checkout is not even a git repo, so any git call
+    would fail the test."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    transport = _FakeTransport([])
+    report = _run_cycle(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "outbox.db"),
+        checkout,
+        transport,
+        _palace_cfg("unused"),
+    )
+    assert report.noop is True
+    assert transport.push_calls == 0
+    assert not state_path(checkout).exists()
+
+
+def test_stray_only_acks_without_commit_or_push(tmp_path: Path) -> None:
+    """A stray row is dropped and acknowledged at once — it writes
+    nothing to the palace, so there is no commit and no push."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    transport = _FakeTransport([])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    ghost = _hash("cycle ghost")
+    asyncio.run(outbox.record(ghost, "p1", "upsert"))
+
+    report = _run_cycle(
+        RelationalStore(":memory:"), outbox, checkout, transport, _palace_cfg("x")
+    )
+
+    assert report.noop is False
+    assert report.acknowledged == 1
+    assert report.committed is False
+    assert report.pushed is False
+    assert transport.push_calls == 0
+    assert asyncio.run(outbox.pending_count()) == 0
+    assert not state_path(checkout).exists()
+
+
+@_NEEDS_GIT
+def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> None:
+    """A foreign untracked file in the checkout is never swept into the
+    palace commit — staging is scoped to the plan's wing roots, so the
+    file stays untracked and absent from the remote after a successful
+    push.  A later run whose plan is fully skipped (the tree dirty only
+    from the foreign file) makes no commit either."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    (checkout / "team-notes.txt").write_text("secret team notes\n", encoding="utf-8")
+    a = _memory("foreign a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    assert first.committed is True
+    # The foreign file is still untracked; the memory landed, the notes
+    # did not.
+    assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
+    memory_path = layout.memory_path(
+        project=a.project,
+        category=None,
+        subcategory=None,
+        topic=a.topic_id,
+        text=a.content,
+        memory_id=a.memory_id,
+    )
+    head_files = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
+    assert memory_path in head_files.splitlines()
+    assert "team-notes.txt" not in head_files.splitlines()
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert "team-notes.txt" not in remote_files.splitlines()
+    assert memory_path in remote_files.splitlines()
+
+    # The crash replay: the row is pending again and the plan is fully
+    # skipped — the tree is dirty only from the foreign file, so this
+    # run commits nothing and pushes nothing new.
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+    assert second.pushed is True
+    assert second.committed is False
+    assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
+
+
+# ---------------------------------------------------------------------------
+# The cycle — crash replay and rejection replay
+# ---------------------------------------------------------------------------
+
+
+@_NEEDS_GIT
+def test_crash_between_commit_and_ack_replays_as_noop(tmp_path: Path) -> None:
+    """A row still pending after a successful push (the acknowledge
+    was lost to a crash) repeats the same plan as no-ops: the apply
+    skips identical bytes, no commit is made, the push is up-to-date
+    and the rows are acknowledged."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("crash a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, palace)
+    assert first.pushed is True
+    assert first.committed is True
+    head = _git("-C", str(checkout), "rev-parse", "HEAD")
+    count = _git("-C", str(checkout), "rev-list", "--count", "HEAD")
+
+    # The crash: the push landed, the acknowledge did not.
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    second = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert second.pushed is True
+    assert second.committed is False
+    assert second.written == 0
+    assert second.skipped == 1
+    assert second.head == head
+    assert _git("-C", str(checkout), "rev-list", "--count", "HEAD") == count
+    assert asyncio.run(outbox.pending_count()) == 0
+    assert load(checkout).last_synced_commit == head
+
+
+@_NEEDS_GIT
+def test_replay_after_rejection_succeeds_fake_transport(tmp_path: Path) -> None:
+    """A rejected push (fake transport, first push False) replays the
+    same plan object on the remote tree: fetch + reset land the
+    checkout on the remote tip, the plan is re-applied on top, and the
+    second push succeeds — one retry, two push calls."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")  # at a.md
+    _commit_and_push(seed, "b.md")  # the remote moves ahead
+    remote_tip = _git("-C", str(remote), "rev-parse", "main")
+
+    a = _memory("replay a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    transport = _FakeTransport([False, True])
+
+    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+
+    assert report.pushed is True
+    assert report.retries == 1
+    assert transport.push_calls == 2
+    # The replay commit sits directly on the remote tree, and the
+    # checkout holds the remote's files plus the re-applied plan.
+    assert _git("-C", str(checkout), "rev-parse", "HEAD~1") == remote_tip
+    tree = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
+    assert set(tree.splitlines()) == {
+        "a.md",
+        "b.md",
+        layout.memory_path(
+            project=a.project,
+            category=None,
+            subcategory=None,
+            topic=a.topic_id,
+            text=a.content,
+            memory_id=a.memory_id,
+        ),
+    }
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_real_rejection_replays_same_plan_and_succeeds(tmp_path: Path) -> None:
+    """The §3.8 clause against real git: a push rejected because the
+    remote moved replays the same plan on the remote tree and lands —
+    the remote ends up with both the other member's file and the
+    memory."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")  # at a.md
+    _commit_and_push(seed, "b.md")  # the remote moves after the clone
+
+    a = _memory("real replay a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    palace = _palace_cfg(str(remote))
+    transport = GitPalaceTransport(palace, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, palace)
+
+    assert report.pushed is True
+    assert report.retries == 1
+    remote_paths = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    memory_path = layout.memory_path(
+        project=a.project,
+        category=None,
+        subcategory=None,
+        topic=a.topic_id,
+        text=a.content,
+        memory_id=a.memory_id,
+    )
+    assert set(remote_paths.splitlines()) == {"a.md", "b.md", memory_path}
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_replay_stops_after_two_retries_and_reports(tmp_path: Path) -> None:
+    """A rejection that never resolves exhausts the bounded replay
+    (two retries, three pushes), stops, and leaves the rows pending —
+    no acknowledge, no state write."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    _commit_and_push(seed, "b.md")  # every real push would be rejected too
+
+    a = _memory("giveup a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    transport = _FakeTransport([False, False, False, False])
+
+    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+
+    assert report.pushed is False
+    assert report.retries == 2
+    assert transport.push_calls == 3  # initial push + two replays
+    assert asyncio.run(outbox.pending_count()) == 1  # rows stay pending
+    assert not state_path(checkout).exists()
+
+
+# ---------------------------------------------------------------------------
+# The cycle — invariant 6: argv only, never a shell
+# ---------------------------------------------------------------------------
+
+
+def test_push_source_uses_subprocess_exec_with_argument_lists() -> None:
+    """The engine launches git only via create_subprocess_exec — never
+    a shell, never a subprocess shortcut (invariant 6)."""
+    source = inspect.getsource(push_module)
+    assert "asyncio.create_subprocess_exec(" in source
+    for forbidden in (
+        "shell=True",
+        "shell = True",
+        "os.system(",
+        "os.popen(",
+        "subprocess.run(",
+        "subprocess.Popen(",
+        "subprocess.call(",
+        "check_output(",
+    ):
+        assert forbidden not in source
