@@ -102,7 +102,8 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.15 — forget — done 2026-12-18 (RelationalStore.forget + thin Storer delegate; delete-row-before-removal, strands-first tx, vector entry via port remove, unknown-id no-op, None-adapter tolerated; 10 tests, 1577 tests cov 92.07%, ruff/mypy clean, reviewer PASS round 1; 2 low notes parked: vector-removed-before-store-tx window, exact-scan error test via conn proxy)
 - [x] 3.16 — tombstones — done 2026-12-18 (3 micro-turn commits: push tombstone engine 9e00ed1, pull application 96151f5, CLI forget 5a924ab; delete-to-everywhere verified with real stores A/B/fresh-C by the reviewer; FAIL round 1 -> FIX round 1 (mem-presence guard dropped, upsert plans tombstone removal, conditional staging root) -> PASS round 2; 1597 tests cov 92.07%, ruff/mypy clean)
 - [x] 3.17 — judge port and fake — done 2026-12-18 (DuplicateJudge port + verdict surface in ports.py, MD5-seeded FakeJudge, invariant-7 contract verbatim; 12 tests, 1610 tests cov 92.12%, ruff/mypy clean, reviewer PASS round 1; nothing wired into run_cycle)
-- [ ] 3.18 — judge adapter for an OpenAI-compatible endpoint ← NEXT
+- [x] 3.18 — judge adapter for an OpenAI-compatible endpoint — done 2026-12-18 (OpenAIJudge via httpx, one request per memory, discard-on-failure no-retry, injection fixture, JudgeCounts surface, 2000-char cap; 19 tests, 1628 tests cov 92.23% (branch), ruff/mypy clean, reviewer PASS round 1; error-body-in-exception note parked (endpoint text, not stored content))
+- [ ] 3.19 — candidates and verdicts ← NEXT
 
 ### Stage J — Judge (LLM, opt-in, gated)
 
