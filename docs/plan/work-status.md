@@ -105,7 +105,9 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.18 — judge adapter for an OpenAI-compatible endpoint — done 2026-12-18 (OpenAIJudge via httpx, one request per memory, discard-on-failure no-retry, injection fixture, JudgeCounts surface, 2000-char cap; 19 tests, 1628 tests cov 92.23% (branch), ruff/mypy clean, reviewer PASS round 1; error-body-in-exception note parked (endpoint text, not stored content))
 - [x] 3.19 — candidates and verdicts — done 2026-12-18 (per-wing Scope candidates COSINE_FLOOR=0.80/MAX_CANDIDATES=5 const, judgments byte-deterministic + per-memory reuse, DuplicateJudgePass adapter, build_judge_pass hook no-settings-read, near strand off by default; 24 new tests, 1654 tests cov 92.29%, ruff/mypy clean, reviewer PASS round 1; cross-member judgment propagation parked; low notes: k-cap costs self-hit slot, engine warning logs raw exception)
 - [x] 3.20 — stage gate J — calibration and the recommended default — done 2026-12-19 (live calibration owner-approved: 48-pair fixture; results glm-5.3-flash P1.00/R0.96 PASS, gpt-oss:20b sfdd 0.67 FAIL, gemma4:31b P1.00/R0.92 PASS, local Loom P1.00/R1.00 EXCLUDED per owner steer; reference glm-5.3; PINNED gemma4-31b cheapest passing cloud at live generated prices, enabled=false; $0.088 total; zero failures 1671 tests cov 91.78%; reviewer PASS round 1, 3 minor notes parked)
-- [ ] 3.21 — export guard (approved 2026-12-13, §7.5) ← NEXT
+- [x] 3.21 — export guard (approved 2026-12-13, §7.5) — done 2026-12-19 (guard.py: 11 vendor-anchored credential patterns, placeholder-aware; hold-back at plan build reported by id only, held rows stay pending; --allow-holdbacks override through CLI/cycle; clean-store independence; 50 new tests, 1721 tests cov 91.83%, ruff/mypy clean, reviewer PASS round 1; low notes parked: dry-run does not surface held count, placeholder-lookalike false positives recoverable via override)
+
+**Phase 3 COMPLETE** — all 21 segments landed on `plan/palaces-git-sync` (PR #19). The phase reaches `main` when PR #19 is merged.
 
 ### Stage J — Judge (LLM, opt-in, gated)
 
