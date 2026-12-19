@@ -11,7 +11,7 @@ The spatial retrieval ideas are **experimental**. Treat claims about their benef
 ## Workspace layout
 
 ```
-src/mem_core/   all domain logic: Scribe, Walk, router, scoring, storage
+src/mem_core/   all domain logic: storer, recall, fusion, storage, sync (palaces), wiring
 src/mem_cli/    thin CLI over mem_core (MCP server moved to the loci repo)
 app/              Tauri shell (later); commands are thin wrappers over mem_core
 ui/               frontend for the Tauri app
@@ -94,6 +94,7 @@ uv sync                     # or: python -m venv .venv && pip install -e ".[dev]
 pytest                      # unit tests
 ruff check . && ruff format --check .
 mem-core status                # CLI smoke test
+mem-core sync --help           # palace sync surface (help runs with no palace config)
 ```
 
 Evaluation harness:
