@@ -1,0 +1,295 @@
+"""The sync cycle — the single core entry (plan §3.4, segment 3.10).
+
+One cycle composes the three steps the plan names, in order
+(§3.4:3): **pull** (:func:`mem_core.sync.pull.run_pull`), the
+**judge** pass (Stage J — a no-op while it is off) and **push**
+(:func:`mem_core.sync.push.run_push`).  :func:`run_cycle` is the core
+function the CLI (3.11) and any future MCP tool call invoke (AGENT.md
+invariants 4 and 5): it holds no transport of its own, imports no UI
+package, and every write it causes goes through the pull/push core
+paths.
+
+Cycle decisions, recorded for the review:
+
+* **Order** — pull before push.  Pull imports what the remote gained
+  and acknowledges the rows it records, so pulled memories never
+  propagate onward (§3.5); push then builds its plan from what
+  remains.  ``run_pull``'s fast-forward refuses a diverged checkout
+  and that failure is the push replay's concern (§3.4:4) — bounded
+  inside ``run_push``, not re-tried here.
+* **State** — ``run_pull`` and ``run_push`` each write the checkout's
+  sync state themselves; the engine adds no third state write.
+* **Judge seam** — the judge is injected; ``judge=None`` (the default)
+  is Stage J off: the seam is a no-op and the report says so.  Segment
+  3.19 plugs the duplicate judge in here.  A judge that raises never
+  fails the cycle: the error is logged (message only — the error
+  family carries ids and counts, never content) and the cycle
+  completes with the judge reported as ``"failed"`` (3.19's
+  requirement).  The seam sits between pull and push (§3.4:2).
+* **Dry-run** — ``dry_run=True`` builds the push plan and stops
+  (§3.6 "prints the plan and stops"): the checkout is opened and
+  refreshed from the remote (a read-side refresh — the plan must
+  reflect the remote), then
+  :func:`mem_core.sync.push.build_push_plan` runs read-only.  Nothing
+  is imported, acknowledged, committed, pushed or state-written, and
+  the judge does not run.  The report carries plan counts only.
+* **Bootstrap** — ``PalaceFiles.bootstrap()`` is deliberately NOT
+  called here (coordinator ruling on scout Gotcha 6): it has no
+  production caller yet, its root-level files are never staged by the
+  push engine's wing-root-scoped commit, and calling it would write
+  worktree files a dry-run must not.  Parked for a later segment.
+* **Errors** — transport and record errors propagate to the caller:
+  the loop (``mem_core.sync.loop``) isolates them per palace and backs
+  off; the CLI surfaces them.  The engine retries nothing beyond the
+  push replay already inside ``run_push``.
+
+Logging carries ids, counts and paths only, never memory content
+(AGENT.md security rules).  No git or subprocess calls of its own live
+here (invariant 6) — the transport and the push engine own those.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from mem_core.config import PalaceConfig
+from mem_core.ports import EmbeddingProvider, Outbox, PalaceTransport, VectorIndex
+from mem_core.sync.palace import PalaceFiles
+from mem_core.sync.pull import PullReport, PullStore, run_pull
+from mem_core.sync.push import (
+    _GIT_TIMEOUT,
+    PushReport,
+    PushStore,
+    build_push_plan,
+    run_push,
+)
+
+_LOG = logging.getLogger(__name__)
+
+
+class CycleStore(PullStore, PushStore, Protocol):
+    """Structural union of the pull and push store protocols.
+
+    The cycle writes through the pull side (import, embed, ``tx``) and
+    reads through the push side (``list_memories``); one store satisfies
+    both.  :class:`~mem_core.storage.relational_store.RelationalStore`
+    does so structurally — nothing here imports the concrete store.
+    """
+
+
+class JudgePass(Protocol):
+    """The judge seam — Stage J's pass (segments 3.17 and 3.19).
+
+    One async method, called between pull and push (§3.4:2).  The
+    return value is not interpreted here — 3.19 defines what the judge
+    produces; the cycle only needs to know it ran and did not raise.
+    """
+
+    async def judge(self) -> Any:
+        """Run the judge pass.
+
+        Returns:
+            Whatever the judge produces — ignored by the cycle.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class CycleReport:
+    """What one sync cycle did — counts only, never content.
+
+    Attributes:
+        dry_run: The cycle was a dry-run — the push plan was built and
+            nothing was written (no pull, no judge, no push).
+        pull: The pull report, or ``None`` on a dry-run.
+        push: The push report, or ``None`` on a dry-run.
+        judge_status: ``"off"`` — no judge configured (Stage J off,
+            the default); ``"ok"`` — the judge ran; ``"failed"`` — the
+            judge raised and the cycle completed anyway (3.19: the
+            judge is then reported as not having run).
+        planned_changes: Dry-run only — memory-file changes the push
+            plan holds.
+        planned_ack_rows: Dry-run only — outbox rows the plan would
+            acknowledge after a successful push.
+        planned_stray_rows: Dry-run only — outbox rows the plan drops
+            as strays.
+    """
+
+    dry_run: bool = False
+    pull: PullReport | None = None
+    push: PushReport | None = None
+    judge_status: Literal["off", "ok", "failed"] = "off"
+    planned_changes: int = 0
+    planned_ack_rows: int = 0
+    planned_stray_rows: int = 0
+
+
+async def _run_judge(judge: JudgePass | None) -> Literal["off", "ok", "failed"]:
+    """Run the judge seam, isolating any failure (3.19's hook rule).
+
+    Args:
+        judge: The injected judge pass, or ``None`` when Stage J is
+            off — the seam is then a no-op.
+
+    Returns:
+        ``"off"`` when no judge is configured, ``"ok"`` when the judge
+        ran, ``"failed"`` when it raised.  A judge exception is logged
+        (message only) and never propagates: the cycle completes.
+    """
+    if judge is None:
+        _LOG.debug("cycle: no judge configured — Stage J off, seam is a no-op")
+        return "off"
+    try:
+        await judge.judge()
+    except Exception as exc:
+        _LOG.warning(
+            "cycle: judge failed — cycle continues, judge reported as skipped: %s",
+            exc,
+        )
+        return "failed"
+    return "ok"
+
+
+async def run_cycle(
+    store: CycleStore,
+    outbox: Outbox,
+    transport: PalaceTransport,
+    files: PalaceFiles,
+    palace: PalaceConfig,
+    *,
+    palace_name: str,
+    checkout: Path,
+    provider: EmbeddingProvider,
+    vector_index: VectorIndex,
+    source_paths: bool,
+    dry_run: bool = False,
+    judge: JudgePass | None = None,
+    now: str | None = None,
+    git: str = "git",
+    timeout: float = _GIT_TIMEOUT,
+) -> CycleReport:
+    """Run one sync cycle for one palace (plan §3.4, §3.6, segment 3.10).
+
+    The cycle: open the checkout (:meth:`~mem_core.ports.PalaceTransport.open`
+    clones when absent), **pull** (:func:`~mem_core.sync.pull.run_pull`),
+    run the **judge** seam (:class:`JudgePass`, a no-op while Stage J is
+    off; a judge error never fails the cycle — 3.19's hook), then
+    **push** (:func:`~mem_core.sync.push.run_push`).  Pull runs before
+    push so pulled rows are acknowledged before the push plan is built
+    (§3.5: pulls never propagate onward).  Both callees write the
+    checkout's sync state themselves — the engine adds no third write.
+
+    ``dry_run=True`` takes the §3.6 path instead: open, refresh the
+    checkout from the remote, build the push plan read-only
+    (:func:`~mem_core.sync.push.build_push_plan`) and return its
+    counts.  Nothing is imported, acknowledged, committed, pushed or
+    state-written, and the judge does not run — the report is
+    ``dry_run=True`` with the plan counts and ``pull``/``push`` ``None``.
+
+    This is the single core entry the CLI and any future MCP tool call
+    invoke (invariants 4 and 5): it takes everything it needs as
+    arguments — no settings read, no wiring, no UI imports.  The palace
+    name is the ``settings.sync.palaces`` dict key, passed explicitly
+    as ``palace_name`` (never conflated with ``local_project``); the
+    checkout location is the caller's convention (3.11 owns it,
+    invariant 6 — platformdirs).
+
+    Args:
+        store: The local memory store (import target, embed writer and
+            the push plan's memory source).
+        outbox: The sync outbox — pull acknowledges imported rows,
+            push acknowledges pushed rows.
+        transport: The palace git transport for this palace's remote.
+        files: The palace checkout's file layer (:class:`PalaceFiles`).
+        palace: The palace configuration (branch, projects, scopes).
+        palace_name: The palace's dict key in ``settings.sync.palaces``;
+            namespaces pulled topic ids as ``<palace_name>:<topic_id>``.
+        checkout: The palace checkout directory; the sync state file
+            lives beside it (``<checkout>.sync.json``).
+        provider: The local embedding provider — pull's one embed call.
+        vector_index: The vector index pull's ``index_memory`` targets
+            (duck-typed, the ``Storer`` precedent).
+        source_paths: Share provenance URIs verbatim or minimised
+            (``settings.sync.source_paths``).
+        dry_run: Build the push plan and write nothing (§3.6).
+        judge: The judge seam (Stage J); ``None`` keeps it a no-op.
+            Segment 3.19 plugs the duplicate judge in here.
+        now: ISO-8601 timestamp for ``last_run``; defaults to the
+            current UTC time (the sync package's only clock read).
+        git: Git executable for the callees' own git plumbing.
+        timeout: Per-command timeout, in seconds.
+
+    Returns:
+        The :class:`CycleReport` — counts only.
+
+    Raises:
+        Exception: Whatever the transport or the callees raise (typed
+            git errors, :class:`~mem_core.sync.errors.PalaceError`) —
+            the caller isolates per palace (the loop backs off; the CLI
+            surfaces the error).  The judge is the one step whose
+            failures are contained here.
+    """
+    await transport.open()
+
+    if dry_run:
+        # §3.6: print the plan and stop.  The remote refresh is a
+        # read-side update of the checkout so the plan reflects it;
+        # build_push_plan is read-only (no apply, no ack, no state).
+        await transport.fetch_fast_forward()
+        plan = await build_push_plan(
+            store, outbox, files, palace, source_paths=source_paths
+        )
+        _LOG.debug(
+            "cycle dry-run: %d changes, %d ack rows, %d stray rows planned",
+            len(plan.changes),
+            len(plan.ack_ids),
+            len(plan.stray_ids),
+        )
+        return CycleReport(
+            dry_run=True,
+            planned_changes=len(plan.changes),
+            planned_ack_rows=len(plan.ack_ids),
+            planned_stray_rows=len(plan.stray_ids),
+        )
+
+    pull_report = await run_pull(
+        store,
+        outbox,
+        transport,
+        palace,
+        palace_name=palace_name,
+        checkout=checkout,
+        provider=provider,
+        vector_index=vector_index,
+        now=now,
+        git=git,
+        timeout=timeout,
+    )
+    judge_status = await _run_judge(judge)
+    push_report = await run_push(
+        store,
+        outbox,
+        files,
+        transport,
+        palace,
+        checkout=checkout,
+        source_paths=source_paths,
+        now=now,
+        git=git,
+        timeout=timeout,
+    )
+    _LOG.debug(
+        "cycle: palace %s — pull read %d imported %d; push noop=%s pushed=%s "
+        "acked=%d; judge %s",
+        palace_name,
+        pull_report.read,
+        pull_report.imported,
+        push_report.noop,
+        push_report.pushed,
+        push_report.acknowledged,
+        judge_status,
+    )
+    return CycleReport(pull=pull_report, push=push_report, judge_status=judge_status)
