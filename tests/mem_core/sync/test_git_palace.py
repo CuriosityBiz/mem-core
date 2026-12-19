@@ -34,6 +34,7 @@ from mem_core.sync.git_palace import (
     GitMissingError,
     GitPalaceTransport,
     GitTimeoutError,
+    _stderr_tail,
 )
 
 _REMOTE = "https://example.invalid/palace.git"
@@ -233,6 +234,32 @@ def test_failing_command_raises_typed_error_with_stderr_tail_only(
     assert "TAIL-OF-STDERR" in message
     assert "HEAD-OF-STDERR" not in message
     assert len(message) < len(stderr)
+
+
+def test_stderr_tail_redacts_url_userinfo() -> None:
+    """Review fix: git failure messages echo the remote URL; a
+    token-bearing remote must not leak into the logs (the loop logs
+    every palace failure's message)."""
+    stderr = (
+        "fatal: unable to access "
+        "'https://alice:sekret-token@host.example/palace.git/': "
+        "The requested URL returned error: 403"
+    )
+    tail = _stderr_tail(stderr)
+    assert "sekret-token" not in tail
+    assert "alice" not in tail
+    assert "https://[redacted]@host.example/palace.git/" in tail
+    assert "returned error: 403" in tail  # the useful part survives
+
+
+def test_stderr_tail_redaction_survives_truncation() -> None:
+    """The userinfo is redacted BEFORE truncation: a tail cut that
+    drops the ``://`` prefix can never expose the token."""
+    token = "T" * 1500
+    stderr = "filler " * 1200 + f"fatal: 'https://u:{token}@h/p.git': boom"
+    tail = _stderr_tail(stderr)
+    assert token not in tail
+    assert "[redacted]@h/p.git" in tail
 
 
 def test_timeout_raises_typed_error(

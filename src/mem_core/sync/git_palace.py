@@ -30,6 +30,7 @@ content.
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 
 from mem_core.config import PalaceConfig
@@ -117,11 +118,30 @@ worktree, unrelated histories) stay :class:`GitCommandError` — only the
 # ---------------------------------------------------------------------------
 
 
+# Review fix: git echoes the remote URL in failure messages ("fatal:
+# unable to access 'https://user:token@host/palace.git/': ..."), and
+# the loop logs every palace failure's message — a token-bearing
+# remote would leak it into the logs.  Redact the whole userinfo;
+# scheme, host and path stay for debugging.
+_USERINFO_IN_URL = re.compile(r"://[^/\s@]*@")
+
+
+def _redact_url_userinfo(text: str) -> str:
+    """Replace URL userinfo (``user:token@``) with ``[redacted]@``."""
+    return _USERINFO_IN_URL.sub("://[redacted]@", text)
+
+
 def _stderr_tail(stderr: str) -> str:
-    """Return the last ``_STDERR_TAIL_CHARS`` characters of *stderr*."""
-    if len(stderr) <= _STDERR_TAIL_CHARS:
-        return stderr
-    return "…" + stderr[-_STDERR_TAIL_CHARS:]
+    """Return the last ``_STDERR_TAIL_CHARS`` characters of *stderr*.
+
+    URL userinfo is redacted BEFORE truncation (review fix — see
+    :data:`_USERINFO_IN_URL`): a tail cut that drops the ``://``
+    prefix must never expose a partial token.
+    """
+    redacted = _redact_url_userinfo(stderr)
+    if len(redacted) <= _STDERR_TAIL_CHARS:
+        return redacted
+    return "…" + redacted[-_STDERR_TAIL_CHARS:]
 
 
 def _parse_name_status(output: str) -> list[tuple[str, str]]:
