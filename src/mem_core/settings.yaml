@@ -133,7 +133,7 @@ sync:
   observer: ""            # empty = the checkout's git user.name
   judge:                  # Stage J; off by default. The preset is a recommendation, not a rule (§7.6)
     enabled: false
-    active_preset: ""     # empty = no model chosen; selects a key in judge_presets by name
+    active_preset: "gemma4-31b"  # 3.20 gate J pin (2026-12-19): cheapest PASSING cloud candidate — precision(same)=1.0000, min category 0.8333, $0.0019 per 48-pair run at ollama.com list prices; local entry excluded from the pin per owner. Judge stays opt-in (enabled false).
 
   palaces: {}
   #   team-tantu:
@@ -163,4 +163,10 @@ sync:
 #     api_key_env: "OLLAMA_CLOUD_API_KEY"
 #     timeout: 30.0
 
-judge_presets: {}
+judge_presets:
+  gemma4-31b:               # 3.20 gate J pin (2026-12-19) — gate result beside active_preset above
+    model_id: "gemma4:31b"
+    engine: "openai"
+    base_url: "https://ollama.com/v1"  # public endpoint; a deployment overrides this (or templates it) in a user-level settings file
+    api_key_env: "OLLAMA_API_KEY"      # key read from the environment at request time; never stored here
+    timeout: 60.0

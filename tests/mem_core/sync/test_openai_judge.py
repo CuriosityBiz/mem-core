@@ -525,11 +525,19 @@ def test_active_preset_resolution() -> None:
 
 
 def test_unconfigured_judge_raises_at_construction() -> None:
-    """No active preset (the shipped default) → ValueError, no requests."""
+    """No active preset → ValueError, no requests.
+
+    Deliberate 3.20 update (stage gate J pin, 2026-12-19): the
+    shipped default now names the pinned preset ``gemma4-31b``, so
+    the unconfigured state is set up explicitly by clearing
+    ``active_preset`` rather than assuming the shipped default is
+    empty.
+    """
+    settings = get_settings()
+    settings.sync.judge.active_preset = ""
     with pytest.raises(ValueError, match="active judge preset"):
         OpenAIJudge()
 
-    settings = get_settings()
     settings.judge_presets["kj"] = JudgePreset(model_id="kj-model", base_url=_BASE)
     settings.sync.judge.active_preset = "missing"
     with pytest.raises(ValueError, match="not found"):

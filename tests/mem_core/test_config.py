@@ -301,8 +301,17 @@ def test_sync_defaults_offline_unchanged(user_config_dir_redirect: Path) -> None
 
     The redirected user dir holds no settings file, so dynaconf skips
     it silently and the package defaults stand: ``sync`` fully
-    defaulted (off, no palaces), ``judge_presets`` empty — nothing on
-    the write path or in the CLI reads the block yet.
+    defaulted (off, no palaces) — nothing on the write path or in the
+    CLI reads the block yet.
+
+    Deliberate 3.20 update (stage gate J, 2026-12-19): this test used
+    to assert ``judge_presets == {}``.  Gate J calibrated the
+    candidates against the labelled fixture and pinned the cheapest
+    PASSING cloud candidate — ``gemma4-31b`` (``gemma4:31b`` via
+    ollama-cloud) — as ``sync.judge.active_preset``, with the gate
+    result recorded beside it in ``settings.yaml``.  The judge stays
+    opt-in: ``enabled`` is still ``False`` and no runtime path reads
+    the block while the judge is off.
     """
     settings = load_settings()  # default path: package + (absent) user file
 
@@ -310,9 +319,14 @@ def test_sync_defaults_offline_unchanged(user_config_dir_redirect: Path) -> None
     assert settings.sync.source_paths is False
     assert settings.sync.observer == ""
     assert settings.sync.judge.enabled is False
-    assert settings.sync.judge.active_preset == ""
+    assert settings.sync.judge.active_preset == "gemma4-31b"
     assert settings.sync.palaces == {}
-    assert settings.judge_presets == {}
+    preset = settings.judge_presets["gemma4-31b"]
+    assert preset.model_id == "gemma4:31b"
+    assert preset.engine == "openai"
+    assert preset.base_url == "https://ollama.com/v1"
+    assert preset.api_key_env == "OLLAMA_API_KEY"
+    assert preset.timeout == 60.0
 
 
 def test_user_settings_file_merged_over_package_defaults(

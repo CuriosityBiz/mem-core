@@ -201,8 +201,9 @@ def test_no_production_module_outside_the_package_imports_judge() -> None:
     (``config.py``'s ``JudgeConfig`` block documents it); the scan
     catches real imports and module references only.  The
     default-settings judge-off half is pinned in ``test_config.py``
-    (``sync.judge.enabled is False``, ``active_preset == ""``,
-    ``judge_presets == {}``) and the engine ``judge=None`` no-op in
+    (``sync.judge.enabled is False``; since the 3.20 gate-J pin
+    ``active_preset == "gemma4-31b"`` with one preset in the table —
+    the judge stays opt-in) and the engine ``judge=None`` no-op in
     ``test_engine.py``; this scan is the source-level half.
 
     Segment 3.19 updated this test deliberately, as its docstring
