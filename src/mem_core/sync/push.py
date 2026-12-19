@@ -128,7 +128,7 @@ from typing import Any, Protocol
 from mem_core.config import PalaceConfig
 from mem_core.exchange import build_memory_record
 from mem_core.ports import Outbox, PalaceTransport
-from mem_core.sync import codec, layout
+from mem_core.sync import codec, guard, layout
 from mem_core.sync.errors import PalaceFormatError
 from mem_core.sync.git_palace import (
     GitCommandError,
@@ -227,6 +227,12 @@ class PushPlan:
             no-ops).
         stray_ids: Outbox row ids dropped without any palace write —
             safe to acknowledge at once, with or without a push.
+        held_ids: Memory ids the export guard held back from this plan
+            (segment 3.21) — their text matches a common credential
+            pattern, so no change, tombstone removal or acknowledge is
+            planned for them and their outbox rows stay pending.  Ids
+            only, never content; the ``allow_holdbacks`` override lets
+            the user push them deliberately.
         fully_exported_projects: The push-set projects for which the
             palace holds (once this plan is applied) every memory of
             the project — the projects already exported in full, to
@@ -238,6 +244,7 @@ class PushPlan:
     tombstone_removals: tuple[str, ...] = ()
     ack_ids: tuple[str, ...] = ()
     stray_ids: tuple[str, ...] = ()
+    held_ids: tuple[str, ...] = ()
     fully_exported_projects: tuple[str, ...] = ()
 
 
@@ -350,6 +357,30 @@ def _change_for(
     )
 
 
+def _holds_secret(mem: Memory, *, source_paths: bool) -> bool:
+    """Whether the export guard holds *mem* back from a push (3.21).
+
+    Scans the memory's verbatim content and — when provenance is
+    shared verbatim (``source_paths=True``) — its ``source_uri``: a
+    ``scheme://user:password@`` URI would otherwise leave the machine
+    unscanned.  With provenance minimised to its basename the URI
+    never leaves, so it is not scanned.  Returns a boolean only: the
+    guard's pattern names never reach the plan, the report or the
+    logs — holds are reported by memory id alone (design.md §13.6,
+    AGENT.md security rules).
+    """
+    if guard.scan(mem.content):
+        return True
+    return bool(source_paths and mem.source_uri and guard.scan(mem.source_uri))
+
+
+def _hold(held_ids: list[str], held_set: set[str], memory_id: str) -> None:
+    """Record a held memory id — deduplicated, first-seen order."""
+    if memory_id not in held_set:
+        held_set.add(memory_id)
+        held_ids.append(memory_id)
+
+
 TOMBSTONES_ROOT = "tombstones"
 """The palace namespace root for tombstone files (segment 3.16).
 
@@ -419,6 +450,7 @@ def build_plan(
     *,
     push_projects: Sequence[str],
     source_paths: bool,
+    allow_holdbacks: bool = False,
 ) -> PushPlan:
     """Build the push plan from fetched inputs — pure, no I/O.
 
@@ -433,6 +465,8 @@ def build_plan(
             ``local_project``, in config order.
         source_paths: Share ``provenance.source_uri`` verbatim
             (``True``) or minimised to its basename (``False``).
+        allow_holdbacks: Override — when ``True`` the export guard is
+            skipped and every memory is planned (segment 3.21).
 
     Returns:
         The :class:`PushPlan`.  An ``upsert`` row becomes a file change
@@ -458,7 +492,11 @@ def build_plan(
         deduplicated against the row changes, so a memory id appears in
         at most one change.  A duplicate row for one memory (which the
         coalescing outbox never produces) is resolved by its first
-        occurrence.
+        occurrence.  A memory whose text matches a common credential
+        pattern is **held** (segment 3.21): no change, tombstone
+        removal or acknowledge is planned for it, its outbox row stays
+        pending, and its id lands in :attr:`PushPlan.held_ids` —
+        unless ``allow_holdbacks`` is set, the deliberate override.
     """
     push_set = set(push_projects)
     mem_by_id = {mem.memory_id: mem for mem in memories}
@@ -470,6 +508,8 @@ def build_plan(
     ack_ids: list[str] = []
     stray_ids: list[str] = []
     resolved_rows: set[str] = set()
+    held_ids: list[str] = []
+    held_set: set[str] = set()
 
     for row in rows:
         if row.memory_id in resolved_rows:
@@ -481,28 +521,54 @@ def build_plan(
         mem = mem_by_id.get(row.memory_id)
         project = mem.project if mem is not None else row.project
         if row.op == "upsert" and mem is not None and project in push_set:
-            changes.append(_change_for(mem, palace_index, source_paths=source_paths))
-            planned.add(mem.memory_id)
-            # A tombstone for this id may stand at HEAD (a forget was
-            # pushed before the re-save): plan its removal alongside
-            # the upsert so the re-saved file re-propagates — a fresh
-            # member's first pull collects tombstone ids before
-            # importing and would otherwise exclude the file.  The
-            # removal is idempotent: a missing tombstone is a no-op.
-            tombstone_removals.append(tombstone_path(mem.memory_id))
-            ack_ids.append(row.memory_id)
+            if not allow_holdbacks and _holds_secret(mem, source_paths=source_paths):
+                # Held (3.21): no change, no tombstone removal, no ack
+                # — the row stays pending so a later override or a
+                # cleaned store re-plans it.  Absent from ``planned``:
+                # the backfill skips it, ``covered`` excludes it and the
+                # project is never marked fully-exported while it stands.
+                _hold(held_ids, held_set, row.memory_id)
+                _LOG.debug(
+                    "push: memory %s held back by export guard — row stays pending",
+                    row.memory_id,
+                )
+            else:
+                changes.append(
+                    _change_for(mem, palace_index, source_paths=source_paths)
+                )
+                planned.add(mem.memory_id)
+                # A tombstone for this id may stand at HEAD (a forget was
+                # pushed before the re-save): plan its removal alongside
+                # the upsert so the re-saved file re-propagates — a fresh
+                # member's first pull collects tombstone ids before
+                # importing and would otherwise exclude the file.  The
+                # removal is idempotent: a missing tombstone is a no-op.
+                tombstone_removals.append(tombstone_path(mem.memory_id))
+                ack_ids.append(row.memory_id)
         elif row.op == "delete" and project in push_set:
             if mem is not None and _memory_postdates_delete(mem, row):
                 # A fresh re-save after the forget: the memory exists
                 # again and postdates the delete event — resurrect it
                 # through the upsert path and clear the tombstone
                 # residue (idempotent: a missing tombstone is a no-op).
-                changes.append(
-                    _change_for(mem, palace_index, source_paths=source_paths)
-                )
-                planned.add(mem.memory_id)
-                tombstone_removals.append(tombstone_path(mem.memory_id))
-                ack_ids.append(row.memory_id)
+                if not allow_holdbacks and _holds_secret(
+                    mem, source_paths=source_paths
+                ):
+                    # Held (3.21): the resurrection stays pending too —
+                    # a secret must not leave through the upsert path.
+                    _hold(held_ids, held_set, row.memory_id)
+                    _LOG.debug(
+                        "push: memory %s held back by export guard — "
+                        "resurrection stays pending",
+                        row.memory_id,
+                    )
+                else:
+                    changes.append(
+                        _change_for(mem, palace_index, source_paths=source_paths)
+                    )
+                    planned.add(mem.memory_id)
+                    tombstone_removals.append(tombstone_path(mem.memory_id))
+                    ack_ids.append(row.memory_id)
             else:
                 # The delete intent stands: stale against the delete
                 # event, or the memory is already forgotten — a real
@@ -541,6 +607,16 @@ def build_plan(
             continue
         if mem.memory_id in palace_index or mem.memory_id in planned:
             continue
+        if not allow_holdbacks and _holds_secret(mem, source_paths=source_paths):
+            # Held (3.21): the backfill skips it — absent from
+            # ``planned``, so ``covered`` excludes it and the project is
+            # not marked fully-exported while the hold stands.
+            _hold(held_ids, held_set, mem.memory_id)
+            _LOG.debug(
+                "push: memory %s held back by export guard — backfill skipped",
+                mem.memory_id,
+            )
+            continue
         changes.append(_change_for(mem, palace_index, source_paths=source_paths))
         planned.add(mem.memory_id)
 
@@ -562,6 +638,7 @@ def build_plan(
         tombstone_removals=tuple(tombstone_removals),
         ack_ids=tuple(ack_ids),
         stray_ids=tuple(stray_ids),
+        held_ids=tuple(held_ids),
         fully_exported_projects=fully_exported,
     )
 
@@ -578,6 +655,7 @@ async def build_push_plan(
     palace: PalaceConfig,
     *,
     source_paths: bool,
+    allow_holdbacks: bool = False,
 ) -> PushPlan:
     """Fetch the plan inputs and build the push plan (plan §3.4:3).
 
@@ -594,6 +672,7 @@ async def build_push_plan(
         files: The palace checkout's file layer.
         palace: The palace configuration (projects and scopes).
         source_paths: Share provenance URIs verbatim or minimised.
+        allow_holdbacks: Override — skip the export guard (3.21).
 
     Returns:
         The :class:`PushPlan` for one push run.
@@ -608,13 +687,16 @@ async def build_push_plan(
         index.by_id,
         push_projects=push_projects,
         source_paths=source_paths,
+        allow_holdbacks=allow_holdbacks,
     )
     _LOG.debug(
-        "push plan built: %d changes, %d tombstones, %d rows to ack, %d strays",
+        "push plan built: %d changes, %d tombstones, %d rows to ack, "
+        "%d strays, %d held",
         len(plan.changes),
         len(plan.tombstones),
         len(plan.ack_ids),
         len(plan.stray_ids),
+        len(plan.held_ids),
     )
     return plan
 
@@ -649,6 +731,10 @@ class PushReport:
             strays.  Nothing was applied, committed, pushed or
             acknowledged (§3.4: a sync that changes nothing makes no
             commit and no push).
+        held_ids: Memory ids the export guard held back from this run
+            (segment 3.21) — reported by id only, never content.  A
+            held-only plan still reports ``noop=True`` (nothing was
+            pushed) with the holds visible here instead of silently.
         written: Files whose bytes were (re)placed by the last apply.
         skipped: Changes that were no-ops — the file already held the
             planned bytes (an idempotent replay), or a remove found
@@ -674,6 +760,7 @@ class PushReport:
     """
 
     noop: bool = False
+    held_ids: tuple[str, ...] = ()
     written: int = 0
     skipped: int = 0
     removed: int = 0
@@ -895,6 +982,7 @@ async def run_push(
     *,
     checkout: Path,
     source_paths: bool,
+    allow_holdbacks: bool = False,
     now: str | None = None,
     git: str = "git",
     timeout: float = _GIT_TIMEOUT,
@@ -934,6 +1022,8 @@ async def run_push(
         checkout: The palace checkout directory; the sync state file
             lives beside it (``<checkout>.sync.json``).
         source_paths: Share provenance URIs verbatim or minimised.
+        allow_holdbacks: Override — push memories the export guard
+            would hold back (segment 3.21).
         now: ISO-8601 timestamp for ``last_run``; defaults to the
             current UTC time.
         git: Git executable for the engine's own calls — ``"git"`` by
@@ -944,12 +1034,26 @@ async def run_push(
         The :class:`PushReport` — counts and ids only.
     """
     plan = await build_push_plan(
-        store, outbox, files, palace, source_paths=source_paths
+        store,
+        outbox,
+        files,
+        palace,
+        source_paths=source_paths,
+        allow_holdbacks=allow_holdbacks,
     )
+    if plan.held_ids:
+        # Ids only — never content (design.md §13.6, AGENT.md).
+        _LOG.warning(
+            "push: export guard held %d memories — %s",
+            len(plan.held_ids),
+            ", ".join(plan.held_ids),
+        )
     has_tombstone_work = bool(plan.tombstones or plan.tombstone_removals)
     if not plan.changes and not has_tombstone_work and not plan.stray_ids:
+        # A held-only plan is a noop for the palace (nothing to write,
+        # commit or push) — but the holds are reported, not silent.
         _LOG.debug("push: empty plan — no commit, no push")
-        return PushReport(noop=True)
+        return PushReport(noop=True, held_ids=plan.held_ids)
 
     engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
     acknowledged = 0
@@ -959,7 +1063,7 @@ async def run_push(
         _LOG.debug("push: dropped %d stray rows", len(plan.stray_ids))
     if not plan.changes and not has_tombstone_work:
         # Strays only: nothing to write, commit or push.
-        return PushReport(acknowledged=acknowledged)
+        return PushReport(acknowledged=acknowledged, held_ids=plan.held_ids)
 
     applied = await asyncio.to_thread(files.apply_plan, plan.changes)
     ts_written, ts_skipped, ts_removed = await asyncio.to_thread(
@@ -1017,6 +1121,7 @@ async def run_push(
             pushed=False,
             retries=retries,
             acknowledged=acknowledged,
+            held_ids=plan.held_ids,
         )
 
     head = (await engine_git.run("rev-parse", ["rev-parse", "HEAD"])).strip()
@@ -1051,4 +1156,5 @@ async def run_push(
         retries=retries,
         acknowledged=acknowledged,
         state_saved=True,
+        held_ids=plan.held_ids,
     )

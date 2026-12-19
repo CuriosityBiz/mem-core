@@ -401,6 +401,12 @@ def sync(
         "--dry-run",
         help="Print the push-plan counts and stop; write nothing",
     ),
+    allow_holdbacks: bool = typer.Option(
+        False,
+        "--allow-holdbacks",
+        help="Deliberately push memories the export guard would hold back "
+        "(common credential patterns — segment 3.21)",
+    ),
     loop: bool = typer.Option(
         False,
         "--loop",
@@ -467,6 +473,7 @@ def sync(
                     provider=embedder,
                     vector_index=vec_idx,
                     source_paths=settings.sync.source_paths,
+                    allow_holdbacks=allow_holdbacks,
                 )
                 _echo_cycle_report(report)
 
@@ -496,6 +503,7 @@ def sync(
                     vector_index=vec_idx,
                     source_paths=settings.sync.source_paths,
                     dry_run=dry_run,
+                    allow_holdbacks=allow_holdbacks,
                 )
             )
             _echo_cycle_report(report)
