@@ -2344,3 +2344,82 @@ store and correctly reports 0 new truncations.
 Both cache directories remain untouched:
 - `2b081a000f…` — corpus-fingerprint mismatch era (not used by gate-args)
 - `50a0c4b6d3c4…` — correct cache, warm-HIT verified above
+
+
+## Segment 3.20 — Stage gate J
+
+### candidate 1: Lemonade local — `Qwen3.6-35B-A3B-MTP-GGUF-UD-Q4_K_XL` (Lemonade local (http://127.0.0.1:13305/v1), free) — 2026-12-19T15:58:40+00:00
+
+- Fixture: 48 pairs (12 per category), one request per pair
+- Calls: 48 | prompt tokens: 9779 | completion tokens: 55132 | total tokens: 64911
+- **precision(same): 1.0000** (TP=24, FP=0) | **recall(same): 1.0000** (FN=0)
+- same-meaning-different-words: 1.0000 (recall(same))
+- same-fact-different-detail: 1.0000 (recall(same))
+- related-but-distinct: 1.0000 (non-same correct)
+- contradictory: 1.0000 (non-same correct)
+- Parse failures (no schema verdict): 0 | transient retries: 0
+- Cost at plan prices ($0.0/$0.0 per M): $0.0000
+- Cost at generated prices ($0.0/$0.0 per M): $0.0000
+- Floor check (precision >= 0.9, every category >= 0.8): MEETS FLOOR
+
+- Coordinator note (2026-12-19): local models excluded from the pin per owner; this entry is informational.
+
+### candidate 2: ollama-cloud glm-5.3-flash — `glm-5.3-flash` (ollama-cloud (https://ollama.com/v1)) — 2026-12-19T16:03:53+00:00
+
+- Fixture: 48 pairs (12 per category), one request per pair
+- Calls: 48 | prompt tokens: 9514 | completion tokens: 13387 | total tokens: 22901
+- **precision(same): 1.0000** (TP=23, FP=0) | **recall(same): 0.9583** (FN=1)
+- same-meaning-different-words: 1.0000 (recall(same))
+- same-fact-different-detail: 0.9167 (recall(same))
+- related-but-distinct: 1.0000 (non-same correct)
+- contradictory: 1.0000 (non-same correct)
+- Parse failures (no schema verdict): 0 | transient retries: 0
+- Cost at plan prices ($0.074/$0.24 per M): $0.0039
+- Cost at generated prices ($0.15/$0.5 per M): $0.0081
+- Floor check (precision >= 0.9, every category >= 0.8): MEETS FLOOR
+
+
+### candidate 3: ollama-cloud gpt-oss:20b — `gpt-oss:20b` (ollama-cloud (https://ollama.com/v1)) — 2026-12-19T16:04:37+00:00
+
+- Fixture: 48 pairs (12 per category), one request per pair
+- Calls: 48 | prompt tokens: 12249 | completion tokens: 7890 | total tokens: 20139
+- **precision(same): 1.0000** (TP=20, FP=0) | **recall(same): 0.8333** (FN=4)
+- same-meaning-different-words: 1.0000 (recall(same))
+- same-fact-different-detail: 0.6667 (recall(same))
+- related-but-distinct: 1.0000 (non-same correct)
+- contradictory: 1.0000 (non-same correct)
+- Parse failures (no schema verdict): 0 | transient retries: 0
+- Cost at plan prices ($0.03/$0.13 per M): $0.0014
+- Cost at generated prices ($0.07/$0.3 per M): $0.0032
+- Floor check (precision >= 0.9, every category >= 0.8): BELOW FLOOR
+
+
+### candidate 4: ollama-cloud gemma4:31b — `gemma4:31b` (ollama-cloud (https://ollama.com/v1)) — 2026-12-19T16:05:03+00:00
+
+- Fixture: 48 pairs (12 per category), one request per pair
+- Calls: 48 | prompt tokens: 9898 | completion tokens: 1302 | total tokens: 11200
+- **precision(same): 1.0000** (TP=22, FP=0) | **recall(same): 0.9167** (FN=2)
+- same-meaning-different-words: 1.0000 (recall(same))
+- same-fact-different-detail: 0.8333 (recall(same))
+- related-but-distinct: 1.0000 (non-same correct)
+- contradictory: 1.0000 (non-same correct)
+- Parse failures (no schema verdict): 0 | transient retries: 0
+- Cost at plan prices ($0.0/$0.0 per M): $0.0000
+- Cost at generated prices ($0.14/$0.4 per M): $0.0019
+- Floor check (precision >= 0.9, every category >= 0.8): MEETS FLOOR
+
+
+### reference: ollama-cloud glm-5.3 (reference, not a candidate) — `glm-5.3` (ollama-cloud (https://ollama.com/v1)) — 2026-12-19T16:06:35+00:00
+
+- Fixture: 48 pairs (12 per category), one request per pair
+- Calls: 48 | prompt tokens: 9514 | completion tokens: 14050 | total tokens: 23564
+- **precision(same): 1.0000** (TP=23, FP=0) | **recall(same): 0.9583** (FN=1)
+- same-meaning-different-words: 1.0000 (recall(same))
+- same-fact-different-detail: 0.9167 (recall(same))
+- related-but-distinct: 1.0000 (non-same correct)
+- contradictory: 1.0000 (non-same correct)
+- Parse failures (no schema verdict): 0 | transient retries: 0
+- Cost at plan prices ($0.0/$0.0 per M): $0.0000
+- Cost at generated prices ($1.4/$4.4 per M): $0.0751
+- Floor check (precision >= 0.9, every category >= 0.8): MEETS FLOOR
+
