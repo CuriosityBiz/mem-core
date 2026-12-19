@@ -44,11 +44,13 @@ Cycle decisions, recorded for the review:
   fix): a dry-run writes nothing, and a clone is a write.  Nothing
   is imported, acknowledged, committed, pushed or state-written, and
   the judge does not run.  The report carries plan counts only.
-* **Bootstrap** — ``PalaceFiles.bootstrap()`` is deliberately NOT
-  called here (coordinator ruling on scout Gotcha 6): it has no
-  production caller yet, its root-level files are never staged by the
-  push engine's wing-root-scoped commit, and calling it would write
-  worktree files a dry-run must not.  Parked for a later segment.
+* **Bootstrap** — ``PalaceFiles.bootstrap()`` runs inside
+  :func:`~mem_core.sync.push.run_push` (outcome audit gap 3): a first
+  push into an empty palace leaves ``palace.json`` and
+  ``.gitattributes`` behind, and the push engine stages them through
+  its root-level staging entries.  The engine itself still never
+  calls it — the dry-run path builds the plan read-only, and a
+  dry-run writes nothing.
 * **Errors** — transport and record errors propagate to the caller:
   the loop (``mem_core.sync.loop``) isolates them per palace and backs
   off; the CLI surfaces them.  The engine retries nothing beyond the
