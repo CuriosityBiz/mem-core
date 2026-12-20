@@ -1029,3 +1029,32 @@ class TestRoomMaxSize:
 
         rooms_used = set(assignment.values())
         assert len(rooms_used) == 1
+
+
+# ---------------------------------------------------------------------------
+# Single-copy audit pin (PR #21 wave A, item 1)
+# ---------------------------------------------------------------------------
+
+
+def test_eval_fixture_keeps_embedding_blob_not_production_schema() -> None:
+    """The layers' blob SELECTs hit the EVAL FIXTURE schema, not production.
+
+    PR #21 review flagged ``SELECT ... embedding FROM memories`` in
+    layer4/layer6 as reading a column migration 005 dropped.  Reconciled:
+    those sites read ``eval.spatial_store.MemoryStore`` — a self-contained
+    eval fixture whose own schema keeps ``embedding BLOB NOT NULL`` by
+    design (the fixture never runs mem_core migrations).  The production
+    schema (post-005, single-copy) has no blob column, and no eval code
+    SELECTs it from production.  This pin fails if the fixture silently
+    loses the column (which WOULD break the layers) or if someone points
+    the layers at a production DB.
+    """
+    store = MemoryStore(dim=4)
+    cols = {
+        row[1] for row in store.conn.execute("PRAGMA table_info(memories)").fetchall()
+    }
+    assert "embedding" in cols, (
+        "eval fixture schema must keep its own embedding blob — "
+        "layer4/layer6 SELECT it by design (fixture, not production)"
+    )
+    store.close()

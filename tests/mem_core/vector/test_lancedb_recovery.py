@@ -111,6 +111,45 @@ def test_default_missing_extra_fails_without_fallback(
     assert not Path(f"{path}.lancedb").exists()
 
 
+def test_rollback_without_extra_requires_lancedb_too(
+    canonical: tuple[Path, RelationalStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sqlite_vec+fts5 ROLLBACK also needs the extra — typed error.
+
+    PR #21 review flagged the untested composed path: sqlite_vec+fts5
+    selected while the lance extra is ABSENT.  Resolved per code reality
+    (plan §10.3, L5b): the rollback does NOT degrade gracefully — its
+    vec0 mirror DERIVES from the shared Lance table, so a file-backed
+    SqliteVecIndex builds the Lance side, which raises
+    VectorBackendUnavailableError when the extra is missing.  This test
+    pins that the typed error names the install that fixes it
+    (``mem-core[lancedb]`` / ``uv sync --extra lancedb``) instead of
+    leaking a raw ImportError or silently dropping the vector leg.
+    """
+    path, _ = canonical
+    original_import = builtins.__import__
+
+    def blocked(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "lancedb":
+            raise ImportError("missing optional dependency")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+    rollback = VectorIndexConfig(backend="sqlite_vec")
+    with pytest.raises(
+        VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"
+    ) as excinfo:
+        build_vector_index(path, dim=2, config=rollback)
+    # The remedy must also state the uv extra form (the documented install).
+    assert "uv sync --extra lancedb" in str(excinfo.value)
+    # Same contract constructing the rollback adapter directly.
+    with pytest.raises(VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"):
+        from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+
+        SqliteVecIndex(str(path), dim=2)
+    assert not Path(f"{path}.lancedb").exists()
+
+
 @pytest.mark.usefixtures("lance_installed")
 def test_table_cannot_be_shared_by_unrelated_canonical_databases(
     canonical: tuple[Path, RelationalStore], tmp_path: Path

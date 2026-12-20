@@ -103,3 +103,38 @@ def test_lancedb_ann_yaml_and_environment_override(
     overridden = load_settings(custom).vector_index
     assert overridden.lancedb_ann == "none"
     assert overridden.lancedb_nprobes == 4
+
+
+def test_retired_exact_scan_backend_gets_actionable_error() -> None:
+    """The retired ``exact_scan`` value fails with the retirement message.
+
+    Pins the typed validator on ``VectorIndexConfig.backend``: a generic
+    Literal error would not say WHY the value is gone.  The message must
+    name the retirement (single-copy embeddings dropped the blob column
+    its scorer read) and point at the live pair — ``lancedb`` (shipped
+    default) or ``sqlite_vec`` (rollback) — the same coupling-validator
+    style as the ``lexical_index`` ↔ ``vector_index`` check on Settings.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        VectorIndexConfig.model_validate({"backend": "exact_scan"})
+    message = str(excinfo.value)
+    assert "RETIRED" in message
+    assert "exact_scan" in message
+    assert "lancedb" in message and "sqlite_vec" in message
+
+
+def test_retired_exact_scan_via_dynoconf_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same typed error fires through the DYNACONF override path.
+
+    ``DYNACONF_VECTOR_INDEX__BACKEND=exact_scan`` must surface the
+    retirement message (wrapped by pydantic) instead of the bare Literal
+    error — this is the operator-facing path the reviewer flagged.
+    """
+    settings_path = Path(config.__file__).with_name("settings.yaml")
+    monkeypatch.setenv("DYNACONF_VECTOR_INDEX__BACKEND", "exact_scan")
+    with pytest.raises(ValidationError) as excinfo:
+        load_settings(settings_path)
+    assert "RETIRED" in str(excinfo.value)
+    assert "exact_scan" in str(excinfo.value)

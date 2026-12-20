@@ -936,3 +936,138 @@ def _serialize(embedding: list[float]) -> bytes:
     import sqlite_vec
 
     return sqlite_vec.serialize_float32(embedding)
+
+
+# ---------------------------------------------------------------------------
+# Test: reconcile ordering (PR #21 wave A, item 2)
+# ---------------------------------------------------------------------------
+
+
+class TestSynchronizeOrdering:
+    """``synchronize`` must not rebuild when only the ORDER differs.
+
+    Bug: ``expected`` was built in Lance insertion order while ``indexed``
+    was fetched ``ORDER BY memory_id`` — once a merge_insert fast-path
+    write left the Lance table in non-lexicographic order, the two lists
+    never compared equal and EVERY start fired a full vec0 rebuild.
+    Fix: sort ``expected`` by memory_id (unique TEXT PK — a total order).
+
+    The derivation order is pinned SYNTHETICALLY (the task's sanctioned
+    alternative to waiting for the engine's scan order to drift): the
+    real ``iter_lance_vectors`` rows are re-ordered into a forced
+    non-lexicographic sequence before the reconcile compares them
+    against the sorted vec0 mirror.  This is deterministic — Lance's
+    physical scan order is an implementation detail that a republish can
+    mask.
+    """
+
+    def test_non_lexical_derivation_order_does_not_trigger_rebuild(
+        self,
+        tmp_path: typing.Any,
+        lance_installed: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two memories, derivation order forced to m-z BEFORE m-a.
+
+        Asserts (a) the forced derivation order is genuinely different
+        from the sorted vec0 mirror (premise), (b) synchronize does NOT
+        drop/rebuild the vec0 table (spy on ``_ensure_schema``, which
+        only the rebuild path calls), and (c) the result is correct
+        (both rows present, search works, mirror content unchanged).
+        """
+        from mem_core.vector import sqlite_vec_index as svi
+
+        db_path = str(tmp_path / "ordering.db")
+        store = RelationalStore(db_path)
+        try:
+            asyncio.run(
+                store.upsert_topic(
+                    "t-a", "proj-a", "Topic A", category="c", subcategory="s"
+                )
+            )
+            # Interleaved canonical appends: m-z FIRST, then m-a.
+            for memory_id, key, seed in (("m-z", "idem-z", 1), ("m-a", "idem-a", 2)):
+                asyncio.run(
+                    store.append(
+                        _make_memory(
+                            memory_id=memory_id,
+                            project="proj-a",
+                            topic_id="t-a",
+                            content=f"content {memory_id}",
+                            embedding=_fake_embedding(seed),
+                            idempotency_key=key,
+                        )
+                    )
+                )
+        finally:
+            store.close()
+
+        vec_idx = SqliteVecIndex(db_path, dim=_DIM)
+        try:
+            # Double-write in the interleaved order (Lance first).
+            asyncio.run(
+                vec_idx.index_memory(
+                    "m-z", _fake_embedding(1), project="proj-a", topic_id="t-a"
+                )
+            )
+            asyncio.run(
+                vec_idx.index_memory(
+                    "m-a", _fake_embedding(2), project="proj-a", topic_id="t-a"
+                )
+            )
+
+            # Force the derivation read into a non-lexicographic order:
+            # m-z BEFORE m-a, whatever the engine's physical order is.
+            real_reader = svi.iter_lance_vectors
+
+            def forced_order(db_path_arg: str, **kwargs: typing.Any):
+                dim, rows = real_reader(db_path_arg, **kwargs)
+                by_id = {row[0]: row for row in rows}
+                assert {"m-z", "m-a"} <= set(by_id), "both rows must be in Lance"
+                return dim, [by_id["m-z"], by_id["m-a"]]
+
+            monkeypatch.setattr(svi, "iter_lance_vectors", forced_order)
+
+            # (a) Premise: the forced expected order differs from the
+            #     sorted vec0 mirror the reconcile compares against.
+            _dim, forced_rows = forced_order(db_path)
+            indexed_ids = [
+                r[0]
+                for r in vec_idx._conn.execute(
+                    "SELECT memory_id FROM memories_vec ORDER BY memory_id"
+                ).fetchall()
+            ]
+            assert [r[0] for r in forced_rows] == ["m-z", "m-a"]
+            assert indexed_ids == ["m-a", "m-z"]
+            assert [r[0] for r in forced_rows] != indexed_ids
+
+            # (b) synchronize must NOT rebuild — spy on _ensure_schema,
+            #     which only the rebuild path calls (the spy is installed
+            #     after construction, so init's call is not counted).
+            calls = 0
+            original = vec_idx._ensure_schema
+
+            def counted() -> None:
+                nonlocal calls
+                calls += 1
+                original()
+
+            vec_idx._ensure_schema = counted  # type: ignore[method-assign]
+            vec_idx.synchronize()
+            assert calls == 0, (
+                "synchronize rebuilt the vec0 table: non-lexical Lance "
+                "order vs sorted vec0 order compared unequal"
+            )
+            vec_idx.synchronize()
+            assert calls == 0, "second synchronize rebuilt the vec0 table"
+
+            # (c) Correct result: both rows present, mirror intact,
+            #     search works.
+            rows = vec_idx._conn.execute(
+                "SELECT memory_id FROM memories_vec ORDER BY memory_id"
+            ).fetchall()
+            assert [r[0] for r in rows] == ["m-a", "m-z"]
+            hits = asyncio.run(vec_idx.search(_fake_embedding(2), k=5))
+            assert {hit.memory_id for hit in hits} == {"m-a", "m-z"}
+        finally:
+            vec_idx.close()

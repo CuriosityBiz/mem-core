@@ -9,7 +9,8 @@ Gates verified here:
 4. **Byte-identical double export** — fixed exported_at produces stable output.
 5. **Model mismatch** — header with fake preset values raises
    ``ExchangeModelMismatchError``; ``require_matching_model=False`` skips it.
-6. **Vectors excluded by default / included with with_vectors**.
+6. **Vectors never exported** — single-copy embeddings: export carries no
+   vectors and ``with_vectors=True`` is a typed refusal (ExchangeError).
 7. **Malformed NDJSON** → ``ExchangeFormatError``.
 8. **Sorted ordering check** — lines are correctly sorted.
 9. **sync stub** — raises ``NotImplementedError``.

@@ -791,16 +791,19 @@ class LanceDBIndex(VectorIndex):
         and are not counted, keeping this consistent with the sqlite-vec
         backend's vec0 mirror (which derives from Lance and skips
         vectorless rows).
+
+        Implementation: a filtered ``count_rows`` (lancedb 0.42.1 —
+        ``Table.count_rows(filter: Optional[str])``, "a SQL where clause
+        to filter the rows to count", site-packages ``lancedb/table.py``)
+        instead of a full ``to_arrow()`` scan: the filter runs inside the
+        engine and only the count crosses back, while the semantics stay
+        the same — the number of vector-bearing rows.
         """
         with self._guard():
             self._synchronize()
             if self._table is None:
                 return 0
-            return sum(
-                1
-                for row in self._table.to_arrow().to_pylist()
-                if row["vector"] is not None
-            )
+            return int(self._table.count_rows("vector IS NOT NULL"))
 
     async def recreate_for_dim(self, dim: int) -> None:
         """Start a recoverable re-embed transition to a new vector dimension."""

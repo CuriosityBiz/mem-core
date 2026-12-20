@@ -18,7 +18,9 @@ Gates verified here:
     a second process calling ``apply_migrations`` against the same file
     sees 002 as already recorded and returns a no-op (zero failures).
 11. **Single-copy migration (005)** — a pre-L5b DB (blob era) migrates to
-    the single-copy schema: the ``embedding`` column is dropped, rows
+    the single-copy schema: the ``embedding`` column is dropped, the legacy
+    ``memories_vec`` vec0 table is dropped (single-copy doctrine — the
+    mirror derives from Lance and is recreated on the next open), rows
     survive, and the store opens and works afterwards with NO model call
     (the migration is pure SQL; ``RelationalStore`` takes no embedder).
 """
@@ -352,11 +354,16 @@ def test_pre_l5b_db_migrates_to_single_copy(tmp_path: Path) -> None:
 
     Single-copy embeddings (plan §10, L5b): simulate an old database by
     applying only migrations 001-004 and seeding a memory WITH its
-    embedding blob, then run the real runner.  Migration 005 rebuilds
-    ``memories`` without the blob column; the row survives, the store
-    opens and works afterwards, and NO model call happens anywhere —
-    the migration is pure SQL and ``RelationalStore`` takes no embedder.
+    embedding blob AND the legacy ``memories_vec`` vec0 table the blob-era
+    sqlite-vec backend left in the canonical DB, then run the real runner.
+    Migration 005 rebuilds ``memories`` without the blob column and drops
+    the legacy vec0 table (the mirror derives from Lance and is recreated
+    on the next open); the row survives, the store opens and works
+    afterwards, and NO model call happens anywhere — the migration is pure
+    SQL and ``RelationalStore`` takes no embedder.
     """
+    import sqlite_vec
+
     db_path = str(tmp_path / "old.db")
     conn = sqlite3.connect(db_path)
     try:
@@ -383,6 +390,17 @@ def test_pre_l5b_db_migrates_to_single_copy(tmp_path: Path) -> None:
                     'idem-old', 'fake')
             """
         )
+        # The blob-era sqlite-vec backend left a vec0 mirror table in the
+        # canonical DB (sqlite-vec is a core dependency — always loadable).
+        conn.enable_load_extension(True)
+        try:
+            conn.load_extension(sqlite_vec.loadable_path())
+        finally:
+            conn.enable_load_extension(False)
+        conn.execute(
+            "CREATE VIRTUAL TABLE memories_vec USING vec0("
+            "  memory_id TEXT PRIMARY KEY, embedding float[1])"
+        )
         conn.commit()
 
         # Phase 2 — the real runner now sees 005 outstanding.
@@ -392,6 +410,18 @@ def test_pre_l5b_db_migrates_to_single_copy(tmp_path: Path) -> None:
         )
         cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
         assert "embedding" not in cols
+        # Single-copy doctrine: 005 also drops the legacy vec0 mirror so no
+        # stale blob-era copy survives on disk (it derives from Lance and
+        # SqliteVecIndex._ensure_schema recreates it on the next open).
+        tables = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "memories_vec" not in tables, (
+            "migration 005 must drop the legacy memories_vec table"
+        )
         rows = conn.execute(
             "SELECT memory_id, content, embedding_model_id FROM memories"
         ).fetchall()
