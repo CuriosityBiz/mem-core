@@ -8,14 +8,17 @@ both legs).  SQLite stays canonical; the Lance table — including the
 :class:`~mem_core.vector.lancedb_index.LanceDBIndex` — is a derived,
 rebuildable store.
 
-The index is configured toward FTS5 parity (plan §3.2):
-``base_tokenizer="simple"``, ``stem=False``, ``remove_stop_words=False``,
-``ascii_folding=False``, ``lower_case=True`` — the closest native
-equivalent of FTS5's ``unicode61`` defaults (no stemming, no stop-word
-removal, no ASCII folding).  Kwarg names/spelling verified against the
-installed lancedb 0.42.1 source: ``table.py:2365`` (``base_tokenizer``),
-``:2368`` (``lower_case``), ``:2369`` (``stem``), ``:2370``
-(``remove_stop_words``), ``:2372`` (``ascii_folding``).
+The index is configured toward FTS5 parity (plan §3.2, reviewer-corrected
+2026-12-19): ``base_tokenizer="simple"``, ``stem=False``,
+``remove_stop_words=False``, ``ascii_folding=True``, ``lower_case=True`` —
+the closest native equivalent of FTS5's ``unicode61`` defaults.  The
+correction: unicode61 folds diacritics by default (``remove_diacritics=1``),
+so the Lance adapter folds too (no stemming, no stop-word removal, ASCII
+folding ON — measured mean top-k Jaccard@5 vs FTS5: 0.9583 folding ON vs
+0.8750 OFF on the fixture corpus).  Kwarg names/spelling verified against
+the installed lancedb 0.42.1 source: ``table.py:2365``
+(``base_tokenizer``), ``:2368`` (``lower_case``), ``:2369`` (``stem``),
+``:2370`` (``remove_stop_words``), ``:2372`` (``ascii_folding``).
 
 Query normalization reuses :func:`~mem_core.lexical.fts5_index.fts5_escape`
 untouched as the single token normalizer: word tokens (``\\w+``) joined
@@ -290,15 +293,18 @@ class LanceLexicalIndex(LexicalIndex):
                 _CONTENT_COLUMN
             ]:
                 return
-        # Config per plan §3.2 — closest native equivalent of FTS5's
-        # unicode61 defaults: no stemming, no stop-word removal, no
-        # ASCII folding, case-insensitive tokens.
+        # Config per plan §3.2 (reviewer-corrected 2026-12-19): closest
+        # native equivalent of FTS5's unicode61 defaults — no stemming, no
+        # stop-word removal, case-insensitive tokens, and ASCII folding ON
+        # because unicode61 folds diacritics by default
+        # (remove_diacritics=1).  Measured on the fixture corpus: folding
+        # ON = 0.9583 mean top-k Jaccard@5 vs FTS5, folding OFF = 0.8750.
         table.create_fts_index(
             _CONTENT_COLUMN,
             base_tokenizer="simple",
             stem=False,
             remove_stop_words=False,
-            ascii_folding=False,
+            ascii_folding=True,
             lower_case=True,
             exist_ok=True,
         )

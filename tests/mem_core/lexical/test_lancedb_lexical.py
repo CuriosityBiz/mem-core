@@ -1,8 +1,9 @@
 """Tests for the LanceDB native FTS lexical adapter (plan 2026-12-19, L2).
 
 Port conformance on a real Lance table, the §3.2 parity probes (no
-stemming, no stop-word loss, no ASCII folding — the §2 probe rows as
-negative cases), fts5_escape-driven query normalization, scope pushdown,
+stemming, no stop-word loss — negative cases; ASCII folding ON mirrors
+FTS5's default diacritic folding — positive twin, reviewer-corrected
+2026-12-19), fts5_escape-driven query normalization, scope pushdown,
 index upkeep (overwrite → recreate, reconcile-then-search, merge_insert
 deltas, typed errors for the table-creation race), and the FTS5↔Lance
 top-k overlap tool that gates the segment (§5 L2, §3.2).
@@ -283,8 +284,10 @@ class TestQueryNormalization:
 
 
 # ---------------------------------------------------------------------------
-# §3.2 parity probes — the §2 probe rows as NEGATIVE cases:
-# no stemming, no stop-word loss, no ASCII folding on this adapter.
+# §3.2 parity probes (reviewer-corrected 2026-12-19): no stemming and no
+# stop-word loss stay negative cases; ASCII folding is ON to mirror FTS5's
+# unicode61 default (remove_diacritics=1), so the accented pair is a
+# positive cross-match probe.
 # ---------------------------------------------------------------------------
 
 
@@ -330,26 +333,25 @@ class TestFts5ParityProbes:
             finally:
                 fts5.close()
 
-    def test_no_ascii_folding_accented_pair_does_not_cross_match(
+    def test_ascii_folding_accented_pair_cross_matches(
         self, lance_installed, tmp_path
     ) -> None:
-        # §2 probe row: Lance defaults made "cafe naive" match
-        # "café naïve". With ascii_folding=False the accented-vs-folded
-        # pair must NOT cross-match on the Lance side.
+        # Positive twin of the old no-folding probe (reviewer-corrected
+        # 2026-12-19): FTS5's unicode61 folds diacritics by default
+        # (remove_diacritics=1), so parity means the Lance adapter folds
+        # too — accented-vs-unaccented pairs MUST cross-match.
         docs = [("m1", "proj-x", "t1", "Le café naïve est ouvert toute la journée")]
         pair = _build_pair(tmp_path, docs)
         try:
-            assert pair.search("cafe") == [], "folding must stay off"
-            assert pair.search("naive") == [], "folding must stay off"
+            assert [h.memory_id for h in pair.search("cafe")] == ["m1"]
+            assert [h.memory_id for h in pair.search("naive")] == ["m1"]
             assert [h.memory_id for h in pair.search("café")] == ["m1"]
             assert [h.memory_id for h in pair.search("naïve")] == ["m1"]
         finally:
             pair.close()
-            # Measured divergence, not hidden: FTS5's unicode61 folds
-            # diacritics by default (remove_diacritics=1), so the FTS5
-            # leg DOES cross-match.  This is why the overlap number is
-            # not 100% (plan §3.2: token-boundary equality is not
-            # asserted; L2 measures it).
+            # FTS5 side: same cross-match, same membership — the folding
+            # axis is at parity, not a divergence (measured overlap row
+            # "cafe" → 1.000, plan §3.2 reviewer-corrected).
             db_path = str(tmp_path / "mem.db")
             fts5 = FTS5Index(db_path)
             try:
@@ -626,9 +628,10 @@ class TestEmptyIndex:
 
 # Committed fixture corpus: real small texts — code snippets, questions,
 # mixed case, accents, punctuation, identifier-heavy strings.  Deliberately
-# NOT random tokens.  The accented pair and the identifier query carry the
-# measured tokenizer divergences (folding, token boundaries) so the report
-# shows them instead of hiding them.
+# NOT random tokens.  The identifier query carries the one remaining
+# measured tokenizer divergence (token boundaries) so the report shows it
+# instead of hiding it; the accented pair is at parity since the folding
+# flip (ascii_folding=True, reviewer-corrected 2026-12-19).
 OVERLAP_DOCS: list[tuple[str, str, str, str]] = [
     ("d01", "proj-x", "t1", "The API key is stored in the environment file"),
     ("d02", "proj-x", "t1", "Rotate your API keys regularly and audit access"),
@@ -650,7 +653,7 @@ OVERLAP_QUERIES: list[tuple[str, Scope | None]] = [
     ("authenticate hmac", None),
     ("how do I authenticate with oauth2 tokens?", None),
     ("café", None),
-    ("cafe", None),  # folding divergence: FTS5 cross-matches, Lance must not
+    ("cafe", None),  # folding parity: both legs fold diacritics → same set
     ("running", None),
     ("runs", None),
     ("user_123@example.com", None),  # token-boundary divergence probe
@@ -662,10 +665,10 @@ OVERLAP_QUERIES: list[tuple[str, Scope | None]] = [
 OVERLAP_K = 5
 # Gate floor: the mean Jaccard overlap must stay high — a regression that
 # flips a tokenizer axis (stem/stop-words/folding) or the query grammar
-# drops it below this.  Measured 2026-12-20: mean 0.8750 (10/12 queries
-# at 1.000; the misses are the two documented divergences — FTS5
-# unicode61 folds diacritics ("cafe" → 0.0) and Lance splits
-# "user_123" at the query level (→ 0.5)).  Floor set with margin.
+# drops it below this.  Measured 2026-12-20 after the folding flip
+# (ascii_folding=True): mean 0.9583 (11/12 queries at 1.000; the one miss
+# is the remaining documented divergence — Lance splits "user_123" at the
+# query level → 0.5).  Folding OFF measured 0.8750.  Floor set with margin.
 OVERLAP_MIN_MEAN_JACCARD = 0.75
 
 
@@ -752,12 +755,7 @@ class TestFts5LanceOverlap:
     def test_overlap_rows_nonempty_and_stable(self, lance_installed, tmp_path) -> None:
         rows, _ = overlap_report(tmp_path)
         assert len(rows) == len(OVERLAP_QUERIES)
-        # Every query must produce at least one hit on BOTH legs except
-        # the documented folding divergence ("cafe": FTS5 cross-matches,
-        # the Lance leg correctly does not).
+        # Every query must produce at least one hit on BOTH legs.
         for row in rows:
-            if row.query == "cafe":
-                assert row.fts5_ids and not row.lance_ids
-            else:
-                assert row.fts5_ids, f"FTS5 returned nothing for {row.query!r}"
-                assert row.lance_ids, f"Lance returned nothing for {row.query!r}"
+            assert row.fts5_ids, f"FTS5 returned nothing for {row.query!r}"
+            assert row.lance_ids, f"Lance returned nothing for {row.query!r}"
