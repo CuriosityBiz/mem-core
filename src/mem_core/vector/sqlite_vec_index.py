@@ -189,8 +189,6 @@ class SqliteVecIndex(VectorIndex):
         self._last_data_version = int(
             self._conn.execute("PRAGMA data_version").fetchone()[0]
         )
-        self._last_memory_count: int = 0
-        self._last_vec_count: int = 0
         # Lance side: file-backed only.  synchronize=False here — this
         # adapter's synchronize() orchestrates the Lance reconcile +
         # vec0 derivation as one sequence (and the factory calls it).
@@ -333,14 +331,8 @@ class SqliteVecIndex(VectorIndex):
                     expected,
                 )
                 self._scope_cols_available = True
-            # Update staleness markers after a successful reconcile.
+            # Update the staleness marker after a successful reconcile.
             self._last_data_version = current_data_version
-            self._last_memory_count = int(
-                self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-            )
-            self._last_vec_count = int(
-                self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0]
-            )
             self._conn.commit()
         except Exception:
             self._conn.rollback()

@@ -35,9 +35,11 @@ only, not a gate.
    :meth:`RelationalStore.update_embedding_model` (metadata) committed
    atomically.  The vector-first order keeps the model id from ever
    running ahead of the stored vector (plan §10.4).
-6b. Heal pass (plan §10.4): rows already at the new model id whose
-   vector is MISSING from the table (a crash between the model-id update
-   and the index write) are re-embedded from their intact content.
+6b. Heal pass (plan §10.4): EVERY row already at the new model id is
+   re-embedded from its intact content — a converted row's stored
+   vector cannot be proven to be the active model's output (Lance
+   records no per-vector model provenance), so vectors left stale by a
+   pre-L5b interrupted run are repaired alongside missing ones.
 7. Progress callback invoked per batch (index, total).
 8. Smoke-eval hook invoked with new model id (pass-through).
 
@@ -54,7 +56,7 @@ A narrow local protocol satisfied by
 :class:`~mem_core.vector.lancedb_index.LanceDBIndex`: the vector writes
 (``index_memory``), the dimension-transition rebuild (``recreate_for_dim``),
 the stored-dim probe (``stored_dim`` — the table schema is the dim record
-now), and the heal probe (``vector_ids``).
+now), and the vector-id reader (``vector_ids``).
 
 No LLM in write path · verbatim text is source of truth · offline by
 default.
@@ -89,10 +91,10 @@ class ReEmbedResult:
         new_model_id: The model id of the new provider.
         dim_changed: Whether the embedding dimension changed
             (old dim ≠ new provider dim).
-        healed: Number of rows the heal pass re-embedded — rows already
-            at the new model id whose vector was missing from the table
-            (crash between the model-id update and the index write,
-            plan §10.4).  Not counted in :attr:`reembedded`.
+        healed: Number of rows the heal pass re-embedded — every row
+            already at the new model id (a converted row's stored vector
+            cannot be proven to be the active model's output, plan
+            §10.4).  Not counted in :attr:`reembedded`.
     """
 
     reembedded: int
@@ -155,8 +157,10 @@ class VectorReindexer(typing.Protocol):
     async def vector_ids(self) -> set[str]:
         """Return the memory ids that currently carry a vector.
 
-        The heal pass (plan §10.4) re-embeds rows whose model id already
-        advanced but whose vector is missing from the store.
+        Diagnostic reader.  The heal pass (plan §10.4) no longer probes
+        it: under single-copy embeddings a converted row's stored vector
+        cannot be proven to be the active model's output, so the heal
+        re-embeds every converted row.
         """
         ...
 
@@ -180,8 +184,9 @@ async def run(
     Loads all memories, validates model consistency, optionally rebuilds
     the vector store for a dimension change, then batch-embeds all texts
     and writes vectors one memory at a time.  Rows already converted by
-    an interrupted run but missing their vector are re-embedded by the
-    heal pass (Step 6b), so the vector store matches the store.
+    an interrupted run are re-embedded by the heal pass (Step 6b) —
+    their stored vectors cannot be proven to be the active model's
+    output — so the vector store matches the store.
 
     Content, hashes, provenance, and non-embedding fields are untouched.
 
@@ -256,10 +261,11 @@ async def run(
 
     # Filter to rows still at the OLD model (resume semantics) and keep
     # the already-converted rows separately: their model id advanced, but
-    # the crash may have left their vector missing from the table (the
-    # commit→index window) or emptied it (a dimension change recreated
-    # the vector store via ``recreate_for_dim``) — the heal pass
-    # (Step 6b) re-embeds exactly those rows.
+    # the crash may have left their vector missing from the table, emptied
+    # it (a dimension change recreated the vector store via
+    # ``recreate_for_dim``), or — under the pre-L5b ordering that
+    # committed metadata BEFORE the vector — left a STALE vector in
+    # place.  The heal pass (Step 6b) re-embeds exactly those rows.
     converged: list[Memory] = []
     if len(model_ids) == 2:
         converged = [m for m in memories if m.embedding_model_id == new_model_id]
@@ -327,21 +333,23 @@ async def run(
 
     # -- Step 6b: Heal rows already converted by an interrupted run -------
     # These rows were committed by a previous run of this provider (their
-    # model id advanced), but the vector may still be missing from the
-    # table (a lost table, or a crash in a flow that committed the
-    # model id before the vector write): under single-copy embeddings
-    # (plan §10.4) there is no store BLOB to re-index from — the heal
-    # rule is "rows whose vector is missing from the table are
-    # re-embedded".  The normal batch order (vector first, model id
-    # second) makes this rare by construction; the heal pass is the
-    # safety net.  Content is intact, so re-embedding them is
-    # deterministic under the same provider.  The heal count is reported
-    # separately (not part of ``reembedded``, which counts the batch
-    # pass).
+    # model id advanced).  EVERY converted row is re-embedded: its stored
+    # vector cannot be proven to be the active model's output.  Lance
+    # records no per-vector model provenance, and LanceDB cannot update
+    # table metadata in place (see
+    # ``lancedb_index.LanceDBIndex._update_fingerprint_meta``), so a
+    # vector left STALE by a pre-L5b interrupted run — the old ordering
+    # committed the model id BEFORE the vector write, so a crash there
+    # kept the previous era's vector under an advanced model id — is
+    # indistinguishable from a fresh one by metadata alone.  Re-embedding
+    # the whole converted set subsumes the vector-missing case (a lost
+    # table, or one emptied by ``recreate_for_dim``) and repairs stale
+    # rows.  Content is intact, so re-embedding is deterministic under
+    # the same provider.  The heal count is reported separately (not part
+    # of ``reembedded``, which counts the batch pass).
     healed = 0
     if vec_index is not None and converged:
-        present = await vec_index.vector_ids()
-        heal_targets = [m for m in converged if m.memory_id not in present]
+        heal_targets = list(converged)
         step = batch_size if batch_size is not None else len(heal_targets) or 1
         for start in range(0, len(heal_targets), step):
             batch = heal_targets[start : start + step]

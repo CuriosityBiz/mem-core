@@ -15,8 +15,9 @@ Verifies:
 7. **Empty store** — returns ``ReEmbedResult`` with 0 reembedded.
 8. **Batch-size parameter** — respects batch boundaries.
 9. **Vector index consistency** — vector search works after re-embed.
-10. **Heal pass** (plan §10.4) — converted rows whose vector is missing
-    from the table are re-embedded from their intact content.
+10. **Heal pass** (plan §10.4) — every converted row is re-embedded
+    (missing AND stale vectors: a converted row's vector cannot be
+    proven to be the active model's output).
 
 Deterministic fixtures only (fixed fake embeddings, never real model).
 Coverage target >= 80%.
@@ -697,13 +698,16 @@ class TestVecIndexConsistency:
 
 
 class TestHealPass:
-    """Converted rows whose vector is missing are re-embedded.
+    """Every converted row is re-embedded — missing AND stale vectors.
 
     Under single-copy embeddings there is no store blob to re-index
-    from — the heal rule is "rows whose vector is missing from the
-    table are re-embedded from their intact content".  The normal batch
-    order (vector first, model id second) makes the window rare; this
-    test pins the safety net directly.
+    from, and a converted row's stored vector cannot be proven to be
+    the active model's output (Lance records no per-vector model
+    provenance) — so the heal rule re-embeds every converted row:
+    missing vectors (lost table, crash window) AND stale ones (the
+    pre-L5b ordering committed metadata BEFORE the vector write, so a
+    crash there kept the previous era's vector under an advanced model
+    id).  These tests pin the safety net directly.
     """
 
     def test_heal_reembeds_converted_rows_with_missing_vectors(self) -> None:
@@ -740,6 +744,48 @@ class TestHealPass:
             assert _vec0_embedding_blob(vec_idx, mid) == _serialize_float32(
                 vectors[mid]
             ), f"vec0 out of sync with the Lance table for {mid}"
+
+    def test_heal_repairs_stale_vector_row(self) -> None:
+        """A converted row whose stored vector is STALE is re-embedded.
+
+        Reviewer cleanup (L5b): the pre-L5b ordering committed the
+        model id BEFORE the vector write, so a crash there could leave
+        a converted row whose vector is from the previous era.  Metadata
+        cannot tell that vector apart from a fresh one (Lance records no
+        per-vector model provenance), so the heal pass re-embeds every
+        converted row — this test pins the stale case, which the old
+        "missing vector only" rule skipped.
+        """
+        dim = 32
+        store, vec_idx, memory_ids, contents = _make_fixture_store(dim=dim)
+        offset_provider = OffsetFakeEmbedder(dim=dim)
+
+        victim = memory_ids[0]
+        # Pre-L5b crash state: the model id advanced, but the vector
+        # write was lost — the table still carries the row's ingest-era
+        # (old model) vector.
+        asyncio.run(store.update_embedding_model(victim, "fake-offset-0.1"))
+        stale_vector = _lance_vectors(vec_idx)[victim]
+
+        result = asyncio.run(run(store, vec_idx, offset_provider))
+
+        # The batch pass re-embedded the 9 rows still at the old model;
+        # the heal pass re-embedded the stale converted row.
+        assert result.reembedded == 9
+        assert result.healed == 1
+
+        # The victim's vector is now the ACTIVE provider's output —
+        # L2-normalized float32 — not the stale ingest-era one.
+        vectors = _lance_vectors(vec_idx)
+        healed = vectors[victim]
+        assert healed != stale_vector
+        raw = asyncio.run(offset_provider.embed([contents[0]]))[0]
+        norm = sum(v * v for v in raw) ** 0.5
+        expected = [v / norm for v in raw]
+        assert healed == pytest.approx(expected, rel=1e-6)
+
+        # The vec0 mirror stayed in sync with the healed row.
+        assert _vec0_embedding_blob(vec_idx, victim) == _serialize_float32(healed)
 
 
 # ---------------------------------------------------------------------------
@@ -823,7 +869,7 @@ class TestReembedAtomicity:
     a crash in the commit rolls the model id back.  The vector table may
     hold writes from a crashed batch, but the model-id guard decides
     what the next run re-embeds, and the heal pass (Step 6b) is the
-    safety net for converted rows missing their vector.
+    safety net that re-embeds every converted row (missing or stale).
     """
 
     def test_crash_mid_batch_no_dim_mixed_state(self) -> None:
@@ -933,9 +979,10 @@ class TestReembedAtomicity:
         not).  A second run sees two model ids in the store, filters to
         only rows at the OLD model, and completes — all memories end up
         at the new model id, and the vector table carries every row:
-        fresh rows are re-embedded and written, rows already at the new
-        model id keep their vectors.  Asserted per memory (vec0 mirror
-        matches the Lance table byte-for-byte), plus the full row sets.
+        fresh rows are re-embedded by the batch pass and the converted
+        rows by the heal pass (their vectors are re-verified, not
+        trusted).  Asserted per memory (vec0 mirror matches the Lance
+        table byte-for-byte), plus the full row sets.
         """
         import unittest.mock
 
@@ -978,12 +1025,12 @@ class TestReembedAtomicity:
         # --- Second run: resume semantics converge -----------------
         result = asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
 
-        # Only the still-old rows (3-9) were re-embedded; batch 1's rows
-        # count as already-converted, and every converted row has its
-        # vector (batch 1 wrote it; batch 2's vectors were written too —
-        # the commit is what rolled back) → nothing to heal.
+        # Only the still-old rows (3-9) were re-embedded by the batch
+        # pass; the 3 converted rows (batch 1) are re-embedded by the
+        # heal pass — their vectors cannot be proven to be the active
+        # model's output (stale-vector repair, reviewer cleanup).
         assert result.reembedded == 7
-        assert result.healed == 0
+        assert result.healed == 3
 
         # All memories now at the new model id.
         for mid in memory_ids:
@@ -1051,11 +1098,11 @@ class TestReembedAtomicity:
         # --- Resume re-embeds the remainder --------------------------
         result = asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
 
-        # Rows 3-9 are still at the old model and get re-embedded; the
-        # committed rows 0-2 are already converted WITH their vectors →
-        # nothing to heal.
+        # Rows 3-9 are still at the old model and get re-embedded by the
+        # batch pass; the committed rows 0-2 are re-embedded by the heal
+        # pass (converted rows are never trusted — stale-vector repair).
         assert result.reembedded == 7
-        assert result.healed == 0
+        assert result.healed == 3
 
         for mid in memory_ids:
             found = asyncio.run(store.find_memory(mid))
