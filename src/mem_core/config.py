@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Pydantic models
@@ -135,6 +135,21 @@ class VectorIndexConfig(BaseModel):
     )
 
 
+class LexicalIndexConfig(BaseModel):
+    """Startup selection for the derived lexical index.
+
+    SQLite FTS5 remains the shipped default.  ``"lancedb"`` selects the
+    LanceDB native-FTS adapter (plan 2026-12-19, L3), which reads the
+    SAME Lance table that carries the vector leg — so selecting it
+    requires ``vector_index.backend: "lancedb"`` (validated on
+    :class:`Settings`; the two legs share one table, plan §1.1).
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    backend: Literal["fts5", "lancedb"] = "fts5"
+
+
 class Settings(BaseModel):
     """Top-level configuration for mem_core.
 
@@ -150,6 +165,8 @@ class Settings(BaseModel):
         fusion: Fusion policy (RRF constant, etc.).
         retrieval: Retrieval defaults (k, etc.).
         vector_index: Startup vector engine and optional local LanceDB location.
+        lexical_index: Startup lexical engine (``fts5`` default, ``lancedb``
+            opt-in; Lance lexical requires Lance vector — shared table).
         window_policy: Window policy for document chunking —
             ``"full"``, ``"dual"``, or ``"split"``.
         chunk_cap: Maximum token count per chunk (tiktoken counting).
@@ -174,10 +191,30 @@ class Settings(BaseModel):
     fusion: FusionConfig
     retrieval: RetrievalConfig
     vector_index: VectorIndexConfig = Field(default_factory=VectorIndexConfig)
+    lexical_index: LexicalIndexConfig = Field(default_factory=LexicalIndexConfig)
     window_policy: str = Field(pattern=r"^(full|dual|split)$")
     chunk_cap: int = Field(default=8192, ge=1)
     source_topics: dict[str, str]
     default_topic: str
+
+    @model_validator(mode="after")
+    def _check_lexical_lance_shares_vector_table(self) -> Settings:
+        """Lance lexical reads the shared Lance table (plan 2026-12-19 §1.1).
+
+        Both retrieval legs live in one Lance table, so Lance lexical over
+        a non-Lance vector store would have no table to read — a typed
+        config error beats a runtime surprise.
+        """
+        if (
+            self.lexical_index.backend == "lancedb"
+            and self.vector_index.backend != "lancedb"
+        ):
+            raise ValueError(
+                "lexical_index.backend='lancedb' requires "
+                "vector_index.backend='lancedb' — both retrieval legs "
+                "share one Lance table (plan 2026-12-19 §1.1)"
+            )
+        return self
 
     # ------------------------------------------------------------------
     # Accessors

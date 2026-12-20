@@ -11,6 +11,7 @@ calls into mem-core exclusively through this functional API.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mem_core.config import get_settings
 from mem_core.embedding.factory import build_embedding_provider
@@ -21,6 +22,9 @@ from mem_core.storage.relational_store import RelationalStore
 from mem_core.vector.factory import build_vector_index
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
+if TYPE_CHECKING:
+    from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+
 try:
     from mem_core.vector.lancedb_index import LanceDBIndex
 except ImportError:  # pragma: no cover
@@ -30,13 +34,23 @@ except ImportError:  # pragma: no cover
 def build_store(
     db_path: str | Path,
     dim: int,
-) -> tuple[RelationalStore, SqliteVecIndex | LanceDBIndex, FTS5Index]:
+) -> tuple[
+    RelationalStore,
+    SqliteVecIndex | LanceDBIndex,
+    FTS5Index | LanceLexicalIndex,
+]:
     """Build a fully-wired RelationalStore with vector + lexical indexes.
 
     Creates the store first (applies migrations) then the indexes so
     that FTS5 triggers can reference tables that already exist.
     After construction, the indexes are attached to the store so that
     ``search_vectors``/``search_lexical`` delegate correctly.
+
+    The lexical adapter follows ``lexical_index.backend`` (plan
+    2026-12-19, L3): the shipped default ``"fts5"`` constructs exactly
+    what this function built before the key existed; ``"lancedb"``
+    reuses the SAME Lance table the vector adapter opened (see
+    :func:`_build_lexical_index`).
 
     Args:
         db_path: Path to the SQLite database file.
@@ -53,7 +67,7 @@ def build_store(
         store.close()
         raise
     try:
-        lex_idx = FTS5Index(path_str)
+        lex_idx = _build_lexical_index(path_str, vec_idx)
     except Exception:
         vec_idx.close()
         store.close()
@@ -61,6 +75,50 @@ def build_store(
     store._vector_index = vec_idx
     store._lexical_index = lex_idx
     return store, vec_idx, lex_idx
+
+
+def _build_lexical_index(
+    path_str: str,
+    vec_idx: SqliteVecIndex | LanceDBIndex,
+) -> FTS5Index | LanceLexicalIndex:
+    """Build the configured lexical adapter (plan 2026-12-19, L3).
+
+    ``lexical_index.backend`` selects the engine.  The shipped default
+    ``"fts5"`` constructs exactly what :func:`build_store` constructed
+    before the key existed — ``FTS5Index(path_str)`` at the same point
+    of the construction sequence (zero drift: same objects, same
+    kwargs, same laziness).  ``"lancedb"`` builds the native-FTS
+    adapter over the SAME Lance table the vector adapter opened — one
+    table holds both legs (plan §1.1) — reading the resolved index
+    path and table name from the constructed vector adapter, and
+    registers the FTS-index recreate hook so an overwrite republish
+    rebuilds it (plan §3.4).
+
+    Lance lexical requires Lance vector; the cross-check lives in
+    :class:`~mem_core.config.Settings` (typed config error), so the
+    vector adapter reaching this point with the lexical backend set to
+    ``"lancedb"`` is always a LanceDBIndex.
+
+    Raises:
+        LexicalBackendUnavailableError: Lance lexical selected but the
+            optional ``lancedb`` extra is missing (raised by the adapter).
+    """
+    if get_settings().lexical_index.backend != "lancedb":
+        return FTS5Index(path_str)
+
+    # Local imports keep the optional engine off the default import path
+    # (same laziness pattern as the vector factory); the isinstance gives
+    # mypy the narrowing against the real class.
+    from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+    from mem_core.vector.lancedb_index import LanceDBIndex
+
+    if not isinstance(vec_idx, LanceDBIndex):  # pragma: no cover
+        raise ValueError(
+            "lexical_index.backend='lancedb' requires a LanceDB vector index"
+        )
+    lex_idx = LanceLexicalIndex(vec_idx.index_path, table_name=vec_idx.table_name)
+    vec_idx.add_overwrite_hook(lex_idx.on_table_overwritten)
+    return lex_idx
 
 
 def build_provider(name: str) -> EmbeddingProvider:

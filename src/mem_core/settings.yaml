@@ -89,6 +89,17 @@ vector_index:
   store_cache_max: 8        # MCP process-level cache capacity (LRU by-replacement)
 
 # ---------------------------------------------------------------------------
+# Derived lexical index (selected once when the application starts)
+# ---------------------------------------------------------------------------
+# FTS5 is the shipped default.  "lancedb" selects the LanceDB native-FTS
+# adapter (plan 2026-12-19 L3), which reads the SAME Lance table as the
+# vector leg — so it requires vector_index.backend: "lancedb" (validated
+# at config load).  Install the optional `lancedb` extra before selecting
+# lancedb; missing extras fail explicitly.
+lexical_index:
+  backend: "fts5"           # "fts5" (default) | "lancedb" (opt in)
+
+# ---------------------------------------------------------------------------
 # Fusion policy
 # ---------------------------------------------------------------------------
 fusion:
