@@ -1666,21 +1666,21 @@ class TestBackendSwitch:
         monkeypatch.delenv("DYNACONF_VECTOR_INDEX__BACKEND", raising=False)
         monkeypatch.delenv("DYNACONF_LEXICAL_INDEX__BACKEND", raising=False)
         reload_settings()
-        # The shipped default is LanceDB for both legs (plan §5 L5).
-        assert get_settings().vector_index.backend == "lancedb"
-        assert get_settings().lexical_index.backend == "lancedb"
+        # The shipped default is sqlite_vec + fts5 for both legs (plan §11).
+        assert get_settings().vector_index.backend == "sqlite_vec"
+        assert get_settings().lexical_index.backend == "fts5"
 
-        # Override to the rollback pair; both legs move together and the env
+        # Override to the Lance opt-in; both legs move together and the env
         # is restored on exit (Lance lexical requires Lance vector, §1.1).
-        with runner_mod._backend_override("sqlite"):
-            assert os.environ["DYNACONF_VECTOR_INDEX__BACKEND"] == "sqlite_vec"
-            assert os.environ["DYNACONF_LEXICAL_INDEX__BACKEND"] == "fts5"
-            assert get_settings().vector_index.backend == "sqlite_vec"
-            assert get_settings().lexical_index.backend == "fts5"
+        with runner_mod._backend_override("lancedb"):
+            assert os.environ["DYNACONF_VECTOR_INDEX__BACKEND"] == "lancedb"
+            assert os.environ["DYNACONF_LEXICAL_INDEX__BACKEND"] == "lancedb"
+            assert get_settings().vector_index.backend == "lancedb"
+            assert get_settings().lexical_index.backend == "lancedb"
 
         assert "DYNACONF_VECTOR_INDEX__BACKEND" not in os.environ
-        assert get_settings().vector_index.backend == "lancedb"
-        assert get_settings().lexical_index.backend == "lancedb"
+        assert get_settings().vector_index.backend == "sqlite_vec"
+        assert get_settings().lexical_index.backend == "fts5"
 
     def test_core_variant_runs_under_sqlite_backend(
         self,
@@ -1689,7 +1689,7 @@ class TestBackendSwitch:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Default backend: the core-variant flow is unchanged (exit 0)."""
+        """Default backend: the core-variant flow runs the shipped default (exit 0)."""
         import eval.run_eval as runner_mod
 
         monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")

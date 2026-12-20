@@ -83,13 +83,16 @@ def test_selected_missing_extra_fails_without_fallback(
 def test_default_missing_extra_fails_without_fallback(
     canonical: tuple[Path, RelationalStore], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The shipped default (Lance, not overridden) also reports the remedy.
+    """The shipped default (sqlite_vec, not overridden) also reports the remedy.
 
-    plan §5 L5: LanceDB is the default for both legs, so a fresh install
-    without the extra must fail with the explicit mem-core[lancedb] error
-    on the DEFAULT path — no silent fallback to sqlite-vec.  Same contract
-    as :func:`test_selected_missing_extra_fails_without_fallback` (precedent),
-    but with no ``config=`` override: the bundled default supplies Lance.
+    Plan §11 (2026-12-20): the default engines are sqlite_vec + fts5, but
+    single-copy embeddings (§10, L5b) store the vectors in the Lance table
+    and the vec0 mirror DERIVES from it — so a fresh install without the
+    extra must fail with the explicit mem-core[lancedb] error on the
+    DEFAULT path too: no silent fallback, no vector-less success.  Same
+    contract as :func:`test_selected_missing_extra_fails_without_fallback`
+    (precedent), but with no ``config=`` override: the bundled default
+    supplies the sqlite_vec engine.
     """
     path, _ = canonical
     # Ensure the bundled default (not an override) is what build_vector_index reads.
@@ -97,7 +100,7 @@ def test_default_missing_extra_fails_without_fallback(
         if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
             monkeypatch.delenv(name)
     monkeypatch.setattr(config, "_settings", None)  # force bundled-default reload
-    assert config.get_settings().vector_index.backend == "lancedb"
+    assert config.get_settings().vector_index.backend == "sqlite_vec"
     original_import = builtins.__import__
 
     def blocked(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -107,7 +110,7 @@ def test_default_missing_extra_fails_without_fallback(
 
     monkeypatch.setattr(builtins, "__import__", blocked)
     with pytest.raises(VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"):
-        build_vector_index(path, dim=2)  # no config override -> default lancedb
+        build_vector_index(path, dim=2)  # no config override -> default sqlite_vec
     assert not Path(f"{path}.lancedb").exists()
 
 

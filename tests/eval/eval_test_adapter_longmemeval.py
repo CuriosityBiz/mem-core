@@ -32,9 +32,12 @@ _DIM = 384
 def lance_installed() -> None:
     """Skip without the lancedb extra; hard-fail in the required-extra job.
 
-    The shipped default retrieval backend is now LanceDB (plan 2026-12-19
-    §5 L5), so tests that build a store through the shipped default need the
-    real engine (house pattern: tests/mem_core/vector, test_wiring.py).
+    The default engines are sqlite_vec + fts5 (plan §11, 2026-12-20), but
+    single-copy embeddings (plan §10) make the shared Lance table the
+    vector store of record under BOTH engine choices — the default store
+    build derives its vectors from Lance — so tests that build a store
+    through the shipped default need the real engine (house pattern:
+    tests/mem_core/vector, test_wiring.py).
     """
     import importlib.util
     import os
@@ -42,7 +45,7 @@ def lance_installed() -> None:
     if importlib.util.find_spec("lancedb") is None:
         if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
             pytest.fail("LanceDB is required by this test job")
-        pytest.skip("Install the lancedb extra to exercise the default backend")
+        pytest.skip("Install the lancedb extra to exercise the default build path")
 
 
 # ---------------------------------------------------------------------------
@@ -385,21 +388,26 @@ class TestWriteFiles:
 class TestOpenLmesStoreBackend:
     """open_lmes_store routes through build_store — backend from config/env."""
 
-    def test_default_backends_are_lancedb(
+    def test_default_backends_are_sqlite(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Shipped defaults construct both legs on the one Lance table (L5)."""
+        """Shipped defaults construct the sqlite-vec + FTS5 legs (plan §11).
+
+        Single-copy embeddings (plan §10) are untouched by the flip: the
+        vec0 mirror derives from the shared Lance table, so the default
+        build still needs the extra (skip contract above).
+        """
         import importlib.util
         import os
 
         if importlib.util.find_spec("lancedb") is None:
             if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
                 pytest.fail("LanceDB is required by this test job")
-            pytest.skip("Install the lancedb extra to exercise the real engine")
+            pytest.skip("Install the lancedb extra to exercise the default build path")
 
         from mem_core import config
-        from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
-        from mem_core.vector.lancedb_index import LanceDBIndex
+        from mem_core.lexical.fts5_index import FTS5Index
+        from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
         for name in list(os.environ):
             if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
@@ -408,8 +416,8 @@ class TestOpenLmesStoreBackend:
 
         store, vec, lex = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
         try:
-            assert isinstance(vec, LanceDBIndex)
-            assert isinstance(lex, LanceLexicalIndex)
+            assert isinstance(vec, SqliteVecIndex)
+            assert isinstance(lex, FTS5Index)
             mem = _sync_call(store.find_memory, chunk_id("s1"))
             assert mem is None  # wired, empty, searchable
         finally:
