@@ -83,7 +83,7 @@ class LanceDBIndex(VectorIndex):
 
     Under single-copy embeddings (plan 2026-12-19 §10, L5b) this table is
     the ONLY copy of the stored vectors: SQLite keeps no embedding BLOBs,
-    and rollback backends derive their vectors from here.
+    and the default sqlite_vec engine derives its vec0 mirror from here.
 
     Args:
         db_path: Existing canonical SQLite database; must be file-backed.
@@ -834,9 +834,10 @@ def iter_lance_vectors(
 ) -> tuple[int, list[tuple[str, str, str, list[float]]]]:
     """Read ``(dim, rows)`` from the shared Lance table one canonical db owns.
 
-    The single-copy read path (plan 2026-12-19 §10.3): rollback backends
-    derive their vectors from the Lance table — never from SQLite (which
-    holds no embedding BLOBs since L5b).  Opens the SAME table
+    The single-copy read path (plan 2026-12-19 §10.3): the default
+    sqlite_vec engine derives its vec0 mirror from the Lance table —
+    never from SQLite (which holds no embedding BLOBs since L5b).
+    Opens the SAME table
     :class:`LanceDBIndex` owns, checks the canonical source key so a table
     from another database is refused, and reads
     ``memory_id, project, topic_id, vector`` once.

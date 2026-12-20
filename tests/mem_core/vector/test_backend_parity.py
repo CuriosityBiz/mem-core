@@ -6,7 +6,7 @@ ExactScanIndex's role — single-copy embeddings, plan §10 L5b).  Only the
 embedding inputs are synthetic; every vector database operation is real.
 
 Single-copy embeddings (plan §10, L5b): BOTH backends need the ``lancedb``
-extra — the sqlite_vec rollback derives its vec0 mirror from the shared
+extra — the sqlite_vec default engine derives its vec0 mirror from the shared
 Lance table (plan §10.3) — so every case in this module is Lance-gated.
 """
 
@@ -50,9 +50,9 @@ def _require_lance() -> None:
 def backend(request: pytest.FixtureRequest) -> str:
     """Run each storage-independent behavior against both selected engines.
 
-    Single-copy embeddings (plan §10.3): the sqlite_vec rollback derives
-    its vectors from the shared Lance table, so BOTH backends require the
-    extra — the gate applies to every case.
+    Single-copy embeddings (plan §10.3): the sqlite_vec default engine
+    derives its vectors from the shared Lance table, so BOTH backends
+    require the extra — the gate applies to every case.
     """
     _require_lance()
     return str(request.param)

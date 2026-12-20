@@ -117,13 +117,13 @@ def test_default_missing_extra_fails_without_fallback(
 def test_rollback_without_extra_requires_lancedb_too(
     canonical: tuple[Path, RelationalStore], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The sqlite_vec+fts5 ROLLBACK also needs the extra — typed error.
+    """The sqlite_vec+fts5 default engines need the extra — typed error.
 
     PR #21 review flagged the untested composed path: sqlite_vec+fts5
     selected while the lance extra is ABSENT.  Resolved per code reality
-    (plan §10.3, L5b): the rollback does NOT degrade gracefully — its
-    vec0 mirror DERIVES from the shared Lance table, so a file-backed
-    SqliteVecIndex builds the Lance side, which raises
+    (plan §10.3, L5b): the default engines do NOT degrade gracefully —
+    their vec0 mirror DERIVES from the shared Lance table, so a
+    file-backed SqliteVecIndex builds the Lance side, which raises
     VectorBackendUnavailableError when the extra is missing.  This test
     pins that the typed error names the install that fixes it
     (``mem-core[lancedb]`` / ``uv sync --extra lancedb``) instead of
@@ -145,7 +145,7 @@ def test_rollback_without_extra_requires_lancedb_too(
         build_vector_index(path, dim=2, config=rollback)
     # The remedy must also state the uv extra form (the documented install).
     assert "uv sync --extra lancedb" in str(excinfo.value)
-    # Same contract constructing the rollback adapter directly.
+    # Same contract constructing the default-engine adapter directly.
     with pytest.raises(VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"):
         from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 

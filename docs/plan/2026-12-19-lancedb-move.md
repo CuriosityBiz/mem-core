@@ -28,7 +28,7 @@ The `memory_id` stays `sha256(content)` and is the join key in the Lance table (
 - Moving canonical storage to Lance. The palaces plan's risk row already assumes the canonical store stays SQLite (`2026-12-13-palaces.md:474`); issue #15's "full integration" is **not** this plan.
 - Changing ranking semantics: RRF constant, per-leg k = 2×top-k (`search.py:121`), tie-breaks.
 - Reranking, dedup collapsing, or any recall change (each needs its own evaluation run, `2026-12-13-palaces.md:456`).
-- Removing sqlite-vec or FTS5 code in this phase; they stay as the rollback path (§6, segment L6 only retires the *default*).
+- Removing sqlite-vec or FTS5 code — ever. They are the **permanent default engines** (owner decision 2026-12-20; §11 reverted L5's default flip), and Lance is the opt-in retrieval option over the same single-copy Lance table (§10.3, §11).
 - Upgrading the lancedb pin. The plan is verified against **0.42.1**, the pinned version (`pyproject.toml:21`).
 
 ## 2. Verified against the installed 0.42.1 API
@@ -161,7 +161,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 **L5 Default flip and deprecation notes** *(conditional: L4 within band)*
 **Files:** `src/mem_core/settings.yaml` (defaults to `lancedb` for both legs), `README.md` (install: the `lancedb` extra becomes required for the default; `uv sync --extra lancedb`).
 **Verify:** fresh install without the extra fails with the existing explicit missing-dependency error (`test_lancedb_recovery.py:64`), and selecting `sqlite_vec`/`fts5` explicitly restores the old default; a `--db` created under the old default opens and reconciles under the new one without a model call.
-**Notes:** sqlite-vec and FTS5 are **not removed** here; they are the rollback path.
+**Notes:** sqlite-vec and FTS5 are **not removed** here; they are the rollback path. *(Superseded by owner decision 2026-12-20, §11: this segment's flip — and the deprecation framing in its title — never stood; sqlite-vec and FTS5 are the permanent default engines.)*
 
 **L6 Documentation** *(depends: L5 or on the decision to stop at opt-in)*
 **Files:** `docs/design.md`, `docs/stack.md` (README touched in L5).
@@ -197,7 +197,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 
 1. **Acceptable quality band for the flip (decides L5).** Should Lance FTS be allowed to change hybrid recall@3 / MRR at all, or must L4 land inside the bootstrap CI of baseline B (`RESULTS.md:367`)? If "no change at all", the flip is likely blocked: the tokenizers differ in principle (§3.2) and only the measurement tells by how much.
 2. **Scope of the move.** Is the goal "LanceDB is the default for a normal install" (L5, makes the ~83 MB extra a default dependency) or "LanceDB is a complete, equal alternative behind one config line" (stop after L4, keep SQLite defaults)?
-3. **Drop sqlite-vec/FTS5 later?** This plan keeps them as the rollback path. Retiring them is a separate phase with its own migration and is not proposed here.
+3. **Drop sqlite-vec/FTS5 later?** — **CLOSED (owner decision 2026-12-20): NO retirement, ever.** As originally posed, the question framed retirement as a possible later phase; the owner ruled that the sqlite engines are the permanent default engines and Lance the opt-in retrieval option (§11). No retirement phase exists and none will be proposed.
 4. **ANN.** Agree that flat exact stays the default and ANN is a quality-gated opt-in? If you want ANN on by default, L4 must first add a real-embedding recall bench (the existing ANN numbers are random-vector, `RESULTS.md:427-428`).
 5. **tantivy row in stack.md** — remove it, since 0.42.1 FTS is native and `use_tantivy=True` raises?
 
@@ -238,6 +238,8 @@ This is deterministic only under the same model id and engine: `openai_provider.
 
 ### 10.3 Rollback backends (sqlite-vec kept through L5)
 
+**Status note (owner decision 2026-12-20, §11):** the "rollback backends" label in this section — and in the §10.5 risk row that cites it — is historical. sqlite-vec and FTS5 are the permanent default engines, never a temporary rollback. The mechanics below stand unchanged: sqlite_vec DERIVES its vec0 mirror from the shared Lance table.
+
 `SqliteVecIndex` today sources vec0 from `memories.embedding` in three places: the reconcile `synchronize` (`sqlite_vec_index.py:186-262`, blob read `:223-225`), `index_memory` (`:413-500`), and `rebuild_for_scope` (`:543-575`, `INSERT … SELECT … embedding FROM memories`). `ExactScanIndex` scores `memories.embedding` directly in SQL (`exact_scan_index.py:196-238`). All three become invalid when the column is gone. The amendment keeps them usable by making them **read vectors from the Lance table**:
 
 - New internal reader: `iter_lance_vectors(db_path) -> (dim, rows[(memory_id, project, topic_id, vector_bytes)])`. It opens the same table `LanceDBIndex` owns (`lancedb._db.open_table`, table name default `memories` at `lancedb_index.py:97`), checks `_SOURCE_KEY` (`lancedb_index.py:237`) so a table from another db is refused, and reads `memory_id, project, topic_id, vector` once.
@@ -274,7 +276,7 @@ Options: fold into L5 (the default flip) or add a separate segment after L5.
 | **Non-deterministic rebuild across engines** (`openai_provider.py:153`, `stack.md:146`) | Record engine beside model id in table metadata; rebuild uses the same engine or logs the change. |
 | **Lance schema/version drift.** Fixed-width `vector` schema is dim-specific (`lancedb_index.py:253-256`); a table written by a future version with extra columns must still open. `_SOURCE_KEY` check (`:237`) guards cross-db reuse, not version. | Add a `mem-core.schema_version` metadata key and a test "older table opens read-only and is upgraded, never silently overwritten". |
 | **Every SQLite-embedding read/write site must change** (list in §10.7); missing one raises `sqlite3.OperationalError: no such column` at runtime, not at import. | L5b gate: `grep -n "embedding" src/mem_core/storage` returns only `embedding_model_id`; full suite with and without `--extra lancedb`; `tests/mem_core/vector/test_backend_parity.py` and `test_reembed.py` rewritten for the Lance source. |
-| **Rollback backends depend on Lance** (§10.3) | `build_vector_index` raises the existing explicit missing-dependency error when `sqlite_vec` is selected without lancedb installed (`test_lancedb_recovery.py:64` pattern). |
+| **Rollback backends depend on Lance** (§10.3 — "rollback" label superseded by §11: the default engines themselves require Lance) | `build_vector_index` raises the existing explicit missing-dependency error when `sqlite_vec` is selected without lancedb installed (`test_lancedb_recovery.py:64` pattern). |
 | **Exchange interop.** NDJSON export with `with_vectors=True` (`exchange.py:541`) and import (`exchange.py:606-613`) are the cross-install path; with no blob, export must open Lance. | L5b adds an export round-trip test; import writes vectors into Lance through `index_memory`. |
 
 ### 10.6 Owner line: "LanceDB should be able to hold both the vectors and raw text" — it already does

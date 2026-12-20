@@ -219,12 +219,13 @@ class LexicalIndex(Protocol):
 class VectorIndex(Protocol):
     """Vector search index interface.
 
-    Landed backends (plan 2026-12-19 §5/§10): LanceDB is the shipped
-    default (flat search, optional IVF_PQ); ``sqlite_vec`` is the
-    rollback, and under single-copy embeddings its vec0 table DERIVES
-    from the shared Lance table — both backends therefore need the
-    ``lancedb`` extra.  The pre-L5 ``exact_scan`` fallback is RETIRED
-    (its scorer read the dropped embedding BLOB column).
+    Landed backends (plan 2026-12-19 §5/§10/§11): ``sqlite_vec`` is the
+    default engine (owner decision 2026-12-20), and under single-copy
+    embeddings its vec0 table DERIVES from the shared Lance table;
+    LanceDB (flat search, optional IVF_PQ) is the opt-in retrieval
+    backend — both therefore need the ``lancedb`` extra.  The pre-L5
+    ``exact_scan`` fallback is RETIRED (its scorer read the dropped
+    embedding BLOB column).
 
     Decoupled from the store so that alternative index backends
     can swap in.

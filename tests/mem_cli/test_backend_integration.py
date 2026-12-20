@@ -205,7 +205,8 @@ def test_sqlite_lance_sqlite_switch_retains_new_and_reembedded_memories(
         assert asyncio.run(reverted.indexed()) == 2
         # Single-copy embeddings (plan §10, L5b): the store carries no
         # vectors — read the re-embedded dim-6 vectors from the Lance table
-        # (the vector store of record the rollback backend derives from).
+        # (the vector store of record the default sqlite_vec engine
+        # derives from).
         dim, rows = iter_lance_vectors(path)
         assert dim == 6
         vec_by_id = {memory_id: vector for memory_id, _p, _t, vector in rows}

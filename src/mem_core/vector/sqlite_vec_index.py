@@ -5,8 +5,9 @@ sqlite-vec's vec0 extension (0.1.9).
 
 **Single-copy embeddings (plan 2026-12-19 §10, segment L5b):** SQLite
 holds NO embedding BLOBs any more — the Lance table is the vector store
-of record.  This adapter is the rollback backend, and its vec0 table is
-a DERIVED MIRROR of that Lance table:
+of record.  This adapter is the **default** vector engine (owner decision
+2026-12-20, plan §11), and its vec0 table is a DERIVED MIRROR of that
+Lance table:
 
 * ``index_memory`` double-writes: the vector goes to the Lance table
   first (via the composed :class:`~mem_core.vector.lancedb_index.
@@ -16,7 +17,7 @@ a DERIVED MIRROR of that Lance table:
   (:func:`~mem_core.vector.lancedb_index.iter_lance_vectors`) whenever
   the two differ — a corrupt or empty vec0 is reconciled back from
   Lance.  The canonical ``memories`` table is no longer a vector source.
-* Consequence (plan §10.3): the rollback path requires the ``lancedb``
+* Consequence (plan §10.3): the default engine requires the ``lancedb``
   extra — constructing this adapter on a file-backed database builds
   the Lance side, which raises the explicit
   :class:`~mem_core.vector.errors.VectorBackendUnavailableError` when
@@ -26,7 +27,7 @@ a DERIVED MIRROR of that Lance table:
 database, so an in-memory adapter has no Lance side.  It runs vec0-only
 (``index_memory`` writes vec0, ``synchronize`` has no derivation source
 and is a no-op, ``rebuild_for_scope`` raises a typed error) — a test /
-eval convenience, NOT a rollback configuration.
+eval convenience, NOT a production configuration.
 
 The vec0 virtual table mirrors the ``memories`` table's ``memory_id``
 column as a ``TEXT PRIMARY KEY`` column.  The ``embedding`` column
@@ -168,7 +169,7 @@ class SqliteVecIndex(VectorIndex):
         FK enforcement, and the vec0 extension loaded.  File-backed
         databases also build the composed Lance side — which raises
         :class:`~mem_core.vector.errors.VectorBackendUnavailableError`
-        when the ``lancedb`` extra is missing (the rollback path derives
+        when the ``lancedb`` extra is missing (the default engine derives
         its vectors from Lance, plan §10.3).
 
         Args:
@@ -629,7 +630,7 @@ class SqliteVecIndex(VectorIndex):
         re-embed run there cannot detect a dimension change — it keeps
         the table at the original width and a dim mismatch surfaces at
         the vec0 write instead.  That mode is an eval/test convenience,
-        NOT a rollback configuration (module docstring); file-backed
+        NOT a production configuration (module docstring); file-backed
         deployments always have the Lance schema as the dim record.
         """
         if self._lance is None:

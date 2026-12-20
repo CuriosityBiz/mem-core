@@ -213,10 +213,13 @@ on the parity fixture corpus, plan §3.2). Reconciliation re-reads canonical
 text and metadata, which adds work for large stores. Pinned as best-effort on
 local FS — not a supported multi-writer contract.
 
-The default and Lance installations run the full test suite separately on
-Linux, macOS (Apple Silicon), and Windows in CI. LanceDB 0.42.1 publishes
-binary wheels for Linux x86-64/ARM64, Windows x86-64, and macOS Apple Silicon;
-other platforms may require a source build. See
+The default and Lance installations run the full test suite separately in
+CI, currently Linux-only: the macOS and Windows jobs were disabled
+2026-12-18 after a runner-image update broke an FTS5 reopen test on macos-15
+(see the note in `.github/workflows/pr-tests.yml`) and return once that path
+is re-verified there. LanceDB 0.42.1 publishes binary wheels for Linux
+x86-64/ARM64, Windows x86-64, and macOS Apple Silicon; other platforms may
+require a source build. See
 [the dependency catalogue](docs/stack.md#1-storage-and-vector-search) for
 the version, license, and upstream support references.
 
