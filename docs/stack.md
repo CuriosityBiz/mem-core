@@ -6,13 +6,15 @@ The active dependency catalogue for the Python reference implementation, mirrori
 
 **Code platform (AGENT.md conventions):** Python **3.14+** floor (torch/sentence-transformers ship cp314 wheels — verified by the 0.19 install, 2026-10-20; cp315 remains unverified, so the floor stands until checked at the next bump); **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines (function-level imports or `importlib.util.LazyLoader` — 3.15 has no native lazy-import feature); one class per file, ports module holds the interfaces, adapters live per-implementation.
 
-**LanceDB adoption (2026-12-07; shipped default for both legs since 2026-12-20):**
+**LanceDB adoption (2026-12-07; opt-in backend for both legs — default restoration 2026-12-20, plan §11):**
 the `lancedb` extra pins LanceDB **0.42.1**, released 2026-11-30, under
-**Apache-2.0**. It now implements both retrieval legs — the vector port (flat
+**Apache-2.0**. It implements both retrieval legs — the vector port (flat
 exact search; ANN a quality-gated opt-in) and the lexical port (native FTS) —
-on one shared Lance table, and the single-copy amendment (plan §10) makes the
-extra a requirement of every backend choice. SQLite stays canonical for
-verbatim text and metadata. Upstream version and platform evidence:
+on one shared Lance table. The default engines are sqlite-vec + FTS5 (owner
+decision 2026-12-20); the single-copy amendment (plan §10) makes the extra
+a requirement of every engine choice — the Lance table stays the vector store
+of record. SQLite stays canonical for verbatim text and metadata. Upstream
+version and platform evidence:
 [PyPI release](https://pypi.org/project/lancedb/0.42.1/),
 [license](https://github.com/lancedb/lancedb/blob/main/LICENSE), and
 [Python API](https://lancedb.github.io/lancedb/python/python/).
@@ -25,8 +27,8 @@ Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters li
 |---|---|---|---|---|---|
 | 1 | `EmbeddingProvider` | `embedding/sentence_transformers_provider.py`, `embedding/openai_provider.py` | `sentence_transformers` (torch in-process), `openai` (httpx, /v1/embeddings), Ollama shim, TEI server | `build_embedding_provider(preset)` | `sentence_transformers` (preset.engine default) |
 | 2 | `MemoryStore` | `storage/relational_store.py` | stdlib sqlite3 (WAL, FTS5, sqlite-vec) | — (direct construction) | sqlite3 |
-| 3 | `LexicalIndex` | `lexical/lancedb_lexical.py`, `lexical/fts5_index.py` | Lance native FTS (default), SQLite FTS5 (rollback) | — (direct construction) | `lancedb` |
-| 4 | `VectorIndex` | `vector/lancedb_index.py`, `vector/sqlite_vec_index.py` | LanceDB flat (default), sqlite-vec (rollback, derived from the Lance table) | `build_vector_index(db_path, dim=..., config=...)` | `lancedb` |
+| 3 | `LexicalIndex` | `lexical/lancedb_lexical.py`, `lexical/fts5_index.py` | SQLite FTS5 (default), Lance native FTS (opt-in) | — (direct construction) | `fts5` |
+| 4 | `VectorIndex` | `vector/lancedb_index.py`, `vector/sqlite_vec_index.py` | sqlite-vec (default, derived from the Lance table), LanceDB flat (opt-in) | `build_vector_index(db_path, dim=..., config=...)` | `sqlite_vec` |
 | 5 | `FusionPolicy` | `fusion/rrf_fusion.py` | RRF, custom weighted fusion | — (direct construction) | RRF |
 | 6 | `QueryPreProcessor` | *(inline in providers)* | query prefix from preset | — (no separate adapter yet) | prefix from preset |
 | 7 | `Reranker` | `rank/openai_reranker.py` | `openai` (httpx, /v1/rerank) | `build_reranker(model_id, engine="openai")` | — (optional, cut Phase 0) |
@@ -38,8 +40,8 @@ Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters li
 |---|---|---|---|
 | `EmbeddingProvider` | sentence-transformers (PyTorch in-process) | Ollama, TEI/other servers, fastembed (ONNX) | sentence-transformers 6.1.0, torch 2.14.1 (0.19 swap, 2026-10-20) |
 | `Reranker` (optional — cut in Phase 0, port retained) | sentence-transformers CrossEncoder | TEI server, ONNX cross-encoder (optimum) | sentence-transformers 6.1.0 |
-| `VectorIndex` | LanceDB flat (default); the sqlite-vec rollback derives from the Lance table | candidates: FAISS/hnswlib/usearch, Qdrant/Milvus/Weaviate, pgvector | lancedb 0.42.1 (Apache-2.0, verified 2026-12-07); sqlite-vec 0.1.9 |
-| `LexicalIndex` | Lance native FTS (default) | SQLite FTS5 (rollback); ~~tantivy~~ removed 2026-12-20 — 0.42.1 FTS is Lance-native and `use_tantivy=True` raises (plan §8 Q5) | lancedb 0.42.1 |
+| `VectorIndex` | sqlite-vec (default), derived from the Lance table; LanceDB flat is the opt-in engine — the Lance table is the vector store of record either way (single-copy, plan §10) | candidates: FAISS/hnswlib/usearch, Qdrant/Milvus/Weaviate, pgvector | lancedb 0.42.1 (Apache-2.0, verified 2026-12-07); sqlite-vec 0.1.9 |
+| `LexicalIndex` | SQLite FTS5 (default) | Lance native FTS (opt-in); ~~tantivy~~ removed 2026-12-20 — 0.42.1 FTS is Lance-native and `use_tantivy=True` raises (plan §8 Q5) | lancedb 0.42.1 |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
 | `RelationalStore` | stdlib `sqlite3` (WAL, busy-timeout) | asyncpg / psycopg server tier | — (stdlib) |
 | ~~`ScoringPolicy`~~ (walk rules) — **cut in Phase 0** | — | scripted-policy level survives for `FusionPolicy`/`Classifier` adapters | wasmtime 49.0.0 (unchanged when used) |
@@ -54,21 +56,25 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 ## 1. Storage and vector search
 
 - **stdlib `sqlite3`** — the default spine: WAL, FTS5, `busy_timeout`, loadable extensions (sqlite-vec), custom functions for score fusion. Memories, topics, strands, tunnels, trajectories live in one SQLite file per the data model — everything but the stored vectors, which live only in the derived Lance table (single-copy embeddings, plan §10). Keep transactions short per AGENT.md; the stdlib driver is synchronous — if async is ever needed at the server tier, that is a server-profile adapter concern, not a core one.
-- **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the **rollback** `VectorIndex`; the Lance flat default replaced it (plan 2026-12-19 L5). Its vec0 mirror is derived from the shared Lance table (`iter_lance_vectors`), so the `lancedb` extra is required under this choice too. Caveat: 0.1.10 is still **alpha** (0.1.10a4). The old exact-scan fallback adapter is **retired** (plan §10.3): its SQL-side scorer read the dropped `memories.embedding` blobs; Lance flat search is the bit-identity reference and the derived vec0 mirror takes the exact-scan role.
-- **lancedb 0.42.1** — the **default** engine for both retrieval legs over the embedded Lance format (vector kNN + native FTS on one table). The `lancedb` extra is the default requirement: install with `uv sync --frozen --extra lancedb` or `pip install 'mem-core[lancedb]'`; a missing extra fails with the explicit `mem-core[lancedb]` error under either backend choice. This pin adds no server requirement. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; MemCore tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
+- **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the **default** `VectorIndex` (owner decision 2026-12-20, plan §11 — the L5 Lance default was reverted at the engine layer). Its vec0 mirror is derived from the shared Lance table (`iter_lance_vectors`), so the `lancedb` extra is required under this choice too. Caveat: 0.1.10 is still **alpha** (0.1.10a4). The old exact-scan fallback adapter is **retired** (plan §10.3): its SQL-side scorer read the dropped `memories.embedding` blobs; Lance flat search is the bit-identity reference and the derived vec0 mirror takes the exact-scan role.
+- **lancedb 0.42.1** — the **opt-in** engine for both retrieval legs over the embedded Lance format (vector kNN + native FTS on one table); the default engines are sqlite-vec + FTS5 (plan §11). The `lancedb` extra is still required under every install (single-copy, plan §10): install with `uv sync --frozen --extra lancedb` or `pip install 'mem-core[lancedb]'`; a missing extra fails with the explicit `mem-core[lancedb]` error under either engine choice. This pin adds no server requirement. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; MemCore tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
 - **Qdrant / pgvector** (server tier, via their official Python clients) — the HA vector tier.
 - **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](archive/vector-backend-comparison.md).
-- ~~**tantivy 0.26.2**~~ — removed 2026-12-20 (plan §8 Q5): LanceDB 0.42.1's full-text index is Lance-native and `use_tantivy=True` raises, so the Python side has no Tantivy swap-in; the lexical leg is Lance native FTS with FTS5 as rollback.
+- ~~**tantivy 0.26.2**~~ — removed 2026-12-20 (plan §8 Q5): LanceDB 0.42.1's full-text index is Lance-native and `use_tantivy=True` raises, so the Python side has no Tantivy swap-in; the lexical leg is FTS5 by default with Lance native FTS as the opt-in (plan §11).
 
 ### Select and maintain the vector backend
 
-Instance YAML selects `vector_index.backend: lancedb` (default) or
-`vector_index.backend: sqlite_vec` (rollback). `vector_index.lancedb_path: ""`
+Instance YAML selects `vector_index.backend: sqlite_vec` (default) or
+`vector_index.backend: lancedb` (opt-in; pairs with
+`lexical_index.backend: lancedb` — Lance lexical requires Lance vector).
+`vector_index.lancedb_path: ""`
 derives `<SQLite database path>.lancedb`; `vector_index.lancedb_table` defaults
 to `memories`. The factory in `vector/factory.py` reads this configuration at
 construction. `load_settings(path)` accepts a complete instance YAML file;
 CLI/MCP processes also support the existing dynaconf environment merge,
-including `DYNACONF_VECTOR_INDEX__BACKEND=sqlite_vec`. Backend selection does not
+including the opt-in pair
+`DYNACONF_VECTOR_INDEX__BACKEND=lancedb` +
+`DYNACONF_LEXICAL_INDEX__BACKEND=lancedb`. Backend selection does not
 require editing application code. A missing dependency or unknown backend fails
 clearly instead of silently selecting a different engine.
 
@@ -76,7 +82,7 @@ SQLite is authoritative for verbatim text, scope metadata, and strands; the
 stored vectors live **only** in the Lance table (single-copy embeddings, plan
 §10 — `memories` has no `embedding` blob). LanceDB is the vector store of
 record and the lexical leg's source (one table, both legs); it reconciles
-against SQLite on startup and before search, and the sqlite-vec rollback
+against SQLite on startup and before search, and the sqlite-vec default
 derives its vec0 mirror from the same Lance table. A republish copies vectors
 from the existing Lance table, never from SQLite; a canonical memory whose
 vector is missing is not vector-visible until an explicit `mem-core re-embed`
@@ -86,7 +92,7 @@ and is a correctness measure, not an incremental change feed. Use separate
 local directories/tables for separate SQLite instances; remote LanceDB
 services and shared remote storage are outside this adapter's scope.
 
-The default vector leg performs exact flat search (`lancedb_ann: "none"`) and
+The Lance vector leg performs exact flat search (`lancedb_ann: "none"`) and
 applies project/topic filters before selecting the nearest `k` results.
 LanceDB returns squared L2 distance; the adapter converts it to
 `1 - sqrt(distance)` to preserve sqlite-vec's score convention. Values in SQL

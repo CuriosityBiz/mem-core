@@ -437,8 +437,8 @@ def test_env_only_lexical_lance_raises_coupling_naming_the_fix(
     ``DYNACONF_LEXICAL_INDEX__BACKEND=lancedb`` leaves the vector leg on
     sqlite_vec, which is invalid — Lance lexical requires Lance vector —
     and the typed error must name the fix (the reviewer found the message
-    pointed the wrong way when the coupling fires; both legs must move
-    together).
+    pointed the wrong way when the coupling fires): the opt-in pair that
+    moves both legs together, or keeping the default engines.
     """
     for name in list(os.environ):
         if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
@@ -448,7 +448,7 @@ def test_env_only_lexical_lance_raises_coupling_naming_the_fix(
         ValidationError,
         match=(
             r"lexical_index\.backend='lancedb' requires"
-            r".*or set lexical_index\.backend to 'fts5' to roll back"
+            r".*DYNACONF_LEXICAL_INDEX__BACKEND=lancedb"
         ),
     ):
         load_settings()

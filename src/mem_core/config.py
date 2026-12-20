@@ -120,9 +120,9 @@ class VectorIndexConfig(BaseModel):
         """Typed, actionable error for the retired ``exact_scan`` backend.
 
         A generic pydantic Literal error does not say WHY the value is
-        gone; this names the retirement and points at the live pair —
-        ``lancedb`` (the shipped default) or ``sqlite_vec`` (the rollback,
-        whose vec0 mirror derives from the shared Lance table).  Same
+        gone; this names the retirement and points at the live engines —
+        ``sqlite_vec`` (the default engines, whose vec0 mirror derives
+        from the shared Lance table) or ``lancedb`` (the opt-in).  Same
         message style as the coupling validator on :class:`Settings`.
         """
         if value == "exact_scan":
@@ -130,9 +130,9 @@ class VectorIndexConfig(BaseModel):
                 "vector_index.backend='exact_scan' is RETIRED under "
                 "single-copy embeddings (plan 2026-12-19 §10, L5b): its "
                 "SQL-side scorer read the dropped memories.embedding BLOB "
-                "column.  Use 'lancedb' (the shipped default) or "
-                "'sqlite_vec' (the rollback — its vec0 mirror derives from "
-                "the shared Lance table)."
+                "column.  Use 'sqlite_vec' (the default engines — its "
+                "vec0 mirror derives from the shared Lance table) or "
+                "'lancedb' (the opt-in — both legs on one Lance table)."
             )
         return value
 
@@ -168,7 +168,7 @@ class VectorIndexConfig(BaseModel):
     native FTS and ANN indices).  Default 100 matches the engine's own
     "100 small fragments" warning point; the L4 reviewer probe measured
     121 fragments → 71.5 ms flat search at 2k rows vs 2.6 ms after
-    optimize().  Applies to BOTH backends — the sqlite_vec rollback
+    optimize().  Applies to BOTH engines — the sqlite_vec default
     double-writes through the same Lance table (plan §10.3).
     """
     store_cache_max: int = Field(
@@ -261,8 +261,10 @@ class Settings(BaseModel):
             raise ValueError(
                 "lexical_index.backend='lancedb' requires "
                 "vector_index.backend='lancedb' — both retrieval legs "
-                "share one Lance table (plan 2026-12-19 §1.1); "
-                "or set lexical_index.backend to 'fts5' to roll back"
+                "share one Lance table (plan 2026-12-19 §1.1); opt both "
+                "legs in together (DYNACONF_VECTOR_INDEX__BACKEND=lancedb "
+                "+ DYNACONF_LEXICAL_INDEX__BACKEND=lancedb) or keep the "
+                "default engines (sqlite_vec + fts5)"
             )
         return self
 
