@@ -221,14 +221,19 @@ def test_default_build_uses_lance_adapters(
 
 
 def test_explicit_sqlite_rollback_builds_non_lance_adapters(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    lance_installed: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit sqlite_vec + fts5 selection is exactly today's non-Lance behaviour.
+    """Explicit sqlite_vec + fts5 selection is the non-Lance-lexical rollback.
 
-    The rollback path (plan §5 L5): settings naming ``sqlite_vec``/``fts5``
-    construct the SqliteVecIndex + FTS5Index adapters, derive no Lance
-    directory, and keep the lexical leg functional through FTS5 — the
-    pre-L3/L5 construction with zero drift.  Runs without the lancedb extra.
+    The rollback path (plan §10.3): settings naming ``sqlite_vec``/``fts5``
+    construct the SqliteVecIndex + FTS5Index adapters and keep the lexical
+    leg functional through FTS5.  The vector leg is no longer Lance-free:
+    single-copy embeddings (§10) make the shared Lance table the vector
+    store of record, and ``sqlite_vec`` is a vec0 mirror derived FROM it —
+    so the extra is required and the ``.lancedb`` directory is created at
+    construction.
     """
     from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
@@ -241,8 +246,9 @@ def test_explicit_sqlite_rollback_builds_non_lance_adapters(
         assert isinstance(vec_idx, SqliteVecIndex)
         assert isinstance(lex_idx, FTS5Index)
         assert store._lexical_index is lex_idx
-        # Rollback: the non-Lance path never touches the Lance engine.
-        assert not Path(f"{db}.lancedb").exists()
+        # The rollback backend composes the shared Lance table (§10.3):
+        # the vector store of record exists even on the rollback path.
+        assert Path(f"{db}.lancedb").exists()
         memory = _memory("m1", "the zebra quartz sleeps in the amber vault", 1)
         memory_id = _seed_store(store, memory)
         hits = asyncio.run(store.search_lexical("zebra", k=5))
@@ -261,20 +267,20 @@ def test_explicit_sqlite_rollback_builds_non_lance_adapters(
 def test_old_default_db_reconciles_under_new_default(
     lance_installed: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A ``--db`` created under the OLD default opens under the new one (L5 verify).
+    """A ``--db`` created under the rollback default opens under the new one (L5).
 
-    Built via the sqlite defaults (``sqlite_vec`` + ``fts5``), the db carries
-    canonical memories + embedding blobs but no Lance state.  Reopening it
-    under the shipped Lance default must reconcile the derived Lance table
-    from canonical SQLite — NO model call (build_store takes no embedder; the
-    vectors come from the blobs), NO content rewrite, and the canonical data
-    untouched (plan §5 L5; blob removal is L5b, not this).
+    Built via the sqlite defaults (``sqlite_vec`` + ``fts5``).  Under
+    single-copy embeddings (§10) the rollback vector backend double-writes
+    vectors into the shared Lance table at seed time, so reopening it under
+    the shipped Lance default keeps the vectors intact — no model call
+    (build_store takes no embedder), no content rewrite, and the canonical
+    data untouched.
     """
     from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
     from mem_core.vector.lancedb_index import LanceDBIndex
 
     db = tmp_path / "old.db"
-    # Phase 1 — create + seed under the OLD defaults (sqlite_vec + fts5).
+    # Phase 1 — create + seed under the rollback defaults (sqlite_vec + fts5).
     _use_settings(
         tmp_path, monkeypatch, vector_backend="sqlite_vec", lexical_backend="fts5"
     )
@@ -289,8 +295,9 @@ def test_old_default_db_reconciles_under_new_default(
         lex_idx.close()
         store.close()
     assert mem_before is not None
-    # The old db has a vec0 index + FTS5, but no Lance table yet.
-    assert not Path(f"{db}.lancedb").exists()
+    # The rollback backend wrote the vector into the shared Lance table
+    # (double-write, §10.3) alongside the vec0 mirror + FTS5.
+    assert Path(f"{db}.lancedb").exists()
 
     # Phase 2 — reopen under the NEW default (lancedb), no settings override.
     _use_shipped_default(monkeypatch)
@@ -298,16 +305,17 @@ def test_old_default_db_reconciles_under_new_default(
     try:
         assert isinstance(vec2, LanceDBIndex)
         assert isinstance(lex2, LanceLexicalIndex)
-        # First open reconciled the derived Lance table from canonical SQLite.
+        # The Lance table already carried the vector from phase 1's
+        # double-write — the reopen just reads it (§10.2).
         assert Path(f"{db}.lancedb").exists()
-        # Both legs find the memory — reconciled correctly, no model call.
+        # Both legs find the memory — no model call.
         hits = asyncio.run(store2.search_lexical("zebra", k=5))
         assert [h.memory_id for h in hits] == [memory_id]
         vec_hits = asyncio.run(store2.search_vectors(memory.embedding, k=5))
         assert [h.memory_id for h in vec_hits][:1] == [memory_id]
         # Canonical data untouched by the switch: the canonical record reads
         # back identical to phase 1 (no content rewrite, no embedding copy —
-        # blob removal is L5b, not this).
+        # the store carries no vectors at all, §10).
         mem_after = asyncio.run(store2.find_memory(memory_id))
         assert mem_after == mem_before
     finally:

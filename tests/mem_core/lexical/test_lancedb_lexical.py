@@ -160,6 +160,13 @@ def _build_pair(
     ``docs`` is a list of ``(memory_id, project, topic_id, content)``.
     The FTS5 leg is NOT built here — the overlap tool builds it beside
     the Lance leg on the same canonical DB.
+
+    Single-copy embeddings (plan §10, L5b): the canonical store carries
+    no vectors, so the shared Lance table is populated here via
+    ``index_memory`` — the same write path the Storer uses at ingest.
+    Both retrieval legs read this one table.  Population runs BEFORE the
+    overwrite hook is registered, so fixture writes never count toward
+    ``hook_calls``.
     """
     db_path = str(tmp_path / "mem.db")
     _create_schema(db_path)
@@ -168,6 +175,9 @@ def _build_pair(
     for seed, (memory_id, project, topic_id, content) in enumerate(docs, 1):
         _append(store, _make_memory(memory_id, project, topic_id, content, seed))
     vector = LanceDBIndex(db_path, dim=DIM)
+    # Write each doc's vector into the shared table (content rides along).
+    for seed, (memory_id, project, topic_id, content) in enumerate(docs, 1):
+        asyncio.run(vector.index_memory(memory_id, _fake_embedding(seed)))
     lexical = LanceLexicalIndex(db_path + ".lancedb")
     pair = _Pair(store, vector, lexical)
     if register_hook:
@@ -440,9 +450,13 @@ class TestIndexUpkeep:
                 pair.store,
                 _make_memory("m2", "proj-y", "t2", "sprints and marathon training", 9),
             )
-            # Any vector-side operation triggers the slow-path reconcile
-            # (canonical data_version changed) → overwrite → hook.
-            assert asyncio.run(pair.vector.indexed()) == 2
+            # Single-copy (plan §10): m2 is appended WITHOUT a vector write,
+            # so the canonical change (data_version + fingerprint mismatch)
+            # drives the slow-path reconcile → overwrite republish → the
+            # hook recreates the FTS index.  m2 is content-only (NULL
+            # vector): not vector-visible, but its text is republished so
+            # the lexical leg finds it.
+            assert asyncio.run(pair.vector.indexed()) == 1  # m1 vector-visible
             assert pair.hook_calls == 1, "reconcile republished through the hook"
             hits = pair.search("marathon")
             assert [h.memory_id for h in hits] == ["m2"]

@@ -1,7 +1,9 @@
 """Re-embed maintenance run — batch re-embed memories with a new provider.
 
 Re-embeds all memories in a store using a new :class:`EmbeddingProvider`,
-rewrites their vectors, and updates :attr:`~mem_core.types.Memory.embedding_model_id`.
+rewrites their vectors (into the shared Lance table — the vector store of
+record since single-copy embeddings, plan §10), and updates
+:attr:`~mem_core.types.Memory.embedding_model_id` in the canonical store.
 Content, hashes, provenance, and non-embedding fields are untouched.
 
 Batches of texts are passed to :meth:`EmbeddingProvider.embed` in a single
@@ -22,36 +24,39 @@ only, not a gate.
    neither id matches the new provider (a foreign pair — e.g. the
    provider changed between the interrupted run and this one) or three
    or more distinct ids raise ``ValueError``.
-3. Check dimension change: compare old blob dim (first memory's embedding
-   length) against new provider's ``dim()``.
+3. Check dimension change: compare the OLD vector width — read from the
+   shared Lance table's schema (SQLite stores no blobs any more, plan
+   §10) — against the new provider's ``dim()``.
 4. If dimension changed, call :attr:`VectorReindexer.recreate_for_dim` first.
 5. Batch-embed all texts → one :meth:`EmbeddingProvider.embed` call per batch.
-6. For each memory still at the old model id: :meth:`RelationalStore.update_embedding` +
-   :attr:`VectorReindexer.index_memory`.  Rows already at the new model
-   id (left over from an interrupted run) are re-indexed from their
-   store embeddings afterwards, so the vector index matches the store
-   even when those rows were committed without their index writes
-   (stale same-dim entries) or after a dimension-change table rebuild
-   (:meth:`~mem_core.reembed.VectorReindexer.recreate_for_dim` drops
-   the vec0 table).
+6. For each memory still at the old model id:
+   :attr:`VectorReindexer.index_memory` (the vector write — the ONLY
+   vector write under single-copy embeddings) FIRST, then
+   :meth:`RelationalStore.update_embedding_model` (metadata) committed
+   atomically.  The vector-first order keeps the model id from ever
+   running ahead of the stored vector (plan §10.4).
+6b. Heal pass (plan §10.4): EVERY row already at the new model id is
+   re-embedded from its intact content — a converted row's stored
+   vector cannot be proven to be the active model's output (Lance
+   records no per-vector model provenance), so vectors left stale by a
+   pre-L5b interrupted run are repaired alongside missing ones.
 7. Progress callback invoked per batch (index, total).
 8. Smoke-eval hook invoked with new model id (pass-through).
 
 EmbeddingProvider port
 ----------------------
 The new provider is responsible for producing embeddings that match
-its declared ``dim()``.  Vectors are normalized inside the store and
-index adapters (same as the write path).
+its declared ``dim()``.  Vectors are normalized inside the index adapters
+(same as the write path).
 
 VectorReindexer port
 --------------------
 A narrow local protocol satisfied by
-:class:`~mem_core.vector.sqlite_vec_index.SqliteVecIndex`
-and
-:class:`~mem_core.vector.exact_scan_index.ExactScanIndex`
-(with a no-op :meth:`recreate_for_dim`).  The concrete store
-handles embedding updates; the reindexer handles vec0 table
-rebuilds.
+:class:`~mem_core.vector.sqlite_vec_index.SqliteVecIndex` and
+:class:`~mem_core.vector.lancedb_index.LanceDBIndex`: the vector writes
+(``index_memory``), the dimension-transition rebuild (``recreate_for_dim``),
+the stored-dim probe (``stored_dim`` — the table schema is the dim record
+now), and the vector-id reader (``vector_ids``).
 
 No LLM in write path · verbatim text is source of truth · offline by
 default.
@@ -79,18 +84,24 @@ class ReEmbedResult:
     """Result of a re-embed run.
 
     Attributes:
-        reembedded: Number of memories successfully re-embedded.
+        reembedded: Number of memories successfully re-embedded in the
+            batch pass (rows still at the old model id).
         old_model_id: The embedding model id found in the store
             (all memories must share the same value).
         new_model_id: The model id of the new provider.
         dim_changed: Whether the embedding dimension changed
             (old dim ≠ new provider dim).
+        healed: Number of rows the heal pass re-embedded — every row
+            already at the new model id (a converted row's stored vector
+            cannot be proven to be the active model's output, plan
+            §10.4).  Not counted in :attr:`reembedded`.
     """
 
     reembedded: int
     old_model_id: str
     new_model_id: str
     dim_changed: bool
+    healed: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -102,13 +113,15 @@ class VectorReindexer(typing.Protocol):
     """Narrow protocol for vector index operations needed by re-embed.
 
     Satisfied by :class:`~mem_core.vector.sqlite_vec_index.SqliteVecIndex`
-    (full implementation) and
-    :class:`~mem_core.vector.exact_scan_index.ExactScanIndex`
-    (``index_memory`` writes nothing, ``recreate_for_dim`` is a no-op).
+    (vec0 mirror over the shared Lance table) and
+    :class:`~mem_core.vector.lancedb_index.LanceDBIndex` (the table
+    itself).
 
     Methods:
-        index_memory: Index a single memory's embedding.
-        recreate_for_dim: Rebuild the index table for a new dimension.
+        index_memory: Index a single memory's embedding (the vector write).
+        recreate_for_dim: Rebuild the index for a new dimension.
+        stored_dim: The vector width the store currently carries.
+        vector_ids: Ids that currently carry a vector (heal probe).
     """
 
     async def index_memory(
@@ -132,6 +145,25 @@ class VectorReindexer(typing.Protocol):
         """
         ...
 
+    async def stored_dim(self) -> int | None:
+        """Return the vector width the store currently carries.
+
+        Single-copy embeddings (plan §10): the shared Lance table's
+        schema is the authoritative dim record — SQLite stores no blobs.
+        ``None`` when no vector store exists yet.
+        """
+        ...
+
+    async def vector_ids(self) -> set[str]:
+        """Return the memory ids that currently carry a vector.
+
+        Diagnostic reader.  The heal pass (plan §10.4) no longer probes
+        it: under single-copy embeddings a converted row's stored vector
+        cannot be proven to be the active model's output, so the heal
+        re-embeds every converted row.
+        """
+        ...
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -150,10 +182,11 @@ async def run(
     """Re-embed all memories with a new embedding provider.
 
     Loads all memories, validates model consistency, optionally rebuilds
-    the vector index table for a dimension change, then batch-embeds all
-    texts and rewrites vectors one memory at a time.  Rows already
-    converted by an interrupted run are re-indexed from their store
-    embeddings so the vector index matches the store.
+    the vector store for a dimension change, then batch-embeds all texts
+    and writes vectors one memory at a time.  Rows already converted by
+    an interrupted run are re-embedded by the heal pass (Step 6b) —
+    their stored vectors cannot be proven to be the active model's
+    output — so the vector store matches the store.
 
     Content, hashes, provenance, and non-embedding fields are untouched.
 
@@ -162,7 +195,7 @@ async def run(
             holding the memories to re-embed.  Requires
             :meth:`~mem_core.storage.relational_store.RelationalStore.list_memories`
             and
-            :meth:`~mem_core.storage.relational_store.RelationalStore.update_embedding`.
+            :meth:`~mem_core.storage.relational_store.RelationalStore.update_embedding_model`.
         vec_index: Vector index for post-update indexing. ``None`` →
             vector indexing is skipped (store still updated).
         new_provider: New embedding provider — all texts embedded with
@@ -182,7 +215,7 @@ async def run(
     Raises:
         ValueError: If memories have three or more distinct
             ``embedding_model_id`` values.
-        ValueError: If ``update_embedding`` finds 0 rows for any memory.
+        ValueError: If ``update_embedding_model`` finds 0 rows for any memory.
     """
     # -- Step 1: Load all memories -----------------------------------------
     memories: list[Memory] = await store.list_memories()
@@ -227,20 +260,25 @@ async def run(
         old_model_id = memories[0].embedding_model_id
 
     # Filter to rows still at the OLD model (resume semantics) and keep
-    # the already-converted rows separately: their store embeddings are
-    # valid, but their vec0 entries may be stale (a same-dim swap can
-    # serve old-model vectors) or missing (a dimension change recreated
-    # the vec0 table via ``recreate_for_dim``, which drops it), so both
-    # are re-indexed from the store after the fresh batches below.
+    # the already-converted rows separately: their model id advanced, but
+    # the crash may have left their vector missing from the table, emptied
+    # it (a dimension change recreated the vector store via
+    # ``recreate_for_dim``), or — under the pre-L5b ordering that
+    # committed metadata BEFORE the vector — left a STALE vector in
+    # place.  The heal pass (Step 6b) re-embeds exactly those rows.
     converged: list[Memory] = []
     if len(model_ids) == 2:
         converged = [m for m in memories if m.embedding_model_id == new_model_id]
         memories = [m for m in memories if m.embedding_model_id == old_model_id]
 
     # -- Step 3: Determine dimension change ----------------------------------
+    # Single-copy embeddings (plan §10): the store carries no vectors —
+    # the OLD dim is the width the shared vector table currently holds
+    # (the Lance schema is the authoritative record).  No index (or no
+    # table yet) → nothing to compare → no rebuild decision.
     new_dim = await new_provider.dim()
-    old_dim = len(memories[0].embedding)
-    dim_changed = new_dim != old_dim
+    old_dim = await vec_index.stored_dim() if vec_index is not None else None
+    dim_changed = vec_index is not None and old_dim is not None and new_dim != old_dim
 
     # -- Step 4: Rebuild vector table if dim changed -------------------------
     if dim_changed and vec_index is not None:
@@ -268,48 +306,57 @@ async def run(
         start = batch_idx * (batch_size if batch_size else len(texts))
         end = start + len(batch_texts)
 
-        # Update embeddings atomically: ``tx()`` wraps all
-        # ``update_embedding`` calls in a single transaction so a
-        # crash during the batch rolls back cleanly (no dim-mixed
-        # state).
-        #
-        # Vec0 note: ``index_memory`` uses its own DB connection;
-        # nesting it inside ``tx()`` causes SQLite lock contention.
-        # We do store updates inside the tx, then vec0 indexing after
-        # commit.  If the process dies in that commit→index window, the
-        # committed rows keep valid store embeddings but stale (or, on a
-        # dimension change, missing) vec0 entries — the next run heals
-        # them: rows still at the old model are re-embedded and
-        # re-indexed here, and rows already at the new model id are
-        # re-indexed from their store embeddings (Step 6b below).  Note
-        # a dimension change does NOT rebuild vec0 content in place:
-        # ``recreate_for_dim`` drops and empties the table, so every
-        # row relies on one of those two re-index paths.
-
-        with store.tx():
-            for mem, emb in zip(memories[start:end], embeddings):
-                await store.update_embedding(mem.memory_id, emb, new_model_id)
-                reembedded += 1
-
-        # Vector indexing after tx() commit — separate connection.
+        # Vector write FIRST, model-id commit second (single-copy
+        # embeddings, plan §10.4).  ``index_memory`` uses its own
+        # connections — nesting it inside ``tx()`` would cause SQLite
+        # lock contention — and the ordering matters: a crash between
+        # the two leaves the vector AHEAD of the model id (row still at
+        # the old model, next run re-embeds it — harmless), never the
+        # other way around (a new-model-id row with a stale vector
+        # would silently serve the old model's coordinates).
         for i, (mem, emb) in enumerate(zip(memories[start:end], embeddings)):
             if vec_index is not None:
                 await vec_index.index_memory(mem.memory_id, emb)
+
+        # Then commit the model-id atomically: ``tx()`` wraps all
+        # ``update_embedding_model`` calls in a single transaction so a
+        # crash during the batch rolls back cleanly (no dim-mixed
+        # state).
+        with store.tx():
+            for mem, emb in zip(memories[start:end], embeddings):
+                await store.update_embedding_model(mem.memory_id, new_model_id)
+                reembedded += 1
 
         # Progress callback.
         if on_progress is not None:
             on_progress(batch_idx + 1, len(batches))
 
-    # -- Step 6b: Re-index rows already converted by an interrupted run ------
-    # These rows were committed by a previous run of this provider, but
-    # the crash may have landed between that commit and the vec0 index
-    # writes (stale entries), or a dimension change may have recreated
-    # the vec0 table afterwards (missing entries).  Re-indexing from
-    # the store embeddings is idempotent (vec0 upsert keyed by
-    # memory_id PK) and heals both windows.
-    if vec_index is not None:
-        for mem in converged:
-            await vec_index.index_memory(mem.memory_id, mem.embedding)
+    # -- Step 6b: Heal rows already converted by an interrupted run -------
+    # These rows were committed by a previous run of this provider (their
+    # model id advanced).  EVERY converted row is re-embedded: its stored
+    # vector cannot be proven to be the active model's output.  Lance
+    # records no per-vector model provenance, and LanceDB cannot update
+    # table metadata in place (see
+    # ``lancedb_index.LanceDBIndex._update_fingerprint_meta``), so a
+    # vector left STALE by a pre-L5b interrupted run — the old ordering
+    # committed the model id BEFORE the vector write, so a crash there
+    # kept the previous era's vector under an advanced model id — is
+    # indistinguishable from a fresh one by metadata alone.  Re-embedding
+    # the whole converted set subsumes the vector-missing case (a lost
+    # table, or one emptied by ``recreate_for_dim``) and repairs stale
+    # rows.  Content is intact, so re-embedding is deterministic under
+    # the same provider.  The heal count is reported separately (not part
+    # of ``reembedded``, which counts the batch pass).
+    healed = 0
+    if vec_index is not None and converged:
+        heal_targets = list(converged)
+        step = batch_size if batch_size is not None else len(heal_targets) or 1
+        for start in range(0, len(heal_targets), step):
+            batch = heal_targets[start : start + step]
+            heal_embeddings = await new_provider.embed([m.content for m in batch])
+            for mem, emb in zip(batch, heal_embeddings, strict=True):
+                await vec_index.index_memory(mem.memory_id, emb)
+                healed += 1
 
     # -- Step 7: Smoke-eval hook (pass-through) ------------------------------
     if smoke_eval is not None:
@@ -320,23 +367,5 @@ async def run(
         old_model_id=old_model_id,
         new_model_id=new_model_id,
         dim_changed=dim_changed,
+        healed=healed,
     )
-
-
-# ---------------------------------------------------------------------------
-# Helper: derive embedding dimension from a Memory's embedding BLOB length
-# ---------------------------------------------------------------------------
-
-
-def _blob_dim(blob_bytes: bytes) -> int:
-    """Derive embedding dimension from a serialized float32 BLOB.
-
-    Each float32 is 4 bytes.  Dimension = len(blob) // 4.
-
-    Args:
-        blob_bytes: Serialized embedding BLOB.
-
-    Returns:
-        Embedding dimension.
-    """
-    return len(blob_bytes) // 4

@@ -71,18 +71,41 @@ cache_dir: "~/.cache/mem-core"
 # default requirement; a missing extra fails with the explicit
 # mem-core[lancedb] error.  Rollback: set vector_index.backend to
 # "sqlite_vec" AND lexical_index.backend to "fts5" (both keys must move —
-# Lance lexical requires Lance vector, validated at config load); that
-# pair restores the pre-L5 SQLite behaviour and needs no extra.  SQLite
-# still owns verbatim memories, metadata, and the embedding blobs under
-# either choice.  Switching backends rebuilds vectors from SQLite without
-# calling a model.
+# Lance lexical requires Lance vector, validated at config load); that pair
+# restores the pre-L5 SQLite retrieval legs.  SQLite still owns verbatim
+# memories and metadata under either choice.
 #
-# L4 reviewer finding (deferred to L5b, 2026-12-20): per-memory
+# Single-copy embeddings (plan §10, segment L5b — owner decision):
+# stored embeddings live ONLY in Lance.  The canonical `memories` table
+# keeps NO embedding blobs (migration 005 drops the column on upgrade;
+# `embedding_model_id` stays).  Consequences:
+#   * BOTH backends need the `lancedb` extra — the sqlite_vec rollback
+#     DERIVES its vec0 mirror FROM the shared Lance table (plan §10.3),
+#     so "rollback needs no extra" is no longer true.  Selecting either
+#     backend without the extra fails with the explicit error.
+#   * The pre-L5 `exact_scan` backend is RETIRED (plan §10.3 decision):
+#     its SQL-side scorer read the dropped blob column.  Lance flat
+#     search stays the bit-identity reference; the derived vec0 mirror
+#     is the exact-scan-role rollback.
+#   * A lost Lance table loses the stored vectors: they are REGENERATED
+#     by an explicit `mem-core re-embed` from canonical content, never
+#     copied from SQLite (plan §10.2).  Canonical memories with no
+#     vector in the table are not vector-visible until then.
+#   * Switching backends no longer copies vectors from SQLite — the
+#     Lance table is already the vector store of record.
+#
+# Fragment-compaction policy (L4 reviewer finding, landed L5b): per-memory
 # merge_insert writes each become their own Lance fragment; 0.42.1 warns
 # "100 small fragments" and flat search degrades (L4 ladder: 13-45 ms at
-# 500 rows, 170 ms at 5000 vs vec0 2.4 ms).  A threshold-based compaction
-# policy (table.optimize() probe) belongs with the L5b write-path work —
-# the slow-path republish is already compact, so no hook here.
+# 500 rows, 170 ms at 5000 vs vec0 2.4 ms; reviewer probe: 121 fragments
+# → 71.5 ms at 2k rows vs 2.6 ms after optimize).  After a fast-path
+# write, table.optimize() runs when the table holds MORE than
+# lancedb_compact_fragments fragments — 100 matches the engine's own
+# warning point, and optimize() (~8-30 ms at personal scale) is rare and
+# cheap at that cadence.  optimize() preserves the native FTS and ANN
+# indices (probe, tested); concurrent readers are safe (readers re-open
+# per search; probe of continuous reads during optimize: zero errors).
+# The slow-path republish is already compact, so no hook runs there.
 vector_index:
   backend: "lancedb"      # "lancedb" (default, plan L5) | "sqlite_vec" (rollback)
   lancedb_path: ""         # empty -> <SQLite db path>.lancedb; local directory only
@@ -99,6 +122,10 @@ vector_index:
   # (recall within build jitter for nprobes 1..256 at 1k rows); the
   # measured recall-vs-flat number is the gate for this opt-in.
   lancedb_nprobes: null    # positive int, e.g. 8
+  # Fragment-compaction threshold (L5b): after a merge_insert fast-path
+  # write, compact when the table holds MORE than this many fragments.
+  # Applies to both backends (the rollback double-writes through Lance).
+  lancedb_compact_fragments: 100
   store_cache_max: 8        # MCP process-level cache capacity (LRU by-replacement)
 
 # ---------------------------------------------------------------------------
@@ -109,7 +136,9 @@ vector_index:
 # vector_index.backend: "lancedb" (validated at config load).  Install the
 # `lancedb` extra (the default requirement); missing extras fail explicitly.
 # Rollback: "fts5" selects the SQLite FTS5 adapter — pair it with
-# vector_index.backend: "sqlite_vec" (no extra needed).
+# vector_index.backend: "sqlite_vec".  NOTE (L5b): the rollback vector
+# backend derives from the shared Lance table, so the lancedb extra is
+# still required for the pair (plan §10.3).
 lexical_index:
   backend: "lancedb"        # "lancedb" (default, plan L5) | "fts5" (rollback)
 

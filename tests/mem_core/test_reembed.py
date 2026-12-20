@@ -4,7 +4,9 @@ Verifies:
 
 1. **Same-dim re-embed** — vectors change, content/hashes/provenance
    untouched.
-2. **Dim-change re-embed** — vec0 table rebuilt, store blobs now new dim.
+2. **Dim-change re-embed** — the shared Lance table is rebuilt at the
+   new dimension (the store carries no blobs — single-copy embeddings,
+   plan §10 L5b).
 3. **Rollback** — re-embed back with original provider → vectors identical.
 4. **Smoke-eval hook** — called with new model id.
 5. **Mixed-model store** — three or more distinct model ids, or a foreign
@@ -12,8 +14,10 @@ Verifies:
 6. **Progress callback** — counts batches correctly.
 7. **Empty store** — returns ``ReEmbedResult`` with 0 reembedded.
 8. **Batch-size parameter** — respects batch boundaries.
-9. **Vector index consistency** — vec0 search works after re-embed.
-10. **ExactScanIndex compatibility** — no-op ``recreate_for_dim`` works.
+9. **Vector index consistency** — vector search works after re-embed.
+10. **Heal pass** (plan §10.4) — every converted row is re-embedded
+    (missing AND stale vectors: a converted row's vector cannot be
+    proven to be the active model's output).
 
 Deterministic fixtures only (fixed fake embeddings, never real model).
 Coverage target >= 80%.
@@ -22,7 +26,9 @@ Coverage target >= 80%.
 from __future__ import annotations
 
 import asyncio
-import struct
+import importlib.util
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -31,11 +37,10 @@ from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.reembed import ReEmbedResult, run
 from mem_core.storage.relational_store import (
     RelationalStore,
-    normalize_embedding,
 )
 from mem_core.storer import Storer
 from mem_core.types import Memory, Provenance, VerbatimRecord
-from mem_core.vector.exact_scan_index import ExactScanIndex
+from mem_core.vector.lancedb_index import iter_lance_vectors
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # ---------------------------------------------------------------------------
@@ -87,9 +92,13 @@ def _make_fixture_store(
     """Create a fixture store with known memories.
 
     Ingests 10 verbatim records, embeds with the given provider,
-    indexes in vec0.  Uses a unique temp-file database so that
+    indexes the vectors.  Uses a unique temp-file database so that
     :class:`SqliteVecIndex` and :class:`RelationalStore` share the
     same file.
+
+    Single-copy embeddings (plan §10, L5b): file-backed SqliteVecIndex
+    adapters compose the shared Lance table, so the extra is required —
+    the standard optional-engine skip/fail contract applies.
 
     Args:
         dim: Embedding dimension.
@@ -99,7 +108,10 @@ def _make_fixture_store(
     Returns:
         ``(store, vec_idx, memory_ids, contents)``.
     """
-    import tempfile
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the real engine")
 
     if provider is None:
         provider = FakeEmbedder(dim=dim)
@@ -138,30 +150,33 @@ def _make_fixture_store(
     return store, vec_idx, memory_ids, contents
 
 
-def _blob_from_memory(mem: Memory) -> bytes:
-    """Serialize a Memory's embedding to a float32 BLOB (for byte-compare)."""
-    normed = normalize_embedding(mem.embedding)
-    return struct.pack(f"<{len(normed)}f", *normed)
+def _lance_vectors(vec_idx: SqliteVecIndex) -> dict[str, list[float]]:
+    """Read every vector the shared Lance table currently carries.
+
+    Single-copy embeddings (plan §10): the Lance table IS the vector
+    store of record — the store carries no blobs to read instead.
+    """
+    _dim, rows = iter_lance_vectors(
+        vec_idx._db_path,
+        lancedb_path=vec_idx._lancedb_path,
+        table_name=vec_idx._table_name,
+    )
+    return {memory_id: vector for memory_id, _project, _topic, vector in rows}
 
 
-def _get_embedding_blob(store: RelationalStore, memory_id: str) -> bytes:
-    """Read the raw embedding BLOB from the store's database."""
-    row = store._conn.execute(
-        "SELECT embedding FROM memories WHERE memory_id = ?",
-        (memory_id,),
-    ).fetchone()
-    if row is None:
-        raise ValueError(f"memory_id '{memory_id}' not found")
-    return row[0]  # type: ignore[no-any-return]
+def _serialize_float32(embedding: list[float]) -> bytes:
+    """Serialize an embedding to a float32 BLOB (vec0 convention)."""
+    import sqlite_vec
+
+    return sqlite_vec.serialize_float32(embedding)
 
 
 def _vec0_embedding_blob(vec_idx: SqliteVecIndex, memory_id: str) -> bytes:
     """Read the raw embedding BLOB for a memory from the vec0 table.
 
-    Both the store and the vec0 index serialize embeddings as
-    ``sqlite_vec.serialize_float32(normalize_embedding(...))``, so the
-    two blobs are byte-comparable when the vector index is in sync
-    with the store.
+    The vec0 mirror stores ``sqlite_vec.serialize_float32`` of the same
+    normalized vector the Lance table carries, so the mirror's blob is
+    byte-comparable with the serialized Lance vector when in sync.
     """
     row = vec_idx._conn.execute(
         "SELECT embedding FROM memories_vec WHERE memory_id = ?",
@@ -185,8 +200,8 @@ class TestSameDimReembed:
         dim = 64  # small for speed
         store, vec_idx, orig_ids, _ = _make_fixture_store(dim=dim)
 
-        # Capture pre-state.
-        pre_blobs = {mid: _get_embedding_blob(store, mid) for mid in orig_ids}
+        # Capture pre-state (the Lance table — the vector store of record).
+        pre_vectors = _lance_vectors(vec_idx)
         pre_contents = {mid: asyncio.run(store.find_memory(mid)) for mid in orig_ids}
 
         # Run re-embed with offset provider (same dim, different vectors).
@@ -218,10 +233,10 @@ class TestSameDimReembed:
             assert found.topic_id == pre_mem.topic_id
             assert found.project == pre_mem.project
 
-        # Vectors changed.
+        # Vectors changed (the table carries the new provider's vectors).
+        post_vectors = _lance_vectors(vec_idx)
         for mid in orig_ids:
-            new_blob = _get_embedding_blob(store, mid)
-            assert new_blob != pre_blobs[mid], (
+            assert post_vectors[mid] != pre_vectors[mid], (
                 f"embedding for {mid} did not change after re-embed"
             )
 
@@ -266,6 +281,13 @@ class TestSameDimReembed:
             ids_in_hits = {h.memory_id for h in hits}
             assert mid in ids_in_hits, f"memory {mid} not found in vec0 search"
 
+        # The vec0 mirror matches the Lance table byte-for-byte.
+        post_vectors = _lance_vectors(vec_idx)
+        for mid in orig_ids:
+            assert _vec0_embedding_blob(vec_idx, mid) == _serialize_float32(
+                post_vectors[mid]
+            ), f"vec0 out of sync with the Lance table for {mid}"
+
 
 # ---------------------------------------------------------------------------
 # Test: Dim-change re-embed
@@ -275,14 +297,12 @@ class TestSameDimReembed:
 class TestDimChangeReembed:
     """Re-embed with different embedding dimension."""
 
-    def test_dim_change_rebuilds_vec0(self) -> None:
-        """Vec0 table rebuilt for new dimension."""
+    def test_dim_change_rebuilds_table(self) -> None:
+        """The shared vector table is rebuilt for the new dimension."""
         # Original: 64-dim.
         store, vec_idx, orig_ids, _ = _make_fixture_store(dim=64)
         assert vec_idx._dim == 64
-
-        pre_blobs = {mid: _get_embedding_blob(store, mid) for mid in orig_ids}
-        assert len(pre_blobs[orig_ids[0]]) == 64 * 4  # 64 float32 = 256 bytes
+        assert asyncio.run(vec_idx.stored_dim()) == 64
 
         # Re-embed with 128-dim provider.
         new_provider = FakeEmbedder(dim=128)
@@ -299,10 +319,9 @@ class TestDimChangeReembed:
         assert result.dim_changed is True
         assert result.reembedded == 10
 
-        # Store blobs are now 128-dim.
-        for mid in orig_ids:
-            blob = _get_embedding_blob(store, mid)
-            assert len(blob) == 128 * 4, f"expected 128-dim blob, got {len(blob)}"
+        # The table is now 128-dim (the schema IS the dim record —
+        # single-copy embeddings, plan §10).
+        assert asyncio.run(vec_idx.stored_dim()) == 128
 
         # Vec0 table now 128-dim.
         assert vec_idx._dim == 128
@@ -314,15 +333,16 @@ class TestDimChangeReembed:
         hits = asyncio.run(vec_idx.search(probe, k=5))
         assert len(hits) >= 1
 
-        # Original 64-dim blobs no longer match new embeddings.
+        # Every memory carries a 128-wide vector in the table.
+        post_vectors = _lance_vectors(vec_idx)
         for mid in orig_ids:
-            blob = _get_embedding_blob(store, mid)
-            assert blob != pre_blobs[mid]
+            assert len(post_vectors[mid]) == 128, (
+                f"expected 128-dim vector for {mid}, got {len(post_vectors[mid])}"
+            )
 
     def test_old_model_id_tracking(self) -> None:
         """embedding_model_id tracked per-batch, consistent across store."""
-        dim = 64
-        store, vec_idx, orig_ids, _ = _make_fixture_store(dim=dim)
+        store, vec_idx, orig_ids, _ = _make_fixture_store(dim=64)
         new_provider = FakeEmbedder(dim=128)
 
         asyncio.run(run(store, vec_idx, new_provider))
@@ -348,8 +368,10 @@ class TestRollback:
         store, vec_idx, orig_ids, _ = _make_fixture_store(dim=dim)
         orig_provider = FakeEmbedder(dim=dim)
 
-        # Capture pre-state.
-        pre_blobs = {mid: _get_embedding_blob(store, mid) for mid in orig_ids}
+        # Capture pre-state (byte-identical comparison basis).
+        pre_vectors = {
+            mid: _serialize_float32(vec) for mid, vec in _lance_vectors(vec_idx).items()
+        }
 
         # Step 1: Re-embed with offset provider.
         offset_provider = OffsetFakeEmbedder(dim=dim, offset=0.1)
@@ -359,10 +381,10 @@ class TestRollback:
         asyncio.run(run(store, vec_idx, orig_provider))
 
         # Vectors should be byte-identical to pre-state.
+        post_vectors = _lance_vectors(vec_idx)
         for mid in orig_ids:
-            post_blob = _get_embedding_blob(store, mid)
-            assert post_blob == pre_blobs[mid], (
-                f"rollback failed: blob for {mid} differs from original"
+            assert _serialize_float32(post_vectors[mid]) == pre_vectors[mid], (
+                f"rollback failed: vector for {mid} differs from original"
             )
 
         # embedding_model_id back to original.
@@ -649,12 +671,11 @@ class TestVecIndexConsistency:
 
         asyncio.run(run(store, vec_idx, offset_provider))
 
-        # Build a probe vector and search.
-        # Use the first memory's embedding from the store (new vectors).
-        first_mem = asyncio.run(store.find_memory(orig_ids[0]))
-        assert first_mem is not None
+        # The re-embedded vector for the first memory (read from the
+        # table — the store carries no vectors).
+        first_vector = _lance_vectors(vec_idx)[orig_ids[0]]
 
-        hits = asyncio.run(vec_idx.search(first_mem.embedding, k=5))
+        hits = asyncio.run(vec_idx.search(first_vector, k=5))
         assert len(hits) >= 1
         assert hits[0].memory_id == orig_ids[0]  # self-similarity ranks first
 
@@ -672,29 +693,99 @@ class TestVecIndexConsistency:
 
 
 # ---------------------------------------------------------------------------
-# Test: ExactScanIndex compatibility
+# Test: Heal pass (single-copy embeddings, plan §10.4)
 # ---------------------------------------------------------------------------
 
 
-class TestExactScanIndex:
-    """ExactScanIndex works as VectorReindexer (no-op recreate_for_dim)."""
+class TestHealPass:
+    """Every converted row is re-embedded — missing AND stale vectors.
 
-    def test_exact_scan_noop_recreate(self) -> None:
-        """ExactScanIndex handles recreate_for_dim as no-op."""
-        dim = 64
-        _store, _vec_idx, _orig_ids, _ = _make_fixture_store(dim=dim)
+    Under single-copy embeddings there is no store blob to re-index
+    from, and a converted row's stored vector cannot be proven to be
+    the active model's output (Lance records no per-vector model
+    provenance) — so the heal rule re-embeds every converted row:
+    missing vectors (lost table, crash window) AND stale ones (the
+    pre-L5b ordering committed metadata BEFORE the vector write, so a
+    crash there kept the previous era's vector under an advanced model
+    id).  These tests pin the safety net directly.
+    """
 
-        # Create ExactScanIndex on the same :memory: — it will have its
-        # own connection so won't see the store's tables.  That's fine:
-        # we only test that the method is a no-op (doesn't raise).
-        exact = ExactScanIndex(":memory:", dim=dim)
-        try:
-            # Should not raise — no-op by design.
-            asyncio.run(exact.recreate_for_dim(128))
-            # Verify dimension field is unchanged (no-op means no state change).
-            assert exact._dim == dim
-        finally:
-            exact.close()
+    def test_heal_reembeds_converted_rows_with_missing_vectors(self) -> None:
+        """A converted row without a vector is re-embedded by the heal pass."""
+        dim = 32
+        store, vec_idx, memory_ids, _ = _make_fixture_store(dim=dim)
+        offset_provider = OffsetFakeEmbedder(dim=dim)
+
+        victim = memory_ids[0]
+        # Simulate the committed-but-vector-missing window: the model id
+        # advanced, but the vector is gone from the table.
+        asyncio.run(store.update_embedding_model(victim, "fake-offset-0.1"))
+        assert vec_idx._lance is not None
+        vec_idx._lance._table.delete(f"memory_id = '{victim}'")
+
+        result = asyncio.run(run(store, vec_idx, offset_provider))
+
+        # The batch pass re-embedded the 9 rows still at the old model;
+        # the heal pass re-embedded the vector-missing converted row.
+        assert result.reembedded == 9
+        assert result.healed == 1
+        assert result.old_model_id == "fake"
+
+        # Everything converged: all rows at the new model id, every
+        # vector present, vec0 mirror in sync with the table.
+        for mid in memory_ids:
+            found = asyncio.run(store.find_memory(mid))
+            assert found is not None
+            assert found.embedding_model_id == "fake-offset-0.1"
+        vectors = _lance_vectors(vec_idx)
+        assert set(vectors) == set(memory_ids)
+        assert asyncio.run(vec_idx.indexed()) == 10
+        for mid in memory_ids:
+            assert _vec0_embedding_blob(vec_idx, mid) == _serialize_float32(
+                vectors[mid]
+            ), f"vec0 out of sync with the Lance table for {mid}"
+
+    def test_heal_repairs_stale_vector_row(self) -> None:
+        """A converted row whose stored vector is STALE is re-embedded.
+
+        Reviewer cleanup (L5b): the pre-L5b ordering committed the
+        model id BEFORE the vector write, so a crash there could leave
+        a converted row whose vector is from the previous era.  Metadata
+        cannot tell that vector apart from a fresh one (Lance records no
+        per-vector model provenance), so the heal pass re-embeds every
+        converted row — this test pins the stale case, which the old
+        "missing vector only" rule skipped.
+        """
+        dim = 32
+        store, vec_idx, memory_ids, contents = _make_fixture_store(dim=dim)
+        offset_provider = OffsetFakeEmbedder(dim=dim)
+
+        victim = memory_ids[0]
+        # Pre-L5b crash state: the model id advanced, but the vector
+        # write was lost — the table still carries the row's ingest-era
+        # (old model) vector.
+        asyncio.run(store.update_embedding_model(victim, "fake-offset-0.1"))
+        stale_vector = _lance_vectors(vec_idx)[victim]
+
+        result = asyncio.run(run(store, vec_idx, offset_provider))
+
+        # The batch pass re-embedded the 9 rows still at the old model;
+        # the heal pass re-embedded the stale converted row.
+        assert result.reembedded == 9
+        assert result.healed == 1
+
+        # The victim's vector is now the ACTIVE provider's output —
+        # L2-normalized float32 — not the stale ingest-era one.
+        vectors = _lance_vectors(vec_idx)
+        healed = vectors[victim]
+        assert healed != stale_vector
+        raw = asyncio.run(offset_provider.embed([contents[0]]))[0]
+        norm = sum(v * v for v in raw) ** 0.5
+        expected = [v / norm for v in raw]
+        assert healed == pytest.approx(expected, rel=1e-6)
+
+        # The vec0 mirror stayed in sync with the healed row.
+        assert _vec0_embedding_blob(vec_idx, victim) == _serialize_float32(healed)
 
 
 # ---------------------------------------------------------------------------
@@ -745,18 +836,18 @@ class TestIntegrity:
 
 
 # ---------------------------------------------------------------------------
-# Test: update_embedding error on missing memory
+# Test: update_embedding_model error on missing memory
 # ---------------------------------------------------------------------------
 
 
-class TestUpdateEmbeddingError:
-    """update_embedding raises ValueError for missing memory."""
+class TestUpdateEmbeddingModelError:
+    """update_embedding_model raises ValueError for missing memory."""
 
     def test_missing_memory_raises(self) -> None:
-        """update_embedding with nonexistent memory_id raises ValueError."""
+        """update_embedding_model with nonexistent memory_id raises ValueError."""
         store = RelationalStore(":memory:")
         with pytest.raises(ValueError, match="not found in store"):
-            asyncio.run(store.update_embedding("nonexistent", [0.1] * 32, "model-x"))
+            asyncio.run(store.update_embedding_model("nonexistent", "model-x"))
 
 
 # ---------------------------------------------------------------------------
@@ -767,14 +858,18 @@ class TestUpdateEmbeddingError:
 class TestReembedAtomicity:
     """Re-embed crash recovery — store atomicity via ``tx()`` wrapper.
 
-    Verifies the PR #2 finding #5 fix: if the re-embed process crashes
-    mid-batch, the store never ends up dim-mixed.  The ``tx()`` context
-    manager rolls back all ``update_embedding`` calls so every memory
-    retains its original ``embedding_model_id``.
+    If the re-embed process crashes mid-batch, the store never ends up
+    dim-mixed: the ``tx()`` context manager rolls back all
+    ``update_embedding_model`` calls so every memory retains its
+    original ``embedding_model_id``.
 
-    Vec0 may hold partial writes (separate connection survives rollback)
-    but the next run resumes (resume semantics) and vec0 is rebuilt on
-    dimension change.
+    Single-copy embeddings (plan §10.4): the batch order is vector
+    write FIRST, model-id commit second — a crash in the vector write
+    leaves the model id untouched (the next run re-embeds the row), and
+    a crash in the commit rolls the model id back.  The vector table may
+    hold writes from a crashed batch, but the model-id guard decides
+    what the next run re-embeds, and the heal pass (Step 6b) is the
+    safety net that re-embeds every converted row (missing or stale).
     """
 
     def test_crash_mid_batch_no_dim_mixed_state(self) -> None:
@@ -791,10 +886,10 @@ class TestReembedAtomicity:
             assert mem is not None
             pre_states[mid] = mem.embedding_model_id
 
-        # Mock update_embedding to raise mid-batch (6th call).
+        # Mock update_embedding_model to raise mid-batch (6th call).
         # With batch_size=None all 10 memories are in one batch
         # → tx() rolls back everything.
-        original = store.update_embedding
+        original = store.update_embedding_model
         call_count: list[int] = [0]
 
         async def _mock_update(*args, **kwargs):
@@ -803,7 +898,7 @@ class TestReembedAtomicity:
                 raise RuntimeError("simulated crash mid-batch")
             return await original(*args, **kwargs)
 
-        with unittest.mock.patch.object(store, "update_embedding", _mock_update):
+        with unittest.mock.patch.object(store, "update_embedding_model", _mock_update):
             with pytest.raises(RuntimeError, match="simulated crash"):
                 asyncio.run(run(store, vec_idx, FakeEmbedder(dim=dim)))
 
@@ -824,7 +919,7 @@ class TestReembedAtomicity:
         the second rolls back — only the failed batch is rolled back.
         Passes vec_index=None so only store UPDATEs participate.
 
-        Mocks ``store.update_embedding`` to crash on the 4th call
+        Mocks ``store.update_embedding_model`` to crash on the 4th call
         (batch 2, 1st memory).
         """
         import unittest.mock
@@ -839,10 +934,10 @@ class TestReembedAtomicity:
             assert mem is not None
             pre_states[mid] = mem.embedding_model_id
 
-        # Mock update_embedding to raise on the 4th call
+        # Mock update_embedding_model to raise on the 4th call
         # (batch 2, 1st memory).  batch_size=3 → 4 batches:
         # batch 1 = calls 1-3, batch 2 = call 4 → crash.
-        original = store.update_embedding
+        original = store.update_embedding_model
         call_count: list[int] = [0]
 
         async def _mock_update(*args, **kwargs):
@@ -853,7 +948,7 @@ class TestReembedAtomicity:
 
         offset_provider = OffsetFakeEmbedder(dim=dim)
 
-        with unittest.mock.patch.object(store, "update_embedding", _mock_update):
+        with unittest.mock.patch.object(store, "update_embedding_model", _mock_update):
             with pytest.raises(RuntimeError, match="simulated crash in batch 2"):
                 asyncio.run(run(store, None, offset_provider, batch_size=3))
 
@@ -880,14 +975,14 @@ class TestReembedAtomicity:
     def test_resume_converges_from_mixed_store(self) -> None:
         """Resume semantics: re-run on mixed store converges to uniform new.
 
-        Simulates a crash between batches (batch 1 committed, batches 2-3
+        Simulates a crash between batches (batch 1 committed, batches 2+
         not).  A second run sees two model ids in the store, filters to
-        only rows at the OLD model, and completes — all memories end up at
-        the new model id, and the vec0 table matches the store:
-        fresh rows are re-embedded and re-indexed, rows already at the
-        new model id are re-indexed from their store embeddings (vec0
-        upsert is idempotent by memory_id PK).  Asserted byte-for-byte
-        per memory, plus the full vec0 row set.
+        only rows at the OLD model, and completes — all memories end up
+        at the new model id, and the vector table carries every row:
+        fresh rows are re-embedded by the batch pass and the converted
+        rows by the heal pass (their vectors are re-verified, not
+        trusted).  Asserted per memory (vec0 mirror matches the Lance
+        table byte-for-byte), plus the full row sets.
         """
         import unittest.mock
 
@@ -896,9 +991,11 @@ class TestReembedAtomicity:
         offset_provider = OffsetFakeEmbedder(dim=dim)
 
         # --- Simulate a crash after batch 1 commits -----------------
-        # Patch update_embedding to raise on call 4 (2nd batch, 1st mem)
-        # so batch 1 (calls 1-3) commits and batch 2+ roll back.
-        original = store.update_embedding
+        # Patch update_embedding_model to raise on call 4 (2nd batch,
+        # 1st mem) so batch 1 (calls 1-3) commits and batch 2+ roll
+        # back.  (The vector writes for batch 2 happened before the
+        # failed commit — the model-id guard decides the next run.)
+        original = store.update_embedding_model
         call_count: list[int] = [0]
 
         async def _mock_update_crash(*args, **kwargs):
@@ -907,7 +1004,9 @@ class TestReembedAtomicity:
                 raise RuntimeError("crash between batches")
             return await original(*args, **kwargs)
 
-        with unittest.mock.patch.object(store, "update_embedding", _mock_update_crash):
+        with unittest.mock.patch.object(
+            store, "update_embedding_model", _mock_update_crash
+        ):
             with pytest.raises(RuntimeError, match="crash between batches"):
                 asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
 
@@ -926,9 +1025,12 @@ class TestReembedAtomicity:
         # --- Second run: resume semantics converge -----------------
         result = asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
 
-        # Only the still-old rows (3-9) were re-embedded; batch 1's rows
-        # count as already-converted.
+        # Only the still-old rows (3-9) were re-embedded by the batch
+        # pass; the 3 converted rows (batch 1) are re-embedded by the
+        # heal pass — their vectors cannot be proven to be the active
+        # model's output (stale-vector repair, reviewer cleanup).
         assert result.reembedded == 7
+        assert result.healed == 3
 
         # All memories now at the new model id.
         for mid in memory_ids:
@@ -938,29 +1040,25 @@ class TestReembedAtomicity:
                 f"{mid} still at {found.embedding_model_id}, expected new model"
             )
 
-        # Vec0 healed: for every memory the vec0 blob is byte-identical
-        # to the store blob (no stale old-model vectors — the committed
-        # batch's rows were re-indexed from the store), and the vec0 row
-        # set matches the store row set exactly.
+        # Vector store healed: every memory carries its vector, and the
+        # vec0 mirror matches the Lance table byte-for-byte.
+        vectors = _lance_vectors(vec_idx)
+        assert set(vectors) == set(memory_ids)
         for mid in memory_ids:
-            assert _vec0_embedding_blob(vec_idx, mid) == _get_embedding_blob(
-                store, mid
-            ), f"vec0 out of sync with store for {mid}"
-        vec0_ids = {
-            row[0]
-            for row in vec_idx._conn.execute("SELECT memory_id FROM memories_vec")
-        }
-        assert vec0_ids == set(memory_ids)
+            assert _vec0_embedding_blob(vec_idx, mid) == _serialize_float32(
+                vectors[mid]
+            ), f"vec0 out of sync with the Lance table for {mid}"
+        assert asyncio.run(vec_idx.indexed()) == 10
 
-    def test_commit_index_window_crash_heals_vec0_on_resume(self) -> None:
-        """Crash after a batch's tx commit but before its index writes.
+    def test_index_write_crash_leaves_model_ids_intact(self) -> None:
+        """Crash in the vector write leaves the model id untouched.
 
-        The store tx commits a batch, then vec0 indexing runs on its own
-        connection.  A crash in that window leaves committed rows with
-        valid store embeddings but stale vec0 entries (the ingest-time
-        old-model vectors).  A resumed run must heal vec0: the committed
-        rows count as already-converted and are re-indexed from their
-        store embeddings.  Asserted byte-for-byte per memory.
+        Single-copy embeddings (plan §10.4): the batch order is vector
+        FIRST, model-id commit second.  A crash in ``index_memory``
+        therefore leaves the affected rows at the OLD model id (with
+        their ingest-time vectors), and the resumed run re-embeds the
+        whole remainder — the model id never runs ahead of the stored
+        vector.
         """
         import unittest.mock
 
@@ -969,61 +1067,54 @@ class TestReembedAtomicity:
         offset_provider = OffsetFakeEmbedder(dim=dim)
 
         # Patch index_memory to crash on the 4th call (batch 2, 1st
-        # memory).  batch_size=3 → batch 1 (memories 0-2) store-commits
-        # AND indexes (calls 1-3); batch 2 (memories 3-5) store-commits
-        # its tx, then its first index call raises — memories 3-5 keep
-        # their ingest-time old-model vec0 entries.
+        # memory).  batch_size=3 → batch 1 (memories 0-2) vector-writes
+        # AND commits; batch 2 (memories 3-5) vector-writes its first
+        # call → raises before any commit.
         original_index = vec_idx.index_memory
         index_calls: list[int] = [0]
 
         async def _mock_index(*args, **kwargs):
             index_calls[0] += 1
             if index_calls[0] >= 4:
-                raise RuntimeError("simulated crash in index writes")
+                raise RuntimeError("simulated crash in vector writes")
             return await original_index(*args, **kwargs)
 
         with unittest.mock.patch.object(vec_idx, "index_memory", _mock_index):
-            with pytest.raises(RuntimeError, match="simulated crash in index writes"):
+            with pytest.raises(RuntimeError, match="simulated crash in vector writes"):
                 asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
 
-        # Crash state: batches 1-2 committed in the store (6 rows at the
-        # new model); batches 3-4 never ran.
-        for mid in memory_ids[:6]:
+        # Crash state: batch 1 committed (3 rows at the new model);
+        # batches 2-4 never committed — the model id never ran ahead of
+        # the vector write.
+        for mid in memory_ids[:3]:
             found = asyncio.run(store.find_memory(mid))
             assert found is not None
             assert found.embedding_model_id == "fake-offset-0.1"
-        for mid in memory_ids[6:]:
+        for mid in memory_ids[3:]:
             found = asyncio.run(store.find_memory(mid))
             assert found is not None
             assert found.embedding_model_id == "fake"
 
-        # Batch 2's rows are the commit/index-window victims: store has
-        # new-model vectors, vec0 still holds old-model vectors.
-        victim = memory_ids[3]
-        assert _vec0_embedding_blob(vec_idx, victim) != _get_embedding_blob(
-            store, victim
-        )
-
-        # --- Resume heals the window ---------------------------------
+        # --- Resume re-embeds the remainder --------------------------
         result = asyncio.run(run(store, vec_idx, offset_provider, batch_size=3))
 
-        # Only rows 6-9 are still at the old model and get re-embedded;
-        # the committed rows 3-5 count as already-converted and are
-        # re-indexed from the store.
-        assert result.reembedded == 4
+        # Rows 3-9 are still at the old model and get re-embedded by the
+        # batch pass; the committed rows 0-2 are re-embedded by the heal
+        # pass (converted rows are never trusted — stale-vector repair).
+        assert result.reembedded == 7
+        assert result.healed == 3
 
-        # Every memory: store and vec0 agree, byte-for-byte — the stale
-        # window victims are healed, batch 1's rows re-index idempotently.
         for mid in memory_ids:
             found = asyncio.run(store.find_memory(mid))
             assert found is not None
             assert found.embedding_model_id == "fake-offset-0.1"
-            assert _vec0_embedding_blob(vec_idx, mid) == _get_embedding_blob(
-                store, mid
-            ), f"vec0 out of sync with store for {mid}"
-        vec0_ids = {
-            row[0]
-            for row in vec_idx._conn.execute("SELECT memory_id FROM memories_vec")
-        }
-        assert vec0_ids == set(memory_ids)
+
+        # Every memory carries its vector; the vec0 mirror matches the
+        # Lance table byte-for-byte.
+        vectors = _lance_vectors(vec_idx)
+        assert set(vectors) == set(memory_ids)
+        for mid in memory_ids:
+            assert _vec0_embedding_blob(vec_idx, mid) == _serialize_float32(
+                vectors[mid]
+            ), f"vec0 out of sync with the Lance table for {mid}"
         assert asyncio.run(vec_idx.indexed()) == 10

@@ -29,7 +29,6 @@ import pytest
 from mem_core.config import VectorIndexConfig
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Memory
-from mem_core.vector.exact_scan_index import ExactScanIndex
 from mem_core.vector.factory import build_vector_index
 from mem_core.vector.lancedb_index import LanceDBIndex
 
@@ -90,6 +89,38 @@ async def _populate(store: RelationalStore, rows: list[list[float]]) -> None:
         )
 
 
+def _index_all(index: Any, rows: list[list[float]]) -> None:
+    """Write every corpus row's vector through the adapter.
+
+    Single-copy embeddings (plan §10, L5b): ``index_memory`` IS the
+    vector write — appending canonical content alone stores no vector.
+    """
+    for i, vector in enumerate(rows):
+        asyncio.run(index.index_memory(f"m{i:05d}", vector))
+
+
+def _cosine_top_k(rows: list[list[float]], query: list[float], k: int) -> list[str]:
+    """Pure-Python cosine top-k — the retired ExactScanIndex's oracle role.
+
+    Rows are ``f"m{i:05d}"``-id'd corpus vectors; the query is
+    normalized (cosine).  Ties break by memory_id for determinism.
+    """
+    import math as _math
+
+    def _unit(vec: list[float]) -> list[float]:
+        norm = _math.sqrt(sum(v * v for v in vec))
+        return [v / norm for v in vec] if norm > 0 else vec
+
+    q = _unit(query)
+    scored: list[tuple[float, str]] = []
+    for i, vec in enumerate(rows):
+        memory_id = f"m{i:05d}"
+        similarity = sum(a * b for a, b in zip(q, _unit(vec), strict=True))
+        scored.append((similarity, memory_id))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [memory_id for _, memory_id in scored[:k]]
+
+
 def _lance(path: Path, dim: int, **overrides: Any) -> LanceDBIndex:
     """Build the Lance adapter with explicit ANN configuration."""
     config = VectorIndexConfig(backend="lancedb", **overrides)
@@ -121,20 +152,23 @@ def test_ann_none_is_bit_identical_flat_parity(tmp_path: Path) -> None:
     sqlite = build_vector_index(
         path, dim=DIM, config=VectorIndexConfig(backend="sqlite_vec")
     )
-    exact = ExactScanIndex(str(path), dim=DIM)
     try:
         # The flat default never creates a vector index.
         assert _index_names(lance) == []
+        # The vector write goes through the sqlite_vec adapter — its
+        # double-write fills the shared Lance table AND its vec0 mirror,
+        # so both legs search the same vectors.
+        _index_all(sqlite, rows)
         for query_no, query in enumerate(queries):
             k = 1 + query_no % 10
             lance_hits = asyncio.run(lance.search(query, k=k))
             sqlite_hits = asyncio.run(sqlite.search(query, k=k))
-            exact_hits = asyncio.run(exact.search(query, k=k))
+            oracle_ids = _cosine_top_k(rows, query, k)
             # Bit-identity battery (unchanged from today's parity suite).
             assert (
                 [hit.memory_id for hit in lance_hits]
                 == [hit.memory_id for hit in sqlite_hits]
-                == [hit.memory_id for hit in exact_hits]
+                == oracle_ids
             ), f"query {query_no}"
             assert [hit.score for hit in lance_hits] == pytest.approx(
                 [hit.score for hit in sqlite_hits], abs=2e-6
@@ -142,7 +176,6 @@ def test_ann_none_is_bit_identical_flat_parity(tmp_path: Path) -> None:
     finally:
         lance.close()
         sqlite.close()
-        exact.close()
         store.close()
 
 
@@ -155,6 +188,7 @@ def test_ivf_pq_creates_and_lists_index(tmp_path: Path) -> None:
     asyncio.run(_populate(store, rows))
     index = _lance(path, DIM, lancedb_ann="ivf_pq", lancedb_nprobes=4)
     try:
+        _index_all(index, rows)
         listed = _index_names(index)
         assert len(listed) == 1
         name, index_type, columns = listed[0]
@@ -215,6 +249,8 @@ def test_ivf_pq_recall_measured_against_flat(tmp_path: Path) -> None:
     ann = _lance(ann_path, DIM, lancedb_ann="ivf_pq")
     corpus_ids = {f"m{i:05d}" for i in range(len(rows))}
     try:
+        _index_all(flat, rows)
+        _index_all(ann, rows)
         flat_ids: list[set[str]] = []
         ann_ids: list[set[str]] = []
         for query in queries:
@@ -250,17 +286,20 @@ def test_recreate_for_dim_and_overwrite_keep_index_fresh(tmp_path: Path) -> None
     asyncio.run(_populate(store, rows))
     index = _lance(path, DIM, lancedb_ann="ivf_pq")
     try:
+        _index_all(index, rows)
         assert asyncio.run(index.indexed()) == 64
 
         # Dimension transition, following the sanctioned re-embed order:
-        # recreate_for_dim first, then convert every canonical embedding —
+        # recreate_for_dim first, then write every converted vector —
         # no search may reconcile the mixed-dimension window (the recovery
         # suite pins that refusal).  The republished table keeps the index.
         asyncio.run(index.recreate_for_dim(16))
         assert _index_names(index)
         new_rows = [[value / 2.0 for value in row[:16]] for row in rows]
+        # Single-copy embeddings (plan §10): the conversion IS the vector
+        # write — index_memory per row (the store carries no blobs).
         for i, vector in enumerate(new_rows):
-            asyncio.run(store.update_embedding(f"m{i:05d}", vector, "fake16"))
+            asyncio.run(index.index_memory(f"m{i:05d}", vector))
         hits = asyncio.run(index.search(new_rows[0], k=8))
         assert asyncio.run(index.indexed()) == 64
         assert hits[0].memory_id == "m00000"
@@ -298,6 +337,14 @@ def test_recreate_for_dim_and_overwrite_keep_index_fresh(tmp_path: Path) -> None
             )
         finally:
             store2.close()
+        # The external write needs its vector too (single-copy: the
+        # canonical append alone stores none) — an external adapter
+        # performs it, simulating an out-of-process index write.
+        ext = LanceDBIndex(path, dim=16)
+        try:
+            asyncio.run(ext.index_memory("m-ext", [0.5] * 16))
+        finally:
+            ext.close()
         hits = asyncio.run(index.search([0.5] * 16, k=1))
         assert hits[0].memory_id == "m-ext"
         assert asyncio.run(index.indexed()) == 65
@@ -317,6 +364,7 @@ def test_lost_ann_index_detected_and_rebuilt(tmp_path: Path) -> None:
     asyncio.run(_populate(store, rows))
     index = _lance(path, DIM, lancedb_ann="ivf_pq")
     try:
+        _index_all(index, rows)
         query = rows[0]
         top_before = asyncio.run(index.search(query, k=1))[0].memory_id
         assert _index_names(index)
@@ -332,14 +380,16 @@ def test_lost_ann_index_detected_and_rebuilt(tmp_path: Path) -> None:
     finally:
         index.close()
 
-    # Whole derived directory lost: the canonical SQLite rebuilds everything.
+    # Whole derived directory lost: the vectors lived in the table alone
+    # (single-copy, plan §10.2) — the rebuild carries canonical content
+    # and a present (empty) ANN index, but the vectors are NOT
+    # recoverable from SQLite; an explicit re-embed regenerates them.
     shutil.rmtree(Path(str(path) + ".lancedb"))
     rebuilt = _lance(path, DIM, lancedb_ann="ivf_pq")
     try:
         assert len(_index_names(rebuilt)) == 1
-        assert asyncio.run(rebuilt.indexed()) == 512
-        hits = asyncio.run(rebuilt.search(rows[0], k=1))
-        assert hits[0].memory_id == "m00000"
+        assert asyncio.run(rebuilt.indexed()) == 0
+        assert asyncio.run(rebuilt.search(rows[0], k=1)) == []
     finally:
         rebuilt.close()
         store.close()

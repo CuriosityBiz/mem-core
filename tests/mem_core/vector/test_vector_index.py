@@ -1,15 +1,17 @@
 """Shared adapter test suite for VectorIndex implementations.
 
-Parametrized over :class:`SqliteVecIndex` and
-:class:`ExactScanIndex`. Verifies:
+Parametrized over :class:`SqliteVecIndex` (both its ``:memory:``
+standalone mode and its file-backed Lance-derived mode). Verifies:
 
 1. **Port conformance** — ``isinstance(adapter, VectorIndex)``.
 2. **kNN correctness** — hand-checkable fixtures with known distances.
 3. **Scope pushdown** — project/topic/none filters.
 4. **Dim mismatch** — wrong dim produces no matches or error.
 5. **Empty store** — returns empty list.
-6. **vec0 ≡ exact-scan** — deterministic equivalence property test
-   (≥200 queries, seeded RNG, no writes during comparisons).
+6. **Single-copy embeddings** (plan §10, L5b) — file-backed adapters
+   derive from the shared Lance table; the pre-L5 ``ExactScanIndex``
+   backend is retired (its SQL-side scorer read the dropped blob
+   column).
 
 Deterministic fixtures only (fixed fake embeddings, never real model).
 Coverage target >= 80%.
@@ -20,12 +22,14 @@ Design source: eval/test_store.py (vector search tests).
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import math
+import os
 import pathlib
 import random
 import sqlite3
 from collections.abc import Generator
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import pytest
 
@@ -35,13 +39,10 @@ from mem_core.storage.relational_store import (
     RelationalStore,
 )
 from mem_core.types import Hit, Memory, Scope
-from mem_core.vector.exact_scan_index import ExactScanIndex
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # Union type for concrete adapter instances used in idx_cls tests.
-AdapterT = SqliteVecIndex | ExactScanIndex
-if TYPE_CHECKING:
-    pass
+AdapterT = SqliteVecIndex
 # ---------------------------------------------------------------------------
 # Fixtures: deterministic fake embeddings
 # ---------------------------------------------------------------------------
@@ -203,23 +204,40 @@ def _populate_scoped_store(db_path: str, dim: int = _DIM_DEFAULT) -> list[Memory
 
 
 # ---------------------------------------------------------------------------
+# Optional-engine gate (same contract as tests/mem_core/vector)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def lance_installed() -> None:
+    """Optional local skip becomes a required-extra failure in Lance CI.
+
+    Single-copy embeddings (plan §10, L5b): file-backed SqliteVecIndex
+    adapters compose the shared Lance table, so every file-backed test
+    in this suite needs the ``lancedb`` extra.
+    """
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the real engine")
+
+
+# ---------------------------------------------------------------------------
 # Parametrized adapter fixture (tests on :memory: only)
 # ---------------------------------------------------------------------------
-@pytest.fixture(params=["vec0", "exact"])
+@pytest.fixture(params=["vec0"])
 def adapter(request: pytest.FixtureRequest) -> Generator[VectorIndex]:
-    """Parametrized fixture: vec0 or exact-scan index on :memory:.
+    """Parametrized fixture: vec0 index on :memory: (standalone mode).
 
     Args:
-        request: Pytest fixture request (param = "vec0" or "exact").
+        request: Pytest fixture request (param = "vec0").
 
     Yields:
         A VectorIndex adapter instance, closed on teardown.
     """
     name: str = request.param
-    if name == "vec0":
-        idx: VectorIndex = SqliteVecIndex(":memory:", dim=_DIM_DEFAULT)
-    else:
-        idx = ExactScanIndex(":memory:", dim=_DIM_DEFAULT)
+    assert name == "vec0"
+    idx: VectorIndex = SqliteVecIndex(":memory:", dim=_DIM_DEFAULT)
     try:
         yield idx
     finally:
@@ -244,11 +262,11 @@ def _search_idx(
 # Test: Port conformance
 # ---------------------------------------------------------------------------
 class TestPortConformance:
-    """Both adapters implement the VectorIndex protocol."""
+    """The adapter implements the VectorIndex protocol."""
 
     @pytest.mark.parametrize(
         "adapter",
-        ["vec0", "exact"],
+        ["vec0"],
         indirect=True,
     )
     def test_isinstance_vectorindex(self, adapter: VectorIndex) -> None:
@@ -263,24 +281,19 @@ class TestPortConformance:
         finally:
             idx.close()
 
-    def test_exact_is_vectorindex(self) -> None:
-        """ExactScanIndex is VectorIndex."""
-        idx = ExactScanIndex(":memory:", dim=_DIM_DEFAULT)
-        try:
-            assert isinstance(idx, VectorIndex)
-        finally:
-            idx.close()
-
 
 # ---------------------------------------------------------------------------
 # Test: Empty store (uses tmp_path DB so exact-scan finds the table)
 # ---------------------------------------------------------------------------
 class TestEmptyStore:
-    """Both adapters return empty list when no memories exist."""
+    """The adapter returns empty list when no memories exist."""
 
-    @pytest.mark.parametrize("idx_cls", [SqliteVecIndex, ExactScanIndex])
+    @pytest.mark.parametrize("idx_cls", [SqliteVecIndex])
     def test_empty_returns_empty_list(
-        self, idx_cls: type[VectorIndex], tmp_path: pathlib.Path
+        self,
+        idx_cls: type[VectorIndex],
+        tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
         """search on empty store returns []."""
         db_path = str(tmp_path / "empty.db")
@@ -294,9 +307,12 @@ class TestEmptyStore:
         finally:
             idx.close()
 
-    @pytest.mark.parametrize("idx_cls", [SqliteVecIndex, ExactScanIndex])
+    @pytest.mark.parametrize("idx_cls", [SqliteVecIndex])
     def test_empty_indexed_count(
-        self, idx_cls: type[VectorIndex], tmp_path: pathlib.Path
+        self,
+        idx_cls: type[VectorIndex],
+        tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
         """indexed() returns 0 on empty store."""
         db_path = str(tmp_path / "empty.db")
@@ -318,12 +334,13 @@ class TestKNNCorrectness:
 
     @pytest.mark.parametrize(
         "idx_cls",
-        [SqliteVecIndex, ExactScanIndex],
+        [SqliteVecIndex],
     )
     def test_self_similarity_ranked_first(
         self,
         idx_cls: type[VectorIndex],
         tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
         """Searching with a memory's own embedding ranks it first."""
         db_path = str(tmp_path / "knn.db")
@@ -339,7 +356,7 @@ class TestKNNCorrectness:
 
         idx = cast(AdapterT, idx_cls(db_path, dim=_DIM_DEFAULT))  # type: ignore[call-arg]
         try:
-            # Verify indexing (exact-scan counts rows in memories).
+            # Verify indexing (vec0 counts indexed rows).
             assert asyncio.run(idx.indexed()) == 5
             # Search with first memory's embedding.
             hits = _search_idx(idx, mems[0].embedding, k=5)
@@ -351,12 +368,13 @@ class TestKNNCorrectness:
 
     @pytest.mark.parametrize(
         "idx_cls",
-        [SqliteVecIndex, ExactScanIndex],
+        [SqliteVecIndex],
     )
     def test_k_limit_respected(
         self,
         idx_cls: type[VectorIndex],
         tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
         """k=2 returns at most 2 results."""
         db_path = str(tmp_path / "knn.db")
@@ -386,12 +404,13 @@ class TestScopePushdown:
 
     @pytest.mark.parametrize(
         "idx_cls",
-        [SqliteVecIndex, ExactScanIndex],
+        [SqliteVecIndex],
     )
     def test_project_scope_filters(
         self,
         idx_cls: type[VectorIndex],
         tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
         """Scope(project=...) only returns memories from that project."""
         db_path = str(tmp_path / "scope.db")
@@ -431,12 +450,13 @@ class TestScopePushdown:
 
     @pytest.mark.parametrize(
         "idx_cls",
-        [SqliteVecIndex, ExactScanIndex],
+        [SqliteVecIndex],
     )
     def test_topic_scope_filters(
         self,
         idx_cls: type[VectorIndex],
         tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
         """Scope(topic=...) only returns memories from that topic."""
         db_path = str(tmp_path / "scope.db")
@@ -461,12 +481,13 @@ class TestScopePushdown:
 
     @pytest.mark.parametrize(
         "idx_cls",
-        [SqliteVecIndex, ExactScanIndex],
+        [SqliteVecIndex],
     )
     def test_no_scope_returns_all(
         self,
         idx_cls: type[VectorIndex],
         tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
         """No scope returns all memories."""
         db_path = str(tmp_path / "scope.db")
@@ -499,9 +520,7 @@ class TestDimension:
         "idx_cls,dim",
         [
             (SqliteVecIndex, 384),
-            (ExactScanIndex, 384),
             (SqliteVecIndex, 768),
-            (ExactScanIndex, 768),
         ],
     )
     def test_different_dims_instantiate(
@@ -517,8 +536,6 @@ class TestDimension:
                 vec = [0.1] * dim
                 hits = _search_idx(idx, vec, k=10)
                 assert len(hits) == 0  # no memories in :memory:
-            # For exact-scan, :memory: has no migrations/table —
-            # just verify instantiation and close succeed.
         finally:
             idx.close()
 
@@ -531,15 +548,15 @@ class TestIndexedCount:
 
     @pytest.mark.parametrize(
         "idx_cls",
-        [SqliteVecIndex, ExactScanIndex],
+        [SqliteVecIndex],
     )
     def test_count_after_indexing(
         self,
         idx_cls: type[VectorIndex],
         tmp_path: pathlib.Path,
+        lance_installed: None,
     ) -> None:
-        """indexed() matches number of index_memory calls (vec0) or
-        memory rows (exact-scan)."""
+        """indexed() matches the number of index_memory calls."""
         db_path = str(tmp_path / "count.db")
         store = RelationalStore(db_path)
         try:
@@ -570,8 +587,7 @@ class TestIndexedCount:
         idx = cast(AdapterT, idx_cls(db_path, dim=_DIM_DEFAULT))  # type: ignore[call-arg]
         try:
             count = asyncio.run(idx.indexed())
-            # Both should report 5 (memories table has 5 rows;
-            # vec0 table has 5 rows).
+            # The vec0 mirror carries the 5 indexed rows.
             assert count == 5
         finally:
             idx.close()

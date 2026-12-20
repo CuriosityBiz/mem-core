@@ -109,12 +109,25 @@ class TestExchangeFileExport:
         assert isinstance(result, bytes)
         assert b"mem-core-export/1" in result
 
-    def test_export_with_vectors(self) -> None:
-        """export(with_vectors=True) includes embeddings in output."""
+    def test_export_with_vectors_refused_single_copy(self) -> None:
+        """export(with_vectors=True) is a typed refusal under §10.
+
+        Single-copy embeddings (plan §10, L5b): the store carries no
+        vectors — they live only in the Lance table.  Exporting a file
+        that claims vectors it cannot supply would misdescribe the
+        store, so ``with_vectors=True`` raises a typed ExchangeError
+        instead of emitting an empty field.  A plain export carries no
+        ``embedding`` field at all.
+        """
+        from mem_core.exchange import ExchangeError
+
         store = _make_fixture_store()
         adapter = ExchangeFile(store)
-        result = adapter.export(with_vectors=True)
 
+        with pytest.raises(ExchangeError, match="single-copy"):
+            adapter.export(with_vectors=True)
+
+        result = adapter.export()
         assert isinstance(result, bytes)
         lines = result.decode("utf-8").strip().split("\n")
         memory_lines = [
@@ -122,8 +135,9 @@ class TestExchangeFileExport:
             for line in lines
             if json.loads(line).get("type") == "memory"
         ]
+        assert memory_lines, "fixture should export at least one memory"
         for mem_line in memory_lines:
-            assert "embedding" in mem_line
+            assert "embedding" not in mem_line
 
     def test_export_to_invalid_path(self) -> None:
         """Export to a directory path raises an error."""
