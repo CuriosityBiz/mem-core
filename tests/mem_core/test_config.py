@@ -337,14 +337,14 @@ def test_user_settings_file_merged_over_package_defaults(
     Non-colliding top-level keys coexist; the user's colliding top-level
     key wins — dynaconf merges shallowly at top level.
     """
-    remote = "git@github.com:acme/team-tantu-memory.git"
+    remote = "git@github.com:acme/team-otter-memory.git"
     user_config_dir_redirect.mkdir(parents=True)
     (user_config_dir_redirect / "settings.yaml").write_text(
         dedent(f"""\
             batch_size: 64
             sync:
               palaces:
-                team-tantu:
+                team-otter:
                   remote: "{remote}"
                   projects: ["memcore"]
         """)
@@ -354,7 +354,7 @@ def test_user_settings_file_merged_over_package_defaults(
 
     assert settings.batch_size == 64  # user key wins
     assert "mxbai" in settings.presets  # package key survives
-    assert settings.sync.palaces["team-tantu"].remote == remote
+    assert settings.sync.palaces["team-otter"].remote == remote
 
 
 def test_user_file_with_only_sync_palaces_validates(
@@ -373,8 +373,8 @@ def test_user_file_with_only_sync_palaces_validates(
         dedent("""\
             sync:
               palaces:
-                team-tantu:
-                  remote: "git@github.com:acme/team-tantu-memory.git"
+                team-otter:
+                  remote: "git@github.com:acme/team-otter-memory.git"
                   projects: ["memcore"]
                 Personal:
                   remote: "git@github.com:me/personal-memory.git"
@@ -384,11 +384,11 @@ def test_user_file_with_only_sync_palaces_validates(
 
     settings = load_settings()
 
-    team = settings.sync.palaces["team-tantu"]
-    assert team.remote == "git@github.com:acme/team-tantu-memory.git"
+    team = settings.sync.palaces["team-otter"]
+    assert team.remote == "git@github.com:acme/team-otter-memory.git"
     assert team.branch == "main"  # default (omitted by the user file)
     assert team.projects == ["memcore"]
-    assert team.local_project == "team-tantu"  # defaults to palace name
+    assert team.local_project == "team-otter"  # defaults to palace name
     personal = settings.sync.palaces["Personal"]
     assert personal.local_project == "Personal"  # dict-key case preserved
     assert settings.sync.outbox_threshold == 200  # pydantic default refills

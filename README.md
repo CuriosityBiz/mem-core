@@ -132,9 +132,9 @@ mem-core recall "why did we change session auth?"
 mem-core topics             # topic taxonomy browser
 mem-core status             # store stats
 mem-core export --to git     # memories to a git remote / S3 / file
-mem-core sync team-tantu           # one palace cycle: pull, judge (off), push — counts only
-mem-core sync team-tantu --dry-run # print the push plan, write nothing
-mem-core sync-status team-tantu    # the palace checkout's sync state
+mem-core sync team-otter           # one palace cycle: pull, judge (off), push — counts only
+mem-core sync team-otter --dry-run # print the push plan, write nothing
+mem-core sync-status team-otter    # the palace checkout's sync state
 ```
 
 MCP tools `loci_status`, `loci_recall`, `loci_save`, `loci_fetch` (live) are served by the `loci` package over the same core; see that repo. Planned: `loci_topics`, `loci_export`.
@@ -145,16 +145,16 @@ mem-core installs no scheduler of its own — any scheduler can run one cycle of
 
 ```cron
 # every 15 minutes; use the full path to mem-core — cron's PATH is minimal
-*/15 * * * * /usr/local/bin/mem-core sync team-tantu
+*/15 * * * * /usr/local/bin/mem-core sync team-otter
 ```
 
 The Windows Task Scheduler equivalent:
 
 ```bat
-schtasks /Create /SC MINUTE /MO 15 /TN "MemCore sync" /TR "mem-core sync team-tantu"
+schtasks /Create /SC MINUTE /MO 15 /TN "MemCore sync" /TR "mem-core sync team-otter"
 ```
 
-Prefer one long-running process over a scheduler? `mem-core sync team-tantu --loop --interval 15m --threshold 200` runs a cycle when the pending outbox count reaches the threshold or the interval elapses, until interrupted.
+Prefer one long-running process over a scheduler? `mem-core sync team-otter --loop --interval 15m --threshold 200` runs a cycle when the pending outbox count reaches the threshold or the interval elapses, until interrupted.
 
 ## Choose a vector backend
 

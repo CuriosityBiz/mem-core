@@ -632,7 +632,7 @@ slug) merges a folder and loses nothing, because every file name ends in
 part of its id.
 
 ```text
-team-tantu/                                  ← remote: git@github.com:acme/team-tantu-memory.git
+team-otter/                                  ← remote: git@github.com:acme/team-otter-memory.git
 ├── palace.json                              ← format and layout version; no embedding model
 ├── .gitattributes                           ← keeps git from changing line endings in memory files
 ├── memcore/general/unsorted/claude/decided-to-keep-sqlite-vec-as-3f9a1c5d90b2.md ← one Markdown file per memory
