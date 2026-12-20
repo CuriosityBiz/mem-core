@@ -276,6 +276,11 @@ async def run(
     # the OLD dim is the width the shared vector table currently holds
     # (the Lance schema is the authoritative record).  No index (or no
     # table yet) → nothing to compare → no rebuild decision.
+    # Caveat: a ``:memory:`` standalone vec0 index has no Lance side, so
+    # its stored_dim() is None and a dim change is NOT detected there —
+    # that mode is an eval/test convenience, not a rollback config (see
+    # SqliteVecIndex.stored_dim).  File-backed stores always carry the
+    # Lance schema as the dim record.
     new_dim = await new_provider.dim()
     old_dim = await vec_index.stored_dim() if vec_index is not None else None
     dim_changed = vec_index is not None and old_dim is not None and new_dim != old_dim

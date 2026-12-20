@@ -15,6 +15,10 @@
 --     old ``memories`` table, and ``_ensure_fts5_schema()`` in
 --     fts5_index.py recreates + reseeds them on the next connect (its seed
 --     step SELECTs ALL rows from memories, so no data is lost).
+--   * Drops the legacy ``memories_vec`` vec0 table if present (single-copy
+--     doctrine): the rollback backend's vec0 mirror is DERIVED from the
+--     Lance table and recreated on the next open, so a blob-era vec0 table
+--     left on disk would be a stale, orphaned copy of the vectors.
 --
 -- Compatibility cost (plan §10.1, accepted by the owner):
 --   * An old database upgraded in place LOSES its stored embedding blobs —
@@ -44,6 +48,15 @@ DROP TRIGGER IF EXISTS memories_fts_ad;
 DROP TRIGGER IF EXISTS memories_fts_au;
 DROP TRIGGER IF EXISTS memories_fts_ai;
 DROP TABLE IF EXISTS memories_fts;
+
+-- ── 2b. Drop the legacy vec0 mirror (single-copy doctrine) ────────────────
+--     The blob-era sqlite-vec table held copies of the embedding blobs.
+--     Under single-copy embeddings the vec0 table is a DERIVED mirror of
+--     the Lance table and SqliteVecIndex._ensure_schema() recreates it on
+--     the next open — a leftover here would be a stale orphan copy.
+--     Fresh installs never create it (001-004 have no vec0 table), so the
+--     IF EXISTS keeps this a no-op there.
+DROP TABLE IF EXISTS memories_vec;
 
 -- ── 3. Drop any prior attempt of the temp table ───────────────────────────
 DROP TABLE IF EXISTS memories_new;

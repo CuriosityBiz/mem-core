@@ -561,8 +561,10 @@ def export(
         )
         d = dataclasses.asdict(mem_data)
         d["type"] = "memory"
-        if not with_vectors:
-            d.pop("embedding", None)
+        # with_vectors=True refuses above (typed refusal), so vectors are
+        # never carried here; the pop keeps the exported shape explicit
+        # even though single-copy export always sets embedding=None.
+        d.pop("embedding", None)
         records.append(d)
 
     # Strands — weight now round-trips (format-optional field).

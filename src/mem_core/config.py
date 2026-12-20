@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Pydantic models
@@ -115,6 +115,29 @@ class VectorIndexConfig(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     backend: Literal["sqlite_vec", "lancedb"] = "sqlite_vec"
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _reject_retired_backends(cls, value: object) -> object:
+        """Typed, actionable error for the retired ``exact_scan`` backend.
+
+        A generic pydantic Literal error does not say WHY the value is
+        gone; this names the retirement and points at the live pair —
+        ``lancedb`` (the shipped default) or ``sqlite_vec`` (the rollback,
+        whose vec0 mirror derives from the shared Lance table).  Same
+        message style as the coupling validator on :class:`Settings`.
+        """
+        if value == "exact_scan":
+            raise ValueError(
+                "vector_index.backend='exact_scan' is RETIRED under "
+                "single-copy embeddings (plan 2026-12-19 §10, L5b): its "
+                "SQL-side scorer read the dropped memories.embedding BLOB "
+                "column.  Use 'lancedb' (the shipped default) or "
+                "'sqlite_vec' (the rollback — its vec0 mirror derives from "
+                "the shared Lance table)."
+            )
+        return value
+
     lancedb_path: str = ""
     lancedb_table: str = Field(default="memories", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     lancedb_ann: Literal["none", "ivf_pq"] = "none"

@@ -303,6 +303,13 @@ class SqliteVecIndex(VectorIndex):
             (memory_id, sqlite_vec.serialize_float32(vector), project, topic_id)
             for memory_id, project, topic_id, vector in lance_rows
         ]
+        # Lance row order is insertion/fragment order, NOT lexical; the
+        # vec0 comparison below fetches ORDER BY memory_id.  Sort both
+        # sides by memory_id (unique TEXT PK — a total order) so a row
+        # that landed out of lexicographic order (merge_insert fast path)
+        # does not make the lists compare unequal forever and fire a full
+        # rebuild on every start.
+        expected.sort(key=lambda row: row[0])
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -616,6 +623,14 @@ class SqliteVecIndex(VectorIndex):
 
         Delegates to the composed Lance adapter (the vector store of
         record); ``None`` in ``:memory:`` standalone mode (no table).
+
+        Honesty note: in ``:memory:`` standalone mode there is NO dim
+        record to probe (LanceDB requires a file-backed database), so a
+        re-embed run there cannot detect a dimension change — it keeps
+        the table at the original width and a dim mismatch surfaces at
+        the vec0 write instead.  That mode is an eval/test convenience,
+        NOT a rollback configuration (module docstring); file-backed
+        deployments always have the Lance schema as the dim record.
         """
         if self._lance is None:
             return None
