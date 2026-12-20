@@ -66,12 +66,25 @@ cache_dir: "~/.cache/mem-core"
 # ---------------------------------------------------------------------------
 # Derived vector index (selected once when the application starts)
 # ---------------------------------------------------------------------------
-# Keep sqlite_vec while adopting LanceDB gradually. Install the optional
-# `lancedb` extra before selecting lancedb; missing extras fail explicitly.
-# SQLite still owns verbatim memories, metadata, and FTS5 with either choice.
-# Switching backends rebuilds vectors from SQLite without calling a model.
+# LanceDB is the shipped default for BOTH retrieval legs (plan 2026-12-19
+# L5): install the `lancedb` extra (uv sync --extra lancedb) — it is the
+# default requirement; a missing extra fails with the explicit
+# mem-core[lancedb] error.  Rollback: set vector_index.backend to
+# "sqlite_vec" AND lexical_index.backend to "fts5" (both keys must move —
+# Lance lexical requires Lance vector, validated at config load); that
+# pair restores the pre-L5 SQLite behaviour and needs no extra.  SQLite
+# still owns verbatim memories, metadata, and the embedding blobs under
+# either choice.  Switching backends rebuilds vectors from SQLite without
+# calling a model.
+#
+# L4 reviewer finding (deferred to L5b, 2026-12-20): per-memory
+# merge_insert writes each become their own Lance fragment; 0.42.1 warns
+# "100 small fragments" and flat search degrades (L4 ladder: 13-45 ms at
+# 500 rows, 170 ms at 5000 vs vec0 2.4 ms).  A threshold-based compaction
+# policy (table.optimize() probe) belongs with the L5b write-path work —
+# the slow-path republish is already compact, so no hook here.
 vector_index:
-  backend: "sqlite_vec"    # "sqlite_vec" (default) | "lancedb" (opt in)
+  backend: "lancedb"      # "lancedb" (default, plan L5) | "sqlite_vec" (rollback)
   lancedb_path: ""         # empty -> <SQLite db path>.lancedb; local directory only
   lancedb_table: "memories" # table bound to one canonical SQLite database
   # ANN build mode for the Lance vector leg (plan 2026-12-19 §3.3).  "none"
@@ -91,13 +104,14 @@ vector_index:
 # ---------------------------------------------------------------------------
 # Derived lexical index (selected once when the application starts)
 # ---------------------------------------------------------------------------
-# FTS5 is the shipped default.  "lancedb" selects the LanceDB native-FTS
-# adapter (plan 2026-12-19 L3), which reads the SAME Lance table as the
-# vector leg — so it requires vector_index.backend: "lancedb" (validated
-# at config load).  Install the optional `lancedb` extra before selecting
-# lancedb; missing extras fail explicitly.
+# LanceDB native FTS is the shipped default (plan 2026-12-19 L5), reading
+# the SAME Lance table as the vector leg — so it requires
+# vector_index.backend: "lancedb" (validated at config load).  Install the
+# `lancedb` extra (the default requirement); missing extras fail explicitly.
+# Rollback: "fts5" selects the SQLite FTS5 adapter — pair it with
+# vector_index.backend: "sqlite_vec" (no extra needed).
 lexical_index:
-  backend: "fts5"           # "fts5" (default) | "lancedb" (opt in)
+  backend: "lancedb"        # "lancedb" (default, plan L5) | "fts5" (rollback)
 
 # ---------------------------------------------------------------------------
 # Fusion policy

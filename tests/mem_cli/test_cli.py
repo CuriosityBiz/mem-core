@@ -7,6 +7,8 @@ and the version command.
 
 from __future__ import annotations
 
+import importlib.util
+import os
 import re
 from pathlib import Path
 
@@ -18,6 +20,31 @@ from mem_cli.cli import _build_provider
 from mem_core.storage.relational_store import RelationalStore
 
 runner = CliRunner()
+
+
+# ---------------------------------------------------------------------------
+# Optional-engine gate (house pattern: tests/mem_core/vector, test_wiring.py)
+# ---------------------------------------------------------------------------
+
+
+def _require_lance() -> None:
+    """Skip without the extra; hard-fail in the required-extra Lance job.
+
+    The shipped default backend is LanceDB (plan 2026-12-19 §5 L5), so the
+    CLI end-to-end tests below need the real engine.  Without the extra the
+    CLI reports the explicit mem-core[lancedb] error (exit 1), which these
+    exit-0 flows must not treat as a pass.
+    """
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the default backend")
+
+
+@pytest.fixture()
+def lance_installed() -> None:
+    _require_lance()
+
 
 # ---------------------------------------------------------------------------
 # Fixture: JSONL transcript content
@@ -146,7 +173,9 @@ def test_import_deferred() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_re_embed_fake(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_re_embed_fake(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Re-embed with --provider fake on a tmp db works (exit 0)."""
     db_path = tmp_path / "mem-core.db"
 
@@ -185,7 +214,9 @@ def test_e2e_re_embed_fake(tmp_path: Path, transcript_file: Path) -> None:
     assert "memories" in result.stdout
 
 
-def test_e2e_re_embed_dim_change(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_re_embed_dim_change(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Re-embed with different dimension works (exit 0)."""
     db_path = tmp_path / "mem-core.db"
 
@@ -227,7 +258,7 @@ def test_e2e_re_embed_dim_change(tmp_path: Path, transcript_file: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ingest_bad_file_no_traceback(tmp_path: Path) -> None:
+def test_ingest_bad_file_no_traceback(lance_installed: None, tmp_path: Path) -> None:
     """Ingesting a non-existent file prints error, exit 1, no traceback."""
     result = runner.invoke(
         app,
@@ -251,7 +282,9 @@ def test_ingest_bad_file_no_traceback(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_ingest_status_recall(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_ingest_status_recall(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Full pipeline: ingest a transcript, check status, then recall."""
     db_path = tmp_path / "mem-core.db"
 
@@ -313,7 +346,9 @@ def test_e2e_ingest_status_recall(tmp_path: Path, transcript_file: Path) -> None
     assert "score=" in lines[0]
 
 
-def test_e2e_recall_explain(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_recall_explain(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Recall with --explain prints explanation lines."""
     db_path = tmp_path / "mem-core.db"
 
@@ -348,7 +383,9 @@ def test_e2e_recall_explain(tmp_path: Path, transcript_file: Path) -> None:
     assert "fused_order:" in result.stdout
 
 
-def test_e2e_recall_no_matches(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_recall_no_matches(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Recall that returns no hits prints nothing (no traceback)."""
     db_path = tmp_path / "mem-core.db"
 
@@ -399,7 +436,9 @@ def test_build_provider_rejects_unknown() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_recall_as_of(tmp_path: Path, transcript_file: Path) -> None:
+def test_recall_as_of(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """--as-of reaches the recall port: result set differs inside vs outside
     the memory's event window, and the predicate is echoed with --explain."""
     db_path = tmp_path / "mem-core.db"

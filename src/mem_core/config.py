@@ -93,9 +93,14 @@ class RetrievalConfig(BaseModel):
 class VectorIndexConfig(BaseModel):
     """Startup selection for the derived vector index.
 
-    SQLite remains the canonical memory store and lexical index for either
-    backend. LanceDB is an optional, local-only vector index; an empty path
-    derives a sibling directory from the canonical database filename.
+    LanceDB is the shipped default for the retrieval legs — selected by
+    the bundled ``settings.yaml`` (plan 2026-12-19 §5 L5); SQLite remains
+    the canonical memory store under either choice.  This model's field
+    default (``sqlite_vec``) is the rollback / fallback for configurations
+    that omit the key, and selecting it (with ``lexical_index`` on
+    ``fts5``) restores the pre-L5 non-Lance behaviour.  An empty
+    ``lancedb_path`` derives a sibling directory from the canonical
+    database filename.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -138,11 +143,13 @@ class VectorIndexConfig(BaseModel):
 class LexicalIndexConfig(BaseModel):
     """Startup selection for the derived lexical index.
 
-    SQLite FTS5 remains the shipped default.  ``"lancedb"`` selects the
-    LanceDB native-FTS adapter (plan 2026-12-19, L3), which reads the
-    SAME Lance table that carries the vector leg — so selecting it
+    LanceDB native FTS is the shipped default (plan 2026-12-19 §5 L5),
+    reading the SAME Lance table that carries the vector leg.  This
+    model's field default (``fts5``) is the rollback / fallback for
+    configurations that omit the key.  Lance lexical requires Lance
+    vector — the two legs share one table (plan §1.1), so selecting it
     requires ``vector_index.backend: "lancedb"`` (validated on
-    :class:`Settings`; the two legs share one table, plan §1.1).
+    :class:`Settings`).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -164,9 +171,11 @@ class Settings(BaseModel):
         cache_dir: Directory where HF models are cached on first download.
         fusion: Fusion policy (RRF constant, etc.).
         retrieval: Retrieval defaults (k, etc.).
-        vector_index: Startup vector engine and optional local LanceDB location.
-        lexical_index: Startup lexical engine (``fts5`` default, ``lancedb``
-            opt-in; Lance lexical requires Lance vector — shared table).
+        vector_index: Startup vector engine (LanceDB shipped default) and
+            local LanceDB location.
+        lexical_index: Startup lexical engine (``lancedb`` shipped default,
+            ``fts5`` rollback; Lance lexical requires Lance vector — shared
+            table).
         window_policy: Window policy for document chunking —
             ``"full"``, ``"dual"``, or ``"split"``.
         chunk_cap: Maximum token count per chunk (tiktoken counting).
@@ -212,7 +221,8 @@ class Settings(BaseModel):
             raise ValueError(
                 "lexical_index.backend='lancedb' requires "
                 "vector_index.backend='lancedb' — both retrieval legs "
-                "share one Lance table (plan 2026-12-19 §1.1)"
+                "share one Lance table (plan 2026-12-19 §1.1); "
+                "or set lexical_index.backend to 'fts5' to roll back"
             )
         return self
 
