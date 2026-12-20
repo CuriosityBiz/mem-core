@@ -30,10 +30,13 @@ runner = CliRunner()
 def _require_lance() -> None:
     """Skip without the extra; hard-fail in the required-extra Lance job.
 
-    The shipped default backend is LanceDB (plan 2026-12-19 §5 L5), so the
-    CLI end-to-end tests below need the real engine.  Without the extra the
-    CLI reports the explicit mem-core[lancedb] error (exit 1), which these
-    exit-0 flows must not treat as a pass.
+    The default engines are sqlite-vec + FTS5 (plan §11, 2026-12-20), but
+    single-copy embeddings (plan §10) make the shared Lance table the
+    vector store of record under BOTH engine choices — the default CLI
+    flow derives its vectors from Lance — so the exit-0 tests below still
+    need the extra.  Without it the CLI reports the explicit
+    mem-core[lancedb] error (exit 1), which these flows must not treat as
+    a pass.
     """
     if importlib.util.find_spec("lancedb") is None:
         if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":

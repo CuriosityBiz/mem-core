@@ -35,7 +35,7 @@ MemCore keeps raw conversation text verbatim, links memories with typed strands,
 
 ### How recall works (measured in Phase 0)
 
-*(Phase 0 — FTS5-era baseline: the legs now run on LanceDB by default; see "Choose a retrieval backend" below.)*
+*(Phase 0 — FTS5-era baseline: the retrieval engines still default to FTS5 + sqlite-vec; LanceDB is an opt-in backend — see "Choose a retrieval backend" below.)*
 
 1. **Two legs.** Vector kNN over normalized embeddings, plus FTS5 BM25 over the full verbatim text — the lexical leg sees what short-window embedders truncate.
 
@@ -95,12 +95,14 @@ the repositories have not yet been renamed or split.
 **Migration sequence:** [PR #12](../../pull/12) introduced LanceDB as an
 optional vector index while SQLite remained canonical. The full integration
 asked for in [issue #15](../../issues/15) landed as plan 2026-12-19
-(segments L1–L6): LanceDB is now the default for both retrieval legs — vector
-kNN plus native full-text — while SQLite stays canonical for text and
-metadata, and the stored vectors live only in the Lance table. The repository
-rename and protocol extraction are tracked in [issue #14](../../issues/14);
-existing connector work in [PR #13](../../pull/13) is preserved as the
-extraction source.
+(segments L1–L6): LanceDB is now a complete, equal retrieval backend — vector
+kNN plus native full-text — available as an opt-in (owner decision
+2026-12-20, plan §11), while the default engines stay sqlite-vec + FTS5 and
+SQLite stays canonical for text and metadata. The stored vectors live only in
+the Lance table under either engine choice (single-copy embeddings, plan §10).
+The repository rename and protocol extraction are tracked in
+[issue #14](../../issues/14); existing connector work in
+[PR #13](../../pull/13) is preserved as the extraction source.
 
 ### Existing layout and earlier roadmap
 
@@ -119,7 +121,7 @@ eval/             evaluation harness (imports mem_core directly)
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
 - **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
-**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands; the stored embeddings live only in a derived Lance table (single-copy embeddings, plan 2026-12-19 §10). Both retrieval legs run on that Lance table by default (plan §5 L5): vector kNN plus LanceDB native full-text BM25, reconciled from SQLite at startup. sqlite-vec + FTS5 remain selectable as the rollback path — the vec0 mirror derives from the Lance table, so both choices need the `lancedb` extra. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
+**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands; the stored embeddings live only in a derived Lance table (single-copy embeddings, plan 2026-12-19 §10). Retrieval engines default to sqlite-vec + FTS5 (plan §11); LanceDB native kNN + full-text BM25 over the same Lance table is an opt-in (plan §5 L5), reconciled from SQLite at startup. The vec0 mirror derives from the Lance table, so both engine choices need the `lancedb` extra. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `mem-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
@@ -143,9 +145,12 @@ MCP tools `loci_status`, `loci_recall`, `loci_save`, `loci_fetch` (live) are ser
 
 ## Choose a retrieval backend
 
-LanceDB is the default for **both** retrieval legs (plan 2026-12-19 §5 L5): one
-local Lance table holds the vector kNN and the full-text BM25 lexical leg. The
-`lancedb` extra is the default requirement — install it:
+The default retrieval engines are **sqlite-vec + FTS5** (owner decision
+2026-12-20, plan §11) — the original legs. LanceDB is the opt-in backend
+(plan §5 L5): one local Lance table holds the vector kNN and the full-text
+BM25 lexical leg. The `lancedb` extra stays a requirement of **every**
+install — single-copy embeddings (plan §10) store the vectors in the Lance
+table and the default vec0 mirror derives from it — so install it:
 
 ```sh
 uv sync --extra lancedb
@@ -153,39 +158,36 @@ uv sync --extra lancedb
 
 For an installed package, use `pip install 'mem-core-mem[lancedb]'`. A missing
 extra is an explicit configuration error (`mem-core[lancedb]`), never a silent
-fallback. CLI and MCP processes read the bundled settings plus `DYNACONF_`
-environment overrides; in a checkout use `uv run --extra lancedb mem-core ...`
-so uv retains the dependency.
+fallback — under either engine choice. CLI and MCP processes read the bundled
+settings plus `DYNACONF_` environment overrides; in a checkout use
+`uv run --extra lancedb mem-core ...` so uv retains the dependency.
 
-### Rollback: stay on SQLite (sqlite-vec + FTS5)
+### Opt in to LanceDB (both legs on one table)
 
-sqlite-vec and FTS5 are not removed — they are the rollback path. Note
-(single-copy embeddings, plan §10): the rollback vector backend derives its
-vec0 mirror from the shared Lance table, so the `lancedb` extra is required
-under either choice. To run the pre-L5 SQLite legs, set **both** keys in the
+To run both retrieval legs on the one Lance table, set **both** keys in the
 instance YAML:
 
 ```yaml
 vector_index:
-  backend: sqlite_vec
+  backend: lancedb
 lexical_index:
-  backend: fts5
+  backend: lancedb
 ```
 
 The CLI and MCP processes have no instance YAML — set the same pair as
 environment variables instead:
 
 ```sh
-DYNACONF_VECTOR_INDEX__BACKEND=sqlite_vec \
-DYNACONF_LEXICAL_INDEX__BACKEND=fts5 \
+DYNACONF_VECTOR_INDEX__BACKEND=lancedb \
+DYNACONF_LEXICAL_INDEX__BACKEND=lancedb \
 mem-core recall "..."
 ```
 
 Both keys must move together: the Lance lexical leg reads the same Lance table
 as the vector leg, so `lexical_index: lancedb` requires `vector_index: lancedb`
-(validated at config load). The `sqlite_vec` + `fts5` pair restores exactly the
-pre-L5 retrieval behaviour — the vector data still comes from the Lance table,
-so the `lancedb` extra stays required.
+(validated at config load). The `sqlite_vec` + `fts5` pair is the shipped
+default (plan §11) — the vector data still comes from the Lance table
+(single-copy, plan §10), so the `lancedb` extra stays required either way.
 
 ### How the Lance backend works
 
@@ -211,7 +213,7 @@ on the parity fixture corpus, plan §3.2). Reconciliation re-reads canonical
 text and metadata, which adds work for large stores. Pinned as best-effort on
 local FS — not a supported multi-writer contract.
 
-The default and rollback installations run the full test suite separately on
+The default and Lance installations run the full test suite separately on
 Linux, macOS (Apple Silicon), and Windows in CI. LanceDB 0.42.1 publishes
 binary wheels for Linux x86-64/ARM64, Windows x86-64, and macOS Apple Silicon;
 other platforms may require a source build. See

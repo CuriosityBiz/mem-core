@@ -93,23 +93,21 @@ class RetrievalConfig(BaseModel):
 class VectorIndexConfig(BaseModel):
     """Startup selection for the derived vector index.
 
-    LanceDB is the shipped default for the retrieval legs — selected by
-    the bundled ``settings.yaml`` (plan 2026-12-19 §5 L5); SQLite remains
-    the canonical memory store under either choice.  This model's field
-    default (``sqlite_vec``) is the rollback / fallback for configurations
-    that omit the key, and selecting it (with ``lexical_index`` on
-    ``fts5``) restores the pre-L5 non-Lance retrieval legs.  An empty
-    ``lancedb_path`` derives a sibling directory from the canonical
-    database filename.
+    The shipped default is ``sqlite_vec`` — the bundled ``settings.yaml``
+    and this model's field default AGREE (owner decision 2026-12-20, plan
+    §11); ``lancedb`` is the opt-in engine (pair it with ``lexical_index``
+    on ``lancedb``).  SQLite remains the canonical memory store under
+    either choice, and an empty ``lancedb_path`` derives a sibling
+    directory from the canonical database filename.
 
-    Single-copy embeddings (plan §10, L5b): stored vectors live ONLY in
-    the Lance table — the SQLite ``memories`` table keeps no embedding
-    BLOBs (migration 005).  BOTH backends therefore need the ``lancedb``
-    extra: the ``sqlite_vec`` rollback DERIVES its vec0 mirror from the
-    shared Lance table (plan §10.3), so "rollback needs no extra" is no
-    longer true.  The pre-L5 ``exact_scan`` backend is RETIRED (its
-    SQL-side scorer read the dropped BLOB column; Lance flat search and
-    the derived vec0 mirror cover the exact-scan role).
+    Single-copy embeddings (plan §10, L5b) are unchanged by the default
+    restoration: stored vectors live ONLY in the Lance table — the SQLite
+    ``memories`` table keeps no embedding BLOBs (migration 005).  BOTH
+    engines therefore need the ``lancedb`` extra: ``sqlite_vec`` DERIVES
+    its vec0 mirror from the shared Lance table (plan §10.3), so the
+    default install still needs it.  The pre-L5 ``exact_scan`` backend is
+    RETIRED (its SQL-side scorer read the dropped BLOB column; Lance flat
+    search and the derived vec0 mirror cover the exact-scan role).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -187,13 +185,11 @@ class VectorIndexConfig(BaseModel):
 class LexicalIndexConfig(BaseModel):
     """Startup selection for the derived lexical index.
 
-    LanceDB native FTS is the shipped default (plan 2026-12-19 §5 L5),
-    reading the SAME Lance table that carries the vector leg.  This
-    model's field default (``fts5``) is the rollback / fallback for
-    configurations that omit the key.  Lance lexical requires Lance
-    vector — the two legs share one table (plan §1.1), so selecting it
-    requires ``vector_index.backend: "lancedb"`` (validated on
-    :class:`Settings`).
+    The shipped default is ``fts5`` — the bundled ``settings.yaml`` and
+    this model's field default AGREE (owner decision 2026-12-20, plan
+    §11).  Lance native FTS is the opt-in engine: it reads the SAME Lance
+    table that carries the vector leg, so selecting it requires
+    ``vector_index.backend: "lancedb"`` (validated on :class:`Settings`).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -215,11 +211,11 @@ class Settings(BaseModel):
         cache_dir: Directory where HF models are cached on first download.
         fusion: Fusion policy (RRF constant, etc.).
         retrieval: Retrieval defaults (k, etc.).
-        vector_index: Startup vector engine (LanceDB shipped default) and
-            local LanceDB location.
-        lexical_index: Startup lexical engine (``lancedb`` shipped default,
-            ``fts5`` rollback; Lance lexical requires Lance vector — shared
-            table).
+        vector_index: Startup vector engine (``sqlite_vec`` shipped
+            default, ``lancedb`` opt-in) and local LanceDB location.
+        lexical_index: Startup lexical engine (``fts5`` shipped default,
+            ``lancedb`` opt-in; Lance lexical requires Lance vector —
+            shared table).
         window_policy: Window policy for document chunking —
             ``"full"``, ``"dual"``, or ``"split"``.
         chunk_cap: Maximum token count per chunk (tiktoken counting).

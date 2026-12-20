@@ -354,3 +354,15 @@ Grepped with `grep -rn "embedding" src/mem_core`, `.embedding` and `memories_vec
 - `docs/stack.md:88` — "the stored embeddings; model or dimension changes still use `re-embed`" → vectors live in Lance.
 - `README.md:28` — "stored with its embedding"; `README.md:117` — "holds the canonical memories, embeddings".
 - `README.md:38-41` and this plan §1.1, §3.4, §4 (dim-change row), §6 ("rebuildable from canonical SQLite") — restated by this section.
+
+---
+
+## 11. Amendment: default restored to sqlite engines (owner decision 2026-12-20)
+
+**Owner decision.** The default flips back to the original engines — `vector_index.backend: sqlite_vec` + `lexical_index.backend: fts5` in the bundled `settings.yaml` (segment L7). LanceDB becomes the opt-in retrieval backend: set BOTH keys to `lancedb` (instance YAML, or the `DYNACONF_VECTOR_INDEX__BACKEND=lancedb` + `DYNACONF_LEXICAL_INDEX__BACKEND=lancedb` env pair for CLI/MCP). The L5 flip (§5) is reverted at the engine-selection layer only.
+
+**What does NOT change:** single-copy storage (§10, L5b) stays — vectors live ONLY in the Lance table, which remains the vector store of record under either engine choice; the `exact_scan` retirement, the coupling validator, and the missing-extra typed error are untouched.
+
+**Single-copy extra-requirement consequence:** "default sqlite" does not make the install lighter. The sqlite_vec engine DERIVES its vec0 mirror from the shared Lance table (§10.3), so the `lancedb` extra remains required under EVERY install, and a fresh install without the extra still fails with the explicit `mem-core[lancedb]` error on the default path (pinned by `test_default_missing_extra_fails_without_fallback`; `test_rollback_without_extra_requires_lancedb_too` keeps the composed-path pin).
+
+**Where the env opt-in lives now:** the bundled `settings.yaml` defaults to sqlite_vec/fts5, and the pydantic field defaults AGREE with it (the L5-era two-layer disagreement is resolved); opting in to Lance is the `DYNACONF_` pair above (eval: `eval/run_eval.py --backend lancedb`). README "Choose a retrieval backend" documents the opt-in; the default/rollback CI matrix becomes default/opt-in with the same without-extra skip-not-fail contract.

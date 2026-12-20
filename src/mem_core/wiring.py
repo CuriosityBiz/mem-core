@@ -47,9 +47,10 @@ def build_store(
     ``search_vectors``/``search_lexical`` delegate correctly.
 
     The lexical adapter follows ``lexical_index.backend`` (plan
-    2026-12-19, L3/L5): the shipped default ``"lancedb"`` reuses the SAME
-    Lance table the vector adapter opened (see :func:`_build_lexical_index`);
-    the rollback ``"fts5"`` constructs the SQLite FTS5 adapter.
+    2026-12-19, L3/L5; default restored 2026-12-20, plan §11): the
+    shipped default ``"fts5"`` constructs the SQLite FTS5 adapter; the
+    opt-in ``"lancedb"`` reuses the SAME Lance table the vector adapter
+    opened (see :func:`_build_lexical_index`).
 
     Args:
         db_path: Path to the SQLite database file.
@@ -83,14 +84,14 @@ def _build_lexical_index(
     """Build the configured lexical adapter (plan 2026-12-19, L3/L5).
 
     ``lexical_index.backend`` selects the engine.  The shipped default
-    ``"lancedb"`` (plan §5 L5) builds the native-FTS adapter over the
-    SAME Lance table the vector adapter opened — one table holds both
-    legs (plan §1.1) — reading the resolved index path and table name
-    from the constructed vector adapter, and registers the FTS-index
-    recreate hook so an overwrite republish rebuilds it (plan §3.4).
-    The rollback ``"fts5"`` constructs ``FTS5Index(path_str)`` — exactly
+    ``"fts5"`` (plan §11) constructs ``FTS5Index(path_str)`` — exactly
     what :func:`build_store` built before the key existed (zero drift:
-    same objects, same kwargs, same laziness).
+    same objects, same kwargs, same laziness).  The opt-in ``"lancedb"``
+    (plan §5 L5) builds the native-FTS adapter over the SAME Lance table
+    the vector adapter opened — one table holds both legs (plan §1.1) —
+    reading the resolved index path and table name from the constructed
+    vector adapter, and registers the FTS-index recreate hook so an
+    overwrite republish rebuilds it (plan §3.4).
 
     Lance lexical requires Lance vector; the cross-check lives in
     :class:`~mem_core.config.Settings` (typed config error), so the
