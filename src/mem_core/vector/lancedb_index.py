@@ -132,6 +132,7 @@ class LanceDBIndex(VectorIndex):
 
         self._dim = dim
         self._table_name = table_name
+        self._index_path = index_path
         self._ann = ann
         self._nprobes = nprobes
         self._ann_config_cls = ann_config_cls
@@ -163,6 +164,22 @@ class LanceDBIndex(VectorIndex):
         except Exception:
             self.close()
             raise
+
+    @property
+    def index_path(self) -> str:
+        """Local directory of the shared LanceDB index (configured or derived).
+
+        Exposed so the Lance lexical adapter can open the SAME index
+        directory the vector leg writes (plan 2026-12-19 §1.1: one table
+        holds both legs); wiring passes it to
+        :class:`~mem_core.lexical.lancedb_lexical.LanceLexicalIndex`.
+        """
+        return self._index_path
+
+    @property
+    def table_name(self) -> str:
+        """Name of the shared LanceDB table bound to this canonical database."""
+        return self._table_name
 
     def add_overwrite_hook(self, hook: Callable[[Any], None]) -> None:
         """Register a callback run after every overwrite republish.
