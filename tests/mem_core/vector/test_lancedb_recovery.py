@@ -253,7 +253,7 @@ def test_empty_sqlite_index_dimension_is_reconciled(
 
 @pytest.mark.usefixtures("lance_installed")
 def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) -> None:
-    """After truncating one LanceDB data file, reopen raises RuntimeError
+    """After truncating the LanceDB data files, reopen raises RuntimeError
     and the only recovery is manual — delete the corrupt .lancedb dir,
     then reopen (which republishes the canonical snapshot).
 
@@ -269,11 +269,32 @@ def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) ->
     to rebuild FROM).
 
     LanceDB 0.42.1 uses ``*.lance`` data files (no ``*.arrow`` files);
-    truncating one raises a raw ``RuntimeError`` when the table data is
-    read — under single-copy embeddings the open/sync snapshot reads the
-    stored vectors, so the failure surfaces at REOPEN (construction)
-    time rather than at search time.  Truncating a manifest file raises
-    at construct/open time as well.
+    truncating a data file the current version references raises a raw
+    ``RuntimeError`` when the table data is read — under single-copy
+    embeddings the open/sync snapshot reads the stored vectors, so the
+    failure surfaces at REOPEN (construction) time rather than at search
+    time.  Truncating a manifest file raises at construct/open time as
+    well.
+
+    EVERY data file on disk is truncated, not just one: the write
+    sequence above leaves two versions behind (the content-only
+    republish, then the ``merge_insert`` row), and Lance keeps
+    superseded versions' data files until an explicit cleanup — the
+    current manifest references only the ``merge_insert`` fragment, the
+    older file is an orphan no read ever opens.  ``rglob``/``scandir``
+    returns entries in readdir order, which is filesystem-dependent
+    (and Lance file names are random UUID hex, so hash-ordered
+    filesystems — ext4/overlayfs — vary the order between runs), so a
+    single ``[0]`` victim corrupts the orphan about half the time: the
+    corrupt file is never read, the reopen succeeds, and the raises
+    assertion below fails with "DID NOT RAISE" (the CI flake this
+    replaces; probe against lancedb 0.42.1 — orphan-only truncation
+    raises nothing, while truncating ANY referenced file always raises,
+    because Lance range-reads the file size recorded in the fragment
+    metadata).  Truncating all data files removes the order dependence:
+    whichever file the current version references is truncated, and the
+    reopen read path (the ``_synchronize`` snapshot's ``to_arrow()``)
+    trips on the size mismatch deterministically.
     """
     db_path = tmp_path / "corrupt.db"
     store = RelationalStore(db_path)
@@ -306,15 +327,18 @@ def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) ->
     finally:
         index.close()
 
-    # Corrupt one .lance data file inside <db>.lancedb (truncate, not delete).
+    # Corrupt EVERY .lance data file inside <db>.lancedb (truncate, not
+    # delete) — a single victim would be filesystem-order-dependent and
+    # may land on an orphaned superseded-version file that no read opens
+    # (see the docstring: that is exactly the CI flake this replaces).
     lancedb_dir = Path(f"{db_path}.lancedb")
     lance_data_files = [f for f in lancedb_dir.rglob("*.lance") if f.is_file()]
     assert len(lance_data_files) > 0, "Expected at least one .lance data file"
-    victim = lance_data_files[0]
-    victim.write_bytes(b"\x00" * min(100, victim.stat().st_size))
+    for victim in lance_data_files:
+        victim.write_bytes(b"\x00" * min(100, victim.stat().st_size))
 
     # Reopen — the single-copy snapshot reads the stored vectors at
-    # open/sync, so the truncated data file raises there (the failure
+    # open/sync, so the truncated data files raise there (the failure
     # moved from search time to open time; the constructor closes
     # itself and re-raises on any failure).
     with pytest.raises(RuntimeError):
