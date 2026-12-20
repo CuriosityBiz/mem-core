@@ -1,9 +1,12 @@
 """Optional local LanceDB vector index derived from canonical SQLite memories.
 
-Only IDs, scope metadata, and normalized float32 vectors are copied. Verbatim
-memory text and FTS5 remain in SQLite. A complete canonical snapshot is
-published atomically whenever derived state is stale, so interrupted writes
-or backend switches cannot silently produce an incomplete recall corpus.
+IDs, scope metadata, a copy of the canonical memory text, and normalized
+float32 vectors are copied.  SQLite stays canonical (``memories.content``
+remains the source of truth); the Lance table is a derived, rebuildable
+store that also carries the lexical leg's ``content`` column (plan
+2026-12-19 §1.1).  A complete canonical snapshot is published atomically
+whenever derived state is stale, so interrupted writes or backend switches
+cannot silently produce an incomplete recall corpus.
 
 The default implementation uses exact L2 search (``ann="none"``) and makes
 no ANN or performance claim: Lance flat ≡ sqlite-vec ≡ exact scan is a
@@ -25,7 +28,7 @@ import re
 import sqlite3
 import struct
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -76,6 +79,13 @@ class LanceDBIndex(VectorIndex):
     needed per write; a lost index is detected at open/sync by index listing
     and rebuilt over the canonical-derived table data — SQLite stays
     canonical and the derived store is rebuildable (stack.md §storage).
+
+    The same overwrite-drops-indices fact applies to any FTS index on the
+    table: register a recreate step with :meth:`add_overwrite_hook` (the
+    Lance lexical adapter does exactly this, plan 2026-12-19 §3.4).  The
+    ``content`` column written on every feed path is the text the FTS
+    index covers; ``merge_insert`` deltas are visible to FTS without a
+    rebuild (probe, §2).
     """
 
     def __init__(
@@ -136,6 +146,7 @@ class LanceDBIndex(VectorIndex):
             read_consistency_interval=timedelta(0),
         )
         self._table: Any = None
+        self._overwrite_hooks: list[Callable[[Any], None]] = []
         self._last_fingerprint: bytes = b""
         self._last_data_version: int = 0
         self._in_guard: bool = False  # track recursive guard entry
@@ -152,6 +163,20 @@ class LanceDBIndex(VectorIndex):
         except Exception:
             self.close()
             raise
+
+    def add_overwrite_hook(self, hook: Callable[[Any], None]) -> None:
+        """Register a callback run after every overwrite republish.
+
+        A LanceDB ``mode="overwrite"`` table drops every index (plan
+        2026-12-19 §3.4, §2 probe), so maintenance backends that need an
+        index on this table — e.g. the Lance FTS lexical adapter —
+        register their recreate step here.  The hook receives the freshly
+        published table and runs inside the canonical write guard, after
+        the ANN index rebuild.  A hook that raises fails the republish;
+        hooks must only be registered on tables this module produced.
+        """
+        with self._lock:
+            self._overwrite_hooks.append(hook)
 
     def close(self) -> None:
         """Release the canonical SQLite connection and derived-engine handles."""
@@ -205,6 +230,9 @@ class LanceDBIndex(VectorIndex):
                 self._pa.field("memory_id", self._pa.string(), nullable=False),
                 self._pa.field("project", self._pa.string(), nullable=False),
                 self._pa.field("topic_id", self._pa.string(), nullable=False),
+                # Canonical text copy — the lexical leg's FTS column
+                # (plan 2026-12-19 §1.1); SQLite remains canonical.
+                self._pa.field("content", self._pa.string(), nullable=False),
                 self._pa.field(
                     "vector",
                     self._pa.list_(self._pa.float32(), self._dim),
@@ -220,10 +248,10 @@ class LanceDBIndex(VectorIndex):
         digest.update(str(self._dim).encode())
         result: list[dict[str, Any]] = []
         rows = self._conn.execute(
-            "SELECT memory_id, embedding, project, topic_id "
+            "SELECT memory_id, content, embedding, project, topic_id "
             "FROM memories ORDER BY memory_id"
         )
-        for memory_id, blob, project, topic_id in rows:
+        for memory_id, content, blob, project, topic_id in rows:
             if len(blob) != self._dim * 4:
                 raise VectorIndexError(
                     "Stored embedding dimensions differ from the selected provider. "
@@ -239,12 +267,18 @@ class LanceDBIndex(VectorIndex):
             ).encode("utf-8")
             digest.update(len(scope).to_bytes(8, "big"))
             digest.update(scope)
+            # The text copy is derived state too: a content-only edit must
+            # change the fingerprint so the slow path republishes it.
+            content_bytes = content.encode("utf-8")
+            digest.update(len(content_bytes).to_bytes(8, "big"))
+            digest.update(content_bytes)
             digest.update(blob)
             result.append(
                 {
                     "memory_id": memory_id,
                     "project": project,
                     "topic_id": topic_id,
+                    "content": content,
                     "vector": vector,
                 }
             )
@@ -258,8 +292,13 @@ class LanceDBIndex(VectorIndex):
             self._table_name, data=data, schema=schema, mode="overwrite"
         )
         # A LanceDB overwrite drops every index, so every republish must
-        # recreate the configured ANN index (plan 2026-12-19 §3.4).
+        # recreate the configured ANN index (plan 2026-12-19 §3.4) and hand
+        # the fresh table to registered maintenance backends (e.g. the
+        # Lance FTS lexical adapter) so they can rebuild what the overwrite
+        # removed.
         self._create_ann_index()
+        for hook in list(self._overwrite_hooks):
+            hook(self._table)
 
     def _create_ann_index(self) -> None:
         """Build the configured ANN index on the current table.
@@ -444,7 +483,9 @@ class LanceDBIndex(VectorIndex):
         """Idempotently index an already-committed canonical memory.
 
         Scope arguments match the sqlite-vec adapter, but canonical scope and
-        vectors are authoritative. This method never writes memory content.
+        vectors are authoritative.  The canonical ``content`` text is fed
+        here as well, so merge_insert rows are lexical-visible immediately
+        — FTS sees deltas without an index rebuild (plan 2026-12-19 §2).
         """
         await asyncio.to_thread(self._index_memory, memory_id, embedding)
 
@@ -464,16 +505,17 @@ class LanceDBIndex(VectorIndex):
         with self._guard():
             self._open_existing()
             row = self._conn.execute(
-                "SELECT embedding, project, topic_id FROM memories WHERE memory_id = ?",
+                "SELECT content, embedding, project, topic_id "
+                "FROM memories WHERE memory_id = ?",
                 (memory_id,),
             ).fetchone()
             if row is None:
                 raise VectorIndexError("Append the canonical memory before indexing it")
-            if len(row[0]) != self._dim * 4:
+            if len(row[1]) != self._dim * 4:
                 raise VectorIndexError(
                     "Canonical memory has an incompatible embedding dimension"
                 )
-            vector = list(struct.unpack(f"<{self._dim}f", row[0]))
+            vector = list(struct.unpack(f"<{self._dim}f", row[1]))
             if not all(math.isfinite(value) for value in vector):
                 raise VectorIndexError("Canonical embeddings contain non-finite values")
             if self._table is None:
@@ -482,8 +524,9 @@ class LanceDBIndex(VectorIndex):
                 [
                     {
                         "memory_id": memory_id,
-                        "project": row[1],
-                        "topic_id": row[2],
+                        "project": row[2],
+                        "topic_id": row[3],
+                        "content": row[0],
                         "vector": vector,
                     }
                 ],
