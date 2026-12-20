@@ -1623,3 +1623,120 @@ class TestAsOfSidecarLoader:
         sidecar = _as_of_sidecar_file(tmp_path, [""])
         with pytest.raises(ValueError, match="non-empty ISO"):
             _load_as_of_sidecar(sidecar, pairs)
+
+
+# ---------------------------------------------------------------------------
+# Retrieval backend switch (plan 2026-12-19 L4)
+# ---------------------------------------------------------------------------
+
+
+class TestBackendSwitch:
+    """``--backend`` drives the production build_store legs via DYNACONF_."""
+
+    def test_lancedb_backend_rejected_for_layer_variants(
+        self, qa_file: Path, corpus_file: Path
+    ) -> None:
+        """Layer variants run on the spatial harness — other backends error."""
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "layer1",
+                "--backend",
+                "lancedb",
+                "--dataset",
+                str(qa_file),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 2
+
+    def test_backend_override_sets_and_restores_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The override sets both legs, reloads settings, and restores the env."""
+        import os
+
+        import eval.run_eval as runner_mod
+
+        from mem_core.config import get_settings, reload_settings
+
+        monkeypatch.delenv("DYNACONF_VECTOR_INDEX__BACKEND", raising=False)
+        monkeypatch.delenv("DYNACONF_LEXICAL_INDEX__BACKEND", raising=False)
+        reload_settings()
+        assert get_settings().vector_index.backend == "sqlite_vec"
+        assert get_settings().lexical_index.backend == "fts5"
+
+        with runner_mod._backend_override("lancedb"):
+            assert os.environ["DYNACONF_VECTOR_INDEX__BACKEND"] == "lancedb"
+            assert os.environ["DYNACONF_LEXICAL_INDEX__BACKEND"] == "lancedb"
+            assert get_settings().vector_index.backend == "lancedb"
+            assert get_settings().lexical_index.backend == "lancedb"
+
+        assert "DYNACONF_VECTOR_INDEX__BACKEND" not in os.environ
+        assert get_settings().vector_index.backend == "sqlite_vec"
+        assert get_settings().lexical_index.backend == "fts5"
+
+    def test_core_variant_runs_under_sqlite_backend(
+        self,
+        qa_file: Path,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Default backend: the core-variant flow is unchanged (exit 0)."""
+        import eval.run_eval as runner_mod
+
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "hybrid",
+                "--dataset",
+                str(qa_file),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 0
+
+    def test_core_variant_runs_under_lancedb_backend(
+        self,
+        qa_file: Path,
+        corpus_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``--backend lancedb`` builds both legs through build_store (exit 0)."""
+        import importlib.util
+        import os
+
+        if importlib.util.find_spec("lancedb") is None:
+            if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+                pytest.fail("LanceDB is required by this test job")
+            pytest.skip("Install the lancedb extra to exercise the real engine")
+
+        import eval.run_eval as runner_mod
+
+        monkeypatch.setattr(runner_mod, "RESULTS_PATH", tmp_path / "RESULTS.md")
+        exit_code = main(
+            [
+                "--model",
+                "fake",
+                "--variant",
+                "hybrid",
+                "--backend",
+                "lancedb",
+                "--dataset",
+                str(qa_file),
+                "--corpus",
+                str(corpus_file),
+            ]
+        )
+        assert exit_code == 0
+        # The override restored the environment — no leak into other tests.
+        assert "DYNACONF_VECTOR_INDEX__BACKEND" not in os.environ

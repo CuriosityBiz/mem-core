@@ -32,6 +32,12 @@ real slice runs belong to segment 2.6)::
         --variant +as-of --as-of data/as_of.json \
         --dataset data/qa.json --corpus data/corpus.json
 
+Retrieval backend (plan 2026-12-19 L4): ``--backend sqlite|lancedb``
+(default ``sqlite``) drives the core variants' production ``build_store``
+legs through ``DYNACONF_`` overrides — ``lancedb`` puts both legs on one
+Lance table (requires the ``lancedb`` extra).  Layer variants are
+unaffected (spatial harness, out of scope).
+
 Embedding model: pass one of :data:`_MODEL_REGISTRY`'s short names via
 ``--model``.  When ``--model`` is omitted the pinned default
 :data:`DEFAULT_MODEL` is used.  The pin (and its evidence — the real
@@ -49,12 +55,14 @@ eval-on-SRC migration.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import shutil
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -268,6 +276,53 @@ _RESULTS_HEADER = (
 
 RESULTS_PATH: Path = Path(__file__).parent / "RESULTS.md"
 """Path to the append-only results file."""
+
+# ---------------------------------------------------------------------------
+# Retrieval backend switch (plan 2026-12-19 L4)
+# ---------------------------------------------------------------------------
+
+_BACKEND_ENV: dict[str, dict[str, str]] = {
+    "sqlite": {
+        "DYNACONF_VECTOR_INDEX__BACKEND": "sqlite_vec",
+        "DYNACONF_LEXICAL_INDEX__BACKEND": "fts5",
+    },
+    "lancedb": {
+        "DYNACONF_VECTOR_INDEX__BACKEND": "lancedb",
+        "DYNACONF_LEXICAL_INDEX__BACKEND": "lancedb",
+    },
+}
+"""CLI backend name → the ``DYNACONF_`` overrides that drive
+:func:`mem_core.wiring.build_store` (the production construction the
+core variants reach through ``open_lmes_store``).  Both legs are set
+together: Lance lexical requires Lance vector — they share one table
+(plan §1.1, config validation)."""
+
+
+@contextlib.contextmanager
+def _backend_override(backend: str) -> Generator[None]:
+    """Make *backend* the authoritative retrieval backend for the block.
+
+    Sets the backend env vars explicitly for both values (the flag — not
+    ambient environment — decides the legs, so the default ``sqlite``
+    run is byte-for-byte the shipped default), reloads the cached
+    settings so ``build_store`` picks them up, and restores the previous
+    environment on exit.
+    """
+    from mem_core.config import reload_settings
+
+    names = _BACKEND_ENV[backend]
+    previous = {name: os.environ.get(name) for name in names}
+    os.environ.update(names)
+    reload_settings()
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        reload_settings()
 
 
 @dataclass
@@ -967,10 +1022,31 @@ def main(argv: list[str] | None = None) -> int:
             "placement write-cost measurement."
         ),
     )
+    parser.add_argument(
+        "--backend",
+        choices=("sqlite", "lancedb"),
+        default="sqlite",
+        help=(
+            "Retrieval backend for the core variants (hybrid/+as-of): the "
+            "production build_store legs via DYNACONF_ overrides (plan "
+            "2026-12-19 L4). 'sqlite' (default) = sqlite_vec + fts5 — "
+            "unchanged behaviour; 'lancedb' = both legs on one Lance table "
+            "(requires the lancedb extra). Layer variants run on the "
+            "spatial harness and reject non-default backends."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if len(args.variant) > 2 and not args.stratify:
         parser.error("--variant may be specified at most twice")
+
+    if args.backend != "sqlite" and not any(v in _CORE_VARIANTS for v in args.variant):
+        print(
+            "error: --backend switches the mem_core production store "
+            "(core variants hybrid/+as-of only); layer variants run on the "
+            "spatial harness, which is out of scope for the LanceDB move"
+        )
+        return 2
 
     # --- construct provider --------------------------------------------------
     if args.model not in _MODEL_REGISTRY:
@@ -1000,7 +1076,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- core variants (mem_core LocalSearch; +as_of temporal) ----------
     if any(v in _CORE_VARIANTS for v in args.variant):
-        return _run_core_variants(args, provider, model_id, registry_dim)
+        with _backend_override(args.backend):
+            return _run_core_variants(args, provider, model_id, registry_dim)
 
     # --- construct store (shared across variants for fair comparison) ---------
     store = MemoryStore(dim=registry_dim)

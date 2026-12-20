@@ -90,7 +90,13 @@ class TestThresholdConstants:
         """Budgets exist per backend for every ladder size, plus fallback."""
         expected_sizes = {100, 500, 2000, 5000}
         assert bench.DEFAULT_ROOM_SIZES == (100, 500, 2000, 5000)
-        for backend in ("exact_scan", "vec0", "lexical"):
+        for backend in (
+            "exact_scan",
+            "vec0",
+            "lexical",
+            "lance_flat",
+            "lance_ivf_pq",
+        ):
             assert set(bench.P95_LATENCY_BUDGET_MS[backend]) == expected_sizes
             assert all(v > 0.0 for v in bench.P95_LATENCY_BUDGET_MS[backend].values())
         assert bench.DEFAULT_P95_BUDGET_MS > 0.0
@@ -285,6 +291,134 @@ class TestBenchRoom:
                 p95_ms=10_000.0,
             )
         )
+
+
+# ---------------------------------------------------------------------------
+# Lance columns (plan 2026-12-19 L4) — skipped without the extra
+# ---------------------------------------------------------------------------
+
+
+def _require_lance() -> None:
+    """Optional local skip becomes a required-extra failure in Lance CI."""
+    import importlib.util
+    import os
+
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the real engine")
+
+
+class TestLanceColumn:
+    """The Lance flat column carries the vec0-style identity gates;
+    the ivf_pq column is report-only (plan §3.3)."""
+
+    def test_lance_flat_row_is_identity_gated(
+        self,
+        store: MemoryStore,
+        provider: FakeEmbedder,
+        fixture: BenchmarkFixture,
+        tmp_path: Path,
+    ) -> None:
+        """lance_flat top-k is identical to exact scan; the row gates on it."""
+        _require_lance()
+        room = fixture.rooms[_SIZES[0]]
+        lance = bench.build_lance_room(
+            room, provider, dim=DIM, directory=tmp_path / "lance"
+        )
+        try:
+            rows = bench.bench_room(
+                store,
+                provider,
+                room,
+                k=DEFAULT_K,
+                queries_per_room=_QUERIES,
+                repeats=_REPEATS,
+                lance=lance,
+            )
+            assert [r.backend for r in rows] == [
+                "exact_scan",
+                "vec0",
+                "lexical",
+                "lance_flat",
+            ]
+            lance_row = rows[-1]
+            assert lance_row.rank_agreement == 1.0
+            assert lance_row.recall == 1.0
+            assert lance_row.recall_diff is not None
+            assert abs(lance_row.recall_diff) <= RECALL_DIFF_THRESHOLD
+            assert bench.row_ok(lance_row)
+        finally:
+            lance.close()
+
+    def test_lance_flat_fails_on_agreement_violation(self) -> None:
+        """row_ok gates lance_flat exactly like vec0 (bit-identity, plan §3.3)."""
+        base = BenchRow(
+            backend="lance_flat",
+            room_size=100,
+            k=DEFAULT_K,
+            queries=1,
+            recall=1.0,
+            recall_diff=0.0,
+            rank_agreement=0.5,
+            mean_ms=1.0,
+            p95_ms=1.0,
+        )
+        assert not bench.row_ok(base)
+
+    def test_lance_ivf_pq_row_is_report_only(
+        self,
+        store: MemoryStore,
+        provider: FakeEmbedder,
+        fixture: BenchmarkFixture,
+        tmp_path: Path,
+    ) -> None:
+        """The ivf_pq row exists and gates on latency only — quality reported."""
+        _require_lance()
+        room = fixture.rooms[_SIZES[0]]
+        lance = bench.build_lance_room(
+            room, provider, dim=DIM, directory=tmp_path / "lance-ivf", ann="ivf_pq"
+        )
+        try:
+            rows = bench.bench_room(
+                store,
+                provider,
+                room,
+                k=DEFAULT_K,
+                queries_per_room=_QUERIES,
+                repeats=_REPEATS,
+                lance=lance,
+            )
+            assert rows[-1].backend == "lance_ivf_pq"
+            # Latency budget applies; identity is NOT asserted for ivf_pq.
+            assert bench.row_ok(rows[-1])
+        finally:
+            lance.close()
+
+    def test_main_appends_lance_rows(
+        self, monkeypatch: pytest.MonkeyPatch, results_file: Path
+    ) -> None:
+        """A CLI run with --lance-ann ivf_pq writes both Lance columns."""
+        _require_lance()
+        monkeypatch.setattr(bench, "RESULTS_PATH", results_file)
+        assert (
+            bench.main(
+                [
+                    "--sizes",
+                    "100",
+                    "--queries-per-room",
+                    "1",
+                    "--repeats",
+                    "1",
+                    "--lance-ann",
+                    "ivf_pq",
+                ]
+            )
+            == 0
+        )
+        content = results_file.read_text(encoding="utf-8")
+        assert "| lance_flat |" in content
+        assert "| lance_ivf_pq |" in content
 
 
 # ---------------------------------------------------------------------------
