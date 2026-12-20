@@ -103,6 +103,22 @@ class VectorIndexConfig(BaseModel):
     backend: Literal["sqlite_vec", "lancedb"] = "sqlite_vec"
     lancedb_path: str = ""
     lancedb_table: str = Field(default="memories", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    lancedb_ann: Literal["none", "ivf_pq"] = "none"
+    """Vector index build mode for LanceDB (plan §3.3).
+
+    ``"none"`` keeps the default exact flat search (no vector index,
+    ``bypass_vector_index``) whose parity with sqlite-vec is a bit-identity
+    gate. ``"ivf_pq"`` is a quality-gated opt-in: it builds a LanceDB
+    IVF_PQ index and equivalence is reported as measured recall vs flat,
+    never as bit-identity. Ignored by the sqlite_vec backend.
+    """
+    lancedb_nprobes: int | None = Field(default=None, ge=1)
+    """IVF probe count for ANN queries; ``None`` uses the engine default.
+
+    Passed to the query only when an ANN index exists (``lancedb_ann``
+    != ``"none"``); ignored otherwise. Tuned via
+    ``vector_index.lancedb_nprobes`` in settings.yaml.
+    """
     store_cache_max: int = Field(
         default=8,
         ge=1,

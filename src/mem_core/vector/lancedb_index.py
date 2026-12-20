@@ -5,9 +5,13 @@ memory text and FTS5 remain in SQLite. A complete canonical snapshot is
 published atomically whenever derived state is stale, so interrupted writes
 or backend switches cannot silently produce an incomplete recall corpus.
 
-The first implementation deliberately uses exact L2 search. It makes no ANN
-or performance claim. LanceDB's squared L2 distance is converted to the
-existing sqlite-vec score, ``1 - sqrt(distance)``.
+The default implementation uses exact L2 search (``ann="none"``) and makes
+no ANN or performance claim: Lance flat ≡ sqlite-vec ≡ exact scan is a
+bit-identity gate (plan 2026-12-19 §3.3).  An ANN index (``ann="ivf_pq"``)
+is a quality-gated opt-in; with one present, equivalence is reported as
+measured recall vs flat, never as bit-identity.  LanceDB's squared L2
+distance is converted to the existing sqlite-vec score,
+``1 - sqrt(distance)``, in both modes.
 """
 
 from __future__ import annotations
@@ -49,6 +53,13 @@ class LanceDBIndex(VectorIndex):
         dim: Embedding dimension used by the active provider.
         lancedb_path: Local index directory, defaulting to ``db_path + '.lancedb'``.
         table_name: Derived table name, bound to this canonical database.
+        ann: Vector index build mode — ``"none"`` (default) keeps exact
+            flat search with no vector index; ``"ivf_pq"`` builds a LanceDB
+            IVF_PQ index on the vector column (plan 2026-12-19 §3.3).  Any
+            ANN setting is quality-gated: equivalence is measured recall,
+            not bit-identity.
+        nprobes: IVF probe count passed to queries only when an ANN index
+            exists; ``None`` uses the engine default.  Ignored for ``"none"``.
         synchronize: Recover the complete index at startup. Only re-embed
             maintenance should disable this during a dimension transition.
 
@@ -57,6 +68,14 @@ class LanceDBIndex(VectorIndex):
     mutations against canonical writers across processes. Reads hold the
     same guard through reconciliation and the Lance query. Lance table
     versions are checked on every operation, including across processes.
+
+    Index upkeep with ``ann="ivf_pq"``: every overwrite republish (``_replace``,
+    including ``recreate_for_dim``) recreates the index, because a LanceDB
+    ``mode="overwrite"`` table drops all indices.  ``merge_insert`` keeps the
+    index and covers new rows with a flat fallback scan, so no republish is
+    needed per write; a lost index is detected at open/sync by index listing
+    and rebuilt over the canonical-derived table data — SQLite stays
+    canonical and the derived store is rebuildable (stack.md §storage).
     """
 
     def __init__(
@@ -66,10 +85,16 @@ class LanceDBIndex(VectorIndex):
         dim: int = 384,
         lancedb_path: str | Path | None = None,
         table_name: str = "memories",
+        ann: str = "none",
+        nprobes: int | None = None,
         synchronize: bool = True,
     ) -> None:
         if dim < 1:
             raise ValueError("Embedding dimension must be positive")
+        if ann not in ("none", "ivf_pq"):
+            raise ValueError("Vector index ANN mode must be 'none' or 'ivf_pq'")
+        if nprobes is not None and nprobes < 1:
+            raise ValueError("ANN nprobes must be a positive integer")
         if str(db_path) in ("", ":memory:"):
             raise VectorIndexError("LanceDB requires a file-backed canonical SQLite DB")
         source = Path(db_path).expanduser().resolve()
@@ -80,9 +105,15 @@ class LanceDBIndex(VectorIndex):
         index_path = str(lancedb_path) if lancedb_path else f"{source}.lancedb"
         if "://" in index_path:
             raise VectorIndexError("LanceDB index paths must be local directories")
+        ann_config_cls: Any = None
         try:
             import lancedb  # type: ignore
             import pyarrow as pa
+
+            if ann != "none":
+                from lancedb.index import IvfPq
+
+                ann_config_cls = IvfPq
         except ImportError as exc:
             raise VectorBackendUnavailableError(
                 "LanceDB was selected but its optional dependencies are unavailable. "
@@ -91,6 +122,9 @@ class LanceDBIndex(VectorIndex):
 
         self._dim = dim
         self._table_name = table_name
+        self._ann = ann
+        self._nprobes = nprobes
+        self._ann_config_cls = ann_config_cls
         self._source_id = (
             hashlib.sha256(str(source).encode("utf-8")).hexdigest().encode()
         )
@@ -223,6 +257,41 @@ class LanceDBIndex(VectorIndex):
         self._table = self._db.create_table(
             self._table_name, data=data, schema=schema, mode="overwrite"
         )
+        # A LanceDB overwrite drops every index, so every republish must
+        # recreate the configured ANN index (plan 2026-12-19 §3.4).
+        self._create_ann_index()
+
+    def _create_ann_index(self) -> None:
+        """Build the configured ANN index on the current table.
+
+        No-op when ``ann == "none"`` — the flat default never creates an
+        index.  IVF_PQ trains on the published rows; an empty table yields
+        an empty but present index, which later writes extend.
+        """
+        if self._ann == "none":
+            return
+        self._table.create_index(
+            "vector", config=self._ann_config_cls(distance_type="l2")
+        )
+
+    def _ensure_ann_index(self) -> None:
+        """Rebuild a lost ANN index from the current canonical-derived table.
+
+        Index loss does not change the stored fingerprint, so the staleness
+        probe cannot see it; check the index listing directly.  The table
+        data is the canonical SQLite snapshot, so rebuilding the index over
+        it restores derived state without a republish.  If the data itself
+        is stale or the table is gone, the existing fingerprint / table-
+        existence recovery republishes from SQLite and ``_replace``
+        recreates the index — a lost index is rebuilt, never a data loss.
+        """
+        if self._ann == "none" or self._table is None:
+            return
+        if any(
+            list(config.columns) == ["vector"] for config in self._table.list_indices()
+        ):
+            return
+        self._create_ann_index()
 
     def _update_fingerprint_meta(self) -> None:
         """Read the current stored fingerprint and propagate it to caches.
@@ -268,6 +337,9 @@ class LanceDBIndex(VectorIndex):
             table_meta = self._table.schema.metadata or {}
             stored_fp = table_meta.get(_FINGERPRINT_KEY, b"")
             if stored_fp == self._last_fingerprint:
+                # The index can be lost without changing data or fingerprint;
+                # verify it is still present before short-circuiting.
+                self._ensure_ann_index()
                 return  # Fast path: nothing changed.
 
         # --- slow path: full snapshot + reconcile ---
@@ -294,6 +366,8 @@ class LanceDBIndex(VectorIndex):
         ):
             self._replace(rows, fingerprint=fingerprint)
         self._last_fingerprint = fingerprint
+        # Covers the no-republish case (content unchanged but index lost).
+        self._ensure_ann_index()
 
     async def search(
         self,
@@ -308,7 +382,12 @@ class LanceDBIndex(VectorIndex):
     def _search(
         self, query_embedding: list[float], k: int, scope: Scope | None
     ) -> list[Hit]:
-        """Perform exact L2 search against a guarded, current snapshot."""
+        """Perform L2 search against a guarded, current snapshot.
+
+        Flat (``ann="none"``) is exhaustive and exact; with an ANN index the
+        query uses the index (optionally bounded by ``nprobes``), so result
+        quality is a measured-recall property, not a bit-identity one.
+        """
         if len(query_embedding) != self._dim:
             raise ValueError(f"Expected {self._dim} query dimensions")
         if not all(math.isfinite(value) for value in query_embedding):
@@ -323,11 +402,16 @@ class LanceDBIndex(VectorIndex):
             self._synchronize()
             if self._table.count_rows() == 0:
                 return []
-            search = (
-                self._table.search(query, vector_column_name="vector")
-                .distance_type("l2")
-                .bypass_vector_index()
-            )
+            search = self._table.search(
+                query, vector_column_name="vector"
+            ).distance_type("l2")
+            if self._ann == "none":
+                # Flat default: exhaustive scan, bit-identity parity gate.
+                search = search.bypass_vector_index()
+            elif self._nprobes is not None:
+                # ANN index present: probes bound the IVF search; recall is
+                # measured against flat, not asserted bit-identical.
+                search = search.nprobes(self._nprobes)
             filters: list[str] = []
             if scope is not None:
                 for column, value in (

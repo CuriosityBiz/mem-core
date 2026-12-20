@@ -42,6 +42,8 @@ def build_vector_index(
             dim=dim,
             lancedb_path=selected.lancedb_path or None,
             table_name=selected.lancedb_table,
+            ann=selected.lancedb_ann,
+            nprobes=selected.lancedb_nprobes,
             synchronize=synchronize,
         )
 

@@ -74,6 +74,15 @@ vector_index:
   backend: "sqlite_vec"    # "sqlite_vec" (default) | "lancedb" (opt in)
   lancedb_path: ""         # empty -> <SQLite db path>.lancedb; local directory only
   lancedb_table: "memories" # table bound to one canonical SQLite database
+  # ANN build mode for the Lance vector leg (plan 2026-12-19 §3.3).  "none"
+  # keeps exact flat search — no vector index, bit-identity parity with
+  # sqlite-vec.  "ivf_pq" is a quality-gated opt-in: enable it only with a
+  # recall-vs-flat bench row behind it; equivalence is then measured recall,
+  # never bit-identity.  Ignored by the sqlite_vec backend.
+  lancedb_ann: "none"      # "none" (default, flat exact) | "ivf_pq"
+  # IVF probe count; passed to queries only when lancedb_ann != "none"
+  # (None = engine default).  Ignored while lancedb_ann == "none".
+  lancedb_nprobes: null    # positive int, e.g. 8
   store_cache_max: 8        # MCP process-level cache capacity (LRU by-replacement)
 
 # ---------------------------------------------------------------------------
