@@ -71,3 +71,4 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [x] R — rename tantu → mem-core, MCP extraction to loci — merged to `main` 2026-12-13
   ([PR #16](https://github.com/CuriosityBiz/mem-core/pull/16), squash `0e84b87`; MCP server lives in
   [CuriosityBiz/loci](https://github.com/CuriosityBiz/loci) over `mem_core.wiring`).
+- [x] L6 — docs deep pass (plan 2026-12-19 §5) — done 2026-12-20 (design/stack/rust-stack/README describe the landed state: Lance default both legs, single-copy vectors in Lance only, FTS5 + sqlite-vec as deriving rollback adapters, exact-scan retired, tantivy row removed per plan §8 Q5; LanceDB-move summary block added to design.md §3; numbers cited from the RESULTS.md L4 rows and the plan §3.2 measurement only)
