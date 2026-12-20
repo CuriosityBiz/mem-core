@@ -28,6 +28,23 @@ from mem_core.search import LocalSearch
 _DIM = 384
 
 
+@pytest.fixture()
+def lance_installed() -> None:
+    """Skip without the lancedb extra; hard-fail in the required-extra job.
+
+    The shipped default retrieval backend is now LanceDB (plan 2026-12-19
+    §5 L5), so tests that build a store through the shipped default need the
+    real engine (house pattern: tests/mem_core/vector, test_wiring.py).
+    """
+    import importlib.util
+    import os
+
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the default backend")
+
+
 # ---------------------------------------------------------------------------
 # Synthetic LongMemEval-shaped fixtures (the real 277 MB file is git-ignored)
 # ---------------------------------------------------------------------------
@@ -224,7 +241,9 @@ class TestIngest:
     def _open_store(self, tmp_path: Path) -> tuple[object, object, object]:
         return open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
 
-    def test_ingest_appends_with_event_from(self, tmp_path: Path) -> None:
+    def test_ingest_appends_with_event_from(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         store, vec, lex = self._open_store(tmp_path)
         try:
             adapter = LongMemEvalAdapter(store, vec, lex, CoreFakeEmbedder(dim=_DIM))
@@ -241,7 +260,9 @@ class TestIngest:
             vec.close()
             lex.close()
 
-    def test_ingest_dedupes_shared_sessions(self, tmp_path: Path) -> None:
+    def test_ingest_dedupes_shared_sessions(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         # Two questions sharing s1/s2/s3 — each unique session stored once.
         shared = {
             "sids": ["s1", "s2", "s3"],
@@ -283,7 +304,9 @@ class TestIngest:
 class TestHybridVsAsOfSmoke:
     """Fake-embedder smoke: +as_of filters post-question gold sessions."""
 
-    def test_as_of_drops_post_question_gold(self, tmp_path: Path) -> None:
+    def test_as_of_drops_post_question_gold(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         # Gold session s3 is dated AFTER question_date — hybrid finds it,
         # +as_of (question time) must not.
         store, vec, lex = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
@@ -362,15 +385,31 @@ class TestWriteFiles:
 class TestOpenLmesStoreBackend:
     """open_lmes_store routes through build_store — backend from config/env."""
 
-    def test_default_backends_unchanged(self, tmp_path: Path) -> None:
-        """Shipped defaults construct the same sqlite_vec + fts5 legs as before."""
-        from mem_core.lexical.fts5_index import FTS5Index
-        from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+    def test_default_backends_are_lancedb(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Shipped defaults construct both legs on the one Lance table (L5)."""
+        import importlib.util
+        import os
+
+        if importlib.util.find_spec("lancedb") is None:
+            if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+                pytest.fail("LanceDB is required by this test job")
+            pytest.skip("Install the lancedb extra to exercise the real engine")
+
+        from mem_core import config
+        from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+        from mem_core.vector.lancedb_index import LanceDBIndex
+
+        for name in list(os.environ):
+            if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
+                monkeypatch.delenv(name)
+        monkeypatch.setattr(config, "_settings", None)  # read bundled default
 
         store, vec, lex = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
         try:
-            assert isinstance(vec, SqliteVecIndex)
-            assert isinstance(lex, FTS5Index)
+            assert isinstance(vec, LanceDBIndex)
+            assert isinstance(lex, LanceLexicalIndex)
             mem = _sync_call(store.find_memory, chunk_id("s1"))
             assert mem is None  # wired, empty, searchable
         finally:

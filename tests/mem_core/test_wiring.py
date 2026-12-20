@@ -1,13 +1,14 @@
-"""Wiring tests for the lexical backend choice (plan 2026-12-19, L3).
+"""Wiring tests for the retrieval backend choice (plan 2026-12-19, L3/L5).
 
-Covers ``build_store``'s adapter selection under ``lexical_index.backend``:
-the shipped default stays FTS5 with zero construction drift, ``lancedb``
-selects the native-FTS adapter over the SAME Lance table the vector
-adapter indexes, the typed config validation (Lance lexical requires
-Lance vector; unknown backend rejected; ``DYNACONF_`` override flips the
-backend), and CLI parity of ``mem-core recall`` across both lexical
-backends (plan §5 L3; the plan's "search" command is ``recall``,
-``src/mem_cli/cli.py:141``).
+Covers ``build_store``'s adapter selection under ``vector_index.backend`` /
+``lexical_index.backend``: the shipped default (L5) builds BOTH legs on the
+one Lance table, the explicit ``sqlite_vec``/``fts5`` pair restores the
+pre-L5 non-Lance behaviour (the rollback path), a ``--db`` created under the
+old default reconciles under the new one without a model call, the typed
+config validation (Lance lexical requires Lance vector; unknown backend
+rejected; ``DYNACONF_`` override flips the backend), and CLI parity of
+``mem-core recall`` across both lexical backends (plan §5 L3/L5; the plan's
+"search" command is ``recall``, ``src/mem_cli/cli.py:141``).
 
 Optional engine: every Lance test skips without the ``lancedb`` extra and
 hard-fails under ``MEM_CORE_REQUIRE_LANCEDB=1`` (same contract as
@@ -30,7 +31,7 @@ from typer.testing import CliRunner
 
 from mem_cli import app
 from mem_core import config
-from mem_core.config import LexicalIndexConfig, load_settings
+from mem_core.config import LexicalIndexConfig, VectorIndexConfig, load_settings
 from mem_core.lexical.fts5_index import FTS5Index
 from mem_core.types import Memory
 from mem_core.wiring import build_store
@@ -153,40 +154,94 @@ def _seed_store(store, memory: Memory) -> str:
 
 
 # ---------------------------------------------------------------------------
-# (a) Default build — FTS5 adapter, zero drift
+# (a) Shipped default (L5) — both legs on the one Lance table
 # ---------------------------------------------------------------------------
 
 
-def test_default_lexical_backend_is_fts5() -> None:
-    """The shipped default stays fts5 without editing configuration."""
+def _use_shipped_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the bundled settings.yaml (the Lance default) the active config.
+
+    Clears any inherited ``DYNACONF_`` backend override and resets the cached
+    settings so ``build_store`` reads the shipped default — the "no settings
+    needed" path the L5 flip introduces.
+    """
+    for name in list(os.environ):
+        if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(config, "_settings", None)  # force bundled-default reload
+
+
+def test_default_backends_are_lancedb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """L5: the shipped default is lancedb for BOTH legs, no settings needed."""
+    for name in list(os.environ):
+        if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
+            monkeypatch.delenv(name)
     settings = load_settings()
-    assert settings.lexical_index == LexicalIndexConfig()
-    assert settings.lexical_index.backend == "fts5"
+    assert settings.vector_index.backend == "lancedb"
+    assert settings.lexical_index.backend == "lancedb"
+    assert settings.vector_index == VectorIndexConfig(backend="lancedb")
+    assert settings.lexical_index == LexicalIndexConfig(backend="lancedb")
 
 
-def test_default_build_keeps_fts5_adapter(
+def test_default_build_uses_lance_adapters(
+    lance_installed: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default settings: build_store returns the Lance adapters, both legs.
+
+    The L5 flip: with no user configuration the vector leg is a LanceDBIndex
+    and the lexical leg is a LanceLexicalIndex over the SAME table, and the
+    default path now derives a ``<db>.lancedb`` directory.
+    """
+    from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+    from mem_core.vector.lancedb_index import LanceDBIndex
+
+    _use_shipped_default(monkeypatch)
+    db = tmp_path / "default.db"
+    store, vec_idx, lex_idx = build_store(db, DIM)
+    try:
+        assert isinstance(vec_idx, LanceDBIndex)
+        assert isinstance(lex_idx, LanceLexicalIndex)
+        assert store._lexical_index is lex_idx
+        # The default path now derives the Lance directory.
+        assert Path(f"{db}.lancedb").exists()
+        memory = _memory("m1", "the zebra quartz sleeps in the amber vault", 1)
+        memory_id = _seed_store(store, memory)
+        asyncio.run(vec_idx.index_memory(memory_id, memory.embedding))
+        hits = asyncio.run(store.search_lexical("zebra", k=5))
+        assert [h.memory_id for h in hits] == [memory_id]
+    finally:
+        vec_idx.close()
+        lex_idx.close()
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# (a2) Rollback — explicit sqlite_vec + fts5 restores the pre-L5 behaviour
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_sqlite_rollback_builds_non_lance_adapters(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Default settings: build_store returns the FTS5 adapter, zero drift.
+    """Explicit sqlite_vec + fts5 selection is exactly today's non-Lance behaviour.
 
-    Pre-L3, build_store always constructed ``FTS5Index(path_str)``; the
-    default must be the same object type, attached to the store's
-    delegation seam (relational_store.py search_lexical), with the
-    lexical leg functional through FTS5 — and no Lance directory may be
-    derived on the default path.
+    The rollback path (plan §5 L5): settings naming ``sqlite_vec``/``fts5``
+    construct the SqliteVecIndex + FTS5Index adapters, derive no Lance
+    directory, and keep the lexical leg functional through FTS5 — the
+    pre-L3/L5 construction with zero drift.  Runs without the lancedb extra.
     """
     from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
     _use_settings(
         tmp_path, monkeypatch, vector_backend="sqlite_vec", lexical_backend="fts5"
     )
-    db = tmp_path / "default.db"
+    db = tmp_path / "rollback.db"
     store, vec_idx, lex_idx = build_store(db, DIM)
     try:
         assert isinstance(vec_idx, SqliteVecIndex)
         assert isinstance(lex_idx, FTS5Index)
         assert store._lexical_index is lex_idx
-        # Zero drift: the default path never touches the Lance engine.
+        # Rollback: the non-Lance path never touches the Lance engine.
         assert not Path(f"{db}.lancedb").exists()
         memory = _memory("m1", "the zebra quartz sleeps in the amber vault", 1)
         memory_id = _seed_store(store, memory)
@@ -196,6 +251,69 @@ def test_default_build_keeps_fts5_adapter(
         vec_idx.close()
         lex_idx.close()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# (a3) Old-db compatibility — a pre-L5 db reconciles under the new default
+# ---------------------------------------------------------------------------
+
+
+def test_old_default_db_reconciles_under_new_default(
+    lance_installed: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``--db`` created under the OLD default opens under the new one (L5 verify).
+
+    Built via the sqlite defaults (``sqlite_vec`` + ``fts5``), the db carries
+    canonical memories + embedding blobs but no Lance state.  Reopening it
+    under the shipped Lance default must reconcile the derived Lance table
+    from canonical SQLite — NO model call (build_store takes no embedder; the
+    vectors come from the blobs), NO content rewrite, and the canonical data
+    untouched (plan §5 L5; blob removal is L5b, not this).
+    """
+    from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+    from mem_core.vector.lancedb_index import LanceDBIndex
+
+    db = tmp_path / "old.db"
+    # Phase 1 — create + seed under the OLD defaults (sqlite_vec + fts5).
+    _use_settings(
+        tmp_path, monkeypatch, vector_backend="sqlite_vec", lexical_backend="fts5"
+    )
+    store, vec_idx, lex_idx = build_store(db, DIM)
+    try:
+        memory = _memory("m1", "the zebra quartz sleeps in the amber vault", 1)
+        memory_id = _seed_store(store, memory)
+        asyncio.run(vec_idx.index_memory(memory_id, memory.embedding))
+        mem_before = asyncio.run(store.find_memory(memory_id))
+    finally:
+        vec_idx.close()
+        lex_idx.close()
+        store.close()
+    assert mem_before is not None
+    # The old db has a vec0 index + FTS5, but no Lance table yet.
+    assert not Path(f"{db}.lancedb").exists()
+
+    # Phase 2 — reopen under the NEW default (lancedb), no settings override.
+    _use_shipped_default(monkeypatch)
+    store2, vec2, lex2 = build_store(db, DIM)
+    try:
+        assert isinstance(vec2, LanceDBIndex)
+        assert isinstance(lex2, LanceLexicalIndex)
+        # First open reconciled the derived Lance table from canonical SQLite.
+        assert Path(f"{db}.lancedb").exists()
+        # Both legs find the memory — reconciled correctly, no model call.
+        hits = asyncio.run(store2.search_lexical("zebra", k=5))
+        assert [h.memory_id for h in hits] == [memory_id]
+        vec_hits = asyncio.run(store2.search_vectors(memory.embedding, k=5))
+        assert [h.memory_id for h in vec_hits][:1] == [memory_id]
+        # Canonical data untouched by the switch: the canonical record reads
+        # back identical to phase 1 (no content rewrite, no embedding copy —
+        # blob removal is L5b, not this).
+        mem_after = asyncio.run(store2.find_memory(memory_id))
+        assert mem_after == mem_before
+    finally:
+        vec2.close()
+        lex2.close()
+        store2.close()
 
 
 # ---------------------------------------------------------------------------

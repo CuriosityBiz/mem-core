@@ -47,10 +47,9 @@ def build_store(
     ``search_vectors``/``search_lexical`` delegate correctly.
 
     The lexical adapter follows ``lexical_index.backend`` (plan
-    2026-12-19, L3): the shipped default ``"fts5"`` constructs exactly
-    what this function built before the key existed; ``"lancedb"``
-    reuses the SAME Lance table the vector adapter opened (see
-    :func:`_build_lexical_index`).
+    2026-12-19, L3/L5): the shipped default ``"lancedb"`` reuses the SAME
+    Lance table the vector adapter opened (see :func:`_build_lexical_index`);
+    the rollback ``"fts5"`` constructs the SQLite FTS5 adapter.
 
     Args:
         db_path: Path to the SQLite database file.
@@ -81,18 +80,17 @@ def _build_lexical_index(
     path_str: str,
     vec_idx: SqliteVecIndex | LanceDBIndex,
 ) -> FTS5Index | LanceLexicalIndex:
-    """Build the configured lexical adapter (plan 2026-12-19, L3).
+    """Build the configured lexical adapter (plan 2026-12-19, L3/L5).
 
     ``lexical_index.backend`` selects the engine.  The shipped default
-    ``"fts5"`` constructs exactly what :func:`build_store` constructed
-    before the key existed — ``FTS5Index(path_str)`` at the same point
-    of the construction sequence (zero drift: same objects, same
-    kwargs, same laziness).  ``"lancedb"`` builds the native-FTS
-    adapter over the SAME Lance table the vector adapter opened — one
-    table holds both legs (plan §1.1) — reading the resolved index
-    path and table name from the constructed vector adapter, and
-    registers the FTS-index recreate hook so an overwrite republish
-    rebuilds it (plan §3.4).
+    ``"lancedb"`` (plan §5 L5) builds the native-FTS adapter over the
+    SAME Lance table the vector adapter opened — one table holds both
+    legs (plan §1.1) — reading the resolved index path and table name
+    from the constructed vector adapter, and registers the FTS-index
+    recreate hook so an overwrite republish rebuilds it (plan §3.4).
+    The rollback ``"fts5"`` constructs ``FTS5Index(path_str)`` — exactly
+    what :func:`build_store` built before the key existed (zero drift:
+    same objects, same kwargs, same laziness).
 
     Lance lexical requires Lance vector; the cross-check lives in
     :class:`~mem_core.config.Settings` (typed config error), so the

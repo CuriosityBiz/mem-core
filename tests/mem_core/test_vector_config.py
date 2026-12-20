@@ -1,4 +1,9 @@
-"""Validate opt-in vector configuration without importing optional engines."""
+"""Validate vector backend configuration without importing optional engines.
+
+The shipped default is LanceDB (plan 2026-12-19 §5 L5); the explicit
+``sqlite_vec``/``fts5`` rollback pair and every typed validation error are
+pinned here and in tests/mem_core/test_wiring.py.
+"""
 
 from __future__ import annotations
 
@@ -12,11 +17,11 @@ from mem_core import config
 from mem_core.config import VectorIndexConfig, load_settings
 
 
-def test_vector_defaults_keep_sqlite() -> None:
-    """Existing deployments retain sqlite-vec without editing configuration."""
+def test_vector_defaults_use_lancedb() -> None:
+    """L5: the shipped default is LanceDB for the vector leg (plan §5 L5)."""
     settings = load_settings()
-    assert settings.vector_index == VectorIndexConfig()
-    assert settings.vector_index.backend == "sqlite_vec"
+    assert settings.vector_index.backend == "lancedb"
+    assert settings.vector_index == VectorIndexConfig(backend="lancedb")
     assert settings.vector_index.lancedb_path == ""
     assert settings.vector_index.lancedb_table == "memories"
     # ANN stays flat-exact by default (plan 2026-12-19 §3.3 quality gate).
@@ -39,8 +44,13 @@ def test_vector_yaml_and_environment_override(
     custom = tmp_path / "settings.yaml"
     custom.write_text(yaml.safe_dump(raw))
     assert load_settings(custom).vector_index.backend == "lancedb"
+    # Roll the vector leg back to sqlite_vec; the coupled lexical leg rolls
+    # back with it (Lance lexical requires Lance vector, plan §1.1), so the
+    # env override moves both — exactly the documented rollback pair.
     monkeypatch.setenv("DYNACONF_VECTOR_INDEX__BACKEND", "sqlite_vec")
+    monkeypatch.setenv("DYNACONF_LEXICAL_INDEX__BACKEND", "fts5")
     assert load_settings(custom).vector_index.backend == "sqlite_vec"
+    assert load_settings(custom).lexical_index.backend == "fts5"
     assert load_settings(custom).vector_index.lancedb_table == "test_memories"
 
 

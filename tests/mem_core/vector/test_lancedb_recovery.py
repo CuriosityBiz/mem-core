@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from mem_core import config
 from mem_core.config import VectorIndexConfig
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Memory
@@ -76,6 +77,37 @@ def test_selected_missing_extra_fails_without_fallback(
     monkeypatch.setattr(builtins, "__import__", blocked)
     with pytest.raises(VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"):
         build_vector_index(path, dim=2, config=VectorIndexConfig(backend="lancedb"))
+    assert not Path(f"{path}.lancedb").exists()
+
+
+def test_default_missing_extra_fails_without_fallback(
+    canonical: tuple[Path, RelationalStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shipped default (Lance, not overridden) also reports the remedy.
+
+    plan §5 L5: LanceDB is the default for both legs, so a fresh install
+    without the extra must fail with the explicit mem-core[lancedb] error
+    on the DEFAULT path — no silent fallback to sqlite-vec.  Same contract
+    as :func:`test_selected_missing_extra_fails_without_fallback` (precedent),
+    but with no ``config=`` override: the bundled default supplies Lance.
+    """
+    path, _ = canonical
+    # Ensure the bundled default (not an override) is what build_vector_index reads.
+    for name in list(os.environ):
+        if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(config, "_settings", None)  # force bundled-default reload
+    assert config.get_settings().vector_index.backend == "lancedb"
+    original_import = builtins.__import__
+
+    def blocked(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "lancedb":
+            raise ImportError("missing optional dependency")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+    with pytest.raises(VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"):
+        build_vector_index(path, dim=2)  # no config override -> default lancedb
     assert not Path(f"{path}.lancedb").exists()
 
 
