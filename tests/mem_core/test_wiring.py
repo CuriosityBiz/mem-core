@@ -383,6 +383,58 @@ def test_lance_lexical_requires_lance_vector(tmp_path: Path) -> None:
         load_settings(settings_path)
 
 
+def test_partial_yaml_lance_vector_with_default_fts5_lexical_is_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partial instance YAML with ONLY vector_index is valid (reviewer pin).
+
+    Lance vector + FTS5 lexical is a legal pair — the coupling runs one way
+    (Lance lexical requires Lance vector, not the reverse) — and with no
+    ``lexical_index`` key the pydantic field default (``fts5``) applies.
+    This pins the L5 pydantic-defaults ruling: the shipped default lives in
+    the bundled settings.yaml, while the model field defaults stay the
+    sqlite/fts5 fallback for partial configurations.
+    """
+    for name in list(os.environ):
+        if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
+            monkeypatch.delenv(name)
+    # The instance template minus its lexical_index section (the template
+    # keeps lexical_index last) — a complete settings file with no lexical
+    # key, so the pydantic default governs the lexical leg.
+    settings_path = tmp_path / "settings.yaml"
+    settings_path.write_text(
+        _SETTINGS_TEMPLATE.split("lexical_index:")[0].format(vector_backend="lancedb"),
+        encoding="utf-8",
+    )
+    settings = load_settings(settings_path)
+    assert settings.vector_index.backend == "lancedb"
+    assert settings.lexical_index.backend == "fts5"  # pydantic fallback
+
+
+def test_env_only_vector_rollback_raises_coupling_naming_the_fix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Env-only rollback of the vector key trips the coupling error (reviewer pin).
+
+    The bundled default is lancedb/lancedb; setting ONLY
+    ``DYNACONF_VECTOR_INDEX__BACKEND=sqlite_vec`` leaves lexical on lancedb,
+    which is invalid — and the typed error must name the fix (the reviewer
+    found the message pointed the wrong way on the rollback path).
+    """
+    for name in list(os.environ):
+        if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("DYNACONF_VECTOR_INDEX__BACKEND", "sqlite_vec")
+    with pytest.raises(
+        ValidationError,
+        match=(
+            r"lexical_index\.backend='lancedb' requires"
+            r".*or set lexical_index\.backend to 'fts5' to roll back"
+        ),
+    ):
+        load_settings()
+
+
 @pytest.mark.parametrize("value", ["fts", "lanced", "FTS5", "", "sqlite_vec"])
 def test_unknown_lexical_backend_rejected(value: str) -> None:
     """Misspelled backend names cannot silently select a different engine."""

@@ -221,7 +221,8 @@ class Settings(BaseModel):
             raise ValueError(
                 "lexical_index.backend='lancedb' requires "
                 "vector_index.backend='lancedb' — both retrieval legs "
-                "share one Lance table (plan 2026-12-19 §1.1)"
+                "share one Lance table (plan 2026-12-19 §1.1); "
+                "or set lexical_index.backend to 'fts5' to roll back"
             )
         return self
 

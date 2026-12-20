@@ -164,6 +164,15 @@ lexical_index:
   backend: fts5
 ```
 
+The CLI and MCP processes have no instance YAML — set the same pair as
+environment variables instead:
+
+```sh
+DYNACONF_VECTOR_INDEX__BACKEND=sqlite_vec \
+DYNACONF_LEXICAL_INDEX__BACKEND=fts5 \
+mem-core recall "..."
+```
+
 Both keys must move together: the Lance lexical leg reads the same Lance table
 as the vector leg, so `lexical_index: lancedb` requires `vector_index: lancedb`
 (validated at config load). The `sqlite_vec` + `fts5` pair restores exactly the
