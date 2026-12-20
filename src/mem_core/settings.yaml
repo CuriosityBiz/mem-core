@@ -82,6 +82,9 @@ vector_index:
   lancedb_ann: "none"      # "none" (default, flat exact) | "ivf_pq"
   # IVF probe count; passed to queries only when lancedb_ann != "none"
   # (None = engine default).  Ignored while lancedb_ann == "none".
+  # Honesty note: nprobes had no measurable effect on lancedb 0.42.1
+  # (recall within build jitter for nprobes 1..256 at 1k rows); the
+  # measured recall-vs-flat number is the gate for this opt-in.
   lancedb_nprobes: null    # positive int, e.g. 8
   store_cache_max: 8        # MCP process-level cache capacity (LRU by-replacement)
 

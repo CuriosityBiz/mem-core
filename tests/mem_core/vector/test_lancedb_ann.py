@@ -200,7 +200,9 @@ def test_ivf_pq_recall_measured_against_flat(tmp_path: Path) -> None:
     actually exercised.  Observed recall on this deterministic corpus sits
     at 0.43-0.49 across index builds (IVF training is unseeded upstream);
     the floor leaves margin for that jitter while still failing on phantom
-    rows, empty results, or an unused index.
+    rows, empty results, or an unused index.  The cap proves the index is
+    really in use: a table that silently fell back to flat search would
+    return recall 1.0.
     """
     rows, queries = _corpus(512)
     flat_path = tmp_path / "flat.db"
@@ -229,7 +231,9 @@ def test_ivf_pq_recall_measured_against_flat(tmp_path: Path) -> None:
             assert all(hit.rank == rank for rank, hit in enumerate(ann_hits, 1))
         recall = _recall(ann_ids, flat_ids, k=10)
         assert recall >= 0.30, f"measured recall@10 {recall:.3f} below floor"
-        assert recall <= 1.0
+        # Cap above the observed band (0.43-0.49 over independent builds of
+        # this corpus): an index that went unused would score 1.000 here.
+        assert recall < 0.95, f"measured recall@10 {recall:.3f} at/below flat"
     finally:
         flat.close()
         ann.close()
@@ -262,6 +266,17 @@ def test_recreate_for_dim_and_overwrite_keep_index_fresh(tmp_path: Path) -> None
         assert hits[0].memory_id == "m00000"
         # The dim transition republished the table: exactly one fresh index.
         assert len(_index_names(index)) == 1
+
+        # Incremental write while the IvfPq index is present: index_memory
+        # upserts a canonical row via merge_insert.  The row must be a top
+        # hit (unindexed rows are covered by the flat fallback scan) and the
+        # index must survive — exactly one IvfPq index still listed.
+        asyncio.run(index.index_memory("m00000", new_rows[0]))
+        hits = asyncio.run(index.search(new_rows[0], k=1))
+        assert hits[0].memory_id == "m00000"
+        listed = _index_names(index)
+        assert len(listed) == 1
+        assert listed[0][1] == "IvfPq"
 
         # Overwrite via slow-path reconcile: append externally, search, and
         # the republish must recreate the index and include the new row.

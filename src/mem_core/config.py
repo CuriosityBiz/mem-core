@@ -118,6 +118,11 @@ class VectorIndexConfig(BaseModel):
     Passed to the query only when an ANN index exists (``lancedb_ann``
     != ``"none"``); ignored otherwise. Tuned via
     ``vector_index.lancedb_nprobes`` in settings.yaml.
+
+    Honesty note: nprobes had no measurable effect on lancedb 0.42.1
+    (recall within build jitter for nprobes 1..256 at 1k rows); the
+    measured recall-vs-flat number is the quality gate for this opt-in,
+    not nprobes.
     """
     store_cache_max: int = Field(
         default=8,

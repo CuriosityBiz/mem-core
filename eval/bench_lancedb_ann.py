@@ -11,9 +11,10 @@ Caveats measured, not assumed:
 * LanceDB IVF training is **not seeded** upstream, so recall jitters
   between index builds.  Each ANN row rebuilds the index ``--repeats``
   times and reports min/mean/max.
-* ``nprobes`` is wired through the adapter but has **no measurable effect**
-  on 0.42.1 embedded recall (probe: identical results for nprobes 1..N);
-  this bench therefore runs the engine default.
+* ``nprobes`` is wired through the adapter but had **no measurable effect**
+  on lancedb 0.42.1 (recall within build jitter for nprobes 1..256 at 1k
+  rows); measured recall-vs-flat is the gate for this opt-in.  This bench
+  therefore runs the engine default.
 * Tables below LanceDB's small-index threshold keep the index unbuilt and
   fall back to flat, so both sizes here are above it.
 
