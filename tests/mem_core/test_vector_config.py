@@ -111,9 +111,10 @@ def test_retired_exact_scan_backend_gets_actionable_error() -> None:
     Pins the typed validator on ``VectorIndexConfig.backend``: a generic
     Literal error would not say WHY the value is gone.  The message must
     name the retirement (single-copy embeddings dropped the blob column
-    its scorer read) and point at the live pair — ``lancedb`` (shipped
-    default) or ``sqlite_vec`` (rollback) — the same coupling-validator
-    style as the ``lexical_index`` ↔ ``vector_index`` check on Settings.
+    its scorer read) and point at the live pair — ``sqlite_vec`` (the
+    default engines, vec0 derived from the shared Lance table) or
+    ``lancedb`` (the opt-in) — the same coupling-validator style as the
+    ``lexical_index`` ↔ ``vector_index`` check on Settings.
     """
     with pytest.raises(ValidationError) as excinfo:
         VectorIndexConfig.model_validate({"backend": "exact_scan"})

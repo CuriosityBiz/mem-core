@@ -3,7 +3,7 @@
 -- Owner decision: stored embeddings live ONLY in Lance.  The canonical
 -- ``memories`` table keeps no ``embedding`` BLOB any more; the Lance table
 -- (``<db>.lancedb``, owned by LanceDBIndex) is the vector store of record,
--- and the sqlite-vec rollback backend derives its vec0 table FROM Lance.
+-- and the sqlite-vec default engine derives its vec0 table FROM Lance.
 --
 -- What this migration does:
 --   * Rebuilds ``memories`` WITHOUT the ``embedding`` column (SQLite cannot
@@ -16,7 +16,7 @@
 --     fts5_index.py recreates + reseeds them on the next connect (its seed
 --     step SELECTs ALL rows from memories, so no data is lost).
 --   * Drops the legacy ``memories_vec`` vec0 table if present (single-copy
---     doctrine): the rollback backend's vec0 mirror is DERIVED from the
+--     doctrine): the default engine's vec0 mirror is DERIVED from the
 --     Lance table and recreated on the next open, so a blob-era vec0 table
 --     left on disk would be a stale, orphaned copy of the vectors.
 --
