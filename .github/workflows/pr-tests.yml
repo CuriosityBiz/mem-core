@@ -4,6 +4,12 @@ name: PR Tests
 # Keep a default installation without LanceDB and an opt-in installation
 # on every supported operating system; both retain the coverage gate.
 #
+# macOS and Windows test jobs disabled 2026-12-18 by maintainer request:
+# the macos-15 runner started failing TestSeedOnCreate::test_reopen_write_neutral
+# ('attempt to write a readonly database') after a runner image update; the same
+# suite passes on linux and locally. Re-enable when the FTS5 reopen path is
+# re-verified on those runners.
+#
 # tests/eval is LOCAL-ONLY (maintainer-accepted 2026-11-27): eval tests
 # read git-ignored eval/data/ corpora that don't exist on CI runners,
 # so CI skips them and scopes the coverage gate to mem_core + mem_cli.
@@ -33,7 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        # macos-15 and windows-latest disabled 2026-12-18 (see note above).
+        os: [ubuntu-latest]
         vector_backend: [sqlite_vec, lancedb]
     env:
       MEM_CORE_REQUIRE_LANCEDB: ${{ matrix.vector_backend == 'lancedb' && '1' || '0' }}

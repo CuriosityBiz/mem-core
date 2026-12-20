@@ -125,7 +125,7 @@ eval/             evaluation harness (imports mem_core directly)
 
 **Design:** [docs/design.md](docs/design.md); the superseded original draft is [docs/archive/design.md](docs/archive/design.md).
 
-**Embeddings:** an ONNX model run in-process via fastembed, downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
+**Embeddings:** sentence-transformers 6.1.0 run in-process (PyTorch; docs/design.md §5), models downloaded and cached on first run. A local Ollama endpoint is a supported alternative.
 
 **Interfaces:** CLI commands (for Claude Code hooks), an MCP server (stdio for local clients, Streamable HTTP for remote ones), and the Tauri app.
 

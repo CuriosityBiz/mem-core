@@ -108,7 +108,8 @@ with deterministic synthetic embeddings. Its reproducible rank evaluation
 uses seed `20261207`, 128 stored 16-dimensional vectors, and 200 queries with
 `k` varying from 1 to 10. It rotates unscoped, project-only, topic-only, and
 combined scopes. All 200 queries returned the same ordered IDs as sqlite-vec
-and the independent exact-scan implementation; LanceDB and sqlite-vec scores
+and the pure-Python cosine oracle in the test suite
+(`tests/mem_core/vector/test_backend_parity.py`); LanceDB and sqlite-vec scores
 agreed within absolute tolerance `2e-6`.
 
 The 44 shared parity/integration cases also passed: scope filtering before
