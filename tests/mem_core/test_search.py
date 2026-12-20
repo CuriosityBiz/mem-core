@@ -15,11 +15,20 @@ Covers:
 * Empty store.
 * Empty lexical results path (vector-only results still returned).
 * mypy --strict clean.
+
+Optional engine: every test skips without the ``lancedb`` extra and
+hard-fails under ``MEM_CORE_REQUIRE_LANCEDB=1`` (same contract as
+tests/mem_core/vector).  Single-copy embeddings (plan §10, L5b) make the
+file-backed SqliteVecIndex build the Lance side — the vec0 mirror derives
+from the Lance table — so the store-building suite needs the extra; the
+module-level gate covers the pure-constant tests as well.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import os
 
 import pytest
 
@@ -32,6 +41,14 @@ from mem_core.storer import Storer
 from mem_core.types import Hit, Memory, Provenance, Scope, VerbatimRecord
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
+# Optional-engine gate (same contract as tests/mem_core/vector): every test
+# in this module builds a file-backed store, whose SqliteVecIndex composes
+# the Lance side under single-copy embeddings (plan §10, L5b) — without the
+# extra that construction raises VectorBackendUnavailableError by design
+# (plan §10.3), so the module skips unless the extra is installed and
+# hard-fails under MEM_CORE_REQUIRE_LANCEDB=1.
+pytestmark = pytest.mark.usefixtures("lance_installed")
+
 # ---------------------------------------------------------------------------
 # Test constants
 # ---------------------------------------------------------------------------
@@ -43,6 +60,15 @@ _PROJECT = "test-proj"
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def lance_installed() -> None:
+    """Optional local skip becomes a required-extra failure in Lance CI."""
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the real engine")
 
 
 def _project_scope(project: str) -> Scope:

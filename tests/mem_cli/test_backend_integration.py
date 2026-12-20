@@ -37,10 +37,16 @@ def configured_backend(
 ) -> Generator[str]:
     """Select a real backend by loading a standalone instance YAML file."""
     backend = str(request.param)
-    if backend == "lancedb" and importlib.util.find_spec("lancedb") is None:
+    # Single-copy embeddings (plan §10, L5b): every file-backed store builds
+    # the Lance side — even the sqlite_vec engine's vec0 mirror derives from
+    # the Lance table — so BOTH parameters need the extra.  Without it the
+    # construction raises VectorBackendUnavailableError by design (plan
+    # §10.3); the optional-engine contract skips here and hard-fails under
+    # MEM_CORE_REQUIRE_LANCEDB=1.
+    if importlib.util.find_spec("lancedb") is None:
         if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
             pytest.fail("The required LanceDB test environment lacks its extra")
-        pytest.skip("Install the lancedb extra to test the real LanceDB backend")
+        pytest.skip("Install the lancedb extra to exercise the single-copy vector path")
     # Clear inherited selection so the YAML itself controls this test instance.
     for name in list(os.environ):
         if name.startswith("DYNACONF_VECTOR_INDEX"):
