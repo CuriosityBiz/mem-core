@@ -7,6 +7,13 @@ operations are fully implemented here.
 
 No LLM in write path · verbatim text is source of truth · offline by
 default.
+
+Single-copy embeddings (plan 2026-12-19 §10, L5b): this store holds NO
+embedding vectors.  Stored vectors live only in the Lance table; the
+``memories`` table keeps ``embedding_model_id`` (metadata) and the
+verbatim ``content``.  ``append`` ignores the ``Memory.embedding`` field;
+readers return ``embedding=None``.  The write path feeds vectors to the
+vector index through ``index_memory`` (see :mod:`mem_core.storer`).
 """
 
 from __future__ import annotations
@@ -16,14 +23,11 @@ import contextlib
 import logging
 import math
 import sqlite3
-import struct
 import typing
 from collections import deque
 from collections.abc import Generator
 from pathlib import Path
 from typing import Literal, NamedTuple
-
-import sqlite_vec  # type: ignore[import-untyped]
 
 from mem_core.storage.migrations import apply_migrations
 from mem_core.types import Hit, Memory, Scope
@@ -68,7 +72,8 @@ def normalize_embedding(embedding: list[float]) -> list[float]:
     Stored embeddings are normalized so that vec0 L2 distance on unit
     vectors is equivalent to cosine similarity:
     ``‖a - b‖² = 2 - 2·cos(θ)``.
-    This keeps vec0 and exact-scan (cosine) rankings identical.
+    This keeps vec0, Lance flat search, and any cosine scorer ranking
+    identically on the same vectors.
 
     Zero vectors are returned as-is (division by zero guard).
 
@@ -147,9 +152,11 @@ class RelationalStore:
     to injected index adapters; CRUD operations are fully implemented
     here with idempotent writes via ``ON CONFLICT(idempotency_key)``.
 
-    Embeddings are normalized and serialized exactly like eval
-    (``sqlite_vec.serialize_float32(normalize_embedding(...))``) so that
-    a vec0 adapter can index the same BLOBs.
+    Single-copy embeddings (plan §10, L5b): no embedding vectors are
+    stored here — the Lance table holds them.  ``append`` ignores
+    ``Memory.embedding``; readers return ``embedding=None``; vector
+    updates go through the vector index (``index_memory``) plus
+    :meth:`update_embedding_model` for the metadata column.
 
     Concurrency: WAL mode + 5-second busy_timeout handles contention
     from multiple writer processes.  All async port methods delegate
@@ -267,9 +274,11 @@ class RelationalStore:
         replaying the same memory is a no-op that returns the existing
         memory id.
 
-        The embedding is normalized and serialized the same way eval
-        does (``sqlite_vec.serialize_float32(normalize_embedding(...))``)
-        so that a vec0 adapter can index the same BLOBs.
+        Single-copy embeddings (plan §10, L5b): the ``embedding`` field
+        of *memory* is NOT stored — vectors live only in the Lance table,
+        and the write path indexes them via ``index_memory``.  The field
+        is accepted (callers build a full :class:`~mem_core.types.Memory`
+        record) and ignored.
 
         Args:
             memory: Memory record (``memory_id`` may be absent/empty).
@@ -281,17 +290,15 @@ class RelationalStore:
 
     def _append(self, memory: Memory) -> str:
         """Sync append implementation."""
-        blob = sqlite_vec.serialize_float32(normalize_embedding(memory.embedding))
-
         cursor = self._conn.execute(
             """\
             INSERT INTO memories (
                 memory_id, project, topic_id, content,
-                embedding, idempotency_key, embedding_model_id,
+                idempotency_key, embedding_model_id,
                 source_uri, span, observed_at,
                 importance, event_from, event_to,
                 created_at, category, sub_category, room_id, expired_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(idempotency_key) DO NOTHING
             """,
             (
@@ -299,7 +306,6 @@ class RelationalStore:
                 memory.project,
                 memory.topic_id,
                 memory.content,
-                blob,
                 memory.idempotency_key,
                 memory.embedding_model_id,
                 memory.source_uri,
@@ -461,7 +467,7 @@ class RelationalStore:
         """Sync find_memory implementation."""
         row = self._conn.execute(
             """\
-            SELECT memory_id, project, topic_id, content, embedding,
+            SELECT memory_id, project, topic_id, content,
                    idempotency_key, embedding_model_id, source_uri,
                    span, observed_at, importance, event_from, event_to,
                    created_at, category, sub_category, room_id, expired_at
@@ -474,28 +480,25 @@ class RelationalStore:
         if row is None:
             return None
 
-        blob = row[4]
-        dim = len(blob) // 4  # dynamic dimension from BLOB length
-
         return Memory(
             memory_id=row[0],
             project=row[1],
             topic_id=row[2],
             content=row[3],
-            embedding=list(struct.unpack(f"<{dim}f", blob)),
-            idempotency_key=row[5],
-            embedding_model_id=row[6],
-            source_uri=row[7],
-            span=row[8],
-            observed_at=row[9],
-            importance=row[10],
-            event_from=row[11] if row[11] is not None else None,  # DB NULL → None
-            event_to=row[12],  # event_to
-            created_at=row[13],
-            category=row[14],
-            subcategory=row[15],
-            room_id=row[16],
-            expired_at=row[17] if row[17] is not None else None,
+            embedding=None,  # single-copy embeddings: vectors live in Lance
+            idempotency_key=row[4],
+            embedding_model_id=row[5],
+            source_uri=row[6],
+            span=row[7],
+            observed_at=row[8],
+            importance=row[9],
+            event_from=row[10] if row[10] is not None else None,  # DB NULL → None
+            event_to=row[11],  # event_to
+            created_at=row[12],
+            category=row[13],
+            subcategory=row[14],
+            room_id=row[15],
+            expired_at=row[16] if row[16] is not None else None,
         )
 
     # -- Port: upsert_room -----------------------------------------------
@@ -748,8 +751,9 @@ class RelationalStore:
         """Return all memories in the store.
 
         Bulk reader — sanctioned for exchange export.  Loads all
-        memories from the database, reconstructing each with full
-        field resolution (embedding BLOB → list[float]).
+        memories from the database.  Single-copy embeddings (plan §10,
+        L5b): every record carries ``embedding=None`` — stored vectors
+        live only in the Lance table.
 
         Returns:
             List of :class:`Memory` records.
@@ -760,7 +764,7 @@ class RelationalStore:
         """Sync list_memories implementation."""
         rows = self._conn.execute(
             """\
-            SELECT memory_id, project, topic_id, content, embedding,
+            SELECT memory_id, project, topic_id, content,
                    idempotency_key, embedding_model_id, source_uri,
                    span, observed_at, importance, event_from, event_to,
                    created_at, category, sub_category, room_id, expired_at
@@ -770,29 +774,27 @@ class RelationalStore:
 
         result: list[Memory] = []
         for row in rows:
-            blob = row[4]
-            dim = len(blob) // 4
             result.append(
                 Memory(
                     memory_id=row[0],
                     project=row[1],
                     topic_id=row[2],
                     content=row[3],
-                    embedding=list(struct.unpack(f"<{dim}f", blob)),
-                    idempotency_key=row[5],
-                    embedding_model_id=row[6],
-                    source_uri=row[7],
-                    span=row[8],
-                    observed_at=row[9],
-                    importance=row[10],
+                    embedding=None,  # single-copy embeddings: vectors live in Lance
+                    idempotency_key=row[4],
+                    embedding_model_id=row[5],
+                    source_uri=row[6],
+                    span=row[7],
+                    observed_at=row[8],
+                    importance=row[9],
                     # event_from — DB NULL → None
-                    event_from=(row[11] if row[11] is not None else None),
-                    event_to=row[12],  # event_to
-                    created_at=row[13],
-                    category=row[14],
-                    subcategory=row[15],
-                    room_id=row[16],
-                    expired_at=row[17] if row[17] is not None else None,
+                    event_from=(row[10] if row[10] is not None else None),
+                    event_to=row[11],  # event_to
+                    created_at=row[12],
+                    category=row[13],
+                    subcategory=row[14],
+                    room_id=row[15],
+                    expired_at=row[16] if row[16] is not None else None,
                 )
             )
         return result
@@ -853,85 +855,81 @@ class RelationalStore:
 
     # -- Extra: embedding_state (sanctioned per wave-B guard) --------------
 
-    async def embedding_state(self) -> tuple[int, str] | None:
-        """Return the embedding dim and model id of the store's first memory.
+    async def embedding_state(self) -> str | None:
+        """Return the embedding model id of the store's first memory.
 
-        Lightweight compatibility probe for the write-path guard:
-        reads a single ``memories`` row and derives the embedding
-        dimension from the stored BLOB length (float32 — same
-        ``len(blob) // 4`` convention as ``find_memory`` and
-        ``list_memories``) instead of deserializing all vectors.
+        Lightweight compatibility probe for the write-path guard.  Single-copy
+        embeddings (plan §10, L5b): the store holds no vectors, so only the
+        ``embedding_model_id`` metadata column is read here — the embedding
+        dimension lives in the Lance table metadata (and is enforced by the
+        vector index at open/index time), not in SQLite.
 
         Returns:
-            ``(blob_dim, embedding_model_id)`` of the first memory, or
-            ``None`` when the store holds no memories.
+            The ``embedding_model_id`` of the first memory, or ``None``
+            when the store holds no memories.
         """
         return await asyncio.to_thread(self._embedding_state)
 
-    def _embedding_state(self) -> tuple[int, str] | None:
+    def _embedding_state(self) -> str | None:
         """Sync embedding_state implementation."""
         row = self._conn.execute(
             """\
-            SELECT embedding, embedding_model_id
+            SELECT embedding_model_id
             FROM memories
             LIMIT 1
             """
         ).fetchone()
-        if row is None or row[0] is None:
+        if row is None:
             return None
-        return (len(row[0]) // 4, str(row[1]))
+        return str(row[0])
 
-    # -- Extra: update_embedding -----------------------------------------
+    # -- Extra: update_embedding_model ------------------------------------
 
-    async def update_embedding(
+    async def update_embedding_model(
         self,
         memory_id: str,
-        embedding: list[float],
         embedding_model_id: str,
     ) -> None:
-        """Update a memory's embedding vector and model identifier.
+        """Update a memory's embedding model identifier (metadata only).
 
         Unlike :meth:`append`, this does NOT use idempotency-key
         locking — it targets a specific ``memory_id`` with an
         ``UPDATE`` statement.  Raises :class:`ValueError` if the
         target row does not exist (data integrity guard).
 
-        Embedding is normalized and serialized the same way as
-        :meth:`append` so that the stored BLOB matches what
-        :class:`SqliteVecIndex` expects.
+        Single-copy embeddings (plan §10, L5b): there is no vector to
+        write here — the re-embed flow writes vectors through the vector
+        index (``index_memory``) and records the model id with this
+        method (successor of ``update_embedding``, §10.4).
 
         Args:
             memory_id: The memory to update.
-            embedding: New dense vector.
-            embedding_model_id: Which model produced the new embedding.
+            embedding_model_id: Which model produced the current embedding.
 
         Raises:
             ValueError: If no row matches *memory_id*.
         """
         await asyncio.to_thread(
-            self._update_embedding, memory_id, embedding, embedding_model_id
+            self._update_embedding_model, memory_id, embedding_model_id
         )
 
-    def _update_embedding(
+    def _update_embedding_model(
         self,
         memory_id: str,
-        embedding: list[float],
         embedding_model_id: str,
     ) -> None:
-        """Sync update_embedding implementation."""
-        blob = sqlite_vec.serialize_float32(normalize_embedding(embedding))
+        """Sync update_embedding_model implementation."""
         cursor = self._conn.execute(
             """\
             UPDATE memories
-            SET embedding = ?,
-                embedding_model_id = ?
+            SET embedding_model_id = ?
             WHERE memory_id = ?
             """,
-            (blob, embedding_model_id, memory_id),
+            (embedding_model_id, memory_id),
         )
         if not self._in_tx:
             self._conn.commit()
         if cursor.rowcount == 0:
             raise ValueError(
-                f"update_embedding: memory_id '{memory_id}' not found in store"
+                f"update_embedding_model: memory_id '{memory_id}' not found in store"
             )

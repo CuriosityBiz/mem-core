@@ -26,7 +26,10 @@ Memory line:
      "expired_at": "..."|null,  # deprecated: will be removed in a future format version
      "topic": "topic_id_string", "importance": 1.0,
      "project": "project_name"}
-    + optional "embedding": [float, ...] when with_vectors=True.
+    Legacy files may carry "embedding": [float, ...] on memory lines —
+    it is IGNORED and never written anywhere (single-copy embeddings,
+    plan §10 L5b: the store keeps no vectors).  New exports never emit
+    the field.
 
 Strand line:
     {"type": "strand", "from": "<memory_id>", "to": "<memory_id>",
@@ -329,7 +332,9 @@ class MemoryData:
         topic: Topic id this memory belongs to.
         importance: Numeric importance score (default 1.0).
         project: Project scope for the memory.
-        embedding: Optional embedding vector (only present with with_vectors=True).
+        embedding: LEGACY optional embedding vector (older files).  Read
+            and ignored — never stored (single-copy embeddings, plan §10
+            L5b); new exports never emit it.
     """
 
     key: str
@@ -419,8 +424,9 @@ def export(
           config preset.
         - ``counts``: Row counts for memories, strands, and occurrences.
 
-    Memory lines omit ``embedding`` by default; include with
-    ``with_vectors=True``.
+    Memory lines omit ``embedding`` (the only mode since single-copy
+    embeddings, plan §10 L5b — ``with_vectors=True`` raises a typed
+    :class:`ExchangeError`: the store carries no vectors any more).
 
     Line ordering: header first, then all remaining lines sorted by
     ``(type, sort_key)`` — topics by topic_id, memories by key, strands
@@ -429,7 +435,10 @@ def export(
 
     Args:
         store: Memory store to export from.
-        with_vectors: If True, include embedding vectors in memory lines.
+        with_vectors: RETIRED under single-copy embeddings (plan §10,
+            L5b): ``True`` raises :class:`ExchangeError` — the store
+            carries no vectors.  Kept in the signature for caller
+            compatibility.
         exported_at: Fixed timestamp string for deterministic output.
             ``None`` → generates fresh UTC timestamp.
 
@@ -444,6 +453,19 @@ def export(
     """
     settings = _config.get_settings()
     preset = settings.active
+
+    if with_vectors:
+        # Single-copy embeddings (plan §10, L5b): the store carries no
+        # vectors any more — they live only in the Lance table.  Exporting
+        # a file that claims vectors it cannot supply would misdescribe
+        # the store, so this is a typed refusal, not a silent empty field.
+        raise ExchangeError(
+            "with_vectors=True is not supported under single-copy "
+            "embeddings (plan 2026-12-19 §10): stored vectors live only "
+            "in the Lance table, and the canonical store keeps no "
+            "embedding blobs.  Export without vectors; vectors travel "
+            "with the Lance directory, and a fresh install re-embeds."
+        )
 
     if exported_at is None:
         exported_at = datetime.now(UTC).isoformat()
@@ -465,6 +487,10 @@ def export(
     # importer happen to share config.  Uniformity is enforced (same
     # discipline as reembed step 2) — a mixed-model store refuses to
     # export rather than silently describe only one of its models.
+    # Single-copy embeddings (plan §10, L5b): the store carries no
+    # vectors, so the header DIM comes from the active preset (the
+    # configured model's coordinates); the stored vectors' real width
+    # lives in the Lance table metadata.
     if memories:
         model_ids = {m.embedding_model_id for m in memories}
         if len(model_ids) != 1:
@@ -472,15 +498,8 @@ def export(
                 "store embedding_model_id values are not uniform: "
                 f"{sorted(model_ids)} — run re-embed before exporting"
             )
-        dims = {len(m.embedding or []) for m in memories}
-        if len(dims) != 1:
-            raise ExchangeError(
-                f"store embedding vector lengths are not uniform: {sorted(dims)} "
-                "— refusing to export a header that would misdescribe half "
-                "the store"
-            )
         header_model_id = next(iter(model_ids))
-        header_dim = next(iter(dims))
+        header_dim = preset.dim
     else:
         # Empty store: nothing on disk to describe — fall back to config.
         header_model_id = preset.model_id
@@ -538,7 +557,7 @@ def export(
             topic=mem.topic_id,
             importance=mem.importance,
             project=mem.project,
-            embedding=mem.embedding if with_vectors else None,
+            embedding=None,  # single-copy embeddings: vectors live in Lance
         )
         d = dataclasses.asdict(mem_data)
         d["type"] = "memory"
@@ -602,10 +621,11 @@ def import_(
     Validation runs before any store mutation, so a rejected file
     leaves the store untouched.
 
-    Vector leg: exchange never wires a VectorIndex.  Imported memories
-    are stored relationally (with their vectors when ``with_vectors``
-    was used at export) but are NOT indexed into vec0, so the vector
-    search leg stays blind until the next re-embed run re-indexes them.
+    Vector leg: exchange never wires a VectorIndex, and under
+    single-copy embeddings (plan §10, L5b) the store carries no vectors
+    at all — a file's legacy ``embedding`` field is never written
+    anywhere.  Imported memories stay invisible to the vector leg until
+    the next re-embed run re-embeds them from their intact content.
     The result carries ``"vector_leg_blind": 1`` so callers cannot
     mistake lexical-only recall for full hybrid coverage.
 
@@ -761,7 +781,6 @@ def import_(
         expired_at = rec.get("expired_at")
         importance = rec.get("importance", 1.0)
         project = rec.get("project", "default")
-        embedding_raw = rec.get("embedding")
         observed_at = (
             provenance.get("observed_at") if isinstance(provenance, dict) else None
         )
@@ -770,25 +789,19 @@ def import_(
         )
         span = provenance.get("span") if isinstance(provenance, dict) else None
 
-        # Zero vectors of the header dim with header model_id —
-        # preserves dim consistency for any attached index and lets
-        # 1.18's re-embed pass know exactly what model was used.
-        if embedding_raw is not None:
-            vector = embedding_raw
-            model_id = header_model
-        else:
-            vector = [0.0] * header_dim
-            model_id = header_model
-
-        # Build Memory with required fields.
+        # Single-copy embeddings (plan §10, L5b): the store carries no
+        # vectors — any ``embedding`` field in the file is metadata only
+        # and is NOT written anywhere (there is no blob column, and this
+        # flow never wires a vector index).  The model id is still taken
+        # from the header so a later re-embed knows the source model.
         memory = Memory(
             memory_id=key,
             project=project,
             topic_id=topic,
             content=content,
-            embedding=vector,
+            embedding=None,
             idempotency_key=key,
-            embedding_model_id=model_id,
+            embedding_model_id=header_model,
             importance=importance,
             event_from=event_from,
             event_to=event_to,
@@ -839,11 +852,12 @@ def import_(
             )
         )
 
-    # Imported memories are NOT indexed into vec0 — this flow never
-    # wires a VectorIndex, so the vector search leg is blind until the
-    # next re-embed run indexes the stored embeddings.  Surfacing that
-    # state prevents callers from mistaking lexical-only recall for
-    # full hybrid coverage over the imported data.
+    # Imported memories carry NO vectors — this flow never wires a
+    # VectorIndex, and the store keeps no blobs (plan §10 L5b), so the
+    # vector search leg is blind until the next re-embed run re-embeds
+    # them from their intact content.  Surfacing that state prevents
+    # callers from mistaking lexical-only recall for full hybrid
+    # coverage over the imported data.
     return {
         "topics": n_topics,
         "memories": n_memories,

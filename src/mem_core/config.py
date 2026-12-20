@@ -98,9 +98,18 @@ class VectorIndexConfig(BaseModel):
     the canonical memory store under either choice.  This model's field
     default (``sqlite_vec``) is the rollback / fallback for configurations
     that omit the key, and selecting it (with ``lexical_index`` on
-    ``fts5``) restores the pre-L5 non-Lance behaviour.  An empty
+    ``fts5``) restores the pre-L5 non-Lance retrieval legs.  An empty
     ``lancedb_path`` derives a sibling directory from the canonical
     database filename.
+
+    Single-copy embeddings (plan §10, L5b): stored vectors live ONLY in
+    the Lance table — the SQLite ``memories`` table keeps no embedding
+    BLOBs (migration 005).  BOTH backends therefore need the ``lancedb``
+    extra: the ``sqlite_vec`` rollback DERIVES its vec0 mirror from the
+    shared Lance table (plan §10.3), so "rollback needs no extra" is no
+    longer true.  The pre-L5 ``exact_scan`` backend is RETIRED (its
+    SQL-side scorer read the dropped BLOB column; Lance flat search and
+    the derived vec0 mirror cover the exact-scan role).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -128,6 +137,18 @@ class VectorIndexConfig(BaseModel):
     (recall within build jitter for nprobes 1..256 at 1k rows); the
     measured recall-vs-flat number is the quality gate for this opt-in,
     not nprobes.
+    """
+    lancedb_compact_fragments: int = Field(default=100, ge=1)
+    """Fragment-compaction threshold for the Lance fast path (L5b).
+
+    Per-memory ``merge_insert`` writes each become their own Lance
+    fragment; when the table holds MORE than this many fragments, the
+    write path calls ``table.optimize()`` to compact them (preserving the
+    native FTS and ANN indices).  Default 100 matches the engine's own
+    "100 small fragments" warning point; the L4 reviewer probe measured
+    121 fragments → 71.5 ms flat search at 2k rows vs 2.6 ms after
+    optimize().  Applies to BOTH backends — the sqlite_vec rollback
+    double-writes through the same Lance table (plan §10.3).
     """
     store_cache_max: int = Field(
         default=8,

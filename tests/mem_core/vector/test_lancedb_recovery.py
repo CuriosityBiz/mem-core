@@ -122,6 +122,9 @@ def test_table_cannot_be_shared_by_unrelated_canonical_databases(
     index = LanceDBIndex(path, dim=2, lancedb_path=index_path)
     other = RelationalStore(tmp_path / "other.db")
     try:
+        # Single-copy embeddings (plan §10): the vector write is the
+        # index_memory call — the table then carries the stored vector.
+        asyncio.run(index.index_memory("memory", [1.0, 0.0]))
         with pytest.raises(VectorIndexError, match="not owned"):
             LanceDBIndex(tmp_path / "other.db", dim=2, lancedb_path=index_path)
         assert asyncio.run(index.search([1.0, 0.0]))[0].memory_id == "memory"
@@ -134,16 +137,25 @@ def test_table_cannot_be_shared_by_unrelated_canonical_databases(
 def test_invalid_canonical_dimension_fails_without_publishing_partial_results(
     canonical: tuple[Path, RelationalStore],
 ) -> None:
-    """A partial dimension transition must never become successful recall."""
+    """A partial dimension transition must never become successful recall.
+
+    Single-copy embeddings (plan §10): the table schema IS the
+    stored-dim record — opening a non-empty table with a different
+    provider width refuses at open/sync (the successor of the old
+    blob-dim check), instead of publishing a mixed-width table.
+    """
     path, store = canonical
     _append(store, [1.0, 0.0])
     index = LanceDBIndex(path, dim=2)
     try:
-        asyncio.run(store.update_embedding("memory", [1.0, 0.0, 0.0], "new"))
-        with pytest.raises(VectorIndexError, match="dimensions differ"):
-            asyncio.run(index.search([1.0, 0.0]))
+        asyncio.run(index.index_memory("memory", [1.0, 0.0]))
+        assert asyncio.run(index.indexed()) == 1
     finally:
         index.close()
+
+    # A different-width provider must not open the stored vectors.
+    with pytest.raises(VectorIndexError, match="dimensions differ"):
+        LanceDBIndex(path, dim=3)
 
 
 @pytest.mark.usefixtures("lance_installed")
@@ -180,6 +192,7 @@ def test_lancedb_rejects_remote_and_ephemeral_paths(
         LanceDBIndex(path, dim=2, lancedb_path="s3://unconfigured-bucket")
 
 
+@pytest.mark.usefixtures("lance_installed")
 def test_empty_sqlite_index_dimension_is_reconciled(
     canonical: tuple[Path, RelationalStore],
 ) -> None:
@@ -200,16 +213,25 @@ def test_empty_sqlite_index_dimension_is_reconciled(
 def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) -> None:
     """After truncating one LanceDB data file, reopen raises RuntimeError
     and the only recovery is manual — delete the corrupt .lancedb dir,
-    then reopen (which rebuilds the index from SQLite).
+    then reopen (which republishes the canonical snapshot).
 
-    Contract: corruption is unrecoverable by design.  The derived store
-    rebuilds from the canonical SQLite source; there is no silent self-heal.
+    Contract: corruption is unrecoverable by design.  There is no silent
+    self-heal; the path to recovery is: remove the .lancedb directory,
+    reopen the index.
+
+    Single-copy embeddings (plan §10.2): the Lance table WAS the only
+    copy of the stored vectors — deleting it loses the vectors
+    honestly.  The republish carries canonical content and metadata,
+    but a memory whose vector is missing is not vector-visible until an
+    explicit ``mem-core re-embed`` regenerates it (SQLite holds no blob
+    to rebuild FROM).
 
     LanceDB 0.42.1 uses ``*.lance`` data files (no ``*.arrow`` files);
-    truncating one raises a raw ``RuntimeError`` at search time.
-    Truncating a manifest file raises at construct/open time.
-    In both cases, the path to recovery is: remove the .lancedb directory,
-    reopen the index — ``_synchronize`` rebuilds the table from SQLite.
+    truncating one raises a raw ``RuntimeError`` when the table data is
+    read — under single-copy embeddings the open/sync snapshot reads the
+    stored vectors, so the failure surfaces at REOPEN (construction)
+    time rather than at search time.  Truncating a manifest file raises
+    at construct/open time as well.
     """
     db_path = tmp_path / "corrupt.db"
     store = RelationalStore(db_path)
@@ -233,6 +255,8 @@ def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) ->
 
     index = LanceDBIndex(db_path, dim=2)
     try:
+        # The vector write (single-copy: index_memory IS the store).
+        asyncio.run(index.index_memory("recovery-target", [1.0, 0.0]))
         assert asyncio.run(index.indexed()) == 1
         hits = asyncio.run(index.search([1.0, 0.0]))
         assert len(hits) == 1
@@ -247,29 +271,40 @@ def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) ->
     victim = lance_data_files[0]
     victim.write_bytes(b"\x00" * min(100, victim.stat().st_size))
 
-    # Reopen — construction may succeed (manifest intact), but search
-    # must raise because the data file is truncated.
-    reopened = LanceDBIndex(db_path, dim=2)
-    try:
-        with pytest.raises((RuntimeError,)):
-            asyncio.run(reopened.search([1.0, 0.0]))
-    finally:
-        reopened.close()
+    # Reopen — the single-copy snapshot reads the stored vectors at
+    # open/sync, so the truncated data file raises there (the failure
+    # moved from search time to open time; the constructor closes
+    # itself and re-raises on any failure).
+    with pytest.raises(RuntimeError):
+        LanceDBIndex(db_path, dim=2)
 
     # Manual recovery: delete the corrupt .lancedb directory and reopen.
-    # The new index will have an empty table, but _synchronize on first
-    # search will rebuild it from SQLite.
+    # The vectors are lost with it (single-copy — plan §10.2); the
+    # republish carries canonical content, and the memory stays
+    # vector-invisible until an explicit re-embed regenerates it.
     import shutil
 
     shutil.rmtree(lancedb_dir)
     rebuilt = LanceDBIndex(db_path, dim=2)
     try:
-        assert asyncio.run(rebuilt.indexed()) == 1
-        hits = asyncio.run(rebuilt.search([1.0, 0.0]))
-        assert len(hits) == 1
-        assert hits[0].memory_id == "recovery-target"
+        # Vectors are honestly lost (single-copy — plan §10.2): the row is
+        # republished content-only (NULL vector) for the lexical leg, but
+        # nothing is vector-visible until an explicit ``mem-core re-embed``
+        # regenerates it.
+        assert asyncio.run(rebuilt.indexed()) == 0
+        assert asyncio.run(rebuilt.vector_ids()) == set()
+        assert asyncio.run(rebuilt.search([1.0, 0.0])) == []
     finally:
         rebuilt.close()
+
+    # Canonical content survived the loss (SQLite is still canonical).
+    survivor = RelationalStore(db_path)
+    try:
+        found = asyncio.run(survivor.find_memory("recovery-target"))
+        assert found is not None
+        assert found.content == "recoverable content"
+    finally:
+        survivor.close()
 
 
 @pytest.mark.usefixtures("lance_installed")
@@ -279,13 +314,17 @@ def test_ingest_divergence_survives_in_sqlite(
 ) -> None:
     """When index_memory raises at write time (after SQLite append),
     the error propagates, the memory stays in SQLite, and a fresh
-    index pre-search _synchronize recalls it.
+    index reports the gap honestly — it does NOT silently backfill.
 
     This drives the REAL Storer contract (storer.py): _process_chunk
     appends to SQLite FIRST, then calls index_memory.  If index_memory
     raises, the memory is in SQLite but NOT in the vector index.
-    A fresh index instance's search triggers _synchronize which
-    backfills the gap.
+
+    Single-copy embeddings (plan §10.2): the gap is never silently
+    backfilled — SQLite carries no vector to backfill FROM.  A fresh
+    index republishes canonical content, counts the missing vector, and
+    the memory stays vector-invisible until an explicit
+    ``mem-core re-embed`` regenerates it.
 
     The critical ordering: index built BEFORE write, failure at
     index-write time, not before SQLite append.
@@ -336,19 +375,24 @@ def test_ingest_divergence_survives_in_sqlite(
     assert "diverged content" in memories[0].content
 
     # Memory is NOT in the LanceDB table yet (check table count,
-    # not indexed() which triggers _synchronize and backfills).
+    # not indexed() which triggers _synchronize).
     lance_count = index._table.count_rows()
     assert lance_count == 0
 
     store.close()
     index.close()
 
-    # Reopen with a fresh index — _synchronize detects the gap and
-    # backfills from SQLite.
+    # Reopen with a fresh index — _synchronize republishes canonical
+    # content but the missing vector is reported, never invented:
+    # the memory stays vector-invisible until an explicit re-embed
+    # regenerates it (plan §10.2).
     reopened = LanceDBIndex(db_path, dim=2)
     try:
-        assert asyncio.run(reopened.indexed()) == 1
-        hits = asyncio.run(reopened.search([1.0, 0.0]))
-        assert len(hits) == 1
+        # Content is republished for the lexical leg, but the diverged
+        # memory's vector is never invented — it stays vector-invisible
+        # until an explicit re-embed regenerates it (plan §10.2).
+        assert asyncio.run(reopened.indexed()) == 0
+        assert asyncio.run(reopened.vector_ids()) == set()
+        assert asyncio.run(reopened.search([1.0, 0.0])) == []
     finally:
         reopened.close()
