@@ -252,7 +252,7 @@ def test_empty_sqlite_index_dimension_is_reconciled(
 
 
 @pytest.mark.usefixtures("lance_installed")
-def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) -> None:
+def test_corrupt_data_file_raises_on_reopen_and_rebuild_heals(tmp_path: Path) -> None:
     """After truncating the LanceDB data files, reopen raises RuntimeError
     and the only recovery is manual — delete the corrupt .lancedb dir,
     then reopen (which republishes the canonical snapshot).
@@ -340,7 +340,12 @@ def test_corrupt_data_file_raises_on_search_and_rebuild_heals(tmp_path: Path) ->
     # Reopen — the single-copy snapshot reads the stored vectors at
     # open/sync, so the truncated data files raise there (the failure
     # moved from search time to open time; the constructor closes
-    # itself and re-raises on any failure).
+    # itself and re-raises on any failure).  Verified 2026-12-21
+    # (post-review): the RAW ``RuntimeError`` from Lance/Arrow surfaces
+    # unchanged — nothing on the reopen path wraps it into
+    # ``VectorIndexError`` — so the assertion stays on ``RuntimeError``;
+    # that also covers any future typed wrap, since VectorIndexError
+    # derives from RuntimeError.
     with pytest.raises(RuntimeError):
         LanceDBIndex(db_path, dim=2)
 

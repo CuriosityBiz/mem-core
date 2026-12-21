@@ -20,8 +20,10 @@ Optional engine: every test skips without the ``lancedb`` extra and
 hard-fails under ``MEM_CORE_REQUIRE_LANCEDB=1`` (same contract as
 tests/mem_core/vector).  Single-copy embeddings (plan §10, L5b) make the
 file-backed SqliteVecIndex build the Lance side — the vec0 mirror derives
-from the Lance table — so the store-building suite needs the extra; the
-module-level gate covers the pure-constant tests as well.
+from the Lance table — so the store-building suite needs the extra.  The
+one exception is ``TestConstants``: a class-level ``lance_installed``
+override shadows the module gate, so those two Lance-independent constant
+tests also run on the no-extra CI leg.
 """
 
 from __future__ import annotations
@@ -42,11 +44,13 @@ from mem_core.types import Hit, Memory, Provenance, Scope, VerbatimRecord
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # Optional-engine gate (same contract as tests/mem_core/vector): every test
-# in this module builds a file-backed store, whose SqliteVecIndex composes
-# the Lance side under single-copy embeddings (plan §10, L5b) — without the
-# extra that construction raises VectorBackendUnavailableError by design
-# (plan §10.3), so the module skips unless the extra is installed and
-# hard-fails under MEM_CORE_REQUIRE_LANCEDB=1.
+# in this module EXCEPT TestConstants builds a file-backed store, whose
+# SqliteVecIndex composes the Lance side under single-copy embeddings
+# (plan §10, L5b) — without the extra that construction raises
+# VectorBackendUnavailableError by design (plan §10.3), so the module
+# skips unless the extra is installed and hard-fails under
+# MEM_CORE_REQUIRE_LANCEDB=1.  TestConstants shadows the gate with a
+# same-named class-level fixture (Lance-independent, runs on both legs).
 pytestmark = pytest.mark.usefixtures("lance_installed")
 
 # ---------------------------------------------------------------------------
@@ -762,6 +766,16 @@ class TestEmptyLexical:
 
 class TestConstants:
     """Tunables are correctly defined."""
+
+    @pytest.fixture()
+    def lance_installed(self) -> None:
+        """Class-level override of the module gate: no Lance needed here.
+
+        The module-level ``pytestmark`` requests ``lance_installed`` for
+        every test; a same-named fixture defined on the test class wins
+        for tests in this class, so these two pure-constant assertions
+        run on the no-extra CI leg instead of skipping needlessly.
+        """
 
     def test_sub_list_n_multiplier(self) -> None:
         """SUB_LIST_N_MULTIPLIER = 2."""

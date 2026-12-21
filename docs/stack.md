@@ -2,7 +2,7 @@
 
 The active dependency catalogue for the Python reference implementation, mirroring the port structure in [design.md](design.md) §6. Every engine — embeddings, vector index, full-text search, graph store, walk rules, miners, transports — sits behind a port so the system can grow without touching core logic. The future compiled-language port is catalogued in [rust-stack.md](rust-stack.md).
 
-**Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `mem_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `mem_core` never names an engine outside its adapter registry. The default install must remain offline, single-store (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end). The embedding-engine rows were re-verified at the **0.19 swap, 2026-10-20** (sentence-transformers 6.1.0 + torch 2.14.1 resolve and install on the 3.14 floor).
+**Design rule (extends AGENT.md invariant 4):** every subsystem is a port (a Protocol/ABC) defined in `mem_core`; concrete engines live in adapter modules behind optional extras, selected at runtime from the one config object. `mem_core` never names an engine outside its adapter registry. The default install must remain offline, single-process, embedded stores (SQLite + sibling Lance directory) (invariant 3); every HA/server option is an opt-in profile. Versions below were verified against PyPI on **2026-10-03** — re-verify before adopting (adoption rules at the end). The embedding-engine rows were re-verified at the **0.19 swap, 2026-10-20** (sentence-transformers 6.1.0 + torch 2.14.1 resolve and install on the 3.14 floor).
 
 **Code platform (AGENT.md conventions):** Python **3.14+** floor (torch/sentence-transformers ship cp314 wheels — verified by the 0.19 install, 2026-10-20; cp315 remains unverified, so the floor stands until checked at the next bump); **asyncio-first** core (`async def` port methods, sync engines wrapped with `asyncio.to_thread`); **coverage ≥80%** enforced in pytest config; imports at module top, lazy only for optional/heavy engines (function-level imports or `importlib.util.LazyLoader` — 3.15 has no native lazy-import feature); one class per file, ports module holds the interfaces, adapters live per-implementation.
 
@@ -220,7 +220,11 @@ Every policy must emit the same explanation record (routing scores, boosts, fina
 - The concurrency test (many writers, one file) runs against the stdlib sqlite3 default; each storage adapter ships its own equivalent.
 - PR CI runs the full suite with the existing ≥80% coverage gate on Linux,
   macOS Apple Silicon, and Windows, both without the optional extra and with
-  real LanceDB installed. The LanceDB job requires an importable native
+  real LanceDB installed — note the `lancedb` extra is REQUIRED under every
+  engine choice (plan §11, L7: the default sqlite_vec engine derives its
+  vec0 mirror from the Lance table), so the without-extra leg pins the
+  typed missing-extra error and the skip-not-fail contract, at a lower
+  per-leg coverage floor. The LanceDB job requires an importable native
   runtime before running tests, so a missing dependency cannot turn that job
   into a successful skip. Deterministic fake embeddings keep these tests
   offline; the database operations use the real engines.

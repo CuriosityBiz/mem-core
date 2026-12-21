@@ -121,7 +121,7 @@ eval/             evaluation harness (imports mem_core directly)
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
 - **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
-**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands; the stored embeddings live only in a derived Lance table (single-copy embeddings, plan 2026-12-19 §10). Retrieval engines default to sqlite-vec + FTS5 (plan §11); LanceDB native kNN + full-text BM25 over the same Lance table is an opt-in (plan §5 L5), reconciled from SQLite at startup. The vec0 mirror derives from the Lance table, so both engine choices need the `lancedb` extra. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file.
+**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands; the stored embeddings live only in a derived Lance table (single-copy embeddings, plan 2026-12-19 §10). Retrieval engines default to sqlite-vec + FTS5 (plan §11); LanceDB native kNN + full-text BM25 over the same Lance table is an opt-in (plan §5 L5), reconciled from SQLite at startup. The vec0 mirror derives from the Lance table, so both engine choices need the `lancedb` extra. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file. Vectors do not travel in the envelope: a `with_vectors=True` export refuses with a typed `ExchangeError` (a fresh install re-embeds).
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `mem-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
@@ -203,6 +203,12 @@ means the stored vectors are gone: `mem-core re-embed` regenerates them from
 content. Each instance needs its own local Lance directory/table; an empty
 `lancedb_path` follows that instance's SQLite path. Remote database URIs are
 not supported.
+
+**Upgrade note.** An existing pre-PR install loses its stored vectors at
+migration 005: the Lance table did not exist before the upgrade, and the
+migration drops the SQLite embedding blobs without copying them anywhere.
+Run `mem-core re-embed` once after upgrading to regenerate them — until
+then recall is lexical-only.
 
 The vector leg uses exact flat search with the same L2 score convention and
 project/topic scoping as sqlite-vec (an ANN index is a quality-gated opt-in,

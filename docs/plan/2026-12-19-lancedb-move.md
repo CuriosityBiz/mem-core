@@ -223,6 +223,8 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 
 **Schema change and compatibility cost.** SQLite cannot drop a `NOT NULL` column in place with the migration files as written; a new migration must rebuild `memories` without `embedding` (the pattern `002_temporal.sql:84-89` already uses: create, `INSERT … SELECT`, drop, rename). Costs that must be paid in the same segment: (a) `Memory.embedding: list[float]` becomes optional (`types.py:69`); (b) `mem-core re-embed` cannot read old dim or old model from a blob any more (`reembed.py:242`, `:312`, `_blob_dim` `:331`); (c) export `with_vectors=True` must read vectors from Lance (`exchange.py:541`); (d) an old `--db` upgraded in place loses its blobs, so the upgrade must run **after** a Lance table exists for that db, or the embeddings are re-embedded on upgrade (§10.2). Sites are listed in §10.7.
 
+**Status note (PR #21 final review, 2026-12-21):** item (c) landed as a typed refusal, not a Lance read: export with `with_vectors=True` raises `ExchangeError` (`src/mem_core/exchange.py:457-468`) — vectors do not travel by NDJSON; the envelope never carries them (import ignores a legacy `embedding` field, and a fresh install re-embeds). The Lance read sketched here was never built.
+
 ### 10.2 What replaces the canonical-rebuild invariant
 
 Today: lost or stale Lance table is republished from `memories.embedding` (`_snapshot` `lancedb_index.py:262-303`, `_synchronize_inner` `:412-425`). After the amendment a lost Lance table means **the stored vectors are gone**; they are regenerated, not copied:

@@ -388,10 +388,12 @@ class Storer:
         The dimension is instead read from the vector store of record —
         ``stored_dim()`` on the wired vector index (the Lance table
         schema; plan §10.7 "dim check against Lance metadata") — and
-        skipped when no index is wired or the table carries no vectors
-        yet.  Without either check a dim-mismatched ingest would die
-        mid-path inside ``index_memory`` AFTER the append committed,
-        leaving appended-but-unindexed rows.
+        skipped when no index is wired or no Lance TABLE exists yet:
+        ``stored_dim()`` returns None only then, because a fresh EMPTY
+        table still reports its schema width — a zero-vector store does
+        NOT skip the guard.  Without either check a dim-mismatched
+        ingest would die mid-path inside ``index_memory`` AFTER the
+        append committed, leaving appended-but-unindexed rows.
 
         Called BEFORE the first append (and before any embed call), so a
         mismatch never leaves appended-but-unindexed rows behind and
@@ -423,8 +425,10 @@ class Storer:
                     "supported without a re-embed"
                 )
         # Dim half: the vector store of record (Lance table schema) is
-        # the stored-dim source (plan §10.7).  No wired index or no
-        # vectors stored yet → nothing to compare → skip.
+        # the stored-dim source (plan §10.7).  Skip only when no index
+        # is wired or no Lance TABLE exists yet (stored_dim() is None);
+        # a fresh EMPTY table still reports its schema width, so zero
+        # stored vectors does NOT skip.
         stored_dim_fn = getattr(self._vector_index, "stored_dim", None)
         if stored_dim_fn is not None:
             stored_dim: int | None = await stored_dim_fn()
