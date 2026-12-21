@@ -283,19 +283,24 @@ RESULTS_PATH: Path = Path(__file__).parent / "RESULTS.md"
 
 _BACKEND_ENV: dict[str, dict[str, str]] = {
     "sqlite": {
+        "DYNACONF_VECTOR_INDEX__STORE": "sqlite",
         "DYNACONF_VECTOR_INDEX__BACKEND": "sqlite_vec",
         "DYNACONF_LEXICAL_INDEX__BACKEND": "fts5",
     },
     "lancedb": {
+        "DYNACONF_VECTOR_INDEX__STORE": "lance",
         "DYNACONF_VECTOR_INDEX__BACKEND": "lancedb",
         "DYNACONF_LEXICAL_INDEX__BACKEND": "lancedb",
     },
 }
 """CLI backend name → the ``DYNACONF_`` overrides that drive
 :func:`mem_core.wiring.build_store` (the production construction the
-core variants reach through ``open_lmes_store``).  Both legs are set
-together: Lance lexical requires Lance vector — they share one table
-(plan §1.1, config validation)."""
+core variants reach through ``open_lmes_store``).  The STORE and both
+legs move together (plan 2026-12-21 §2.2): the Lance engine requires
+``store='lance'`` (cells G/H are rejected), and Lance lexical requires
+a Lance table; the ``sqlite`` entry pins the all-sqlite default cell
+(store=sqlite + sqlite_vec/fts5) so the flag — not the ambient default
+— decides the store too."""
 
 
 @contextlib.contextmanager

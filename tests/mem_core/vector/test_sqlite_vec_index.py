@@ -688,6 +688,107 @@ class TestRebuildUpgrade:
 
 
 # ---------------------------------------------------------------------------
+# Test: store=sqlite rebuild atomicity (review fix round, plan 2026-12-21)
+# ---------------------------------------------------------------------------
+
+
+class _CopyFailureConnection:
+    """Connection proxy that fails mid-rebuild: the first INSERT after
+    the vec0 DROP raises — a simulated copy failure between the DROP and
+    the copy of the store of record."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._armed = False
+
+    def execute(self, sql: str, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        # The port's copy statement (plan 2026-12-22): INSERT OR IGNORE
+        # under replace_all writes into the table the DROP just created.
+        if self._armed and sql.startswith("INSERT OR IGNORE INTO memories_vec"):
+            raise RuntimeError("simulated copy failure mid-rebuild")
+        result = self._conn.execute(sql, *args, **kwargs)
+        if sql.startswith("DROP TABLE"):
+            self._armed = True
+        return result
+
+    def executemany(
+        self, sql: str, *args: typing.Any, **kwargs: typing.Any
+    ) -> typing.Any:
+        # The port copies rows in ONE executemany (plan 2026-12-22).
+        return self.execute(sql, *args, **kwargs)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def __getattr__(self, name: str) -> typing.Any:
+        return getattr(self._conn, name)
+
+
+class TestSqliteRebuildAtomicity:
+    """rebuild_for_scope() under ``store="sqlite"`` runs the whole
+    read + drop + rebuild + copy under ONE BEGIN IMMEDIATE: vec0 IS the
+    store of record (plan 2026-12-21 §3.2), so a failure between the
+    DROP and the copy must roll the table back — never lose it."""
+
+    def _seed(self, db_path: str) -> SqliteVecIndex:
+        """store=sqlite index over a migrated DB with two vec0 rows."""
+        conn = sqlite3.connect(db_path)
+        from mem_core.storage.migrations import apply_migrations
+
+        apply_migrations(conn)
+        conn.close()
+        vec_idx = SqliteVecIndex(db_path, dim=_DIM, store="sqlite")
+        for mid, emb in (("m1", [0.1] * _DIM), ("m2", [0.2] * _DIM)):
+            vec_idx._conn.execute(
+                "INSERT OR REPLACE INTO memories_vec "
+                "(memory_id, embedding, project, topic_id) "
+                "VALUES (?, ?, ?, ?)",
+                (mid, _serialize(emb), "proj-x", "t1"),
+            )
+        vec_idx._conn.commit()
+        return vec_idx
+
+    def test_copy_failure_leaves_previous_store_intact(
+        self, tmp_path: typing.Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A simulated copy failure rolls the DROP back: both rows
+        survive, and the shape marker stays truthful."""
+        db_path = str(tmp_path / "atomic.db")
+        vec_idx = self._seed(db_path)
+        try:
+            real_conn = vec_idx._conn
+            monkeypatch.setattr(vec_idx, "_conn", _CopyFailureConnection(real_conn))
+            with pytest.raises(RuntimeError, match="simulated copy failure"):
+                asyncio.run(vec_idx.rebuild_for_scope())
+
+            # The DROP rolled back: the store of record is intact.
+            rows = real_conn.execute(
+                "SELECT memory_id FROM memories_vec ORDER BY memory_id"
+            ).fetchall()
+            assert [str(r[0]) for r in rows] == ["m1", "m2"]
+        finally:
+            vec_idx.close()
+
+    def test_rebuild_success_copies_rows(self, tmp_path: typing.Any) -> None:
+        """The happy path of the transactional rewrite: no failure, the
+        rows are copied into the rebuilt table."""
+        db_path = str(tmp_path / "atomic_ok.db")
+        vec_idx = self._seed(db_path)
+        try:
+            count = asyncio.run(vec_idx.rebuild_for_scope())
+            assert count == 2
+            rows = vec_idx._conn.execute(
+                "SELECT memory_id FROM memories_vec ORDER BY memory_id"
+            ).fetchall()
+            assert [str(r[0]) for r in rows] == ["m1", "m2"]
+        finally:
+            vec_idx.close()
+
+
+# ---------------------------------------------------------------------------
 # Test: Index memory with scope columns
 # ---------------------------------------------------------------------------
 
@@ -975,8 +1076,6 @@ class TestSynchronizeOrdering:
         only the rebuild path calls), and (c) the result is correct
         (both rows present, search works, mirror content unchanged).
         """
-        from mem_core.vector import sqlite_vec_index as svi
-
         db_path = str(tmp_path / "ordering.db")
         store = RelationalStore(db_path)
         try:
@@ -1018,7 +1117,12 @@ class TestSynchronizeOrdering:
 
             # Force the derivation read into a non-lexicographic order:
             # m-z BEFORE m-a, whatever the engine's physical order is.
-            real_reader = svi.iter_lance_vectors
+            # synchronize() imports the reader lazily from the Lance
+            # module (plan 2026-12-21 §3.2 — the sqlite_vec module loads
+            # without the extra), so the patch target is that module.
+            from mem_core.vector import lancedb_index as lbi
+
+            real_reader = lbi.iter_lance_vectors
 
             def forced_order(db_path_arg: str, **kwargs: typing.Any):
                 dim, rows = real_reader(db_path_arg, **kwargs)
@@ -1026,7 +1130,7 @@ class TestSynchronizeOrdering:
                 assert {"m-z", "m-a"} <= set(by_id), "both rows must be in Lance"
                 return dim, [by_id["m-z"], by_id["m-a"]]
 
-            monkeypatch.setattr(svi, "iter_lance_vectors", forced_order)
+            monkeypatch.setattr(lbi, "iter_lance_vectors", forced_order)
 
             # (a) Premise: the forced expected order differs from the
             #     sorted vec0 mirror the reconcile compares against.

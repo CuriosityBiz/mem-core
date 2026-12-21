@@ -37,11 +37,13 @@ def configured_backend(
 ) -> Generator[str]:
     """Select a real backend by loading a standalone instance YAML file."""
     backend = str(request.param)
-    # Single-copy embeddings (plan §10, L5b): every file-backed store builds
-    # the Lance side — even the sqlite_vec engine's vec0 mirror derives from
-    # the Lance table — so BOTH parameters need the extra.  Without it the
-    # construction raises VectorBackendUnavailableError by design (plan
-    # §10.3); the optional-engine contract skips here and hard-fails under
+    # Store="lance" (plan 2026-12-21): every file-backed store in this
+    # fixture builds the Lance side — single-copy embeddings (plan §10,
+    # L5b), cell A for the sqlite_vec engine (its vec0 mirror derives
+    # from the Lance table), cell B for the lancedb engine — so BOTH
+    # parameters need the extra.  Without it the construction raises
+    # VectorBackendUnavailableError by design (plan §10.3); the
+    # optional-engine contract skips here and hard-fails under
     # MEM_CORE_REQUIRE_LANCEDB=1.
     if importlib.util.find_spec("lancedb") is None:
         if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
@@ -72,6 +74,7 @@ def configured_backend(
         "source_topics: {}\n"
         "default_topic: uncategorized\n"
         "vector_index:\n"
+        "  store: lance\n"
         f"  backend: {backend}\n"
         "  lancedb_path: ''\n"
         "  lancedb_table: memories\n",
@@ -175,7 +178,7 @@ def test_sqlite_lance_sqlite_switch_retains_new_and_reembedded_memories(
     path = tmp_path / "switch.db"
     store = RelationalStore(path)
     initial = build_vector_index(
-        path, dim=4, config=VectorIndexConfig(backend="sqlite_vec")
+        path, dim=4, config=VectorIndexConfig(store="lance", backend="sqlite_vec")
     )
 
     def records(text: str) -> list[VerbatimRecord]:
@@ -194,7 +197,9 @@ def test_sqlite_lance_sqlite_switch_retains_new_and_reembedded_memories(
         old_ids = asyncio.run(ingest(initial, "The original mountain memory.", 4))
     finally:
         initial.close()
-    lance = build_vector_index(path, dim=4, config=VectorIndexConfig(backend="lancedb"))
+    lance = build_vector_index(
+        path, dim=4, config=VectorIndexConfig(store="lance", backend="lancedb")
+    )
     try:
         assert asyncio.run(lance.indexed()) == 1
         new_ids = asyncio.run(ingest(lance, "A later ocean memory.", 4))
@@ -203,7 +208,7 @@ def test_sqlite_lance_sqlite_switch_retains_new_and_reembedded_memories(
     finally:
         lance.close()
     reverted = build_vector_index(
-        path, dim=6, config=VectorIndexConfig(backend="sqlite_vec")
+        path, dim=6, config=VectorIndexConfig(store="lance", backend="sqlite_vec")
     )
     try:
         memories = asyncio.run(store.list_memories())

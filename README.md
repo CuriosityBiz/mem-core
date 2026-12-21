@@ -121,7 +121,7 @@ eval/             evaluation harness (imports mem_core directly)
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
 - **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
-**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands; the stored embeddings live only in a derived Lance table (single-copy embeddings, plan 2026-12-19 §10). Retrieval engines default to sqlite-vec + FTS5 (plan §11); LanceDB native kNN + full-text BM25 over the same Lance table is an opt-in (plan §5 L5), reconciled from SQLite at startup. The vec0 mirror derives from the Lance table, so both engine choices need the `lancedb` extra. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file. Vectors do not travel in the envelope: a `with_vectors=True` export refuses with a typed `ExchangeError` (a fresh install re-embeds).
+**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands — and, under the shipped all-sqlite default, the stored vectors too (the vec0 `memories_vec` table is the store of record; plan 2026-12-21 §3.2). `vector_index.store: lance` instead stores the vectors in a Lance table (single-copy embeddings, plan 2026-12-19 §10) and the vec0 table becomes a derived mirror; a store switch is copy-first in BOTH directions — rows not yet known to the target store are published from the source on switch (the vec0 mirror feeds the Lance table on the Lance-engine cells; the Lance table feeds vec0 when switching back to the all-sqlite store), so a switch never deletes a vector in either direction; re-embed only for dim changes, no model call (plan 2026-12-21 §3.4). Retrieval engines default to sqlite-vec + FTS5 (plan §11); LanceDB native kNN + full-text BM25 is the opt-in engine (plan §5 L5). The `lancedb` extra is required only on the `store: lance` / Lance-engine paths — the all-sqlite default needs none. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file. Vectors do not travel in the envelope: a `with_vectors=True` export refuses with a typed `ExchangeError` (a fresh install re-embeds).
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `mem-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
@@ -148,9 +148,11 @@ MCP tools `loci_status`, `loci_recall`, `loci_save`, `loci_fetch` (live) are ser
 The default retrieval engines are **sqlite-vec + FTS5** (owner decision
 2026-12-20, plan §11) — the original legs. LanceDB is the opt-in backend
 (plan §5 L5): one local Lance table holds the vector kNN and the full-text
-BM25 lexical leg. The `lancedb` extra stays a requirement of **every**
-install — single-copy embeddings (plan §10) store the vectors in the Lance
-table and the default vec0 mirror derives from it — so install it:
+BM25 lexical leg. The `lancedb` extra is required only on the
+`vector_index.store: lance` path — the Lance store and the Lance engine
+(single-copy embeddings, plan §10); the shipped all-sqlite default
+(`store: sqlite`) keeps the vectors in the vec0 table and needs no extra
+(plan 2026-12-21 §3.2). For the Lance cell, install:
 
 ```sh
 uv sync --extra lancedb
@@ -158,7 +160,14 @@ uv sync --extra lancedb
 
 For an installed package, use `pip install 'mem-core-mem[lancedb]'`. A missing
 extra is an explicit configuration error (`mem-core[lancedb]`), never a silent
-fallback — under either engine choice. CLI and MCP processes read the bundled
+fallback — under either engine choice.
+
+The store key decides where vectors live: the default install is
+all-sqlite (the vec0 table is the store of record — no extra needed);
+opting into `vector_index.store: lance` lets you use the Lance engines on
+both legs; switching stores never loses vectors (copy-first with a union
+fill), but changing the embedding width needs `mem-core re-embed` first.
+See [docs/stack.md](docs/stack.md) for the full matrix. CLI and MCP processes read the bundled
 settings plus `DYNACONF_` environment overrides; in a checkout use
 `uv run --extra lancedb mem-core ...` so uv retains the dependency.
 
@@ -169,6 +178,7 @@ instance YAML:
 
 ```yaml
 vector_index:
+  store: lance
   backend: lancedb
 lexical_index:
   backend: lancedb
@@ -178,16 +188,20 @@ The CLI and MCP processes have no instance YAML — set the same pair as
 environment variables instead:
 
 ```sh
+DYNACONF_VECTOR_INDEX__STORE=lance \
 DYNACONF_VECTOR_INDEX__BACKEND=lancedb \
 DYNACONF_LEXICAL_INDEX__BACKEND=lancedb \
 mem-core recall "..."
 ```
 
-Both keys must move together: the Lance lexical leg reads the same Lance table
-as the vector leg, so `lexical_index: lancedb` requires `vector_index: lancedb`
-(validated at config load). The `sqlite_vec` + `fts5` pair is the shipped
-default (plan §11) — the vector data still comes from the Lance table
-(single-copy, plan §10), so the `lancedb` extra stays required either way.
+Both keys need the Lance store: `vector_index.store: lance` makes the Lance
+table the store of record, and both legs read that one table. The coupling is
+the store axis, not the engine pair — `lexical_index: lancedb` requires a
+Lance table (`store: lance` or `vector_index.backend: lancedb`, validated at
+config load, plan 2026-12-21 §1.3), so `sqlite_vec` vectors with Lance
+lexical (cell C) is equally valid. The `sqlite_vec` + `fts5` pair is the
+shipped default (plan §11); under the all-sqlite store no `lancedb` extra is
+needed at all.
 
 ### How the Lance backend works
 

@@ -44,8 +44,17 @@ unprefixed) listed alongside for context, not re-run — different protocol
 
 | backend | recall@3 | MRR | recall (all-68) | MRR (all-68) | mean query latency |
 |---------|----------|-----|-----------------|--------------|--------------------|
-| sqlite  | 0.5738   | 0.6284 | 0.5221        | 0.5784       | 124.3 ms           |
+| sqlite † | 0.5738   | 0.6284 | 0.5221        | 0.5784       | 124.3 ms           |
 | lancedb | 0.5792   | 0.6120 | 0.5270        | 0.5637       | 104.3 ms           |
+
+> **† 2026-12-21 note (methodology change, post-matrix):** this row was
+> measured with `--backend sqlite` selecting the sqlite_vec engine over
+> the Lance store (pre-matrix cell A, plan 2026-12-19). Since the store
+> x engine matrix (plan 2026-12-21 §3.4) the same flag pins
+> `vector_index.store='sqlite'` as well — the all-sqlite cell E — so
+> reproducing this row today requires `DYNACONF_VECTOR_INDEX__STORE=lance`
+> on top of `--backend sqlite`. The measured numbers are unchanged
+> history; only the reproduction command moved.
 
 Paired bootstrap (lancedb − sqlite, scorable-61, 10 000 resamples, seed 42):
 recall mean diff **+0.0055**, 95% CI [+0.0000, +0.0164], P(diff≤0)=0.3688;

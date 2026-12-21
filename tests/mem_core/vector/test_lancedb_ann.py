@@ -123,7 +123,7 @@ def _cosine_top_k(rows: list[list[float]], query: list[float], k: int) -> list[s
 
 def _lance(path: Path, dim: int, **overrides: Any) -> LanceDBIndex:
     """Build the Lance adapter with explicit ANN configuration."""
-    config = VectorIndexConfig(backend="lancedb", **overrides)
+    config = VectorIndexConfig(store="lance", backend="lancedb", **overrides)
     return build_vector_index(path, dim=dim, config=config)  # type: ignore[return-value]
 
 
@@ -150,7 +150,7 @@ def test_ann_none_is_bit_identical_flat_parity(tmp_path: Path) -> None:
     asyncio.run(_populate(store, rows))
     lance = _lance(path, DIM, lancedb_ann="none")
     sqlite = build_vector_index(
-        path, dim=DIM, config=VectorIndexConfig(backend="sqlite_vec")
+        path, dim=DIM, config=VectorIndexConfig(store="lance", backend="sqlite_vec")
     )
     try:
         # The flat default never creates a vector index.

@@ -110,6 +110,7 @@ def test_compact_fires_past_threshold_and_indices_survive(
     _populate(store, rows)
 
     config = VectorIndexConfig(
+        store="lance",
         backend="lancedb",
         lancedb_ann="ivf_pq",
         lancedb_nprobes=4,

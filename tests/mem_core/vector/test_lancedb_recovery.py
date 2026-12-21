@@ -76,23 +76,26 @@ def test_selected_missing_extra_fails_without_fallback(
 
     monkeypatch.setattr(builtins, "__import__", blocked)
     with pytest.raises(VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"):
-        build_vector_index(path, dim=2, config=VectorIndexConfig(backend="lancedb"))
+        build_vector_index(
+            path, dim=2, config=VectorIndexConfig(store="lance", backend="lancedb")
+        )
     assert not Path(f"{path}.lancedb").exists()
 
 
-def test_default_missing_extra_fails_without_fallback(
+def test_default_missing_extra_runs_all_sqlite(
     canonical: tuple[Path, RelationalStore], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The shipped default (sqlite_vec, not overridden) also reports the remedy.
+    """The shipped default (all-sqlite, store=sqlite) needs NO extra.
 
-    Plan §11 (2026-12-20): the default engines are sqlite_vec + fts5, but
-    single-copy embeddings (§10, L5b) store the vectors in the Lance table
-    and the vec0 mirror DERIVES from it — so a fresh install without the
-    extra must fail with the explicit mem-core[lancedb] error on the
-    DEFAULT path too: no silent fallback, no vector-less success.  Same
-    contract as :func:`test_selected_missing_extra_fails_without_fallback`
-    (precedent), but with no ``config=`` override: the bundled default
-    supplies the sqlite_vec engine.
+    Plan 2026-12-21 §M2 — the acceptance contract of the matrix: with
+    the ``lancedb`` import blocked, the bundled default (store=sqlite +
+    sqlite_vec/fts5) builds cleanly; the vec0 table IS the store of
+    record and no Lance side is composed.  This is the INVERSE of the
+    pre-matrix contract (the default engine derived its vec0 mirror from
+    the Lance table, so the default path failed without the extra):
+    the typed-error contract now lives on the explicit ``store="lance"``
+    selections (plan §3.5 — ``test_lancedb_recovery.py`` stays for
+    ``store=lance`` and gains this inverse).
     """
     path, _ = canonical
     # Ensure the bundled default (not an override) is what build_vector_index reads.
@@ -100,7 +103,7 @@ def test_default_missing_extra_fails_without_fallback(
         if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
             monkeypatch.delenv(name)
     monkeypatch.setattr(config, "_settings", None)  # force bundled-default reload
-    assert config.get_settings().vector_index.backend == "sqlite_vec"
+    assert config.get_settings().vector_index.store == "sqlite"
     original_import = builtins.__import__
 
     def blocked(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -109,25 +112,33 @@ def test_default_missing_extra_fails_without_fallback(
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked)
-    with pytest.raises(VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"):
-        build_vector_index(path, dim=2)  # no config override -> default sqlite_vec
+    index = build_vector_index(path, dim=2)  # no config override -> all-sqlite
+    try:
+        assert asyncio.run(index.indexed()) == 0
+    finally:
+        index.close()
+    # No Lance side is composed under store=sqlite.
     assert not Path(f"{path}.lancedb").exists()
 
 
 def test_rollback_without_extra_requires_lancedb_too(
     canonical: tuple[Path, RelationalStore], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The sqlite_vec+fts5 default engines need the extra — typed error.
+    """The store="lance" + sqlite_vec engines need the extra — typed error.
 
     PR #21 review flagged the untested composed path: sqlite_vec+fts5
-    selected while the lance extra is ABSENT.  Resolved per code reality
-    (plan §10.3, L5b): the default engines do NOT degrade gracefully —
-    their vec0 mirror DERIVES from the shared Lance table, so a
-    file-backed SqliteVecIndex builds the Lance side, which raises
-    VectorBackendUnavailableError when the extra is missing.  This test
-    pins that the typed error names the install that fixes it
+    selected while the lance extra is ABSENT.  Under ``store="lance"``
+    (single-copy embeddings, plan 2026-12-19 §10.3, L5b) the engines do
+    NOT degrade gracefully — their vec0 mirror DERIVES from the shared
+    Lance table, so a file-backed SqliteVecIndex builds the Lance side,
+    which raises VectorBackendUnavailableError when the extra is missing.
+    This test pins that the typed error names the install that fixes it
     (``mem-core[lancedb]`` / ``uv sync --extra lancedb``) instead of
     leaking a raw ImportError or silently dropping the vector leg.
+
+    The all-sqlite default (store="sqlite") is the INVERSE — it needs no
+    extra (plan 2026-12-21 §M2, pinned in
+    :func:`test_default_missing_extra_runs_all_sqlite`).
     """
     path, _ = canonical
     original_import = builtins.__import__
@@ -138,7 +149,7 @@ def test_rollback_without_extra_requires_lancedb_too(
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked)
-    rollback = VectorIndexConfig(backend="sqlite_vec")
+    rollback = VectorIndexConfig(store="lance", backend="sqlite_vec")
     with pytest.raises(
         VectorBackendUnavailableError, match=r"mem-core\[lancedb\]"
     ) as excinfo:
@@ -234,7 +245,6 @@ def test_lancedb_rejects_remote_and_ephemeral_paths(
         LanceDBIndex(path, dim=2, lancedb_path="s3://unconfigured-bucket")
 
 
-@pytest.mark.usefixtures("lance_installed")
 def test_empty_sqlite_index_dimension_is_reconciled(
     canonical: tuple[Path, RelationalStore],
 ) -> None:
