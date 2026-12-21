@@ -391,19 +391,16 @@ class TestOpenLmesStoreBackend:
     def test_default_backends_are_sqlite(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Shipped defaults construct the sqlite-vec + FTS5 legs (plan §11).
+        """Shipped defaults construct the all-sqlite cell (plan 2026-12-21).
 
-        Single-copy embeddings (plan §10) are untouched by the flip: the
-        vec0 mirror derives from the shared Lance table, so the default
-        build still needs the extra (skip contract above).
+        The default build is the all-sqlite cell (store=sqlite +
+        sqlite_vec/fts5): the vec0 table IS the store of record, so the
+        default build needs NO ``lancedb`` extra — this test runs on
+        both legs (the pre-matrix contract needed the extra here; the
+        typed-error contract moved to the explicit ``store='lance'``
+        selections, plan §M2).
         """
-        import importlib.util
         import os
-
-        if importlib.util.find_spec("lancedb") is None:
-            if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
-                pytest.fail("LanceDB is required by this test job")
-            pytest.skip("Install the lancedb extra to exercise the default build path")
 
         from mem_core import config
         from mem_core.lexical.fts5_index import FTS5Index
@@ -439,6 +436,7 @@ class TestOpenLmesStoreBackend:
         from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
         from mem_core.vector.lancedb_index import LanceDBIndex
 
+        os.environ["DYNACONF_VECTOR_INDEX__STORE"] = "lance"
         os.environ["DYNACONF_VECTOR_INDEX__BACKEND"] = "lancedb"
         os.environ["DYNACONF_LEXICAL_INDEX__BACKEND"] = "lancedb"
         reload_settings()
@@ -465,6 +463,7 @@ class TestOpenLmesStoreBackend:
                 vec.close()
             if lex is not None:
                 lex.close()
+            os.environ.pop("DYNACONF_VECTOR_INDEX__STORE", None)
             os.environ.pop("DYNACONF_VECTOR_INDEX__BACKEND", None)
             os.environ.pop("DYNACONF_LEXICAL_INDEX__BACKEND", None)
             reload_settings()

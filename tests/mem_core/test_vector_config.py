@@ -7,6 +7,7 @@ pinned here and in tests/mem_core/test_wiring.py.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -17,11 +18,17 @@ from mem_core import config
 from mem_core.config import VectorIndexConfig, load_settings
 
 
-def test_vector_defaults_use_sqlite_vec() -> None:
-    """The shipped default is sqlite_vec for the vector leg (plan §11)."""
+def test_vector_defaults_are_all_sqlite() -> None:
+    """The shipped default is the ALL-SQLITE cell (plan 2026-12-21)."""
     settings = load_settings()
+    assert settings.vector_index.store == "sqlite"
     assert settings.vector_index.backend == "sqlite_vec"
-    assert settings.vector_index == VectorIndexConfig(backend="sqlite_vec")
+    # The bundled settings.yaml and the pydantic field defaults AGREE on
+    # store AND engines (owner decision 2026-12-21 — the L7 agreement
+    # lesson applies to the store key too).
+    assert settings.vector_index == VectorIndexConfig(
+        store="sqlite", backend="sqlite_vec"
+    )
     assert settings.vector_index.lancedb_path == ""
     assert settings.vector_index.lancedb_table == "memories"
     # ANN stays flat-exact by default (plan 2026-12-19 §3.3 quality gate).
@@ -37,6 +44,7 @@ def test_vector_yaml_and_environment_override(
     settings_path = Path(config.__file__).with_name("settings.yaml")
     raw = yaml.safe_load(settings_path.read_text())
     raw["vector_index"] = {
+        "store": "lance",
         "backend": "lancedb",
         "lancedb_path": str(tmp_path / "vectors"),
         "lancedb_table": "test_memories",
@@ -44,9 +52,9 @@ def test_vector_yaml_and_environment_override(
     custom = tmp_path / "settings.yaml"
     custom.write_text(yaml.safe_dump(raw))
     assert load_settings(custom).vector_index.backend == "lancedb"
-    # The env pair moves both legs together (Lance lexical requires Lance
-    # vector, plan §1.1) — the same pair the shipped default now uses
-    # (plan §11), so the override mechanism is pinned against the default.
+    # The env pair moves both legs together — the same pair the shipped
+    # default now uses (plan §11), so the override mechanism is pinned
+    # against the default.
     monkeypatch.setenv("DYNACONF_VECTOR_INDEX__BACKEND", "sqlite_vec")
     monkeypatch.setenv("DYNACONF_LEXICAL_INDEX__BACKEND", "fts5")
     assert load_settings(custom).vector_index.backend == "sqlite_vec"
@@ -89,6 +97,7 @@ def test_lancedb_ann_yaml_and_environment_override(
     settings_path = Path(config.__file__).with_name("settings.yaml")
     raw = yaml.safe_load(settings_path.read_text())
     raw["vector_index"] = {
+        "store": "lance",
         "backend": "lancedb",
         "lancedb_ann": "ivf_pq",
         "lancedb_nprobes": 8,
@@ -103,6 +112,56 @@ def test_lancedb_ann_yaml_and_environment_override(
     overridden = load_settings(custom).vector_index
     assert overridden.lancedb_ann == "none"
     assert overridden.lancedb_nprobes == 4
+
+
+@pytest.mark.parametrize("value", ["lanced", "sqlite-vec", "LanceDB", "", "None"])
+def test_unknown_store_rejected(value: str) -> None:
+    """Misspelled store names cannot silently select a different store."""
+    with pytest.raises(ValidationError, match="store"):
+        VectorIndexConfig.model_validate({"store": value})
+
+
+def test_store_roundtrips_via_dynoconf_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``DYNACONF_VECTOR_INDEX__STORE`` moves the store key both ways.
+
+    The bundled default is the all-sqlite cell (store=sqlite, plan
+    2026-12-21); the env override flips to the Lance store and back —
+    the same merge path every other key uses.
+    """
+    settings_path = Path(config.__file__).with_name("settings.yaml")
+    for name in list(os.environ):
+        if name.startswith("DYNACONF_VECTOR_INDEX"):
+            monkeypatch.delenv(name)
+    assert load_settings(settings_path).vector_index.store == "sqlite"
+    monkeypatch.setenv("DYNACONF_VECTOR_INDEX__STORE", "lance")
+    assert load_settings(settings_path).vector_index.store == "lance"
+    monkeypatch.setenv("DYNACONF_VECTOR_INDEX__STORE", "sqlite")
+    assert load_settings(settings_path).vector_index.store == "sqlite"
+    # Invalid store values fail typed through the env path.
+    monkeypatch.setenv("DYNACONF_VECTOR_INDEX__STORE", "postgres")
+    with pytest.raises(ValidationError, match="store"):
+        load_settings(settings_path)
+
+
+def test_factory_refuses_lancedb_engine_under_sqlite_store(tmp_path: Path) -> None:
+    """The factory refuses the deferred cell G/H even hand-built.
+
+    The Settings validator rejects ``store='sqlite'`` +
+    ``vector_index.backend='lancedb'`` (plan 2026-12-21 §2.2 — cells G/H
+    are designed and deferred); a hand-built ``VectorIndexConfig``
+    bypasses pydantic, so ``build_vector_index`` refuses too instead of
+    silently writing vectors to Lance under a sqlite-store config.
+    """
+    from mem_core.vector.factory import build_vector_index
+
+    db = tmp_path / "guard.db"
+    with pytest.raises(ValueError, match=r"not supported yet; use store='lance'"):
+        build_vector_index(
+            db, dim=4, config=VectorIndexConfig(store="sqlite", backend="lancedb")
+        )
+    assert not Path(f"{db}.lancedb").exists()
 
 
 def test_retired_exact_scan_backend_gets_actionable_error() -> None:

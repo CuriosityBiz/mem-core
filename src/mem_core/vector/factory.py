@@ -1,22 +1,26 @@
-"""Construct the configured vector engine and recover it from canonical SQLite.
+"""Construct the configured vector index and recover it from canonical SQLite.
 
 The factory is a synchronous startup operation. Async transports should run
 it with ``asyncio.to_thread``.
 
-Single-copy embeddings (plan 2026-12-19 §10, L5b): stored vectors live only
-in the Lance table; SQLite keeps content + metadata.  BOTH engines therefore
-require the ``lancedb`` extra — the ``lancedb`` engine searches the table
-directly, and the ``sqlite_vec`` default engine DERIVES its vec0 mirror
-from the same table (plan §10.3; default restored 2026-12-20, plan §11).
-Selecting either without the extra raises the explicit
-:class:`~mem_core.vector.errors.VectorBackendUnavailableError`
+Store x engine (plan 2026-12-21): the ``store`` axis decides WHERE the
+stored vectors live.  Under the shipped default ``store="sqlite"`` the
+vec0 ``memories_vec`` table IS the store of record — vectors are written
+to it directly, search reads it, and NEITHER engine needs the ``lancedb``
+extra: the all-sqlite cell runs with the extra completely absent.  Under
+``store="lance"`` (single-copy embeddings, plan 2026-12-19 §10, L5b)
+stored vectors live in the Lance table and BOTH engines require the
+``lancedb`` extra — the ``lancedb`` engine searches the table directly,
+and the ``sqlite_vec`` engine DERIVES its vec0 mirror from the same table
+(plan §10.3).  Selecting a Lance path without the extra raises the
+explicit :class:`~mem_core.vector.errors.VectorBackendUnavailableError`
 (missing-dependency pattern, ``test_lancedb_recovery.py``).
 
 The retired ``exact_scan`` backend (plan §10.3 decision): the exact-scan
 cosine scorer read ``memories.embedding`` BLOBs, which no longer exist; its
 "exact scan over the same vectors" guarantee only held against SQLite
-copies.  It is retired — the derived vec0 mirror takes the exact-scan role,
-and Lance flat search remains the bit-identity reference.
+copies.  It is retired — the vec0 table takes the exact-scan role, and
+Lance flat search remains the bit-identity reference.
 """
 
 from __future__ import annotations
@@ -42,13 +46,24 @@ def build_vector_index(
 
     ``synchronize=False`` is reserved for the re-embed maintenance path,
     which deliberately replaces stored embedding dimensions. Normal callers
-    reconcile before use, including on the ``sqlite_vec`` default (whose
-    vec0 mirror is then derived from the shared Lance table).
-    Missing optional dependencies and recovery errors propagate explicitly
-    — for BOTH engines, since single-copy embeddings put the vector data
-    in Lance either way (plan §10.3).
+    reconcile before use — under ``store="lance"`` the ``sqlite_vec``
+    engine's vec0 mirror is derived from the shared Lance table, under
+    ``store="sqlite"`` vec0 IS the store and reconciliation keeps it.
+    Missing optional dependencies and recovery errors propagate
+    explicitly on the Lance paths (plan §10.3); the all-sqlite default
+    needs no extra.
     """
     selected = config if config is not None else get_settings().vector_index
+    if selected.backend == "lancedb" and selected.store == "sqlite":
+        # Defense in depth: the Settings validator rejects this combo
+        # (plan 2026-12-21 §2.2 — cells G/H are designed and deferred);
+        # a hand-built VectorIndexConfig bypasses pydantic, so the
+        # factory refuses too instead of silently writing vectors to
+        # Lance under a sqlite-store config.
+        raise ValueError(
+            "store='sqlite' with vector_index.backend='lancedb' is not "
+            "supported yet; use store='lance'."
+        )
     if selected.backend == "lancedb":
         # The optional engine and its heavy dependencies stay off the default
         # import path. Its module only imports LanceDB at construction time.
@@ -65,13 +80,17 @@ def build_vector_index(
             compact_fragments=selected.lancedb_compact_fragments,
         )
 
-    # Default engine: the vec0 mirror derives from the shared Lance
-    # table, so this path builds the Lance side too — and needs the extra
-    # (plan §10.3).  SqliteVecIndex raises VectorBackendUnavailableError
-    # from the composed LanceDBIndex when the extra is missing.
+    # Default engine.  Under store="lance" the vec0 mirror derives from
+    # the shared Lance table, so this path builds the Lance side too —
+    # and needs the extra (plan §10.3); SqliteVecIndex raises
+    # VectorBackendUnavailableError from the composed LanceDBIndex when
+    # it is missing.  Under store="sqlite" (the shipped default) vec0 IS
+    # the store of record — no Lance side, no extra (plan 2026-12-21
+    # §3.2).
     index = SqliteVecIndex(
         str(db_path),
         dim=dim,
+        store=selected.store,
         lancedb_path=selected.lancedb_path or None,
         table_name=selected.lancedb_table,
         compact_fragments=selected.lancedb_compact_fragments,

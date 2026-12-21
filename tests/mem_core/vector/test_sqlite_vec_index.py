@@ -975,8 +975,6 @@ class TestSynchronizeOrdering:
         only the rebuild path calls), and (c) the result is correct
         (both rows present, search works, mirror content unchanged).
         """
-        from mem_core.vector import sqlite_vec_index as svi
-
         db_path = str(tmp_path / "ordering.db")
         store = RelationalStore(db_path)
         try:
@@ -1018,7 +1016,12 @@ class TestSynchronizeOrdering:
 
             # Force the derivation read into a non-lexicographic order:
             # m-z BEFORE m-a, whatever the engine's physical order is.
-            real_reader = svi.iter_lance_vectors
+            # synchronize() imports the reader lazily from the Lance
+            # module (plan 2026-12-21 §3.2 — the sqlite_vec module loads
+            # without the extra), so the patch target is that module.
+            from mem_core.vector import lancedb_index as lbi
+
+            real_reader = lbi.iter_lance_vectors
 
             def forced_order(db_path_arg: str, **kwargs: typing.Any):
                 dim, rows = real_reader(db_path_arg, **kwargs)
@@ -1026,7 +1029,7 @@ class TestSynchronizeOrdering:
                 assert {"m-z", "m-a"} <= set(by_id), "both rows must be in Lance"
                 return dim, [by_id["m-z"], by_id["m-a"]]
 
-            monkeypatch.setattr(svi, "iter_lance_vectors", forced_order)
+            monkeypatch.setattr(lbi, "iter_lance_vectors", forced_order)
 
             # (a) Premise: the forced expected order differs from the
             #     sorted vec0 mirror the reconcile compares against.

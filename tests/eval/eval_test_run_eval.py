@@ -1670,15 +1670,20 @@ class TestBackendSwitch:
         assert get_settings().vector_index.backend == "sqlite_vec"
         assert get_settings().lexical_index.backend == "fts5"
 
-        # Override to the Lance opt-in; both legs move together and the env
-        # is restored on exit (Lance lexical requires Lance vector, §1.1).
+        # Override to the Lance opt-in; the STORE and both legs move
+        # together (plan 2026-12-21 §2.2: the Lance engine requires
+        # store='lance') and the env is restored on exit.
         with runner_mod._backend_override("lancedb"):
+            assert os.environ["DYNACONF_VECTOR_INDEX__STORE"] == "lance"
             assert os.environ["DYNACONF_VECTOR_INDEX__BACKEND"] == "lancedb"
             assert os.environ["DYNACONF_LEXICAL_INDEX__BACKEND"] == "lancedb"
+            assert get_settings().vector_index.store == "lance"
             assert get_settings().vector_index.backend == "lancedb"
             assert get_settings().lexical_index.backend == "lancedb"
 
+        assert "DYNACONF_VECTOR_INDEX__STORE" not in os.environ
         assert "DYNACONF_VECTOR_INDEX__BACKEND" not in os.environ
+        assert get_settings().vector_index.store == "sqlite"
         assert get_settings().vector_index.backend == "sqlite_vec"
         assert get_settings().lexical_index.backend == "fts5"
 

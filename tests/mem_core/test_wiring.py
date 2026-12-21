@@ -85,6 +85,7 @@ chunk_cap: 8192
 source_topics: {{}}
 default_topic: uncategorized
 vector_index:
+  store: {store}
   backend: {vector_backend}
   lancedb_path: ''
   lancedb_table: memories
@@ -94,13 +95,15 @@ lexical_index:
 
 
 def _write_settings(
-    tmp_path: Path, *, vector_backend: str, lexical_backend: str
+    tmp_path: Path, *, store: str, vector_backend: str, lexical_backend: str
 ) -> Path:
-    """Write a standalone instance YAML selecting both backends."""
+    """Write a standalone instance YAML selecting store + both engines."""
     path = tmp_path / "settings.yaml"
     path.write_text(
         _SETTINGS_TEMPLATE.format(
-            vector_backend=vector_backend, lexical_backend=lexical_backend
+            store=store,
+            vector_backend=vector_backend,
+            lexical_backend=lexical_backend,
         ),
         encoding="utf-8",
     )
@@ -111,10 +114,16 @@ def _use_settings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
+    store: str = "lance",
     vector_backend: str,
     lexical_backend: str,
 ) -> None:
-    """Make an instance YAML the active settings for this test only."""
+    """Make an instance YAML the active settings for this test only.
+
+    ``store`` defaults to ``"lance"`` — every pre-matrix selection this
+    helper pinned lives on the Lance store (cells A/B/D, plan
+    2026-12-21 §1.2); cell E tests pass ``store="sqlite"`` explicitly.
+    """
     # Clear inherited selection so the YAML itself controls this instance.
     for name in list(os.environ):
         if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
@@ -122,10 +131,9 @@ def _use_settings(
     settings = load_settings(
         _write_settings(
             tmp_path,
-            **{
-                "vector_backend": vector_backend,
-                "lexical_backend": lexical_backend,
-            },
+            store=store,
+            vector_backend=vector_backend,
+            lexical_backend=lexical_backend,
         )
     )
     monkeypatch.setattr(config, "_settings", settings)  # private, no public helper
@@ -177,28 +185,37 @@ def _use_shipped_default(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_default_backends_are_sqlite(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shipped default is sqlite_vec + fts5 for BOTH legs (plan §11)."""
+    """The shipped default is the ALL-SQLITE cell (plan 2026-12-21).
+
+    store=sqlite + sqlite_vec + fts5: the vec0 table is the store of
+    record, the bundled settings.yaml and the pydantic field defaults
+    AGREE on store and engines (the L7 lesson, owner decision
+    2026-12-21), and the ``lancedb`` extra is not required.
+    """
     for name in list(os.environ):
         if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
             monkeypatch.delenv(name)
     settings = load_settings()
+    assert settings.vector_index.store == "sqlite"
     assert settings.vector_index.backend == "sqlite_vec"
     assert settings.lexical_index.backend == "fts5"
-    assert settings.vector_index == VectorIndexConfig(backend="sqlite_vec")
+    assert settings.vector_index == VectorIndexConfig(
+        store="sqlite", backend="sqlite_vec"
+    )
     assert settings.lexical_index == LexicalIndexConfig(backend="fts5")
 
 
 def test_default_build_uses_sqlite_adapters(
-    lance_installed: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Default settings: build_store returns the sqlite-vec + FTS5 adapters.
+    """Default settings: build_store returns the all-sqlite cell (plan §M2).
 
-    The L7 default (plan §11): with no user configuration the vector leg is
-    a SqliteVecIndex and the lexical leg is an FTS5Index.  Single-copy
-    embeddings (plan §10) are untouched by the flip: the vec0 mirror derives
-    from the shared Lance table, which is created at construction and stays
-    the vector store of record — the extra is required even on the default
-    path (hence the gate above).
+    With no user configuration the vector leg is a SqliteVecIndex whose
+    store is ``"sqlite"`` — the vec0 ``memories_vec`` table IS the
+    vector store of record — and the lexical leg is an FTS5Index.  The
+    ``lancedb`` extra is NOT required on this path (the acceptance test
+    of the matrix): no ``.lancedb`` directory is created, and both legs
+    answer.  This test therefore runs on the no-extra CI leg too.
     """
     from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
@@ -209,14 +226,17 @@ def test_default_build_uses_sqlite_adapters(
         assert isinstance(vec_idx, SqliteVecIndex)
         assert isinstance(lex_idx, FTS5Index)
         assert store._lexical_index is lex_idx
-        # Single-copy storage (§10, §11): the Lance directory is created on
-        # the default path too — the vector store of record exists even
-        # when the ENGINE defaults to sqlite-vec/FTS5.
-        assert Path(f"{db}.lancedb").exists()
+        assert vec_idx._store == "sqlite"
+        assert vec_idx._lance is None
+        # The all-sqlite cell keeps no Lance table: no .lancedb directory.
+        assert not Path(f"{db}.lancedb").exists()
         memory = _memory("m1", "the zebra quartz sleeps in the amber vault", 1)
         memory_id = _seed_store(store, memory)
+        asyncio.run(vec_idx.index_memory(memory_id, memory.embedding))
         hits = asyncio.run(store.search_lexical("zebra", k=5))
         assert [h.memory_id for h in hits] == [memory_id]
+        vec_hits = asyncio.run(store.search_vectors(memory.embedding, k=5))
+        assert [h.memory_id for h in vec_hits][:1] == [memory_id]
     finally:
         vec_idx.close()
         lex_idx.close()
@@ -233,20 +253,26 @@ def test_explicit_sqlite_selection_builds_sqlite_adapters(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit sqlite_vec + fts5 selection constructs the non-Lance-lexical adapters.
+    """Explicit sqlite_vec + fts5 + store="lance" builds cell A.
 
-    The default pair (plan §11) selected explicitly through an instance
-    YAML constructs the SqliteVecIndex + FTS5Index adapters and keeps the
-    lexical leg functional through FTS5.  The vector leg is not Lance-free:
-    single-copy embeddings (§10) make the shared Lance table the vector
-    store of record, and ``sqlite_vec`` is a vec0 mirror derived FROM it —
-    so the extra is required and the ``.lancedb`` directory is created at
-    construction.
+    The store="lance" selection with the default engines constructs the
+    SqliteVecIndex + FTS5Index adapters and keeps the lexical leg
+    functional through FTS5.  The vector leg is not Lance-free under
+    store="lance": single-copy embeddings (§10) make the shared Lance
+    table the vector store of record, and ``sqlite_vec`` is a vec0 mirror
+    derived FROM it — so the extra is required and the ``.lancedb``
+    directory is created at construction (hence the gate above).  The
+    all-sqlite explicit selection (store="sqlite") is the shipped
+    default, pinned ungated in test_default_build_uses_sqlite_adapters.
     """
     from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
     _use_settings(
-        tmp_path, monkeypatch, vector_backend="sqlite_vec", lexical_backend="fts5"
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        vector_backend="sqlite_vec",
+        lexical_backend="fts5",
     )
     db = tmp_path / "explicit.db"
     store, vec_idx, lex_idx = build_store(db, DIM)
@@ -275,26 +301,33 @@ def test_explicit_sqlite_selection_builds_sqlite_adapters(
 def test_old_default_db_reconciles_under_new_default(
     lance_installed: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A ``--db`` created under the L5 Lance default opens under the sqlite one (L7).
+    """A Lance-store db created before the matrix reopens under the all-sqlite default.
 
-    Phase 1 builds via the explicit Lance selection (the L5 default).  Under
-    single-copy embeddings (§10) the vectors live in the shared Lance table,
-    so reopening under the restored ``sqlite_vec``/``fts5`` default keeps
-    them visible — the vec0 mirror is reconciled FROM the Lance table
-    (plan §10.3) with no model call (build_store takes no embedder), no
-    content rewrite, and the canonical data untouched.
+    Phase 1 builds via cell A (store="lance" + sqlite_vec/fts5 — the
+    pre-matrix default): under single-copy embeddings (§10) the vectors
+    live in the shared Lance table AND the vec0 mirror is double-written
+    in step with it.  Under the shipped all-sqlite default (store=
+    "sqlite") the reopen finds vec0 complete from the previous mirror —
+    "nothing to copy" (plan 2026-12-21 §3.4, the lance → sqlite switch
+    rule): no model call (build_store takes no embedder), no content
+    rewrite, and the canonical data untouched.
     """
     from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
     db = tmp_path / "old.db"
-    # Phase 1 — create + seed under the L5 Lance default.
+    # Phase 1 — create + seed under the Lance-store mirror cell (cell A).
     _use_settings(
-        tmp_path, monkeypatch, vector_backend="lancedb", lexical_backend="lancedb"
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        vector_backend="sqlite_vec",
+        lexical_backend="fts5",
     )
     store, vec_idx, lex_idx = build_store(db, DIM)
     try:
         memory = _memory("m1", "the zebra quartz sleeps in the amber vault", 1)
         memory_id = _seed_store(store, memory)
+        # Cell A double-write: Lance first (store of record), then vec0.
         asyncio.run(vec_idx.index_memory(memory_id, memory.embedding))
         mem_before = asyncio.run(store.find_memory(memory_id))
     finally:
@@ -302,21 +335,22 @@ def test_old_default_db_reconciles_under_new_default(
         lex_idx.close()
         store.close()
     assert mem_before is not None
-    # The Lance backend wrote the vector into the shared Lance table
-    # alongside its FTS index.
+    # The Lance side exists — cell A kept the vec0 mirror in step with it.
     assert Path(f"{db}.lancedb").exists()
 
-    # Phase 2 — reopen under the restored DEFAULT (sqlite_vec + fts5), no
-    # settings override.
+    # Phase 2 — reopen under the shipped DEFAULT (all-sqlite: store=sqlite
+    # + sqlite_vec + fts5), no settings override.
     _use_shipped_default(monkeypatch)
     store2, vec2, lex2 = build_store(db, DIM)
     try:
         assert isinstance(vec2, SqliteVecIndex)
         assert isinstance(lex2, FTS5Index)
-        # The Lance table already carried the vector from phase 1 — the
-        # reopen reconciles the vec0 mirror from it (§10.3).
+        assert vec2._store == "sqlite"
+        # The Lance table is untouched (no longer written — §3.4); vec0
+        # carries the store from here on.
         assert Path(f"{db}.lancedb").exists()
-        # Both legs find the memory — no model call.
+        # Both legs find the memory — no model call: vec0 was complete
+        # from the cell-A mirror, FTS5 rides the memories triggers.
         hits = asyncio.run(store2.search_lexical("zebra", k=5))
         assert [h.memory_id for h in hits] == [memory_id]
         vec_hits = asyncio.run(store2.search_vectors(memory.embedding, k=5))
@@ -352,7 +386,11 @@ def test_lancedb_lexical_shares_the_vector_table(
     from mem_core.vector.lancedb_index import LanceDBIndex
 
     _use_settings(
-        tmp_path, monkeypatch, vector_backend="lancedb", lexical_backend="lancedb"
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        vector_backend="lancedb",
+        lexical_backend="lancedb",
     )
     db = tmp_path / "lance.db"
     store, vec_idx, lex_idx = build_store(db, DIM)
@@ -381,22 +419,91 @@ def test_lancedb_lexical_shares_the_vector_table(
 # ---------------------------------------------------------------------------
 
 
-def test_lance_lexical_requires_lance_vector(tmp_path: Path) -> None:
-    """Lance lexical over a non-Lance vector store is a typed config error.
+def _write_matrix_settings(
+    tmp_path: Path,
+    name: str,
+    *,
+    store: str,
+    vector_backend: str,
+    lexical_backend: str,
+) -> Path:
+    """Write one instance YAML variant (unique per cell) and return it."""
+    path = tmp_path / f"settings-{name}.yaml"
+    path.write_text(
+        _SETTINGS_TEMPLATE.format(
+            store=store,
+            vector_backend=vector_backend,
+            lexical_backend=lexical_backend,
+        ),
+        encoding="utf-8",
+    )
+    return path
 
-    The two legs share one Lance table (plan §1.1), so
-    ``lexical_index.backend: lancedb`` with ``vector_index.backend:
-    sqlite_vec`` fails at config load — pydantic ValidationError, the
-    same typed-error pattern as the vector backend Literal (which the
-    CLI's ValueError handler turns into ``error: ...`` + exit 1).
+
+def test_store_engine_matrix_typed_errors(tmp_path: Path) -> None:
+    """The store x engine matrix rejects invalid pairs with typed errors.
+
+    Plan 2026-12-21 §2.2 — the coupling rule is "Lance lexical requires
+    a Lance TABLE" (plan §1.3), not the old "Lance lexical requires the
+    Lance engine":
+
+    * ``store='sqlite'`` + ``lexical='lancedb'`` + the sqlite_vec engine
+      (cell F) — a Lance table maintainer does not exist in this cell.
+    * ``store='sqlite'`` + ``vector='lancedb'`` (cells G/H) — designed
+      and DEFERRED (a one-time vec0 → Lance copy, plan §3.3).
+    * ``store='lance'`` allows every engine pair (cells A-D): the Lance
+      table maintainer exists whatever the engines.  Cell C (sqlite_vec
+      + Lance lexical) is config-valid from M1 on; its wiring lands in
+      M4 (plan §4).
     """
-    settings_path = _write_settings(
-        tmp_path, vector_backend="sqlite_vec", lexical_backend="lancedb"
+    # Cell F: Lance lexical under the all-sqlite store.
+    cell_f = _write_matrix_settings(
+        tmp_path,
+        "f",
+        store="sqlite",
+        vector_backend="sqlite_vec",
+        lexical_backend="lancedb",
     )
     with pytest.raises(
-        ValidationError, match=r"lexical_index\.backend='lancedb' requires"
+        ValidationError,
+        match=r"lexical_index\.backend='lancedb' needs a Lance table",
     ):
-        load_settings(settings_path)
+        load_settings(cell_f)
+    # Cells G/H: the Lance vector engine under the sqlite store.
+    for lexical in ("fts5", "lancedb"):
+        gh_path = _write_matrix_settings(
+            tmp_path,
+            "gh",
+            store="sqlite",
+            vector_backend="lancedb",
+            lexical_backend=lexical,
+        )
+        with pytest.raises(
+            ValidationError,
+            match=r"store='sqlite' with vector_index\.backend='lancedb'",
+        ):
+            load_settings(gh_path)
+    # Cell C: config-valid under store='lance' (wiring support: M4).
+    cell_c = _write_matrix_settings(
+        tmp_path,
+        "c",
+        store="lance",
+        vector_backend="sqlite_vec",
+        lexical_backend="lancedb",
+    )
+    loaded = load_settings(cell_c)
+    assert loaded.vector_index.store == "lance"
+    assert loaded.vector_index.backend == "sqlite_vec"
+    assert loaded.lexical_index.backend == "lancedb"
+    # Cell D: Lance vector + FTS5 lexical.
+    cell_d = _write_matrix_settings(
+        tmp_path,
+        "d",
+        store="lance",
+        vector_backend="lancedb",
+        lexical_backend="fts5",
+    )
+    assert load_settings(cell_d).lexical_index.backend == "fts5"
 
 
 def test_partial_yaml_lance_vector_with_default_fts5_lexical_is_valid(
@@ -420,7 +527,9 @@ def test_partial_yaml_lance_vector_with_default_fts5_lexical_is_valid(
     # key, so the pydantic default governs the lexical leg.
     settings_path = tmp_path / "settings.yaml"
     settings_path.write_text(
-        _SETTINGS_TEMPLATE.split("lexical_index:")[0].format(vector_backend="lancedb"),
+        _SETTINGS_TEMPLATE.split("lexical_index:")[0].format(
+            store="lance", vector_backend="lancedb"
+        ),
         encoding="utf-8",
     )
     settings = load_settings(settings_path)
@@ -428,17 +537,17 @@ def test_partial_yaml_lance_vector_with_default_fts5_lexical_is_valid(
     assert settings.lexical_index.backend == "fts5"  # pydantic fallback
 
 
-def test_env_only_lexical_lance_raises_coupling_naming_the_fix(
+def test_env_only_lexical_lance_raises_store_error_naming_the_fix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Env-only Lance LEXICAL opt-in trips the coupling error (reviewer pin).
+    """Env-only Lance LEXICAL opt-in on the all-sqlite default is rejected.
 
-    The bundled default is sqlite_vec/fts5 (plan §11); setting ONLY
-    ``DYNACONF_LEXICAL_INDEX__BACKEND=lancedb`` leaves the vector leg on
-    sqlite_vec, which is invalid — Lance lexical requires Lance vector —
-    and the typed error must name the fix (the reviewer found the message
-    pointed the wrong way when the coupling fires): the opt-in pair that
-    moves both legs together, or keeping the default engines.
+    The bundled default is the all-sqlite cell (store=sqlite +
+    sqlite_vec/fts5, plan 2026-12-21); setting ONLY
+    ``DYNACONF_LEXICAL_INDEX__BACKEND=lancedb`` leaves the store on
+    sqlite, which keeps no Lance table — the typed error must name the
+    fix (the reviewer precedent: the message points the right way): FTS5
+    lexical, or the Lance store.
     """
     for name in list(os.environ):
         if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
@@ -447,8 +556,8 @@ def test_env_only_lexical_lance_raises_coupling_naming_the_fix(
     with pytest.raises(
         ValidationError,
         match=(
-            r"lexical_index\.backend='lancedb' requires"
-            r".*DYNACONF_LEXICAL_INDEX__BACKEND=lancedb"
+            r"lexical_index\.backend='lancedb' needs a Lance table"
+            r".*store='lance'"
         ),
     ):
         load_settings()
@@ -466,7 +575,7 @@ def test_dynconf_overrides_lexical_backend(
 ) -> None:
     """DYNACONF_ env override flips the backend (config.py precedent)."""
     settings_path = _write_settings(
-        tmp_path, vector_backend="lancedb", lexical_backend="fts5"
+        tmp_path, store="lance", vector_backend="lancedb", lexical_backend="fts5"
     )
     assert load_settings(settings_path).lexical_index.backend == "fts5"
     monkeypatch.setenv("DYNACONF_LEXICAL_INDEX__BACKEND", "lancedb")
@@ -510,6 +619,7 @@ def test_cli_recall_identical_under_both_lexical_backends(
         _use_settings(
             tmp_path,
             monkeypatch,
+            store="lance",
             vector_backend="lancedb",
             lexical_backend=lexical_backend,
         )
