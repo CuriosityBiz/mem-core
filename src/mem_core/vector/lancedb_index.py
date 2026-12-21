@@ -44,26 +44,25 @@ import math
 import re
 import sqlite3
 import struct
-import threading
 from collections.abc import Callable, Generator
-from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from mem_core.ports import VectorIndex
+from mem_core.ports import VectorIndex, VectorStorage
 from mem_core.storage.relational_store import normalize_embedding
 from mem_core.types import Hit, Scope
 from mem_core.vector.errors import (
     VectorBackendUnavailableError,
     VectorIndexError,
 )
+from mem_core.vector.lance_storage import LanceStorage
 
 if TYPE_CHECKING:
     import pyarrow as pa  # type: ignore
 
 _LOG = logging.getLogger(__name__)
 
-_SOURCE_KEY = b"mem-core.canonical_source"
+_SOURCE_KEY = b"mem-core.canonical_source"  # same bytes as LanceStorage's key
 _FINGERPRINT_KEY = b"mem-core.vector_fingerprint"
 _DIM_KEY = b"mem-core.embedding_dim"
 
@@ -76,6 +75,20 @@ _DIM_KEY = b"mem-core.embedding_dim"
 # 100 keeps compaction rare (once per ~100 single-row writes) and cheap.
 # Tunable via ``vector_index.lancedb_compact_fragments``.
 DEFAULT_COMPACT_FRAGMENTS = 100
+
+
+def _storage_call(storage: VectorStorage, name: str, *args: Any) -> Any:
+    """Call a storage port method from adapter code running off the loop.
+
+    The port methods are ``async``; adapter sync bodies already run
+    inside ``asyncio.to_thread`` and use the storage's ``*_sync`` twin
+    (same body).  A storage without a twin (a third-party port
+    implementation) is driven through ``asyncio.run``.
+    """
+    twin = getattr(storage, f"{name}_sync", None)
+    if twin is not None:
+        return twin(*args)
+    return asyncio.run(getattr(storage, name)(*args))
 
 
 class LanceDBIndex(VectorIndex):
@@ -163,7 +176,8 @@ class LanceDBIndex(VectorIndex):
             raise VectorIndexError("LanceDB index paths must be local directories")
         ann_config_cls: Any = None
         try:
-            import lancedb  # type: ignore
+            # The LanceDB import itself is the storage's (its constructor
+            # raises the same typed unavailable error).
             import pyarrow as pa
 
             if ann != "none":
@@ -176,39 +190,46 @@ class LanceDBIndex(VectorIndex):
                 "Install mem-core[lancedb] (or uv sync --extra lancedb)."
             ) from exc
 
-        self._dim = dim
-        self._table_name = table_name
-        self._index_path = index_path
+        # The table handles, the canonical connection and the write
+        # guard live in the storage adapter (plan 2026-12-22 §3); this
+        # engine keeps the snapshot/fingerprint republish, the search
+        # path and the ANN code.  The storage publishes an empty table
+        # through this engine (schema owner).
+        self._lance_store = LanceStorage(
+            db_path,
+            dim=dim,
+            lancedb_path=lancedb_path,
+            table_name=table_name,
+        )
         self._ann = ann
         self._nprobes = nprobes
         self._compact_fragments = compact_fragments
         self._ann_config_cls = ann_config_cls
+        self._pa = pa
         self._source_id = (
             hashlib.sha256(str(source).encode("utf-8")).hexdigest().encode()
         )
-        self._pa = pa
-        self._lock = threading.RLock()
-        self._closed = False
-        self._db: Any = lancedb.connect(
-            str(Path(index_path).expanduser().resolve()),
-            read_consistency_interval=timedelta(0),
-        )
-        self._table: Any = None
-        # The vec0 publish source for the store-switch rule (plan
-        # 2026-12-21 §3.3/§3.4): rows the Lance table does not carry yet
-        # are published from vec0 on switch — a config switch never
-        # deletes a vector.  None for standalone Lance deployments (no
-        # vec0 side exists).
-        self._vec0_db_path: str | Path | None = vec0_db_path
+        # The copy-first feed (plan 2026-12-21 §3.3/§3.4): a second
+        # VectorStorage whose rows the table does not carry yet are
+        # published on switch — a config switch never deletes a
+        # vector.  None for standalone Lance deployments.
+        self._feed: VectorStorage | None = None
+        self._vec0_db_path: str | Path | None = None
         self._overwrite_hooks: list[Callable[[Any], None]] = []
         self._last_fingerprint: bytes = b""
         self._last_data_version: int = 0
-        self._in_guard: bool = False  # track recursive guard entry
-        self._conn = sqlite3.connect(str(source), check_same_thread=False)
-        self._conn.execute("PRAGMA busy_timeout = 5000")
-        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._lance_store.bind_rebuild_empty(
+            lambda width: self._replace([], fingerprint=b"")
+        )
+        if vec0_db_path is not None:
+            self._vec0_db_path = vec0_db_path
+            # Lazy import: this module stays the Lance-only side (the
+            # reader lives behind the sqlite-vec adapter).
+            from mem_core.vector.vec0_storage import Vec0Storage
+
+            self._feed = Vec0Storage(vec0_db_path, dim=dim, create=False)
         try:
-            with self._guard():
+            with self._lance_store.guard():
                 self._open_existing()
                 if synchronize:
                     self._synchronize()
@@ -217,6 +238,44 @@ class LanceDBIndex(VectorIndex):
         except Exception:
             self.close()
             raise
+
+    # -- Storage handles (plan 2026-12-22 §3) -----------------------------
+
+    @property
+    def _lock(self) -> Any:
+        return self._lance_store.lock
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        return self._lance_store.conn
+
+    @property
+    def _db(self) -> Any:
+        return self._lance_store.db
+
+    @property
+    def _table(self) -> Any:
+        return self._lance_store.table
+
+    @_table.setter
+    def _table(self, value: Any) -> None:
+        self._lance_store.table = value
+
+    @property
+    def _dim(self) -> int:
+        return self._lance_store.dim
+
+    @property
+    def _table_name(self) -> str:
+        return self._lance_store.table_name
+
+    @property
+    def _index_path(self) -> str:
+        return self._lance_store.index_path
+
+    @property
+    def _in_guard(self) -> bool:
+        return self._lance_store.in_guard
 
     @property
     def index_path(self) -> str:
@@ -227,12 +286,12 @@ class LanceDBIndex(VectorIndex):
         holds both legs); wiring passes it to
         :class:`~mem_core.lexical.lancedb_lexical.LanceLexicalIndex`.
         """
-        return self._index_path
+        return self._lance_store.index_path
 
     @property
     def table_name(self) -> str:
         """Name of the shared LanceDB table bound to this canonical database."""
-        return self._table_name
+        return self._lance_store.table_name
 
     def add_overwrite_hook(self, hook: Callable[[Any], None]) -> None:
         """Register a callback run after every overwrite republish.
@@ -249,48 +308,22 @@ class LanceDBIndex(VectorIndex):
             self._overwrite_hooks.append(hook)
 
     def close(self) -> None:
-        """Release the canonical SQLite connection and derived-engine handles."""
-        with self._lock:
-            if not self._closed:
-                self._table = None
-                try:
-                    self._db.close()
-                finally:
-                    self._db = None
-                    self._conn.close()
-                    self._closed = True
+        """Release the canonical SQLite connection and the engine handle."""
+        self._lance_store.close()
 
     @contextlib.contextmanager
     def _guard(self) -> Generator[None]:
-        """Serialize against canonical writes and keep failures transactional."""
-        with self._lock:
-            if self._closed:
-                raise VectorIndexError("LanceDB index is closed")
-            self._in_guard = True
-            try:
-                self._conn.execute("BEGIN IMMEDIATE")
-                yield
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
-                raise
-            finally:
-                self._in_guard = False
+        """Serialize against canonical writes and keep failures transactional.
+
+        The guard itself is the storage's (one lock, one transaction per
+        instance); a re-entrant entry does not open a nested BEGIN IMMEDIATE.
+        """
+        with self._lance_store.guard():
+            yield
 
     def _open_existing(self) -> None:
-        """Open the latest table version and refuse cross-database reuse."""
-        # Probe table existence structurally instead of string-matching
-        # lancedb's error message, which can change upstream.
-        if not self._db.table_exists([self._table_name]):
-            self._table = None
-            return
-        self._table = self._db.open_table(self._table_name)
-        metadata = self._table.schema.metadata or {}
-        if metadata.get(_SOURCE_KEY) != self._source_id:
-            raise VectorIndexError(
-                "This LanceDB table is not owned by the selected canonical database. "
-                "Choose a separate lancedb_path or lancedb_table."
-            )
+        """Open the latest table version; refuse cross-database reuse."""
+        self._lance_store.open_existing()
 
     def _schema(self, fingerprint: bytes) -> pa.Schema:
         """Build the fixed-width vector schema with canonical provenance.
@@ -329,6 +362,23 @@ class LanceDBIndex(VectorIndex):
                 _DIM_KEY: str(self._dim).encode("ascii"),
             },
         )
+
+    def _write_feed(self) -> int:
+        """Publish the feed's rows into the table through the port.
+
+        Runs inside the snapshot's write guard.  The feed is any
+        ``VectorStorage``; adapter bodies run under ``asyncio.to_thread``
+        (no running loop), so the call goes to the storage's ``*_sync``
+        twin and falls back to ``asyncio.run`` for a storage that offers
+        only the async port methods.
+        """
+        feed = self._feed
+        if feed is None:
+            return 0
+        _dim, feed_rows = _storage_call(feed, "read_vectors")
+        if not feed_rows:
+            return 0
+        return int(_storage_call(self._lance_store, "write_vectors", feed_rows))
 
     def _snapshot(self) -> tuple[list[dict[str, Any]], bytes, int, bool]:
         """Read the canonical snapshot under the write guard, vectors preserved.
@@ -371,49 +421,27 @@ class LanceDBIndex(VectorIndex):
         union_added = False
         # Vectors come from the table itself (refreshed handle), keyed by
         # memory_id — never from SQLite.
-        existing: dict[str, list[float]] = {}
-        if self._table is not None and self._table.count_rows() > 0:
-            for row in self._table.to_arrow().to_pylist():
-                vector = row["vector"]
-                if vector is not None:  # content-only rows carry NULL
-                    existing[str(row["memory_id"])] = list(vector)
-        if self._vec0_db_path is not None:
-            # UNION fill (plan 2026-12-21 §3.4: a config switch never
-            # deletes vectors): rows the table does not carry yet are
-            # published from the vec0 store — the source of record under
-            # a previous store='sqlite' cell.  Lance rows are NEVER
-            # overwritten (setdefault): the table's own vectors stay
-            # authoritative.  Read vec0 ALWAYS, not only when the table
-            # is empty: an A→E→A switch with an ingest in the E phase
-            # leaves the new vector in vec0 while the table still
-            # carries the older rows — an empty-table-only guard lost it
-            # from BOTH stores.  In a settled lance-store database vec0
-            # mirrors the table, so the union adds nothing beyond the
-            # lost-table case.  Lazy import: this module stays the
-            # Lance-only side (the reader lives behind the sqlite-vec
-            # adapter).
-            from mem_core.vector.sqlite_vec_index import iter_vec0_vectors
-
-            vec0_dim, vec0_rows = iter_vec0_vectors(self._vec0_db_path)
-            if vec0_rows:
-                # Mixed-width refusal — unchanged contract — but ONLY
-                # when vec0 vectors actually must be published: a stale
-                # vec0 whose ids the table already carries publishes
-                # nothing and must not block the self-healing re-derive.
-                if any(mid not in existing for (mid, *_rest) in vec0_rows):
-                    if vec0_dim != self._dim:
-                        raise VectorIndexError(
-                            "vec0 store carries "
-                            f"{vec0_dim}-dim vectors but the selected provider "
-                            f"is {self._dim}-dim; the sqlite->lance store "
-                            "switch cannot publish mismatched widths — "
-                            "complete mem-core re-embed first "
-                            "(plan 2026-12-21 §3.4)."
-                        )
-                for mid, _proj, _topic, vector in vec0_rows:
-                    if mid not in existing:
-                        existing[mid] = vector
-                        union_added = True
+        # Vectors come from the table itself, keyed by memory_id —
+        # never from SQLite.
+        if self._feed is not None:
+            # Copy-first through the port (plan 2026-12-22 §3): the
+            # feed's rows are written ONCE, before the table is read.
+            # LanceStorage.write_vectors inserts only the ids the table
+            # does not carry (setdefault — a stored vector is never
+            # overwritten), refuses a width mismatch only on rows that
+            # must be published (a stale feed whose ids the table
+            # already carries publishes nothing and must not block the
+            # self-healing re-derive), and gives a content-only row its
+            # vector.  Read the feed ALWAYS, not only when the table is
+            # empty: an A→E→A switch with an ingest in the E phase leaves
+            # the new vector in vec0 while the table still carries the
+            # older rows — an empty-table-only guard lost it from BOTH
+            # stores.
+            union_added = self._write_feed() > 0
+        _stored_dim, stored_rows = self._lance_store.read_vectors_sync()
+        existing: dict[str, list[float]] = {
+            memory_id: vector for memory_id, _project, _topic, vector in stored_rows
+        }
         result: list[dict[str, Any]] = []
         missing = 0
         rows = self._conn.execute(
@@ -811,11 +839,7 @@ class LanceDBIndex(VectorIndex):
 
     def _stored_dim(self) -> int | None:
         """Sync stored_dim implementation."""
-        with self._guard():
-            self._open_existing()
-            if self._table is None:
-                return None
-            return int(self._table.schema.field("vector").type.list_size)
+        return self._lance_store.declared_dim_sync()
 
     async def vector_ids(self) -> set[str]:
         """Return the memory ids that currently carry a vector in the table.
@@ -827,21 +851,8 @@ class LanceDBIndex(VectorIndex):
         return await asyncio.to_thread(self._vector_ids)
 
     def _vector_ids(self) -> set[str]:
-        """Sync vector_ids implementation.
-
-        Content-only rows (NULL vector — plan §10) are NOT returned: the
-        re-embed heal pass must see them as missing so it regenerates
-        their vectors.
-        """
-        with self._guard():
-            self._open_existing()
-            if self._table is None or self._table.count_rows() == 0:
-                return set()
-            return {
-                str(row["memory_id"])
-                for row in self._table.to_arrow().to_pylist()
-                if row["vector"] is not None
-            }
+        """Sync vector_ids implementation (the storage's id reader)."""
+        return self._lance_store.vector_ids_sync()
 
     async def indexed(self) -> int:
         """Return the vector-visible memory count, off the event loop.
@@ -882,18 +893,8 @@ class LanceDBIndex(VectorIndex):
         await asyncio.to_thread(self._recreate_for_dim, dim)
 
     def _recreate_for_dim(self, dim: int) -> None:
-        """Replace the derived vector store for a new dimension.
-
-        Single-copy embeddings (plan §10.4): the Lance table IS the vector
-        store — recreating it empties it, and the re-embed run regenerates
-        every vector from canonical content (the heal pass re-embeds rows
-        whose vectors are missing).  Canonical content and metadata are
-        untouched.
-        """
-        with self._guard():
-            self._open_existing()
-            self._dim = dim
-            self._replace([], fingerprint=b"")
+        """Replace the vector store for a new dimension (the storage's)."""
+        self._lance_store.recreate_for_dim_sync(dim)
 
 
 def iter_lance_vectors(
@@ -929,43 +930,12 @@ def iter_lance_vectors(
         VectorIndexError: The table exists but is owned by a DIFFERENT
             canonical database (cross-db reuse guard).
     """
-    try:
-        import lancedb  # type: ignore
-    except ImportError as exc:
-        raise VectorBackendUnavailableError(
-            "LanceDB was selected but its optional dependencies are unavailable. "
-            "Install mem-core[lancedb] (or uv sync --extra lancedb)."
-        ) from exc
-    source = Path(db_path).expanduser().resolve()
-    source_id = hashlib.sha256(str(source).encode("utf-8")).hexdigest().encode()
-    index_path = str(lancedb_path) if lancedb_path else f"{source}.lancedb"
-    db = lancedb.connect(
-        str(Path(index_path).expanduser().resolve()),
-        read_consistency_interval=timedelta(0),
+    storage = LanceStorage(
+        db_path,
+        lancedb_path=lancedb_path,
+        table_name=table_name,
     )
     try:
-        if not db.table_exists([table_name]):
-            return 0, []
-        table = db.open_table(table_name)
-        metadata = table.schema.metadata or {}
-        if metadata.get(_SOURCE_KEY) != source_id:
-            raise VectorIndexError(
-                "This LanceDB table is not owned by the selected canonical database. "
-                "Choose a separate lancedb_path or lancedb_table."
-            )
-        dim = int(table.schema.field("vector").type.list_size)
-        rows = [
-            (
-                str(r["memory_id"]),
-                str(r["project"]),
-                str(r["topic_id"]),
-                list(r["vector"]),
-            )
-            for r in table.to_arrow().to_pylist()
-            # Content-only rows carry a NULL vector (plan §10) and cannot
-            # seed a vector index — skip them.
-            if r["vector"] is not None
-        ]
-        return dim, rows
+        return storage.read_vectors_sync()
     finally:
-        db.close()
+        storage.close()

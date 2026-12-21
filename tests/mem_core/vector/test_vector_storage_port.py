@@ -9,6 +9,8 @@ adapters are concerned.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import os
 import sqlite3
 import typing
 from collections.abc import Iterable
@@ -16,7 +18,10 @@ from collections.abc import Iterable
 import pytest
 
 from mem_core.ports import VectorRow, VectorStorage
+from mem_core.storage.relational_store import RelationalStore
+from mem_core.types import Memory
 from mem_core.vector.errors import VectorIndexError
+from mem_core.vector.lance_storage import LanceStorage
 from mem_core.vector.vec0_storage import Vec0Storage
 
 DIM = 4
@@ -198,3 +203,146 @@ class TestVec0Storage:
         assert asyncio.run(store.has_vectors()) is False
         assert asyncio.run(store.has_scope_columns()) is True
         assert isinstance(store, VectorStorage)
+
+
+# ---------------------------------------------------------------------------
+# LanceStorage — the shipped Lance adapter
+# ---------------------------------------------------------------------------
+
+
+def _require_lance() -> None:
+    """Skip optional tests locally, but fail a required-Lance CI environment."""
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB tests require the installed lancedb extra")
+        pytest.skip("Install the lancedb extra to run the Lance-store cells")
+
+
+def _canonical_db(path: typing.Any, ids: list[str]) -> None:
+    """A canonical SQLite db carrying the given memory ids (no vectors)."""
+    store = RelationalStore(str(path))
+    for mid in ids:
+        asyncio.run(store.upsert_topic("t1", "proj-x", "Project x"))
+        asyncio.run(
+            store.append(
+                Memory(
+                    memory_id=mid,
+                    project="proj-x",
+                    topic_id="t1",
+                    content=f"text {mid}",
+                    embedding=None,
+                    idempotency_key=f"idem-{mid}",
+                    embedding_model_id="fake-0",
+                )
+            )
+        )
+    store.close()
+
+
+def _lance(tmp_path: typing.Any, ids: list[str]) -> LanceStorage:
+    db = tmp_path / "lance.sqlite"
+    _canonical_db(db, ids)
+    storage = LanceStorage(db, dim=DIM)
+    # The engine owns the table schema; for a storage-only test the
+    # empty table is published through the real engine hook.
+    from mem_core.vector.lancedb_index import LanceDBIndex
+
+    engine = LanceDBIndex(db, dim=DIM, synchronize=False)
+    engine.close()
+    return storage
+
+
+class TestLanceStorage:
+    """The port contract on a real Lance table (``store="lance"``)."""
+
+    @pytest.fixture(autouse=True)
+    def _lance_extra(self) -> None:
+        _require_lance()
+
+    def test_read_after_write_round_trips(self, tmp_path: typing.Any) -> None:
+        storage = _lance(tmp_path, ["m1", "m2"])
+        try:
+            assert asyncio.run(storage.has_vectors()) is False
+            assert asyncio.run(storage.declared_dim()) == DIM
+            assert asyncio.run(storage.write_vectors([_row("m1"), _row("m2")])) == 2
+            dim, rows = asyncio.run(storage.read_vectors())
+            assert dim == DIM
+            assert sorted(r[0] for r in rows) == ["m1", "m2"]
+            # Canonical scope wins over the row's scope values.
+            assert {r[1] for r in rows} == {"proj-x"}
+            assert asyncio.run(storage.has_vectors()) is True
+            assert asyncio.run(storage.vector_ids()) == {"m1", "m2"}
+        finally:
+            storage.close()
+
+    def test_insert_missing_never_overwrites(self, tmp_path: typing.Any) -> None:
+        storage = _lance(tmp_path, ["m1"])
+        try:
+            asyncio.run(storage.write_vectors([("m1", "p", "t", [0.5] * DIM)]))
+            assert (
+                asyncio.run(storage.write_vectors([("m1", "p", "t", [0.9] * DIM)])) == 0
+            )
+            rows = asyncio.run(storage.read_vectors())[1]
+            assert rows[0][3] == pytest.approx([0.5] * DIM, abs=1e-6)
+        finally:
+            storage.close()
+
+    def test_width_mismatch_refuses_typed(self, tmp_path: typing.Any) -> None:
+        storage = _lance(tmp_path, ["m1"])
+        try:
+            asyncio.run(storage.write_vectors([_row("m1")]))
+            with pytest.raises(VectorIndexError, match="re-embed"):
+                asyncio.run(
+                    storage.write_vectors([("m2", "p", "t", [0.1] * (DIM + 8))])
+                )
+            assert asyncio.run(storage.vector_ids()) == {"m1"}
+        finally:
+            storage.close()
+
+    def test_null_row_receives_its_vector(self, tmp_path: typing.Any) -> None:
+        """A content-only (NULL vector) row is filled, not skipped."""
+        db = tmp_path / "null.sqlite"
+        _canonical_db(db, ["m1"])
+        from mem_core.vector.lancedb_index import LanceDBIndex
+
+        engine = LanceDBIndex(db, dim=DIM)  # publishes m1 content-only
+        try:
+            assert asyncio.run(engine.vector_ids()) == set()
+            storage = engine._lance_store
+            assert asyncio.run(storage.write_vectors([_row("m1")])) == 1
+            assert asyncio.run(storage.vector_ids()) == {"m1"}
+        finally:
+            engine.close()
+
+    def test_replace_all_refuses(self, tmp_path: typing.Any) -> None:
+        storage = _lance(tmp_path, ["m1"])
+        try:
+            with pytest.raises(VectorIndexError, match="replace_all"):
+                asyncio.run(storage.write_vectors([_row("m1")], replace_all=True))
+        finally:
+            storage.close()
+
+    def test_orphan_id_is_skipped(self, tmp_path: typing.Any) -> None:
+        """A row with no canonical memory is never published."""
+        storage = _lance(tmp_path, ["m1"])
+        try:
+            assert asyncio.run(storage.write_vectors([_row("ghost")])) == 0
+            assert asyncio.run(storage.vector_ids()) == set()
+        finally:
+            storage.close()
+
+    def test_isinstance_and_missing_table_reads_empty(
+        self, tmp_path: typing.Any
+    ) -> None:
+        db = tmp_path / "plain.sqlite"
+        _canonical_db(db, [])
+        storage = LanceStorage(db, dim=DIM)
+        try:
+            assert isinstance(storage, VectorStorage)
+            assert asyncio.run(storage.read_vectors()) == (0, [])
+            assert asyncio.run(storage.has_vectors()) is False
+            assert (
+                asyncio.run(storage.write_vectors([_row("m1")])) == 0
+            )  # no hook: no table
+        finally:
+            storage.close()
