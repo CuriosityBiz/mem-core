@@ -78,6 +78,7 @@ import asyncio
 import re
 import sqlite3
 import struct
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -352,6 +353,56 @@ class SqliteVecIndex(VectorIndex):
             self._lance.close()
             self._lance = None
         self._conn.close()
+
+    @property
+    def index_path(self) -> str:
+        """The composed Lance side's index directory (cell C's table source).
+
+        ``store="lance"`` composes the Lance side at construction, and the
+        Lance lexical adapter (cell C: Lance FTS over the ``sqlite_vec``
+        engine) reads the resolved path and table name from here — the
+        same surface
+        :class:`~mem_core.vector.lancedb_index.LanceDBIndex` exposes
+        (plan 2026-12-21 §M4).  ``store="sqlite"`` keeps no Lance table:
+        the config matrix rejects Lance lexical there at load, and this
+        property is the defense-in-depth refusal.
+        """
+        self._require_lance_side()
+        assert self._lance is not None  # mypy narrowing; guarded above
+        return self._lance.index_path
+
+    @property
+    def table_name(self) -> str:
+        """The composed Lance side's table name (cell C's table source)."""
+        self._require_lance_side()
+        assert self._lance is not None  # mypy narrowing; guarded above
+        return self._lance.table_name
+
+    def add_overwrite_hook(self, hook: Callable[[Any], None]) -> None:
+        """Register a hook on the composed Lance side's overwrite hooks.
+
+        Cell C registers the Lance lexical adapter's FTS-index recreate
+        hook here (plan 2026-12-21 §3.4/§M4); the hook fires when the
+        composed Lance side overwrites the table.
+        """
+        self._require_lance_side()
+        assert self._lance is not None  # mypy narrowing; guarded above
+        self._lance.add_overwrite_hook(hook)
+
+    def _require_lance_side(self) -> None:
+        """Typed refusal for cells that keep no Lance table.
+
+        Reachable only from hand-built configs that bypass the pydantic
+        matrix validator: the factory refuses ``store='sqlite'`` with the
+        Lance engine at build, and config load refuses Lance lexical
+        against ``store='sqlite'`` at load.
+        """
+        if self._lance is None:
+            raise VectorIndexError(
+                "a Lance table is required — under store='sqlite' the "
+                "sqlite_vec engine keeps none; select store='lance' or "
+                "the fts5 lexical backend (plan 2026-12-21 §1.3)"
+            )
 
     def synchronize(self) -> None:
         """Reconcile the vec0 table with the store of record.

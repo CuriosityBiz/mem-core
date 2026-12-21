@@ -414,19 +414,20 @@ def test_lancedb_lexical_shares_the_vector_table(
         store.close()
 
 
-def test_cell_c_lancedb_lexical_fails_with_m4_deferral(
+def test_cell_c_lancedb_lexical_over_composed_side(
     lance_installed: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cell C (store='lance' + sqlite_vec + Lance lexical) is
-    config-valid but its wiring is deferred to segment M4 (plan
-    2026-12-21 §4): build_store must fail loudly naming the deferral —
-    never silently build an FTS5 leg the config did not select.
+    """Cell C (store='lance' + sqlite_vec + Lance lexical) — wired in M4.
 
-    The config validity itself is pinned by
-    ``test_store_engine_matrix_typed_errors``; this test pins the
-    runtime failure the wiring raises until M4 lands the Lance lexical
-    path over the SqliteVecIndex-composed Lance side.
+    The Lance FTS leg reads the Lance side composed inside
+    SqliteVecIndex — the same table the vector leg writes (plan
+    2026-12-21 §M4): a memory written through the vector side is
+    immediately lexical-visible, the vector leg answers too, and the
+    FTS-index recreate hook rides the composed side's hooks.
     """
+    from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+    from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+
     _use_settings(
         tmp_path,
         monkeypatch,
@@ -434,8 +435,30 @@ def test_cell_c_lancedb_lexical_fails_with_m4_deferral(
         vector_backend="sqlite_vec",
         lexical_backend="lancedb",
     )
-    with pytest.raises(ValueError, match="deferred to segment M4"):
-        build_store(tmp_path / "cell_c.db", DIM)
+    db = tmp_path / "cell_c.db"
+    store, vec_idx, lex_idx = build_store(db, DIM)
+    try:
+        assert isinstance(vec_idx, SqliteVecIndex)
+        assert isinstance(lex_idx, LanceLexicalIndex)
+        # Same table, both legs: the lexical adapter reads the composed
+        # side's resolved table name (delegation surface, plan §M4).
+        assert lex_idx._table_name == vec_idx.table_name
+        # The FTS-index recreate hook rides the COMPOSED side's hooks.
+        assert vec_idx._lance is not None
+        assert len(vec_idx._lance._overwrite_hooks) == 1
+
+        memory = _memory("m1", "api key stored in the environment vault", 1)
+        memory_id = _seed_store(store, memory)
+        asyncio.run(vec_idx.index_memory(memory_id, memory.embedding))
+        # Both legs answer the one ingest (plan §M4 full-flow gate).
+        hits = asyncio.run(store.search_lexical("api key vault", k=5))
+        assert [h.memory_id for h in hits] == [memory_id]
+        vec_hits = asyncio.run(store.search_vectors(memory.embedding, k=5))
+        assert [h.memory_id for h in vec_hits] == [memory_id]
+    finally:
+        vec_idx.close()
+        lex_idx.close()
+        store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -477,8 +500,8 @@ def test_store_engine_matrix_typed_errors(tmp_path: Path) -> None:
       and DEFERRED (a one-time vec0 → Lance copy, plan §3.3).
     * ``store='lance'`` allows every engine pair (cells A-D): the Lance
       table maintainer exists whatever the engines.  Cell C (sqlite_vec
-      + Lance lexical) is config-valid from M1 on; its wiring lands in
-      M4 (plan §4).
+      + Lance lexical) is config-valid from M1 on; its wiring landed in
+      M4 (plan §M4).
     """
     # Cell F: Lance lexical under the all-sqlite store.
     cell_f = _write_matrix_settings(
@@ -507,7 +530,7 @@ def test_store_engine_matrix_typed_errors(tmp_path: Path) -> None:
             match=r"store='sqlite' with vector_index\.backend='lancedb'",
         ):
             load_settings(gh_path)
-    # Cell C: config-valid under store='lance' (wiring support: M4).
+    # Cell C: config-valid under store='lance' (wiring landed: M4).
     cell_c = _write_matrix_settings(
         tmp_path,
         "c",

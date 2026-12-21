@@ -330,7 +330,7 @@ class LanceDBIndex(VectorIndex):
             },
         )
 
-    def _snapshot(self) -> tuple[list[dict[str, Any]], bytes, int]:
+    def _snapshot(self) -> tuple[list[dict[str, Any]], bytes, int, bool]:
         """Read the canonical snapshot under the write guard, vectors preserved.
 
         Single-copy embeddings (plan §10): the canonical SQLite side carries
@@ -355,13 +355,20 @@ class LanceDBIndex(VectorIndex):
         it (§10.2).
 
         Returns:
-            ``(rows, fingerprint, missing_count)`` where *rows* are the
-            republish-ready records (canonical text + existing vector, or
-            ``None``) and *fingerprint* covers dim + the snapshot rows'
-            identity/scope/text.
+            ``(rows, fingerprint, missing_count, union_added)`` where
+            *rows* are the republish-ready records (canonical text +
+            existing vector, or ``None``), *fingerprint* covers dim +
+            the snapshot rows' identity/scope/text, and *union_added*
+            records whether the vec0 union fill added a vector the table
+            did not already carry (the caller must republish even when
+            the fingerprint and row count are unchanged).
         """
         digest = hashlib.sha256()
         digest.update(str(self._dim).encode())
+        # Whether the union fill below added a vector the table did not
+        # already carry (the caller republishes on it — the fingerprint
+        # does not cover vectors).
+        union_added = False
         # Vectors come from the table itself (refreshed handle), keyed by
         # memory_id — never from SQLite.
         existing: dict[str, list[float]] = {}
@@ -404,7 +411,9 @@ class LanceDBIndex(VectorIndex):
                             "(plan 2026-12-21 §3.4)."
                         )
                 for mid, _proj, _topic, vector in vec0_rows:
-                    existing.setdefault(mid, vector)
+                    if mid not in existing:
+                        existing[mid] = vector
+                        union_added = True
         result: list[dict[str, Any]] = []
         missing = 0
         rows = self._conn.execute(
@@ -445,7 +454,7 @@ class LanceDBIndex(VectorIndex):
                     "vector": vector,  # None = content-only (not vector-visible)
                 }
             )
-        return result, digest.hexdigest().encode(), missing
+        return result, digest.hexdigest().encode(), missing, union_added
 
     def _replace(self, rows: list[dict[str, Any]], *, fingerprint: bytes) -> None:
         """Atomically publish a complete derived snapshot, including empty state."""
@@ -579,13 +588,22 @@ class LanceDBIndex(VectorIndex):
                     "Stored embedding dimensions differ from the selected provider. "
                     "Select the original provider or complete mem-core re-embed first."
                 )
-        rows, fingerprint, missing = self._snapshot()
+        rows, fingerprint, missing, union_added = self._snapshot()
         self._last_data_version = current_data_version
         metadata = self._table.schema.metadata if self._table is not None else {}
         if (
             self._table is None
             or (metadata or {}).get(_FINGERPRINT_KEY) != fingerprint
             or self._table.count_rows() != len(rows)
+            # The fingerprint covers identity/scope/text — NOT vectors.
+            # A union fill that gives a previously NULL (or absent) id
+            # its real vector changes no fingerprint and no row count,
+            # yet the table MUST be republished: without this clause the
+            # computed vector is dropped — Lance keeps the NULL row and
+            # the vec0 re-derive then drops the id from BOTH stores
+            # (round-3 reviewer yellow, plan 2026-12-21 §3.4: a config
+            # switch never deletes a vector).
+            or union_added
         ):
             self._replace(rows, fingerprint=fingerprint)
         self._last_fingerprint = fingerprint

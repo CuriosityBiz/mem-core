@@ -7,14 +7,15 @@ are identical across the engine choices:
 * cell A — ``store=lance`` + ``sqlite_vec`` + ``fts5`` (needs extra:
   the vec0 mirror derives from the Lance table, plan §10.3);
 * cell B — ``store=lance`` + ``lancedb`` + ``lancedb`` (needs extra);
+* cell C — ``store=lance`` + ``sqlite_vec`` + ``lancedb`` (needs extra;
+  the Lance FTS leg reads the Lance side composed inside SqliteVecIndex,
+  wired in M4, plan §M4);
 * cell D — ``store=lance`` + ``lancedb`` + ``fts5`` (needs extra);
 * cell E — ``store=sqlite`` + ``sqlite_vec`` + ``fts5`` (the shipped
   all-sqlite default — needs NO extra).
 
-Cell C (``store=lance`` + ``sqlite_vec`` + ``lancedb``) is config-valid
-from M1 on but its wiring lands in M4 (plan §4), so it is not a shipped
-cell yet.  Cells F/G/H are rejected by the config matrix (typed errors,
-pinned in tests/mem_core/test_wiring.py).
+Cells F/G/H are rejected by the config matrix (typed errors, pinned in
+tests/mem_core/test_wiring.py).
 
 The parity surface is the VECTOR leg: with flat exact search on every
 engine, the ranked ``memory_id`` list must be identical across cells
@@ -23,7 +24,7 @@ The LEXICAL legs are not compared across engines — FTS5 and Lance
 native FTS tokenize differently; each cell's lexical leg is asserted to
 answer, not to match.
 
-Gating: cells A/B/D need the ``lancedb`` extra (skip locally without
+Gating: cells A/B/C/D need the ``lancedb`` extra (skip locally without
 it, hard-fail under ``MEM_CORE_REQUIRE_LANCEDB=1`` — the
 ``test_backend_parity`` pattern).  Cell E never needs the extra and its
 standalone test runs on both CI legs.
@@ -42,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlite_vec  # type: ignore[import-untyped]
 
 from mem_core import config
 from mem_core.config import load_settings
@@ -75,6 +77,7 @@ class Cell:
 CELLS: tuple[Cell, ...] = (
     Cell("A", "lance", "sqlite_vec", "fts5", True),
     Cell("B", "lance", "lancedb", "lancedb", True),
+    Cell("C", "lance", "sqlite_vec", "lancedb", True),
     Cell("D", "lance", "lancedb", "fts5", True),
     Cell("E", "sqlite", "sqlite_vec", "fts5", False),
 )
@@ -205,7 +208,7 @@ def test_shipped_cells_answer_identically(
 ) -> None:
     """Vector search results are identical across the shipped cells.
 
-    Same corpus, same queries, four cells (A/B/D on the Lance store,
+    Same corpus, same queries, five cells (A/B/C/D on the Lance store,
     E on the all-sqlite store): the ranked ``memory_id`` list must
     match everywhere — the store and engine axes do not change what a
     search returns (plan 2026-12-21 §3.5).
@@ -690,3 +693,80 @@ def test_switch_union_stale_dim_vec0_does_not_block_self_heal(
         lex2.close()
         vec2.close()
         store2.close()
+
+
+def test_union_fill_triggers_replace_for_null_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-3 reviewer yellow, pinned: the replace must fire on a union
+    fill even when fingerprint and row count are unchanged.
+
+    Scenario — no memory-row change anywhere: a canonical memory is
+    appended WITHOUT its vector (the crash gap), so the Lance table
+    carries a content-only NULL row; vec0 later gains the real vector
+    (a direct vec0 write — the mirror-side arrival); the next startup's
+    union fill computes the vector, but the fingerprint (identity/
+    scope/text — NOT vectors) and the row count are unchanged, so the
+    old replace condition dropped it: Lance kept the NULL row and the
+    vec0 re-derive then dropped the id from BOTH stores.  With the fix
+    the Lance row becomes real and the mirror keeps the id.
+    """
+    from mem_core.vector.lancedb_index import iter_lance_vectors
+    from mem_core.vector.sqlite_vec_index import SqliteVecIndex, iter_vec0_vectors
+
+    _require_lance()
+    db = "union-null.db"
+    m0_id, m0_project, m0_unit = _corpus()[0]
+    topic = "t1" if m0_project == "p1" else "t2"
+
+    # Phase A: one canonical memory WITHOUT its vector (the crash gap) —
+    # the Lance table publishes a content-only NULL row.
+    store, vec_idx, lex_idx = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        _seed_topics(store)
+        asyncio.run(
+            store.append(
+                Memory(
+                    memory_id=m0_id,
+                    project=m0_project,
+                    topic_id=topic,
+                    content=f"content {m0_id}",
+                    embedding=m0_unit,
+                    idempotency_key=f"idem-{m0_id}",
+                    embedding_model_id="fake-0",
+                )
+            )
+        )
+        vec_idx.synchronize()
+        # NULL rows are not vector-visible.
+        assert iter_lance_vectors(tmp_path / db)[1] == []
+    finally:
+        lex_idx.close()
+        vec_idx.close()
+        store.close()
+
+    # vec0 gains the real vector with NO memory-row change; the next
+    # startup's union fill must make the Lance row real.
+    vec2 = SqliteVecIndex(str(tmp_path / db), dim=DIM, store="lance")
+    try:
+        vec2.synchronize()  # settle the mirror (empty)
+        blob = sqlite_vec.serialize_float32(m0_unit)
+        vec2._conn.execute(
+            "INSERT OR REPLACE INTO memories_vec "
+            "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
+            (m0_id, blob, m0_project, topic),
+        )
+        vec2._conn.commit()
+
+        vec2.synchronize()  # the union-fill startup
+        _, lance_after = iter_lance_vectors(tmp_path / db)
+        assert [r[0] for r in lance_after] == [m0_id]
+        # The mirror keeps the id — the old condition dropped it from
+        # BOTH stores; the widened float32 vectors are bit-equal.
+        _, vec0_after = iter_vec0_vectors(tmp_path / db)
+        assert {r[0]: r[3] for r in lance_after} == {r[0]: r[3] for r in vec0_after}
+        assert [r[0] for r in vec0_after] == [m0_id]
+    finally:
+        vec2.close()
