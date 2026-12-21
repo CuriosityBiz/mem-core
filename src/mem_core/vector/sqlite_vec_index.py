@@ -247,11 +247,12 @@ class SqliteVecIndex(VectorIndex):
                 lancedb_path=lancedb_path,
                 table_name=table_name,
                 # The vec0 → Lance publish source (plan 2026-12-21
-                # §3.3/§3.4): when the Lance table is missing or empty
-                # and this database's vectors live in vec0, the Lance
-                # side seeds from vec0 instead of NULLing the vectors —
-                # the first startup after a sqlite → lance store switch,
-                # and lost-table recovery.
+                # §3.3/§3.4): rows the Lance table does not carry yet
+                # are published from vec0 on switch — copy-first; a
+                # config switch never deletes a vector (the first
+                # startup after a sqlite → lance switch, an ingest taken
+                # on the vec0 store, and lost-table recovery all carry
+                # the stored vectors; re-embed only for dim changes).
                 vec0_db_path=path_str,
                 synchronize=False,
                 compact_fragments=compact_fragments,
@@ -917,10 +918,11 @@ def iter_vec0_vectors(
     :func:`~mem_core.vector.lancedb_index.iter_lance_vectors`, returning
     the SAME tuple shape.  Under ``store="sqlite"`` the vec0
     ``memories_vec`` table IS the store of record; this reader lets the
-    Lance side PUBLISH from a vec0 store — the first startup after a
-    ``sqlite`` → ``lance`` store switch (plan 2026-12-21 §3.4: copy
-    first, then switch authority) and lost-table recovery.  No model
-    call: the vectors already exist.
+    Lance side PUBLISH from a vec0 store — copy-first: rows not yet
+    known to the target store are published from the source on switch
+    (plan 2026-12-21 §3.4 — a config switch never deletes a vector;
+    re-embed only for dim changes).  No model call: the vectors already
+    exist.
 
     Opens a private connection (the vec0 extension loads on it; a WAL
     reader never blocks the guarded writer) and widens the stored

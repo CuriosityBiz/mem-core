@@ -36,6 +36,7 @@ import importlib.util
 import math
 import os
 import random
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -288,37 +289,62 @@ def _build_store_for(
     return build_store(tmp_path / db_name, DIM)
 
 
-def _seed_corpus(store: RelationalStore, vec_idx: Any) -> None:
-    """Seed the deterministic corpus: canonical rows + their vectors."""
+def _append_and_index(
+    store: RelationalStore,
+    vec_idx: Any,
+    memory_id: str,
+    project: str,
+    unit: list[float],
+) -> None:
+    """Canonical append + vector index for one memory."""
+    memory = Memory(
+        memory_id=memory_id,
+        project=project,
+        topic_id="t1" if project == "p1" else "t2",
+        content=f"content {memory_id}",
+        embedding=unit,
+        idempotency_key=f"idem-{memory_id}",
+        embedding_model_id="fake-0",
+    )
+    asyncio.run(store.append(memory))
+    asyncio.run(
+        vec_idx.index_memory(memory_id, unit, project=project, topic_id=memory.topic_id)
+    )
+
+
+def _seed_topics(store: RelationalStore) -> None:
+    """Create the corpus's two topics (FK anchors for memories)."""
     asyncio.run(store.upsert_topic("t1", "p1", "Project one"))
     asyncio.run(store.upsert_topic("t2", "p2", "Project two"))
+
+
+def _seed_corpus(store: RelationalStore, vec_idx: Any) -> None:
+    """Seed the deterministic corpus: canonical rows + their vectors."""
+    _seed_topics(store)
     for memory_id, project, unit in _corpus():
-        memory = Memory(
-            memory_id=memory_id,
-            project=project,
-            topic_id="t1" if project == "p1" else "t2",
-            content=f"content {memory_id}",
-            embedding=unit,
-            idempotency_key=f"idem-{memory_id}",
-            embedding_model_id="fake-0",
-        )
-        asyncio.run(store.append(memory))
-        asyncio.run(
-            vec_idx.index_memory(
-                memory_id, unit, project=project, topic_id=memory.topic_id
-            )
-        )
+        _append_and_index(store, vec_idx, memory_id, project, unit)
+
+
+def _extra_vector(seed: int) -> list[float]:
+    """Deterministic unit vector outside the shared corpus."""
+    rng = random.Random(seed)
+    vec = [rng.gauss(0, 1) for _ in range(DIM)]
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [v / norm for v in vec] if norm else [0.0] * DIM
 
 
 def test_switch_e_to_a_builds_lance_from_vec0(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """§3.4 sqlite→lance: the first startup under store='lance' builds
-    the Lance table from the vec0 rows — copy first, then switch
-    authority — with NO model call (the vectors already exist), and
-    idempotently (a second startup reconciles normally).  The A→E
-    return leg ships with M2: vec0 already holds the mirror, nothing is
-    copied — asserted here as the round-trip's last phase (§3.5 A↔E).
+    """§3.4 store switches in both directions: copy-first; rows not yet
+    known to the target store are published from the source on switch
+    (a switch never deletes a vector; re-embed only for dim changes),
+    with NO model call (the vectors already exist), and idempotently
+    (a second startup reconciles normally).  The E→A publish, the A→E
+    return (vec0 already holds the mirror — nothing copied), a
+    post-switch ingest on each store, and the union-fill switch back
+    after an ingest taken on the vec0 store are all asserted here
+    (§3.5 A↔E).
     """
     from mem_core.embedding.fake_provider import FakeEmbedder
     from mem_core.vector.lancedb_index import iter_lance_vectors
@@ -373,6 +399,18 @@ def test_switch_e_to_a_builds_lance_from_vec0(
         vec2.synchronize()
         _, lance_rows2 = iter_lance_vectors(tmp_path / db)
         assert {r[0]: r[3] for r in lance_rows2} == {r[0]: r[3] for r in lance_rows}
+        # 🟡 Post-switch ingest under the no-model-call patch: indexing
+        # while the database runs on the Lance store needs no model call
+        # either (the vector is given) and lands in BOTH stores — and
+        # survives the next reconcile as a canonical row.
+        ingest_vec = _extra_vector(99)
+        _append_and_index(store2, vec2, "m-ingest", "p1", ingest_vec)
+        vec2.synchronize()
+        _, lance_rows3 = iter_lance_vectors(tmp_path / db)
+        assert "m-ingest" in {r[0] for r in lance_rows3}
+        assert "m-ingest" in asyncio.run(vec2.vector_ids())
+        ingest_hits = asyncio.run(vec2.search(ingest_vec, k=3))
+        assert ingest_hits[0].memory_id == "m-ingest"
     finally:
         lex2.close()
         vec2.close()
@@ -380,17 +418,46 @@ def test_switch_e_to_a_builds_lance_from_vec0(
 
     # Phase 3 — the A→E return leg: vec0 already holds the mirror;
     # nothing is copied, the Lance directory stays a derived cache.
+    # Then ingest a NEW memory on the vec0 store: its vector will exist
+    # in vec0 but NOT in the Lance table when the next switch runs.
     store3, vec3, lex3 = _build_store_for(
         tmp_path, monkeypatch, store="sqlite", db_name=db
     )
     try:
-        assert asyncio.run(vec3.vector_ids()) == pre_ids
+        assert asyncio.run(vec3.vector_ids()) == pre_ids | {"m-ingest"}
         hits3 = [h.memory_id for h in asyncio.run(vec3.search(query, k=3))]
         assert hits3 == pre_hits
+        m6_vec = _extra_vector(123)
+        _append_and_index(store3, vec3, "m6", "p1", m6_vec)
     finally:
         lex3.close()
         vec3.close()
         store3.close()
+
+    # Phase 4 — the switch back under store='lance': the UNION fill
+    # publishes m6 (in vec0, not yet in the table) — the old
+    # empty-table-only guard lost such vectors from BOTH stores; the
+    # switch now never deletes one (plan 2026-12-21 §3.4).
+    store4, vec4, lex4 = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        _, vec0_rows4 = iter_vec0_vectors(tmp_path / db)
+        _, lance_rows4 = iter_lance_vectors(tmp_path / db)
+        assert {r[0] for r in lance_rows4} == pre_ids | {"m-ingest", "m6"}
+        vec0_by_id = {r[0]: r[3] for r in vec0_rows4}
+        assert {r[0]: r[3] for r in lance_rows4} == vec0_by_id
+        m6_hits = [h.memory_id for h in asyncio.run(vec4.search(m6_vec, k=3))]
+        assert m6_hits[0] == "m6"
+        hits4 = [h.memory_id for h in asyncio.run(vec4.search(query, k=3))]
+        assert hits4 == pre_hits
+        vec4.synchronize()  # idempotent: nothing re-published, nothing lost
+        _, lance_rows5 = iter_lance_vectors(tmp_path / db)
+        assert {r[0]: r[3] for r in lance_rows5} == {r[0]: r[3] for r in lance_rows4}
+    finally:
+        lex4.close()
+        vec4.close()
+        store4.close()
     assert (tmp_path / f"{db}.lancedb").exists()
 
 
@@ -427,3 +494,199 @@ def test_switch_e_to_a_dim_mismatch_refuses_typed(
         assert asyncio.run(vec3.vector_ids()) == {"m1"}
     finally:
         vec3.close()
+
+
+def test_switch_union_fills_ids_missing_from_lance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewer FAIL scenario, pinned: a 5-row Lance store spends a
+    phase on the vec0 store, the sixth memory is ingested THERE, and
+    the switch back to store='lance' must publish it.  The vector was
+    in vec0 but NOT in the table; the old empty-table-only guard
+    published it NULL and the re-derive then dropped it from BOTH
+    stores.  A config switch never deletes a vector
+    (plan 2026-12-21 §3.4).
+    """
+    from mem_core.vector.lancedb_index import iter_lance_vectors
+    from mem_core.vector.sqlite_vec_index import iter_vec0_vectors
+
+    _require_lance()
+    db = "union-fill.db"
+    corpus = _corpus()
+
+    # Phase A: five rows on the Lance store.
+    store, vec_idx, lex_idx = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        _seed_topics(store)
+        for memory_id, project, unit in corpus[:5]:
+            _append_and_index(store, vec_idx, memory_id, project, unit)
+    finally:
+        lex_idx.close()
+        vec_idx.close()
+        store.close()
+
+    # Phase E: the sixth memory is ingested on the vec0 store.
+    store2, vec2, lex2 = _build_store_for(
+        tmp_path, monkeypatch, store="sqlite", db_name=db
+    )
+    try:
+        _append_and_index(store2, vec2, *corpus[5])
+    finally:
+        lex2.close()
+        vec2.close()
+        store2.close()
+
+    # Phase A': the switch back — m5 must be in the table with the real
+    # vec0 vector, and every id must survive.
+    store3, vec3, lex3 = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        _, vec0_rows = iter_vec0_vectors(tmp_path / db)
+        _, lance_rows = iter_lance_vectors(tmp_path / db)
+        assert {r[0] for r in lance_rows} == {r[0] for r in vec0_rows}
+        assert {r[0]: r[3] for r in lance_rows} == {r[0]: r[3] for r in vec0_rows}
+        assert len(lance_rows) == 6
+    finally:
+        lex3.close()
+        vec3.close()
+        store3.close()
+
+
+def test_switch_union_never_overwrites_lance_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The union fills MISSING ids only: a vec0 row that diverges from
+    the table for an id the table already carries must NOT replace the
+    Lance vector (the table's own vectors stay authoritative), and the
+    vec0 mirror then follows the source of record — the divergence
+    heals on the same startup.
+    """
+    import sqlite_vec
+
+    from mem_core.vector.lancedb_index import iter_lance_vectors
+    from mem_core.vector.sqlite_vec_index import iter_vec0_vectors
+
+    _require_lance()
+    db = "union-nooverwrite.db"
+    corpus = _corpus()
+    m0_id, m0_project, m0_unit = corpus[0]
+    m1_id, m1_project, m1_unit = corpus[1]
+
+    # Phase A: two rows on the Lance store.
+    store, vec_idx, lex_idx = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        _seed_topics(store)
+        _append_and_index(store, vec_idx, m0_id, m0_project, m0_unit)
+        _append_and_index(store, vec_idx, m1_id, m1_project, m1_unit)
+        _, lance_before = iter_lance_vectors(tmp_path / db)
+        lance_m0 = next(r[3] for r in lance_before if r[0] == m0_id)
+    finally:
+        lex_idx.close()
+        vec_idx.close()
+        store.close()
+
+    # Phase E: diverge m0's vec0 row with a different vector — the
+    # table keeps the authoritative one.
+    store2, vec2, lex2 = _build_store_for(
+        tmp_path, monkeypatch, store="sqlite", db_name=db
+    )
+    try:
+        diverged = _extra_vector(555)
+        blob = sqlite_vec.serialize_float32(diverged)
+        vec2._conn.execute("DELETE FROM memories_vec WHERE memory_id = ?", (m0_id,))
+        vec2._conn.execute(
+            "INSERT OR REPLACE INTO memories_vec "
+            "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
+            (m0_id, blob, m0_project, "t1"),
+        )
+        vec2._conn.commit()
+    finally:
+        lex2.close()
+        vec2.close()
+        store2.close()
+
+    # Phase A': the switch back — Lance keeps its vector; vec0 follows
+    # the source of record (the divergence heals).
+    store3, vec3, lex3 = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        _, lance_after = iter_lance_vectors(tmp_path / db)
+        lance_m0_after = next(r[3] for r in lance_after if r[0] == m0_id)
+        assert lance_m0_after == lance_m0  # NOT the diverged vector
+        _, vec0_after = iter_vec0_vectors(tmp_path / db)
+        vec0_m0 = next(r[3] for r in vec0_after if r[0] == m0_id)
+        assert vec0_m0 == lance_m0  # the mirror healed
+    finally:
+        lex3.close()
+        vec3.close()
+        store3.close()
+
+
+def test_switch_union_stale_dim_vec0_does_not_block_self_heal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mixed-width refusal guards PUBLISHING: a stale vec0 at a
+    different width whose ids the table already carries publishes
+    nothing, so the refusal must not fire — the reconcile then
+    re-derives vec0 at the configured width on the same startup.
+    """
+    import sqlite_vec
+
+    from mem_core.vector.sqlite_vec_index import _load_vec0
+
+    _require_lance()
+    db = "stale-dim.db"
+    corpus = _corpus()
+
+    # Phase A: two rows on the Lance store.
+    store, vec_idx, lex_idx = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        _seed_topics(store)
+        for memory_id, project, unit in corpus[:2]:
+            _append_and_index(store, vec_idx, memory_id, project, unit)
+    finally:
+        lex_idx.close()
+        vec_idx.close()
+        store.close()
+
+    # Degrade vec0 to a different declared width, same ids.
+    stale_dim = DIM + 8
+    conn = sqlite3.connect(str(tmp_path / db))
+    _load_vec0(conn)
+    conn.execute("DROP TABLE memories_vec")
+    conn.execute(
+        "CREATE VIRTUAL TABLE memories_vec USING vec0 ("
+        f"memory_id TEXT PRIMARY KEY, embedding float[{stale_dim}], "
+        "project TEXT, topic_id TEXT)"
+    )
+    wide = [0.0] * stale_dim
+    wide[0] = 1.0
+    wide_blob = sqlite_vec.serialize_float32(wide)
+    for memory_id, project, _unit in corpus[:2]:
+        conn.execute(
+            "INSERT OR REPLACE INTO memories_vec "
+            "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
+            (memory_id, wide_blob, project, "t1"),
+        )
+    conn.commit()
+    conn.close()
+
+    # Phase A': the switch must NOT refuse — vec0 re-derives at DIM.
+    store2, vec2, lex2 = _build_store_for(
+        tmp_path, monkeypatch, store="lance", db_name=db
+    )
+    try:
+        assert vec2._vec0_declared_dim() == DIM
+        assert asyncio.run(vec2.vector_ids()) == {r[0] for r in corpus[:2]}
+    finally:
+        lex2.close()
+        vec2.close()
+        store2.close()

@@ -56,9 +56,10 @@ jobs:
       # and turns the skip contract into hard failures
       # (MEM_CORE_REQUIRE_LANCEDB=1); every Lance test pins
       # vector_index.store='lance' through its OWN instance settings —
-      # there is no ambient DYNACONF store override, because the bundled
-      # default stays the all-sqlite cell on BOTH legs (the default-cell
-      # tests assert store='sqlite' with the DYNACONF env cleared).
+      # there is no ambient DYNACONF store override: the lancedb leg also
+      # runs the default-store tests, and the bundled default stays the
+      # all-sqlite cell on BOTH legs (the default-cell tests assert
+      # store='sqlite' with the DYNACONF env cleared).
       # Per-leg coverage floor, keyed on the store x engine matrix
       # (vector_index.store, plan 2026-12-21 §2.2).  The sqlite_vec leg
       # runs the shipped ALL-SQLITE default (store="sqlite"): vec0 is the
