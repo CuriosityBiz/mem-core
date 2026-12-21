@@ -57,22 +57,30 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 - **stdlib `sqlite3`** — the default spine: WAL, FTS5, `busy_timeout`, loadable extensions (sqlite-vec), custom functions for score fusion. Memories, topics, strands, tunnels, trajectories live in one SQLite file per the data model — everything but the stored vectors, which live only in the derived Lance table (single-copy embeddings, plan §10). Keep transactions short per AGENT.md; the stdlib driver is synchronous — if async is ever needed at the server tier, that is a server-profile adapter concern, not a core one.
 - **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the **default** `VectorIndex` (owner decision 2026-12-20, plan §11 — the L5 Lance default was reverted at the engine layer). Its vec0 mirror is derived from the shared Lance table (`iter_lance_vectors`), so the `lancedb` extra is required under this choice too. Caveat: 0.1.10 is still **alpha** (0.1.10a4). The old exact-scan fallback adapter is **retired** (plan §10.3): its SQL-side scorer read the dropped `memories.embedding` blobs; Lance flat search is the bit-identity reference and the derived vec0 mirror takes the exact-scan role.
-- **lancedb 0.42.1** — the **opt-in** engine for both retrieval legs over the embedded Lance format (vector kNN + native FTS on one table); the default engines are sqlite-vec + FTS5 (plan §11). The `lancedb` extra is still required under every install (single-copy, plan §10): install with `uv sync --frozen --extra lancedb` or `pip install 'mem-core[lancedb]'`; a missing extra fails with the explicit `mem-core[lancedb]` error under either engine choice. This pin adds no server requirement. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; MemCore tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
+- **lancedb 0.42.1** — the **opt-in** engine for the Lance store (vector kNN + native FTS on one table); the default engines are sqlite-vec + FTS5 (plan §11). The `lancedb` extra is required on the `store: lance` path (single-copy, plan §10); the all-sqlite default (`store: sqlite`) needs no extra (plan 2026-12-21 §3.2): install with `uv sync --frozen --extra lancedb` or `pip install 'mem-core[lancedb]'`; a missing extra fails with the explicit `mem-core[lancedb]` error on the Lance path. This pin adds no server requirement. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; MemCore tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
 - **Qdrant / pgvector** (server tier, via their official Python clients) — the HA vector tier.
 - **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](archive/vector-backend-comparison.md).
 - ~~**tantivy 0.26.2**~~ — removed 2026-12-20 (plan §8 Q5): LanceDB 0.42.1's full-text index is Lance-native and `use_tantivy=True` raises, so the Python side has no Tantivy swap-in; the lexical leg is FTS5 by default with Lance native FTS as the opt-in (plan §11).
 
 ### Select and maintain the vector backend
 
-Instance YAML selects `vector_index.backend: sqlite_vec` (default) or
-`vector_index.backend: lancedb` (opt-in; pairs with
-`lexical_index.backend: lancedb` — Lance lexical requires Lance vector).
+Instance YAML selects the vector **store** (`vector_index.store: sqlite`
+(default) or `lance`) and the **engines** (`vector_index.backend:
+sqlite_vec` (default) or `lancedb` (opt-in); `lexical_index.backend:
+fts5` (default) or `lancedb`) independently — engines and store are
+separate axes (plan 2026-12-21 §2.1), and the all-sqlite default
+(`store: sqlite` + `sqlite_vec` + `fts5`) needs no `lancedb` extra.
+Invalid pairs are rejected at config load with typed errors: the Lance
+store requires the extra, and Lance lexical requires a Lance table
+(`store: lance` or `vector_index.backend: lancedb` — engines and store
+stay independent; typed errors govern invalid pairs).
 `vector_index.lancedb_path: ""`
 derives `<SQLite database path>.lancedb`; `vector_index.lancedb_table` defaults
 to `memories`. The factory in `vector/factory.py` reads this configuration at
 construction. `load_settings(path)` accepts a complete instance YAML file;
 CLI/MCP processes also support the existing dynaconf environment merge,
-including the opt-in pair
+including the full Lance cell
+`DYNACONF_VECTOR_INDEX__STORE=lance` +
 `DYNACONF_VECTOR_INDEX__BACKEND=lancedb` +
 `DYNACONF_LEXICAL_INDEX__BACKEND=lancedb`. Backend selection does not
 require editing application code. A missing dependency or unknown backend fails

@@ -113,7 +113,7 @@ L1–L7, all merged on `lancedb-move`:
 |---|---|
 | L1 | Flat-default parity (Lance flat ≡ exact battery); ANN config — `ivf_pq` a quality-gated opt-in, off by default |
 | L2 | Native FTS lexical leg on the shared table; FTS5↔Lance top-k overlap Jaccard@5 **0.958** with the plan §3.2 config (folding on) |
-| L3 | Wiring — `lexical_index.backend`; Lance lexical requires Lance vector, validated at config load |
+| L3 | Wiring — `lexical_index.backend`; Lance lexical requires Lance vector, validated at config load *(superseded by the store x engine matrix, plan 2026-12-21 §1.3: Lance lexical requires a Lance TABLE — `store='lance'` or vector backend `lancedb`; engines and store stay independent, typed errors govern invalid pairs)* |
 | L4 | Evidence gate (`eval/RESULTS.md`): Lance-flat ≡ sqlite-vec **68/68** top-3; hybrid **0.5792 / 0.6120** vs **0.5738 / 0.6284** — both diffs inside the paired CI; reconcile ≈150–160 ms per cycle at ~5k rows |
 | L5 | Default flip — both legs Lance; sqlite-vec + FTS5 selectable as rollback *(superseded by L7: the flip was reverted; the sqlite engines are the permanent default engines)* |
 | L5b | Single-copy embeddings (plan §10): vectors live only in Lance; fragment policy — `optimize()` past 100 fragments |

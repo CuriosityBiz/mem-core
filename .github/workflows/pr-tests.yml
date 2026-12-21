@@ -52,13 +52,15 @@ jobs:
         vector_backend: [sqlite_vec, lancedb]
     env:
       MEM_CORE_REQUIRE_LANCEDB: ${{ matrix.vector_backend == 'lancedb' && '1' || '0' }}
-      # Per-leg coverage floor.  Single-copy embeddings (plan §10, L5b) mean
-      # the default sqlite_vec engine derives its vectors from the Lance
-      # table, so on the no-extra sqlite_vec leg the Lance side cannot be
-      # built at all (VectorBackendUnavailableError by design, plan §10.3):
-      # the Lance modules — the largest, fully-tested code — are unreachable
-      # on that leg and their lines must not count against the floor.
-      # The lancedb leg runs everything and keeps the full gate.
+      # Per-leg coverage floor, keyed on the store x engine matrix
+      # (vector_index.store, plan 2026-12-21 §2.2).  The sqlite_vec leg
+      # runs the shipped ALL-SQLITE default (store="sqlite"): vec0 is the
+      # store of record and the lancedb extra is absent by design, so the
+      # Lance modules — the largest, fully-tested code — are unreachable
+      # on that leg and their lines must not count against the floor (69).
+      # The lancedb leg runs the single-copy Lance store (store="lance",
+      # plan 2026-12-19 §10, L5b) with everything reachable and keeps the
+      # full gate (80).
       COVERAGE_FAIL_UNDER: ${{ matrix.vector_backend == 'lancedb' && '80' || '69' }}
     steps:
       - uses: actions/checkout@v4

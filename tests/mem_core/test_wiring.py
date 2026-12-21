@@ -414,6 +414,30 @@ def test_lancedb_lexical_shares_the_vector_table(
         store.close()
 
 
+def test_cell_c_lancedb_lexical_fails_with_m4_deferral(
+    lance_installed: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cell C (store='lance' + sqlite_vec + Lance lexical) is
+    config-valid but its wiring is deferred to segment M4 (plan
+    2026-12-21 §4): build_store must fail loudly naming the deferral —
+    never silently build an FTS5 leg the config did not select.
+
+    The config validity itself is pinned by
+    ``test_store_engine_matrix_typed_errors``; this test pins the
+    runtime failure the wiring raises until M4 lands the Lance lexical
+    path over the SqliteVecIndex-composed Lance side.
+    """
+    _use_settings(
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        vector_backend="sqlite_vec",
+        lexical_backend="lancedb",
+    )
+    with pytest.raises(ValueError, match="deferred to segment M4"):
+        build_store(tmp_path / "cell_c.db", DIM)
+
+
 # ---------------------------------------------------------------------------
 # (c) Config validation — typed errors + DYNACONF override
 # ---------------------------------------------------------------------------

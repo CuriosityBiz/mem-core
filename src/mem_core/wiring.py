@@ -47,10 +47,10 @@ def build_store(
     ``search_vectors``/``search_lexical`` delegate correctly.
 
     The lexical adapter follows ``lexical_index.backend`` (plan
-    2026-12-19, L3/L5; default restored 2026-12-20, plan §11): the
-    shipped default ``"fts5"`` constructs the SQLite FTS5 adapter; the
-    opt-in ``"lancedb"`` reuses the SAME Lance table the vector adapter
-    opened (see :func:`_build_lexical_index`).
+    2026-12-21 matrix): the shipped default ``"fts5"`` constructs the
+    SQLite FTS5 adapter — engine- and store-independent; the opt-in
+    ``"lancedb"`` builds the native-FTS adapter over a Lance table
+    (see :func:`_build_lexical_index`).
 
     Args:
         db_path: Path to the SQLite database file.
@@ -81,26 +81,34 @@ def _build_lexical_index(
     path_str: str,
     vec_idx: SqliteVecIndex | LanceDBIndex,
 ) -> FTS5Index | LanceLexicalIndex:
-    """Build the configured lexical adapter (plan 2026-12-19, L3/L5).
+    """Build the configured lexical adapter (plan 2026-12-21 matrix).
 
     ``lexical_index.backend`` selects the engine.  The shipped default
-    ``"fts5"`` (plan §11) constructs ``FTS5Index(path_str)`` — exactly
-    what :func:`build_store` built before the key existed (zero drift:
-    same objects, same kwargs, same laziness).  The opt-in ``"lancedb"``
-    (plan §5 L5) builds the native-FTS adapter over the SAME Lance table
-    the vector adapter opened — one table holds both legs (plan §1.1) —
-    reading the resolved index path and table name from the constructed
-    vector adapter, and registers the FTS-index recreate hook so an
-    overwrite republish rebuilds it (plan §3.4).
+    ``"fts5"`` constructs ``FTS5Index(path_str)`` — engine- and
+    store-independent: FTS5 serves every cell (plan 2026-12-21 §1.3).
+    The opt-in ``"lancedb"`` builds the native-FTS adapter over a Lance
+    TABLE — the rule is "Lance lexical requires a Lance table", not
+    "requires the Lance engine": ``vector_index.store='lance'`` keeps a
+    table maintainer whatever the vector engine (plan §2.2).  The
+    adapter reads the resolved index path and table name from the
+    vector side and registers the FTS-index recreate hook so an
+    overwrite republish rebuilds it (plan §3.4).  Invalid store/lexical
+    pairs are rejected at config load with typed errors
+    (:class:`~mem_core.config.Settings`).
 
-    Lance lexical requires Lance vector; the cross-check lives in
-    :class:`~mem_core.config.Settings` (typed config error), so the
-    vector adapter reaching this point with the lexical backend set to
-    ``"lancedb"`` is always a LanceDBIndex.
+    Cell C (``store='lance'`` + ``vector_index.backend='sqlite_vec'`` +
+    Lance lexical) is config-valid, but its wiring — Lance lexical over
+    the Lance side composed inside
+    :class:`~mem_core.vector.sqlite_vec_index.SqliteVecIndex` — lands in
+    segment M4 (plan §4).  Until then that combination fails loudly
+    below instead of silently building an FTS5 leg the config did not
+    select.
 
     Raises:
         LexicalBackendUnavailableError: Lance lexical selected but the
             optional ``lancedb`` extra is missing (raised by the adapter).
+        ValueError: cell C (deferred to M4) — Lance lexical over the
+            ``sqlite_vec`` engine is not wired yet.
     """
     if get_settings().lexical_index.backend != "lancedb":
         return FTS5Index(path_str)
@@ -111,9 +119,18 @@ def _build_lexical_index(
     from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
     from mem_core.vector.lancedb_index import LanceDBIndex
 
-    if not isinstance(vec_idx, LanceDBIndex):  # pragma: no cover
+    if not isinstance(vec_idx, LanceDBIndex):
+        # Cell C (store='lance' + vector backend='sqlite_vec' + Lance
+        # lexical) is config-valid — the store keeps a Lance table
+        # maintainer — but its wiring lands in segment M4 (plan
+        # 2026-12-21 §4).  Fail loudly with the deferral named instead
+        # of silently building an FTS5 leg the config did not select.
         raise ValueError(
-            "lexical_index.backend='lancedb' requires a LanceDB vector index"
+            "lexical_index.backend='lancedb' with vector_index.backend="
+            "'sqlite_vec' is deferred to segment M4 (plan 2026-12-21 "
+            "§4): Lance lexical over the SqliteVecIndex-composed Lance "
+            "table is not wired yet. Use lexical_index.backend='fts5', "
+            "or select vector_index.backend='lancedb' with store='lance'."
         )
     lex_idx = LanceLexicalIndex(vec_idx.index_path, table_name=vec_idx.table_name)
     vec_idx.add_overwrite_hook(lex_idx.on_table_overwritten)

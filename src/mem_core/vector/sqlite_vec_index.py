@@ -818,25 +818,41 @@ class SqliteVecIndex(VectorIndex):
             # copy from the existing vec0 rows instead of raising).  An
             # old-shape table (no scope columns) carries memory_id +
             # embedding only; scope values come back empty.
+            #
+            # The whole read + drop + rebuild + copy runs under ONE
+            # BEGIN IMMEDIATE — the transaction pattern synchronize
+            # uses (plan 2026-12-21 §3.5): vec0 IS the store of record
+            # here, so the DROP must never commit on its own.  A crash
+            # between the DROP and the copy rolls the table back instead
+            # of losing the store.
             columns = (
                 "memory_id, embedding, project, topic_id"
                 if self._scope_cols_available
                 else "memory_id, embedding"
             )
-            rows = self._conn.execute(f"SELECT {columns} FROM memories_vec").fetchall()
-            self._conn.execute("DROP TABLE IF EXISTS memories_vec")
-            self._ensure_schema()
-            for row in rows:
-                project = row[2] if len(row) > 2 else ""
-                topic = row[3] if len(row) > 3 else ""
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO memories_vec "
-                    "(memory_id, embedding, project, topic_id) "
-                    "VALUES (?, ?, ?, ?)",
-                    (row[0], row[1], project or "", topic or ""),
-                )
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    f"SELECT {columns} FROM memories_vec"
+                ).fetchall()
+                self._conn.execute("DROP TABLE IF EXISTS memories_vec")
+                self._ensure_schema()
+                for row in rows:
+                    project = row[2] if len(row) > 2 else ""
+                    topic = row[3] if len(row) > 3 else ""
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO memories_vec "
+                        "(memory_id, embedding, project, topic_id) "
+                        "VALUES (?, ?, ?, ?)",
+                        (row[0], row[1], project or "", topic or ""),
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            # Only after a successful commit: a rolled-back rebuild must
+            # not claim the new shape.
             self._scope_cols_available = True
-            self._conn.commit()
             return len(rows)
 
         # store="lance": repopulate from the shared Lance table (the
