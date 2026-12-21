@@ -78,7 +78,7 @@ The never-overwrite rule is enforced in one place: `write_vectors` computes the 
 
 | # | Commit | Change | New tests | Safety net |
 |---|---|---|---|---|
-| 1 | `feat(ports): add VectorStorage protocol` | `ports.py` only | `tests/mem_core/vector/test_vector_storage_port.py`: a dict-backed `FakeStorage` passes `isinstance(fake, VectorStorage)` | whole suite; `test_wiring.py` |
+| 1 | `feat(ports): add VectorStorage protocol` | `ports.py` only | `tests/mem_core/vector/test_vector_storage_port.py`: a dict-backed `FakeStorage` passes `isinstance(fake, VectorStorage)` | plus an AST scan that `ports.py` imports no `mem_core.vector` / `mem_core.storage` module (cycle guard) | whole suite; `test_wiring.py` |
 | 2 | `refactor(vector): extract Vec0Storage` | `vec0_storage.py`; `sqlite_vec_index.py` holds `self._vec0` and reads scope through `has_scope_columns()` | unit tests on a tmp db: read after write, insert-missing leaves a row untouched, width refusal, replace_all rollback on a forced failure, `has_vectors` with missing file and with a missing table | `test_sqlite_vec_index.py:463-780`, `:1039-1125`; `test_all_sqlite_acceptance.py` |
 | 3 | `refactor(vector): extract LanceStorage` | `lance_storage.py`; `lancedb_index.py` union block uses the port | same unit tests on Lance; NULL-row fill; `replace_all` refuses; orphan id skipped | `test_store_matrix.py:350-783`; `test_lancedb_recovery.py:65-392` |
 | 4 | `refactor(vector): engines use the storage port` | `_copy_lance_rows_home` body, `rebuild_for_scope` both branches (`:985-1059`), `stored_dim`, `vector_ids`, `recreate_for_dim` call the port | `vec0_has_rows` propagation (below); home copy refuses a width mismatch typed | `test_store_matrix.py:828-1023`; `test_reembed.py`; `test_storer.py` |
@@ -98,7 +98,9 @@ The never-overwrite rule is enforced in one place: `write_vectors` computes the 
 - **Scope flag semantics.** The flag means "this vec0 table has the scope columns", not "the store is new". Two copies would drift when `recreate_for_dim` resets it (`:958`). One owner: `Vec0Storage`. `_search` keeps the JOIN fallback when it is `False` (`:686-709`).
 - **Feed construction side effect.** `Vec0Storage(db)` with `create=True` creates `memories_vec` (`:226`). As a feed on a Lance-only database it must use `create=False`, or the "no vec0 table" state disappears and `test_store_matrix.py` standalone cases change meaning.
 - **Double-buffered mirrors.** Under `store="lance"` the vec0 table is a mirror. A feed must never be set on that path, or the mirror would publish back into Lance and a dropped Lance row would return. The factory sets a feed only on the lancedb engine (`factory.py:67`). Mirror derivation stays `replace_all`, never insert-missing (`:416-417` drops rows Lance does not carry).
-- **Transaction nesting.** A copy is read source (no transaction), then write target (one transaction). The Lance reconcile runs before the vec0 write (`:469-471`); keep that order in step 4.
+- **Transaction nesting.** A copy is read source (no transaction), then write target (one transaction). The Lance reconcile runs before the vec0 write (`:469-471`); keep that order in step 4. `write_vectors` is never called inside the other store's open transaction.
+- **One `:memory:` connection.** `sqlite3.connect(":memory:")` twice gives two different databases. The `SqliteVecIndex` engine searches on the connection `Vec0Storage` opened (`:212-215`, search `:644-726`); `read_vectors` opens a private connection only for file paths (`:1132-1133`). `has_vectors` on a `:memory:` store reads its own connection and never resolves a path.
+- **Store switch writes nothing when nothing is missing.** An engine change under the same store passes the same ids; `write_vectors` returns 0. Pin it with a spy `FakeStorage` (step 1 fake, `wraps` pattern) so the copy-first path cannot become a per-startup rewrite.
 - **NULL rows.** Lance content-only rows must take a vector from a feed (`lancedb_index.py:375-379` reads only non-NULL into `existing`). `LanceStorage.write_vectors` must update a matched row when its vector is NULL and never when it is non-NULL.
 
 Referee checklist:
@@ -110,3 +112,5 @@ Referee checklist:
 5. `test_store_matrix.py` passes unchanged in its assertions: E→A, A→E, B→E, E→B, round trip B-E-B (`:350-1023`).
 6. Width refusals are raised only by `write_vectors`; the two old message sites (`:570-576`, `:403-412`) are gone or delegate.
 7. Each commit is green on its own; no commit mixes a move with a behaviour change.
+8. `rg -n "INSERT (OR REPLACE |OR IGNORE )?INTO memories_vec|merge_insert\(" src/mem_core` hits only `vec0_storage.py`, `lance_storage.py`, and the engine `index_memory` upsert until step 4; after step 4 the engines hit only through the port.
+9. The in-memory engine still answers after an index (`:memory:` build, index, search, same process).
