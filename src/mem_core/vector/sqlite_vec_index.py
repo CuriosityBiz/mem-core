@@ -75,9 +75,7 @@ Usage
 from __future__ import annotations
 
 import asyncio
-import re
 import sqlite3
-import struct
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -87,39 +85,17 @@ import sqlite_vec  # type: ignore[import-untyped]
 from mem_core.ports import VectorIndex
 from mem_core.types import Hit, Scope
 from mem_core.vector.errors import VectorIndexError
+from mem_core.vector.vec0_storage import Vec0Storage, load_vec0
+
+# Kept for callers of the pre-port names (tests import the loader from
+# here); the implementations live in mem_core.vector.vec0_storage.
+_load_vec0 = load_vec0
 
 if TYPE_CHECKING:
     # Lazy at runtime (the wiring.py pattern): the Lance side is imported
     # inside the store="lance" code paths only, so this module — and the
     # all-sqlite default — loads with the lancedb extra completely absent.
     from mem_core.vector.lancedb_index import LanceDBIndex
-
-
-# ---------------------------------------------------------------------------
-# Helper: load vec0 extension
-# ---------------------------------------------------------------------------
-
-
-def _load_vec0(conn: sqlite3.Connection) -> None:
-    """Load the sqlite-vec extension into *conn*.
-
-    Enables load_extension temporarily, loads vec0, then disables to
-    prevent arbitrary extension loading.
-
-    Args:
-        conn: SQLite connection.
-    """
-    conn.enable_load_extension(True)
-    try:
-        conn.load_extension(sqlite_vec.loadable_path())
-    finally:
-        conn.enable_load_extension(False)
-
-
-def _parse_vec0_dim(schema_sql: str) -> int | None:
-    """Extract the declared ``float[dim]`` width from a vec0 schema."""
-    match = re.search(r"float\s*\[\s*(\d+)\s*\]", schema_sql, re.IGNORECASE)
-    return int(match.group(1)) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -172,9 +148,8 @@ class SqliteVecIndex(VectorIndex):
         >>> idx.close()
     """
 
-    _conn: sqlite3.Connection
-    _dim: int
     _store: Literal["lance", "sqlite"]
+    _vec0: Vec0Storage
     _lance: LanceDBIndex | None
 
     def __init__(
@@ -209,12 +184,16 @@ class SqliteVecIndex(VectorIndex):
             table_name: Shared Lance table name (store="lance" only).
         """
         path_str: str | None = str(db_path) if db_path is not None else None
-        self._conn = sqlite3.connect(path_str or ":memory:", check_same_thread=False)
-        self._conn.execute("PRAGMA busy_timeout = 5000")
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.execute("PRAGMA foreign_keys = ON")
-        _load_vec0(self._conn)
-        self._dim = dim
+        conn = sqlite3.connect(path_str or ":memory:", check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        # The vec0 table is owned by the storage adapter (plan
+        # 2026-12-22 §2): every cross-store read/write of it goes
+        # through the VectorStorage port; this engine keeps the search
+        # path, the write order and the mirror policy.  Bound to this
+        # engine's connection.
+        self._vec0 = Vec0Storage(dim=dim, conn=conn)
         # LanceDB requires a file-backed database: an in-memory adapter
         # always runs with vec0 as the store of record, whatever the
         # caller asked for (plan 2026-12-21 §3.2 — cell E is the
@@ -223,8 +202,6 @@ class SqliteVecIndex(VectorIndex):
         self._store: Literal["lance", "sqlite"] = (
             "lance" if file_backed and store == "lance" else "sqlite"
         )
-        self._ensure_schema()
-        self._scope_cols_available = self._check_scope_columns()
         self._last_data_version = int(
             self._conn.execute("PRAGMA data_version").fetchone()[0]
         )
@@ -262,18 +239,38 @@ class SqliteVecIndex(VectorIndex):
         self._lancedb_path = lancedb_path
         self._table_name = table_name
 
+    # -- Storage handles (plan 2026-12-22 §2) -----------------------------
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        """The engine connection; the vec0 storage writes on it too."""
+        return self._vec0.conn
+
+    @_conn.setter
+    def _conn(self, value: sqlite3.Connection) -> None:
+        self._vec0.conn = value
+
+    @property
+    def _dim(self) -> int:
+        """The declared width the vec0 table is created with."""
+        return self._vec0.dim
+
+    @property
+    def _scope_cols_available(self) -> bool:
+        """Whether the vec0 table carries the scope columns (one owner)."""
+        return self._vec0.has_scope_columns_sync()
+
+    @_scope_cols_available.setter
+    def _scope_cols_available(self, value: bool) -> None:
+        self._vec0.set_scope_columns(value)
+
     def _vec0_declared_dim(self) -> int | None:
         """Return the vec0 table's declared ``float[dim]`` width, or None.
 
         The declared width IS the dim record of the vec0 table — the
         analog of the Lance table schema under ``store="lance"``.
         """
-        row = self._conn.execute(
-            "SELECT sql FROM sqlite_master WHERE name = 'memories_vec'"
-        ).fetchone()
-        if row is None or not row[0]:
-            return None
-        return _parse_vec0_dim(row[0])
+        return self._vec0.declared_dim_sync()
 
     def _reconcile_vec0_dim(self) -> None:
         """Enforce the dim contract when vec0 IS the store of record.
@@ -300,52 +297,11 @@ class SqliteVecIndex(VectorIndex):
                 "would mix widths — under store='sqlite' vec0 is the "
                 "store of record; re-embed to change the width"
             )
-        self._conn.execute("DROP TABLE memories_vec")
-        self._ensure_schema()
-        self._scope_cols_available = True  # newly created table always has scope cols
-
-    def _check_scope_columns(self) -> bool:
-        """Check whether vec0 table has scope columns (project, topic_id).
-
-        Returns True if both columns exist, enabling scope pushdown into
-        vec0's MATCH (scope filters applied before k limit).  Returns
-        False for old-style vec0 tables without these columns.
-
-        Returns:
-            True if scope columns are available in the vec0 table.
-        """
-        cols = [
-            row[1]
-            for row in self._conn.execute("PRAGMA table_info(memories_vec)").fetchall()
-        ]
-        return "project" in cols and "topic_id" in cols
+        self._vec0.recreate_for_dim_sync(self._dim)
 
     def _ensure_schema(self) -> None:
-        """Create the vec0 virtual table if it doesn't exist.
-
-        Uses ``CREATE VIRTUAL TABLE IF NOT EXISTS`` so repeated calls
-        are harmless (idempotent).
-
-        The vec0 table declares:
-
-        * ``memory_id TEXT PRIMARY KEY`` — mirrors the memories table's
-          primary key, enforcing UNIQUE via the TEXT PK constraint.
-        * ``embedding float[{dim}]`` — serialized embedding vector.
-        * ``project TEXT`` — project scope (pushed into vec0 so scope
-          filters apply before the k limit).
-        * ``topic_id TEXT`` — topic FK (also pushed into vec0).
-        """
-        self._conn.execute(
-            f"""\
-            CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec
-            USING vec0 (
-                memory_id   TEXT PRIMARY KEY,
-                embedding   float[{self._dim}],
-                project     TEXT,
-                topic_id    TEXT
-            )
-            """
-        )
+        """Create the vec0 table if missing (delegates to the storage)."""
+        self._vec0.ensure_schema()
 
     def close(self) -> None:
         """Close the underlying SQLite connection and the Lance side."""
@@ -489,35 +445,30 @@ class SqliteVecIndex(VectorIndex):
         # rebuild on every start.
         expected.sort(key=lambda row: row[0])
 
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            current_data_version = int(
-                self._conn.execute("PRAGMA data_version").fetchone()[0]
+        # The mirror rebuild is ONE transaction on the store's own
+        # connection (the port's write discipline, plan 2026-12-22 §1).
+        current_data_version = int(
+            self._conn.execute("PRAGMA data_version").fetchone()[0]
+        )
+        indexed = (
+            self._conn.execute(
+                "SELECT memory_id, embedding, project, topic_id "
+                "FROM memories_vec ORDER BY memory_id"
+            ).fetchall()
+            if self._scope_cols_available
+            else None
+        )
+        same_dim = self._vec0_declared_dim() == self._dim
+        if indexed != expected or not same_dim:
+            self._vec0.write_vectors_sync(
+                [
+                    (memory_id, project or "", topic_id or "", vector)
+                    for memory_id, project, topic_id, vector in lance_rows
+                ],
+                replace_all=True,
             )
-            indexed = (
-                self._conn.execute(
-                    "SELECT memory_id, embedding, project, topic_id "
-                    "FROM memories_vec ORDER BY memory_id"
-                ).fetchall()
-                if self._scope_cols_available
-                else None
-            )
-            same_dim = self._vec0_declared_dim() == self._dim
-            if indexed != expected or not same_dim:
-                self._conn.execute("DROP TABLE memories_vec")
-                self._ensure_schema()
-                self._conn.executemany(
-                    "INSERT INTO memories_vec "
-                    "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
-                    expected,
-                )
-                self._scope_cols_available = True
-            # Update the staleness marker after a successful reconcile.
-            self._last_data_version = current_data_version
-            self._conn.commit()
-        except Exception:
-            self._conn.rollback()
-            raise
+        # Update the staleness marker after a successful reconcile.
+        self._last_data_version = current_data_version
 
     def _copy_lance_rows_home(self) -> None:
         """Migrate Lance-only rows into vec0 on ``store="sqlite"`` startup.
@@ -904,7 +855,7 @@ class SqliteVecIndex(VectorIndex):
         after ``_ensure_schema``).
         """
         if self._store == "sqlite":
-            return await asyncio.to_thread(self._vec0_declared_dim)
+            return await self._vec0.declared_dim()
         # store="lance" composes the Lance side in the constructor.
         assert self._lance is not None
         return await self._lance.stored_dim()
@@ -918,15 +869,10 @@ class SqliteVecIndex(VectorIndex):
         the re-embed heal pass (plan §10.4).
         """
         if self._store == "sqlite":
-            return await asyncio.to_thread(self._vector_ids_sync)
+            return await self._vec0.vector_ids()
         # store="lance" composes the Lance side in the constructor.
         assert self._lance is not None
         return await self._lance.vector_ids()
-
-    def _vector_ids_sync(self) -> set[str]:
-        """Sync vec0 id reader (the store of record under store='sqlite')."""
-        rows = self._conn.execute("SELECT memory_id FROM memories_vec").fetchall()
-        return {str(row[0]) for row in rows}
 
     # -- Concrete: recreate_for_dim --------------------------------------
 
@@ -952,11 +898,7 @@ class SqliteVecIndex(VectorIndex):
             # store="lance" composes the Lance side in the constructor.
             assert self._lance is not None
             await self._lance.recreate_for_dim(dim)
-        self._conn.execute("DROP TABLE IF EXISTS memories_vec")
-        self._dim = dim
-        self._ensure_schema()
-        self._scope_cols_available = True  # newly created table always has scope cols
-        self._conn.commit()
+        await self._vec0.recreate_for_dim(dim)
 
     async def rebuild_for_scope(self) -> int:
         """Upgrade the vec0 table to include scope columns (project, topic_id).
@@ -983,80 +925,34 @@ class SqliteVecIndex(VectorIndex):
             Number of rows repopulated into the new vec0 table.
         """
         if self._store == "sqlite":
-            # Copy from the existing vec0 rows BEFORE the drop — vec0 is
-            # the store of record in this cell (plan 2026-12-21 §3.2:
-            # copy from the existing vec0 rows instead of raising).  An
-            # old-shape table (no scope columns) carries memory_id +
-            # embedding only; scope values come back empty.
-            #
-            # The whole read + drop + rebuild + copy runs under ONE
-            # BEGIN IMMEDIATE — the transaction shape synchronize()
-            # already uses (no plan section prescribes it; §3.5 is the
-            # per-cell test list): vec0 IS the store of record here
-            # (plan 2026-12-21 §3.2), so the DROP must never commit on
-            # its own.  A crash between the DROP and the copy rolls the
-            # table back instead of losing the store.
-            columns = (
-                "memory_id, embedding, project, topic_id"
-                if self._scope_cols_available
-                else "memory_id, embedding"
-            )
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = self._conn.execute(
-                    f"SELECT {columns} FROM memories_vec"
-                ).fetchall()
-                self._conn.execute("DROP TABLE IF EXISTS memories_vec")
-                self._ensure_schema()
-                for row in rows:
-                    project = row[2] if len(row) > 2 else ""
-                    topic = row[3] if len(row) > 3 else ""
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO memories_vec "
-                        "(memory_id, embedding, project, topic_id) "
-                        "VALUES (?, ?, ?, ?)",
-                        (row[0], row[1], project or "", topic or ""),
-                    )
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
-                raise
-            # Only after a successful commit: a rolled-back rebuild must
-            # not claim the new shape.
-            self._scope_cols_available = True
-            return len(rows)
+            # vec0 IS the store of record in this cell (plan 2026-12-21
+            # §3.2: copy from the existing vec0 rows instead of raising).
+            # An old-shape table (no scope columns) comes back with
+            # empty scope values.  The whole read + drop + rebuild +
+            # copy is ONE port write with rollback on failure: the DROP
+            # must never commit on its own (a crash between the DROP and
+            # the copy rolls the table back instead of losing the store).
+            rows = self._vec0.read_vectors_sync()[1]
+            return self._vec0.write_vectors_sync(rows, replace_all=True)
 
         # store="lance": repopulate from the shared Lance table (the
-        # derivation source of record).  Lazy import — the module loads
-        # without the lancedb extra.
+        # derivation source of record) through the storage port.
         from mem_core.vector.lancedb_index import iter_lance_vectors
 
         # store="lance" composes the Lance side in the constructor.
         assert self._lance is not None
-        # Drop old vec0 table.
-        self._conn.execute("DROP TABLE IF EXISTS memories_vec")
-
-        # Recreate with scope columns (same dimension as current).
-        self._ensure_schema()
-
-        # Repopulate from the Lance table (the derivation source).
         _dim, lance_rows = iter_lance_vectors(
             self._db_path,
             lancedb_path=self._lancedb_path,
             table_name=self._table_name,
         )
-        count = 0
-        for memory_id, project, topic_id, vector in lance_rows:
-            blob = sqlite_vec.serialize_float32(vector)
-            self._conn.execute(
-                "INSERT OR REPLACE INTO memories_vec "
-                "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
-                (memory_id, blob, project or "", topic_id or ""),
-            )
-            count += 1
-        self._scope_cols_available = True
-        self._conn.commit()
-        return count
+        return self._vec0.write_vectors_sync(
+            [
+                (memory_id, project or "", topic_id or "", vector)
+                for memory_id, project, topic_id, vector in lance_rows
+            ],
+            replace_all=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1078,22 +974,11 @@ def vec0_has_rows(db_path: str | Path) -> bool:
     class this probe exists for), and a broken vec0 extension breaks
     the sqlite_vec engine itself.
     """
-    source = Path(db_path).expanduser().resolve()
-    if not source.exists():
-        return False
-    conn = sqlite3.connect(str(source), check_same_thread=False)
+    storage = Vec0Storage(db_path, create=False)
     try:
-        # vec0 is a virtual table — the probe needs the extension loaded
-        # (the same loader iter_vec0_vectors uses).
-        _load_vec0(conn)
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec'"
-        ).fetchone()
-        if exists is None:
-            return False
-        return conn.execute("SELECT 1 FROM memories_vec LIMIT 1").fetchone() is not None
+        return storage.has_vectors_sync()
     finally:
-        conn.close()
+        storage.close()
 
 
 def iter_vec0_vectors(
@@ -1129,34 +1014,8 @@ def iter_vec0_vectors(
     Raises:
         sqlite3.Error: the path is not a readable SQLite database.
     """
-    source = Path(db_path).expanduser().resolve()
-    conn = sqlite3.connect(str(source), check_same_thread=False)
+    storage = Vec0Storage(db_path, create=False)
     try:
-        _load_vec0(conn)
-        schema_row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE name = 'memories_vec'"
-        ).fetchone()
-        if schema_row is None or not schema_row[0]:
-            return 0, []
-        dim = _parse_vec0_dim(schema_row[0]) or 0
-        columns = [row[1] for row in conn.execute("PRAGMA table_info(memories_vec)")]
-        has_scope = "project" in columns and "topic_id" in columns
-        select = (
-            "SELECT memory_id, embedding, project, topic_id FROM memories_vec"
-            if has_scope
-            else "SELECT memory_id, embedding FROM memories_vec"
-        )
-        rows: list[tuple[str, str, str, list[float]]] = []
-        for row in conn.execute(select):
-            blob = row[1]
-            if blob is None:
-                # vec0 never stores a NULL vector; defensive skip keeps
-                # the reader aligned with iter_lance_vectors' NULL rule.
-                continue
-            vector = list(struct.unpack(f"<{len(blob) // 4}f", bytes(blob)))
-            project = str(row[2]) if has_scope and row[2] is not None else ""
-            topic = str(row[3]) if has_scope and row[3] is not None else ""
-            rows.append((str(row[0]), project, topic, vector))
-        return dim, rows
+        return storage.read_vectors_sync()
     finally:
-        conn.close()
+        storage.close()

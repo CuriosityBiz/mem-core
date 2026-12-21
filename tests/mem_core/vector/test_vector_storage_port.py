@@ -8,10 +8,16 @@ adapters are concerned.
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 import typing
 from collections.abc import Iterable
 
+import pytest
+
 from mem_core.ports import VectorRow, VectorStorage
+from mem_core.vector.errors import VectorIndexError
+from mem_core.vector.vec0_storage import Vec0Storage
 
 DIM = 4
 
@@ -79,3 +85,116 @@ def test_port_row_shape() -> None:
     row: VectorRow = ("m1", "proj-x", "t1", [0.1] * DIM)
     assert typing.get_origin(VectorRow) is tuple
     assert row[0] == "m1" and len(row[3]) == DIM
+
+
+# ---------------------------------------------------------------------------
+# Vec0Storage — the shipped SQLite adapter
+# ---------------------------------------------------------------------------
+
+
+class TestVec0Storage:
+    """The port contract on a real vec0 table (``store="sqlite"``)."""
+
+    def test_read_after_write_round_trips(self, tmp_path: typing.Any) -> None:
+        store = Vec0Storage(tmp_path / "db.sqlite", dim=DIM)
+        try:
+            assert asyncio.run(store.has_vectors()) is False
+            assert asyncio.run(store.read_vectors()) == (DIM, [])
+            assert asyncio.run(store.write_vectors([_row("m1"), _row("m2")])) == 2
+            dim, rows = asyncio.run(store.read_vectors())
+            assert dim == DIM
+            assert [(r[0], r[1], r[2], len(r[3])) for r in rows] == [
+                ("m1", "proj-x", "t1", DIM),
+                ("m2", "proj-x", "t1", DIM),
+            ]
+            assert asyncio.run(store.has_vectors()) is True
+            assert asyncio.run(store.vector_ids()) == {"m1", "m2"}
+        finally:
+            store.close()
+
+    def test_insert_missing_never_overwrites(self, tmp_path: typing.Any) -> None:
+        """An id the store already carries keeps ITS vector."""
+        conn = sqlite3.connect(":memory:")
+        store = Vec0Storage(dim=DIM, conn=conn)
+        asyncio.run(store.write_vectors([("m1", "p", "t", [0.5] * DIM)]))
+        written = asyncio.run(store.write_vectors([("m1", "p", "t", [0.9] * DIM)]))
+        assert written == 0
+        _dim, rows = asyncio.run(store.read_vectors())
+        assert rows[0][3] == pytest.approx([0.5] * DIM)
+
+    def test_width_mismatch_refuses_typed(self, tmp_path: typing.Any) -> None:
+        conn = sqlite3.connect(":memory:")
+        store = Vec0Storage(dim=DIM, conn=conn)
+        asyncio.run(store.write_vectors([_row("m1")]))
+        with pytest.raises(VectorIndexError, match="re-embed"):
+            asyncio.run(store.write_vectors([("m2", "p", "t", [0.1] * (DIM + 8))]))
+        # Nothing was written and the store is intact.
+        assert asyncio.run(store.vector_ids()) == {"m1"}
+
+    def test_stale_source_whose_ids_are_present_writes_nothing(
+        self, tmp_path: typing.Any
+    ) -> None:
+        """A mismatched-width source with only known ids raises nothing."""
+        conn = sqlite3.connect(":memory:")
+        store = Vec0Storage(dim=DIM, conn=conn)
+        asyncio.run(store.write_vectors([_row("m1")]))
+        assert (
+            asyncio.run(store.write_vectors([("m1", "p", "t", [0.1] * (DIM + 8))])) == 0
+        )
+
+    def test_replace_all_rollback_keeps_previous_rows(
+        self, tmp_path: typing.Any
+    ) -> None:
+        """A failure inside replace_all rolls the DROP back."""
+        conn = sqlite3.connect(":memory:")
+        store = Vec0Storage(dim=DIM, conn=conn)
+        asyncio.run(store.write_vectors([_row("m1")]))
+        broken = ("m2", "p", "t", "not-a-vector")  # type: ignore[list-item]
+        with pytest.raises(Exception):
+            asyncio.run(store.write_vectors([broken], replace_all=True))  # type: ignore[arg-type]
+        assert asyncio.run(store.vector_ids()) == {"m1"}
+
+    def test_replace_all_follows_rows_exactly(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        store = Vec0Storage(dim=DIM, conn=conn)
+        asyncio.run(store.write_vectors([_row("m1"), _row("m2")]))
+        assert asyncio.run(store.write_vectors([_row("m2")], replace_all=True)) == 1
+        assert asyncio.run(store.vector_ids()) == {"m2"}
+
+    def test_has_vectors_missing_file_and_missing_table(
+        self, tmp_path: typing.Any
+    ) -> None:
+        assert (
+            asyncio.run(
+                Vec0Storage(tmp_path / "none.sqlite", create=False).has_vectors()
+            )
+            is False
+        )
+        db = tmp_path / "plain.sqlite"
+        sqlite3.connect(db).close()
+        feed = Vec0Storage(db, dim=DIM, create=False)
+        try:
+            assert asyncio.run(feed.has_vectors()) is False
+            assert asyncio.run(feed.read_vectors()) == (0, [])
+            assert asyncio.run(feed.declared_dim()) is None
+            # create=False left no table behind.
+            probe = sqlite3.connect(db)
+            assert (
+                probe.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='memories_vec'"
+                ).fetchone()
+                is None
+            )
+            probe.close()
+        finally:
+            feed.close()
+
+    def test_recreate_for_dim_and_scope_flag(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        store = Vec0Storage(dim=DIM, conn=conn)
+        asyncio.run(store.write_vectors([_row("m1")]))
+        asyncio.run(store.recreate_for_dim(DIM + 2))
+        assert asyncio.run(store.declared_dim()) == DIM + 2
+        assert asyncio.run(store.has_vectors()) is False
+        assert asyncio.run(store.has_scope_columns()) is True
+        assert isinstance(store, VectorStorage)

@@ -702,12 +702,20 @@ class _CopyFailureConnection:
         self._armed = False
 
     def execute(self, sql: str, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        if self._armed and sql.startswith("INSERT OR REPLACE INTO memories_vec"):
+        # The port's copy statement (plan 2026-12-22): INSERT OR IGNORE
+        # under replace_all writes into the table the DROP just created.
+        if self._armed and sql.startswith("INSERT OR IGNORE INTO memories_vec"):
             raise RuntimeError("simulated copy failure mid-rebuild")
         result = self._conn.execute(sql, *args, **kwargs)
         if sql.startswith("DROP TABLE"):
             self._armed = True
         return result
+
+    def executemany(
+        self, sql: str, *args: typing.Any, **kwargs: typing.Any
+    ) -> typing.Any:
+        # The port copies rows in ONE executemany (plan 2026-12-22).
+        return self.execute(sql, *args, **kwargs)
 
     def commit(self) -> None:
         self._conn.commit()
