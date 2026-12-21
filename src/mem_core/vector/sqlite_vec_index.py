@@ -95,12 +95,28 @@ if TYPE_CHECKING:
     # Lazy at runtime (the wiring.py pattern): the Lance side is imported
     # inside the store="lance" code paths only, so this module — and the
     # all-sqlite default — loads with the lancedb extra completely absent.
+    from mem_core.vector.lance_storage import LanceStorage
     from mem_core.vector.lancedb_index import LanceDBIndex
 
 
 # ---------------------------------------------------------------------------
 # Concrete adapter
 # ---------------------------------------------------------------------------
+
+
+def _storage_call(storage: Any, name: str, *args: Any) -> Any:
+    """Call a storage port method from adapter code running off the loop.
+
+    The port methods are ``async``; adapter sync bodies already run
+    inside ``asyncio.to_thread`` and use the storage's ``*_sync`` twin
+    (same body).  A storage without a twin is driven through
+    ``asyncio.run``.  Same helper as lancedb_index (not shared: this
+    module must not import the Lance module at import time).
+    """
+    twin = getattr(storage, f"{name}_sync", None)
+    if twin is not None:
+        return twin(*args)
+    return asyncio.run(getattr(storage, name)(*args))
 
 
 class SqliteVecIndex(VectorIndex):
@@ -151,6 +167,7 @@ class SqliteVecIndex(VectorIndex):
     _store: Literal["lance", "sqlite"]
     _vec0: Vec0Storage
     _lance: LanceDBIndex | None
+    _lance_store: Any  # LanceStorage; imported lazily on the store="lance" path
 
     def __init__(
         self,
@@ -238,6 +255,12 @@ class SqliteVecIndex(VectorIndex):
         self._db_path = path_str or ":memory:"
         self._lancedb_path = lancedb_path
         self._table_name = table_name
+        # The Lance store of record under store="lance" is the composed
+        # engine's storage (plan 2026-12-22 §2): every cross-store read
+        # of it goes through the port.
+        self._lance_store = (
+            self._lance._lance_store if self._lance is not None else None
+        )
 
     # -- Storage handles (plan 2026-12-22 §2) -----------------------------
 
@@ -416,21 +439,14 @@ class SqliteVecIndex(VectorIndex):
             )
             return
 
-        # Lazy Lance imports keep this module loadable — and the
-        # all-sqlite cell runnable — with the lancedb extra absent.
-        from mem_core.vector.lancedb_index import iter_lance_vectors
-
         # store="lance" composes the Lance side in the constructor.
         assert self._lance is not None
         # (1) Lance reconcile (own guard/transaction — must NOT nest
         #     inside the vec0 write transaction below).
         self._lance._synchronize()
-        # (2) Read the derivation source once.
-        _dim, lance_rows = iter_lance_vectors(
-            self._db_path,
-            lancedb_path=self._lancedb_path,
-            table_name=self._table_name,
-        )
+        # (2) Read the derivation source once, through the port.
+        assert self._lance_store is not None
+        _dim, lance_rows = _storage_call(self._lance_store, "read_vectors")
         # Stored vectors are unit-length by convention; the mirror stores
         # the same float32 bytes the Lance side carries.
         expected = [
@@ -507,59 +523,29 @@ class SqliteVecIndex(VectorIndex):
             return
 
         # Lazy import — the all-sqlite default must not import Lance
-        # (and the directory guard above keeps the import off the
-        # standalone path entirely).
-        from mem_core.vector.lancedb_index import iter_lance_vectors
+        # (the directory guard above keeps the import off the
+        # standalone path entirely).  The Lance table is a read SOURCE
+        # here (standalone storage: no engine, no table creation).
+        from mem_core.vector.lance_storage import LanceStorage
 
-        lance_dim, lance_rows = iter_lance_vectors(
+        lance = LanceStorage(
             self._db_path,
+            dim=self._dim,
             lancedb_path=self._lancedb_path,
             table_name=self._table_name,
         )
+        try:
+            _dim, lance_rows = _storage_call(lance, "read_vectors")
+        finally:
+            lance.close()
         if not lance_rows:
             return
-        if lance_dim != self._dim:
-            raise VectorIndexError(
-                f"the Lance table carries {lance_dim}-dim vectors but the "
-                f"vec0 store is declared {self._dim}-dim; the lance->sqlite "
-                "store switch cannot copy mismatched widths — complete "
-                "mem-core re-embed first (plan 2026-12-21 §3.4)."
-            )
-
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            # Ids vec0 already carries — the store of record wins; only
-            # missing ids are copied (setdefault discipline, the M3
-            # union-fill rule).
-            have = {
-                row[0]
-                for row in self._conn.execute("SELECT memory_id FROM memories_vec")
-            }
-            missing = [
-                (memory_id, sqlite_vec.serialize_float32(vector), project, topic_id)
-                for memory_id, project, topic_id, vector in lance_rows
-                if memory_id not in have
-            ]
-            if missing:
-                if self._scope_cols_available:
-                    # INSERT OR IGNORE — never overwrite a vec0 row the
-                    # store of record already carries.
-                    self._conn.executemany(
-                        "INSERT OR IGNORE INTO memories_vec "
-                        "(memory_id, embedding, project, topic_id) "
-                        "VALUES (?, ?, ?, ?)",
-                        missing,
-                    )
-                else:
-                    self._conn.executemany(
-                        "INSERT OR IGNORE INTO memories_vec "
-                        "(memory_id, embedding) VALUES (?, ?)",
-                        [(mid, blob) for mid, blob, *_rest in missing],
-                    )
-            self._conn.commit()
-        except Exception:
-            self._conn.rollback()
-            raise
+        # Copy-first home through the port: write_vectors inserts only
+        # the ids vec0 does not carry (the store of record wins), under
+        # ONE BEGIN IMMEDIATE with rollback on failure, and refuses a
+        # width mismatch on the rows that must be copied (the re-embed
+        # contract) — the same rule the Lance-side feed applies.
+        self._vec0.write_vectors_sync(lance_rows)
 
     # -- Port: search -----------------------------------------------------
 
@@ -937,15 +923,10 @@ class SqliteVecIndex(VectorIndex):
 
         # store="lance": repopulate from the shared Lance table (the
         # derivation source of record) through the storage port.
-        from mem_core.vector.lancedb_index import iter_lance_vectors
-
         # store="lance" composes the Lance side in the constructor.
         assert self._lance is not None
-        _dim, lance_rows = iter_lance_vectors(
-            self._db_path,
-            lancedb_path=self._lancedb_path,
-            table_name=self._table_name,
-        )
+        assert self._lance_store is not None
+        _dim, lance_rows = _storage_call(self._lance_store, "read_vectors")
         return self._vec0.write_vectors_sync(
             [
                 (memory_id, project or "", topic_id or "", vector)
