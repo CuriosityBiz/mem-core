@@ -82,7 +82,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import sqlite_vec  # type: ignore[import-untyped]
 
-from mem_core.ports import VectorIndex
+from mem_core.ports import VectorIndex, VectorStorage
 from mem_core.types import Hit, Scope
 from mem_core.vector.errors import VectorIndexError
 from mem_core.vector.vec0_storage import Vec0Storage, load_vec0
@@ -95,7 +95,6 @@ if TYPE_CHECKING:
     # Lazy at runtime (the wiring.py pattern): the Lance side is imported
     # inside the store="lance" code paths only, so this module — and the
     # all-sqlite default — loads with the lancedb extra completely absent.
-    from mem_core.vector.lance_storage import LanceStorage
     from mem_core.vector.lancedb_index import LanceDBIndex
 
 
@@ -181,6 +180,7 @@ class SqliteVecIndex(VectorIndex):
         # because that constant lives behind the lazy Lance import (this
         # module must load without the lancedb extra).
         compact_fragments: int = 100,
+        lance_source: VectorStorage | None = None,
     ) -> None:
         """Create a vec0 index backed by *db_path*.
 
@@ -199,6 +199,10 @@ class SqliteVecIndex(VectorIndex):
             store: Vector store of record (``"lance"`` | ``"sqlite"``).
             lancedb_path: LanceDB directory override (store="lance" only).
             table_name: Shared Lance table name (store="lance" only).
+            lance_source: The copy-first SOURCE for the home copy under
+                ``store="sqlite"`` — any VectorStorage (a third storage
+                plugs in here).  None opens the Lance table this
+                database owns, when its directory exists.
         """
         path_str: str | None = str(db_path) if db_path is not None else None
         conn = sqlite3.connect(path_str or ":memory:", check_same_thread=False)
@@ -261,6 +265,7 @@ class SqliteVecIndex(VectorIndex):
         self._lance_store = (
             self._lance._lance_store if self._lance is not None else None
         )
+        self._lance_source = lance_source
 
     # -- Storage handles (plan 2026-12-22 §2) -----------------------------
 
@@ -508,19 +513,22 @@ class SqliteVecIndex(VectorIndex):
         before the reader runs, so the optional engine is never
         imported or touched.
         """
-        if self._db_path == ":memory:":
-            # LanceDB requires a file-backed database; :memory: never
-            # carries a Lance table (and the reader would resolve the
-            # literal path against the cwd).
-            return
-        source = Path(self._db_path).expanduser().resolve()
-        index_path = (
-            str(self._lancedb_path) if self._lancedb_path else f"{source}.lancedb"
-        )
-        if not Path(index_path).expanduser().exists():
-            # No Lance table for this db — the standalone all-sqlite
-            # case; nothing to migrate home.
-            return
+        source_storage = self._lance_source
+        owns_source = False
+        if source_storage is None:
+            if self._db_path == ":memory:":
+                # LanceDB requires a file-backed database; :memory: never
+                # carries a Lance table (and the reader would resolve the
+                # literal path against the cwd).
+                return
+            source = Path(self._db_path).expanduser().resolve()
+            index_path = (
+                str(self._lancedb_path) if self._lancedb_path else f"{source}.lancedb"
+            )
+            if not Path(index_path).expanduser().exists():
+                # No Lance table for this db — the standalone all-sqlite
+                # case; nothing to migrate home.
+                return
 
         # Lazy import — the all-sqlite default must not import Lance
         # (the directory guard above keeps the import off the
@@ -528,16 +536,20 @@ class SqliteVecIndex(VectorIndex):
         # here (standalone storage: no engine, no table creation).
         from mem_core.vector.lance_storage import LanceStorage
 
-        lance = LanceStorage(
-            self._db_path,
-            dim=self._dim,
-            lancedb_path=self._lancedb_path,
-            table_name=self._table_name,
-        )
+        if source_storage is None:
+            lance = LanceStorage(
+                self._db_path,
+                dim=self._dim,
+                lancedb_path=self._lancedb_path,
+                table_name=self._table_name,
+            )
+            source_storage = lance
+            owns_source = True
         try:
-            _dim, lance_rows = _storage_call(lance, "read_vectors")
+            _dim, lance_rows = _storage_call(source_storage, "read_vectors")
         finally:
-            lance.close()
+            if owns_source:
+                lance.close()
         if not lance_rows:
             return
         # Copy-first home through the port: write_vectors inserts only

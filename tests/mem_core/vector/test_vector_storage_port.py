@@ -346,3 +346,161 @@ class TestLanceStorage:
             )  # no hook: no table
         finally:
             storage.close()
+
+
+# ---------------------------------------------------------------------------
+# The port is OPEN: a third storage feeds both engines (plan 2026-12-22 §4)
+# ---------------------------------------------------------------------------
+
+
+def test_third_storage_feeds_the_lance_engine(tmp_path: typing.Any) -> None:
+    """``FakeStorage`` publishes into a Lance table through the port."""
+    _require_lance()
+    from mem_core.vector.lancedb_index import LanceDBIndex
+
+    db = tmp_path / "third-lance.sqlite"
+    _canonical_db(db, ["m1", "m2"])
+    feed = FakeStorage([_row("m1"), _row("m2")])
+    engine = LanceDBIndex(db, dim=DIM, synchronize=False, feed=feed)
+    try:
+        engine._synchronize()
+        assert asyncio.run(engine.vector_ids()) == {"m1", "m2"}
+        hits = asyncio.run(engine.search([0.1] * DIM, k=2))
+        assert {hit.memory_id for hit in hits} == {"m1", "m2"}
+        # The engine read the feed through the port (one read).
+        assert len(feed.write_calls) == 0  # a feed is only read
+    finally:
+        engine.close()
+
+
+def test_third_storage_feeds_the_vec0_engine(tmp_path: typing.Any) -> None:
+    """``FakeStorage`` copies home into vec0 through the port."""
+    from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+
+    db = tmp_path / "third-vec0.sqlite"
+    _canonical_db(db, ["m1"])
+    source = FakeStorage([_row("m1")])
+    index = SqliteVecIndex(str(db), dim=DIM, store="sqlite", lance_source=source)
+    try:
+        index.synchronize()
+        assert asyncio.run(index.vector_ids()) == {"m1"}
+        hits = asyncio.run(index.search([0.1] * DIM, k=1))
+        assert [hit.memory_id for hit in hits] == ["m1"]
+    finally:
+        index.close()
+
+
+def test_home_copy_refuses_a_width_mismatch_typed(tmp_path: typing.Any) -> None:
+    """The Lance -> vec0 home copy refuses mismatched widths at the port."""
+    from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+
+    db = tmp_path / "home-width.sqlite"
+    _canonical_db(db, ["m1"])
+    source = FakeStorage([("m1", "p", "t", [0.1] * (DIM + 8))])
+    index = SqliteVecIndex(str(db), dim=DIM, store="sqlite", lance_source=source)
+    try:
+        with pytest.raises(VectorIndexError, match="re-embed"):
+            index.synchronize()
+        assert asyncio.run(index.vector_ids()) == set()
+    finally:
+        index.close()
+
+
+# ---------------------------------------------------------------------------
+# vec0_has_rows propagation: factory -> feed -> published (plan §4 follow-up)
+# ---------------------------------------------------------------------------
+
+from mem_core.config import VectorIndexConfig  # noqa: E402
+from mem_core.vector.factory import build_vector_index  # noqa: E402
+
+
+def _lance_engine_config() -> VectorIndexConfig:
+    return VectorIndexConfig(store="lance", backend="lancedb")
+
+
+def test_factory_feed_publishes_vec0_rows(tmp_path: typing.Any) -> None:
+    """vec0 rows present: the Lance engine gets a feed and publishes them."""
+    _require_lance()
+    db = tmp_path / "feed.db"
+    _canonical_db(db, ["m1"])
+    vec0 = Vec0Storage(db, dim=DIM)
+    vec0.write_vectors_sync([_row("m1")])
+    vec0.close()
+    engine = build_vector_index(db, dim=DIM, config=_lance_engine_config())
+    try:
+        assert engine._feed is not None
+        assert asyncio.run(engine.vector_ids()) == {"m1"}
+        assert asyncio.run(engine._lance_store.has_vectors()) is True
+    finally:
+        engine.close()
+
+
+def test_factory_without_vec0_rows_has_no_feed(tmp_path: typing.Any) -> None:
+    """No vec0 table: standalone Lance, the feed stays None."""
+    _require_lance()
+    db = tmp_path / "nofeed.db"
+    _canonical_db(db, ["m1"])
+    engine = build_vector_index(db, dim=DIM, config=_lance_engine_config())
+    try:
+        assert engine._feed is None
+        assert asyncio.run(engine.vector_ids()) == set()
+        probe = sqlite3.connect(str(db))
+        try:
+            assert (
+                probe.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='memories_vec'"
+                ).fetchone()
+                is None
+            )
+        finally:
+            probe.close()
+    finally:
+        engine.close()
+
+
+def test_factory_feed_probe_failure_is_not_swallowed(
+    tmp_path: typing.Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A broken vec0 extension raises instead of reporting 'no rows'."""
+    _require_lance()
+    import mem_core.vector.vec0_storage as vec0_module
+
+    db = tmp_path / "broken.db"
+    _canonical_db(db, ["m1"])
+
+    def _boom(_conn: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("no such module: vec0")
+
+    monkeypatch.setattr(vec0_module, "load_vec0", _boom)
+    with pytest.raises(sqlite3.OperationalError, match="no such module"):
+        build_vector_index(db, dim=DIM, config=_lance_engine_config())
+
+
+# ---------------------------------------------------------------------------
+# Layering: storage adapters never import the engines (plan §5 import cycle)
+# ---------------------------------------------------------------------------
+
+import ast  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+
+def test_storage_adapters_import_no_engine_or_lance_module() -> None:
+    """Storage modules import neither engine adapter nor Lance at import."""
+    import mem_core.vector.vec0_storage as vec0_module
+
+    vector_dir = _Path(vec0_module.__file__).parent
+    offenders: list[str] = []
+    for name in ("vec0_storage.py", "lance_storage.py"):
+        tree = ast.parse((vector_dir / name).read_text())
+        for node in tree.body:
+            targets: list[str] = []
+            if isinstance(node, ast.Import):
+                targets += [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                targets.append(node.module)
+            offenders += [
+                t
+                for t in targets
+                if "lancedb" in t or t.endswith(("sqlite_vec_index", "lancedb_index"))
+            ]
+    assert not offenders, offenders

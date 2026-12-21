@@ -151,6 +151,7 @@ class LanceDBIndex(VectorIndex):
         lancedb_path: str | Path | None = None,
         table_name: str = "memories",
         vec0_db_path: str | Path | None = None,
+        feed: VectorStorage | None = None,
         ann: str = "none",
         nprobes: int | None = None,
         synchronize: bool = True,
@@ -213,21 +214,25 @@ class LanceDBIndex(VectorIndex):
         # VectorStorage whose rows the table does not carry yet are
         # published on switch — a config switch never deletes a
         # vector.  None for standalone Lance deployments.
-        self._feed: VectorStorage | None = None
-        self._vec0_db_path: str | Path | None = None
+        # ``feed`` (any VectorStorage — a third storage plugs in here)
+        # wins over the vec0 path; the engine closes only the feed it
+        # opened itself.
+        self._feed: VectorStorage | None = feed
+        self._owns_feed = False
+        self._vec0_db_path: str | Path | None = vec0_db_path
         self._overwrite_hooks: list[Callable[[Any], None]] = []
         self._last_fingerprint: bytes = b""
         self._last_data_version: int = 0
         self._lance_store.bind_rebuild_empty(
             lambda width: self._replace([], fingerprint=b"")
         )
-        if vec0_db_path is not None:
-            self._vec0_db_path = vec0_db_path
+        if feed is None and vec0_db_path is not None:
             # Lazy import: this module stays the Lance-only side (the
             # reader lives behind the sqlite-vec adapter).
             from mem_core.vector.vec0_storage import Vec0Storage
 
             self._feed = Vec0Storage(vec0_db_path, dim=dim, create=False)
+            self._owns_feed = True
         try:
             with self._lance_store.guard():
                 self._open_existing()
@@ -310,6 +315,12 @@ class LanceDBIndex(VectorIndex):
     def close(self) -> None:
         """Release the canonical SQLite connection and the engine handle."""
         self._lance_store.close()
+        if self._owns_feed and self._feed is not None:
+            close = getattr(self._feed, "close", None)
+            if close is not None:
+                close()
+            self._feed = None
+            self._owns_feed = False
 
     @contextlib.contextmanager
     def _guard(self) -> Generator[None]:

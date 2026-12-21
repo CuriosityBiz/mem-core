@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mem_core.config import VectorIndexConfig, get_settings
+from mem_core.ports import VectorStorage
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 if TYPE_CHECKING:
@@ -69,6 +70,7 @@ def build_vector_index(
         # import path. Its module only imports LanceDB at construction time.
         from mem_core.vector.lancedb_index import LanceDBIndex
         from mem_core.vector.sqlite_vec_index import vec0_has_rows
+        from mem_core.vector.vec0_storage import Vec0Storage
 
         # Copy-first on the Lance-engine cells (plan 2026-12-21 §3.4,
         # fix round): a database that ran the all-sqlite cell (or the
@@ -81,11 +83,13 @@ def build_vector_index(
         # table does not carry yet, never overwriting Lance rows) then
         # publishes them with no model call.  Standalone deployments (no
         # vec0 table or no rows) keep the no-source behavior.
-        vec0_source = (
-            str(db_path)
-            if str(db_path) != ":memory:" and vec0_has_rows(db_path)
-            else None
-        )
+        # The feed is the vec0 STORAGE object itself (plan 2026-12-22 §3):
+        # probed with vec0_has_rows (the port's has_vectors), handed to
+        # the engine, and closed by it.  No table is created on a
+        # database that has none.
+        vec0_source: VectorStorage | None = None
+        if str(db_path) != ":memory:" and vec0_has_rows(db_path):
+            vec0_source = Vec0Storage(db_path, dim=dim, create=False)
         return LanceDBIndex(
             db_path,
             dim=dim,
@@ -95,7 +99,7 @@ def build_vector_index(
             nprobes=selected.lancedb_nprobes,
             synchronize=synchronize,
             compact_fragments=selected.lancedb_compact_fragments,
-            vec0_db_path=vec0_source,
+            feed=vec0_source,
         )
 
     # Default engine.  Under store="lance" the vec0 mirror derives from
