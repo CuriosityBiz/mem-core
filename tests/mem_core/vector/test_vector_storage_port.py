@@ -504,3 +504,76 @@ def test_storage_adapters_import_no_engine_or_lance_module() -> None:
                 if "lancedb" in t or t.endswith(("sqlite_vec_index", "lancedb_index"))
             ]
     assert not offenders, offenders
+
+
+# ---------------------------------------------------------------------------
+# Referee checks added to the plan (cycle guard, :memory:, no-op switch)
+# ---------------------------------------------------------------------------
+
+
+def test_ports_module_imports_no_engine_module() -> None:
+    """Cycle guard: ports.py imports nothing from vector/ or storage/."""
+    import mem_core.ports as ports_module
+
+    tree = ast.parse(_Path(ports_module.__file__).read_text())
+    modules: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            modules += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            modules.append(node.module)
+    offenders = [
+        m for m in modules if m.startswith(("mem_core.vector", "mem_core.storage"))
+    ]
+    assert not offenders, offenders
+
+
+def test_in_memory_store_reads_its_own_connection() -> None:
+    """A :memory: Vec0Storage has_vectors never resolves a path."""
+    conn = sqlite3.connect(":memory:")
+    store = Vec0Storage(dim=DIM, conn=conn)
+    assert store.db_path is None
+    assert asyncio.run(store.has_vectors()) is False
+    asyncio.run(store.write_vectors([_row("m1")]))
+    assert asyncio.run(store.has_vectors()) is True
+    assert asyncio.run(store.read_vectors())[0] == DIM
+
+
+def test_in_memory_engine_answers_after_index() -> None:
+    """``:memory:`` build, index, search in one process still works."""
+    from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+
+    index = SqliteVecIndex(":memory:", dim=DIM)
+    try:
+        asyncio.run(index.index_memory("mem-1", [0.1] * DIM))
+        hits = asyncio.run(index.search([0.1] * DIM, k=10))
+        assert [hit.memory_id for hit in hits] == ["mem-1"]
+    finally:
+        index.close()
+
+
+def test_same_store_switch_writes_nothing(tmp_path: typing.Any) -> None:
+    """A restart under the same stores copies nothing (no-op switch).
+
+    First startup publishes the feed's rows; the next startup finds
+    every id already carried and ``write_vectors`` returns 0 — the
+    copy-first path is not a per-startup rewrite.
+    """
+    _require_lance()
+    from mem_core.vector.lancedb_index import LanceDBIndex
+
+    db = tmp_path / "noop.db"
+    _canonical_db(db, ["m1", "m2"])
+    vec0 = Vec0Storage(db, dim=DIM)
+    vec0.write_vectors_sync([_row("m1"), _row("m2")])
+    vec0.close()
+    engine = LanceDBIndex(db, dim=DIM, synchronize=False, vec0_db_path=db)
+    try:
+        engine._synchronize()
+        assert asyncio.run(engine.vector_ids()) == {"m1", "m2"}
+        assert engine._write_feed() == 0
+        # And the store of record was not rewritten: same vectors.
+        _dim, rows = engine._lance_store.read_vectors_sync()
+        assert {r[0] for r in rows} == {"m1", "m2"}
+    finally:
+        engine.close()

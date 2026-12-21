@@ -135,6 +135,11 @@ def test_all_sqlite_default_completes_full_flow_with_lancedb_blocked(
     [
         "mem_core/vector/sqlite_vec_index.py",
         "mem_core/vector/factory.py",
+        # The storage adapters (plan 2026-12-22 step 6): Lance-free at
+        # import time; lance_storage imports the engine inside methods.
+        "mem_core/vector/vec0_storage.py",
+        "mem_core/vector/lance_storage.py",
+        "mem_core/vector/lancedb_index.py",
     ],
 )
 def test_no_module_level_lance_imports(module_path: str) -> None:

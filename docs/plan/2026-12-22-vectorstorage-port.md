@@ -114,3 +114,14 @@ Referee checklist:
 7. Each commit is green on its own; no commit mixes a move with a behaviour change.
 8. `rg -n "INSERT (OR REPLACE |OR IGNORE )?INTO memories_vec|merge_insert\(" src/mem_core` hits only `vec0_storage.py`, `lance_storage.py`, and the engine `index_memory` upsert until step 4; after step 4 the engines hit only through the port.
 9. The in-memory engine still answers after an index (`:memory:` build, index, search, same process).
+
+---
+
+## Addendum — execution (2026-12-22, coordinator rulings and deviations)
+
+- **Ruling, sync vs async:** the port methods are `async def` (`has_vectors`, `declared_dim`, `read_vectors`, `write_vectors`, `vector_ids`, `recreate_for_dim`, `has_scope_columns`), per `ports.py` house convention. The adapters keep their sync IO in `*_sync` twins with the same body and call those from code already running under `asyncio.to_thread`; a storage with no twin is driven through `asyncio.run` (`_storage_call`, `lancedb_index.py`, `sqlite_vec_index.py`). Semantics preserved, convention preserved. Section 1's "sync" text above is superseded.
+- **Ruling, test count:** 1182 is the collected total across `tests/` (eval included); 628 is the CI-scoped PASSED count (`--ignore=tests/eval`, coverage floor). Both are correct; no discrepancy.
+- **Deviation, composition (§3 step 2-4):** the Lance engine builds its own `LanceStorage` inside `LanceDBIndex.__init__`, because the storage shares the engine's write guard, lock and canonical connection. The factory injects only the feed (`feed=`). `SqliteVecIndex` still composes the Lance engine under `store="lance"` when none is passed, so direct construction is unchanged.
+- **Deviation, Lance write:** `LanceStorage.write_vectors` publishes through `merge_insert(...).when_not_matched_insert_all()`; a content-only (NULL vector) row is deleted and re-inserted with its vector, since the builder cannot update matched rows conditionally.
+- **Deviation, mirror transaction:** the vec0 mirror compare (`synchronize`, store="lance") now reads outside the write and calls `write_vectors(replace_all=True)` as one transaction. The single-writer rule covers the gap.
+- **Shims kept:** `iter_vec0_vectors`, `vec0_has_rows`, `iter_lance_vectors`, `_load_vec0` remain as delegating functions for existing callers (14 test sites). Removal is parked.
