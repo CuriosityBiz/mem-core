@@ -271,12 +271,20 @@ def test_cell_e_stands_alone_without_the_extra(
 
 
 def _build_store_for(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, store: str, db_name: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    store: str,
+    db_name: str,
+    vector_backend: str = "sqlite_vec",
+    lexical_backend: str = "fts5",
 ) -> Any:
-    """build_store under the sqlite_vec/fts5 engines on a fixed db name.
+    """build_store on a fixed db name under selectable engines.
 
-    The store axis is the variable under test; both phases keep the
-    cell-A/E engine pair so the switch is the only change.
+    The defaults keep the cell-A/E engine pair (sqlite_vec + fts5) so
+    the store axis is the variable under test and the switch is the only
+    change; the Lance-engine cells (B/D) pass ``vector_backend=
+    "lancedb"``.
     """
     for name in list(os.environ):
         if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
@@ -284,7 +292,10 @@ def _build_store_for(
     settings_path = tmp_path / f"settings-{db_name}.yaml"
     settings_path.write_text(
         _SETTINGS_TEMPLATE.format(
-            dim=DIM, store=store, vector_backend="sqlite_vec", lexical_backend="fts5"
+            dim=DIM,
+            store=store,
+            vector_backend=vector_backend,
+            lexical_backend=lexical_backend,
         ),
         encoding="utf-8",
     )
@@ -796,3 +807,224 @@ def test_store_sqlite_lance_lexical_refusal_is_typed() -> None:
             idx.add_overwrite_hook(lambda _table: None)
     finally:
         idx.close()
+
+
+def _no_model_call_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The switch paths copy stored vectors; any provider reach fails.
+
+    Re-embed is an explicit user action (plan §3.4 — "re-embed only if
+    dims differ"); a model call during a store switch is the bug class
+    this guard exists for.
+    """
+    from mem_core.embedding.fake_provider import FakeEmbedder
+
+    def _no_model_call(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("model call during the store switch")
+
+    monkeypatch.setattr(FakeEmbedder, "embed", _no_model_call)
+    monkeypatch.setattr(FakeEmbedder, "embed_query", _no_model_call)
+
+
+def test_switch_e_to_b_publishes_vec0_into_lance_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E→B (the README opt-in recipe) — the factory vec0-feed pin.
+
+    Reviewer 🔴, pinned: the Lance-engine cells composed the Lance side
+    WITHOUT a vec0 source, so switching an all-sqlite database onto the
+    Lance engines published an EMPTY Lance table — every stored vector
+    lost recall until a model-calling re-embed.  The factory now feeds
+    the vec0 mirror (``vec0_has_rows`` → ``vec0_db_path``) and the M3
+    union machinery publishes it on first startup: Lance ids == vec0
+    ids (incl. the E-phase ingests), bit-equal vectors, stable hits,
+    no model call.
+    """
+    from mem_core.vector.lancedb_index import LanceDBIndex, iter_lance_vectors
+    from mem_core.vector.sqlite_vec_index import iter_vec0_vectors
+
+    _require_lance()
+    _no_model_call_guard(monkeypatch)
+    db = "e-to-b.db"
+    corpus = _corpus()
+
+    # Phase E: the all-sqlite cell — vec0 is the store of record.
+    store, vec_idx, lex_idx = _build_store_for(
+        tmp_path, monkeypatch, store="sqlite", db_name=db
+    )
+    try:
+        _seed_topics(store)
+        for memory_id, project, unit in corpus:
+            _append_and_index(store, vec_idx, memory_id, project, unit)
+        vec_ids_before = asyncio.run(vec_idx.vector_ids())
+        query_hits = asyncio.run(store.search_vectors(corpus[0][2], k=3))
+        query_ids_before = [h.memory_id for h in query_hits]
+    finally:
+        lex_idx.close()
+        vec_idx.close()
+        store.close()
+
+    # Switch to cell B (store=lance + lancedb engines — the factory
+    # path the fix touches).  The union machinery publishes the mirror.
+    store2, vec2, lex2 = _build_store_for(
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        db_name=db,
+        vector_backend="lancedb",
+        lexical_backend="lancedb",
+    )
+    try:
+        assert isinstance(vec2, LanceDBIndex)
+        _, lance_rows = iter_lance_vectors(tmp_path / db)
+        lance_ids = {r[0] for r in lance_rows}
+        _, vec0_rows = iter_vec0_vectors(tmp_path / db)
+        vec0_ids = {r[0] for r in vec0_rows}
+        assert lance_ids == vec0_ids == vec_ids_before
+        # Bit-equal: the published float32 bytes match the mirror's.
+        assert {r[0]: r[3] for r in lance_rows} == {r[0]: r[3] for r in vec0_rows}
+        # Hits stable across the switch.
+        hits = asyncio.run(store2.search_vectors(corpus[0][2], k=3))
+        assert [h.memory_id for h in hits] == query_ids_before
+    finally:
+        lex2.close()
+        vec2.close()
+        store2.close()
+
+
+def test_switch_b_to_e_copies_lance_rows_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B→E — the homegoing direction pin (the fix round's other leg).
+
+    Rows ingested under cell B (store=lance + lancedb engines) live
+    ONLY in the Lance table; switching back to the all-sqlite store
+    must copy them into vec0 — the store of record — before serving,
+    with no model call and bit-equal vectors (plan §3.4: a switch never
+    loses vectors in EITHER direction).  The M3 ``iter_vec0_vectors``
+    feed is the inverse precedent (same reader pair, mirrored).
+    """
+    from mem_core.vector.lancedb_index import iter_lance_vectors
+    from mem_core.vector.sqlite_vec_index import SqliteVecIndex, iter_vec0_vectors
+
+    _require_lance()
+    _no_model_call_guard(monkeypatch)
+    db = "b-to-e.db"
+    corpus = _corpus()
+    corpus_ids = {m for m, _, _ in corpus}
+
+    # Phase B: the Lance-engine cells — vectors live only in Lance.
+    store, vec_idx, lex_idx = _build_store_for(
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        db_name=db,
+        vector_backend="lancedb",
+        lexical_backend="lancedb",
+    )
+    try:
+        _seed_topics(store)
+        for memory_id, project, unit in corpus:
+            _append_and_index(store, vec_idx, memory_id, project, unit)
+        _, lance_rows = iter_lance_vectors(tmp_path / db)
+        assert {r[0] for r in lance_rows} == corpus_ids
+    finally:
+        lex_idx.close()
+        vec_idx.close()
+        store.close()
+
+    # The vec0 table does not exist yet — cell B never built one.
+    probe = sqlite3.connect(tmp_path / db)
+    try:
+        assert (
+            probe.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec'"
+            ).fetchone()
+            is None
+        )
+    finally:
+        probe.close()
+
+    # Switch to cell E: vec0 must gain the Lance-only rows, copy-first.
+    store2, vec2, lex2 = _build_store_for(
+        tmp_path, monkeypatch, store="sqlite", db_name=db
+    )
+    try:
+        assert isinstance(vec2, SqliteVecIndex)
+        _, vec0_rows = iter_vec0_vectors(tmp_path / db)
+        assert {r[0] for r in vec0_rows} == corpus_ids
+        # Bit-equal: the copied float32 bytes match the Lance table's.
+        assert {r[0]: r[3] for r in vec0_rows} == {r[0]: r[3] for r in lance_rows}
+        # Recall restored without a model call.
+        hits = asyncio.run(store2.search_vectors(corpus[0][2], k=3))
+        assert hits and hits[0].memory_id == corpus[0][0]
+    finally:
+        lex2.close()
+        vec2.close()
+        store2.close()
+
+
+def test_round_trip_b_e_b_keeps_every_vector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B → E → B: the Lance table still carries every id after the
+    homegoing copy and the switch back (idempotent union fill — the
+    ids the table already carries publish nothing)."""
+    from mem_core.vector.lancedb_index import iter_lance_vectors
+    from mem_core.vector.sqlite_vec_index import iter_vec0_vectors
+
+    _require_lance()
+    _no_model_call_guard(monkeypatch)
+    db = "b-e-b.db"
+    corpus = _corpus()
+    corpus_ids = {m for m, _, _ in corpus}
+
+    # Phase B: ingest under the Lance-engine cells.
+    store, vec_idx, lex_idx = _build_store_for(
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        db_name=db,
+        vector_backend="lancedb",
+        lexical_backend="lancedb",
+    )
+    try:
+        _seed_topics(store)
+        for memory_id, project, unit in corpus:
+            _append_and_index(store, vec_idx, memory_id, project, unit)
+    finally:
+        lex_idx.close()
+        vec_idx.close()
+        store.close()
+
+    # Phase E: the copy-home must not lose anything.
+    store2, vec2, lex2 = _build_store_for(
+        tmp_path, monkeypatch, store="sqlite", db_name=db
+    )
+    try:
+        assert {r[0] for r in iter_vec0_vectors(tmp_path / db)[1]} == corpus_ids
+    finally:
+        lex2.close()
+        vec2.close()
+        store2.close()
+
+    # Phase B': switching back — the Lance table is intact, bit-equal.
+    store3, vec3, lex3 = _build_store_for(
+        tmp_path,
+        monkeypatch,
+        store="lance",
+        db_name=db,
+        vector_backend="lancedb",
+        lexical_backend="lancedb",
+    )
+    try:
+        _, lance_rows = iter_lance_vectors(tmp_path / db)
+        assert {r[0] for r in lance_rows} == corpus_ids
+        assert {r[0]: r[3] for r in lance_rows} == {
+            r[0]: r[3] for r in iter_vec0_vectors(tmp_path / db)[1]
+        }
+        hits = asyncio.run(store3.search_vectors(corpus[0][2], k=3))
+        assert hits and hits[0].memory_id == corpus[0][0]
+    finally:
+        lex3.close()
+        vec3.close()
+        store3.close()

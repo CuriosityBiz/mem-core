@@ -68,7 +68,24 @@ def build_vector_index(
         # The optional engine and its heavy dependencies stay off the default
         # import path. Its module only imports LanceDB at construction time.
         from mem_core.vector.lancedb_index import LanceDBIndex
+        from mem_core.vector.sqlite_vec_index import vec0_has_rows
 
+        # Copy-first on the Lance-engine cells (plan 2026-12-21 §3.4,
+        # fix round): a database that ran the all-sqlite cell (or the
+        # sqlite_vec engine) left its vectors in the vec0 mirror — feed
+        # that mirror to the Lance side on first startup so an E→B/D
+        # switch does not publish an EMPTY table (every stored vector
+        # would lose recall until a model-calling re-embed).  The M3
+        # reader + union machinery in LanceDBIndex._snapshot (the
+        # ``vec0_db_path`` block: iter_vec0_vectors fills the ids the
+        # table does not carry yet, never overwriting Lance rows) then
+        # publishes them with no model call.  Standalone deployments (no
+        # vec0 table or no rows) keep the no-source behavior.
+        vec0_source = (
+            str(db_path)
+            if str(db_path) != ":memory:" and vec0_has_rows(db_path)
+            else None
+        )
         return LanceDBIndex(
             db_path,
             dim=dim,
@@ -78,6 +95,7 @@ def build_vector_index(
             nprobes=selected.lancedb_nprobes,
             synchronize=synchronize,
             compact_fragments=selected.lancedb_compact_fragments,
+            vec0_db_path=vec0_source,
         )
 
     # Default engine.  Under store="lance" the vec0 mirror derives from

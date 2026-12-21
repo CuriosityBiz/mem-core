@@ -423,11 +423,18 @@ class SqliteVecIndex(VectorIndex):
           transaction — the Lance side holds its own connection/
           transaction on the same database file, and nesting them would
           deadlock.
-        * ``store="sqlite"`` — vec0 IS the store of record: there is no
-          derivation source, so this is a no-op that keeps the vec0
-          table and refreshes the staleness marker.  (``:memory:``
-          databases always run in this cell — LanceDB requires a
-          file-backed database.)
+        * ``store="sqlite"`` — vec0 IS the store of record: the
+          reconciliation keeps the vec0 table, refreshes the staleness
+          marker, and migrates any Lance-only rows home — a database
+          that ran a Lance-engine cell (or ``store="lance"``) left
+          vectors ONLY in the Lance table; the switch back copies them
+          into vec0 before serving, copy-first, so a switch never loses
+          vectors in EITHER direction (plan 2026-12-21 §3.4, fix round;
+          the inverse of the ``iter_vec0_vectors`` feed above).  Existing
+          vec0 rows are never overwritten or dropped — the store of
+          record wins.  (``:memory:`` databases always run in this cell
+          and skip the migration — LanceDB requires a file-backed
+          database.)
 
         This startup operation also makes switching back from another
         vector engine safe after re-embedding.
@@ -442,6 +449,12 @@ class SqliteVecIndex(VectorIndex):
             # builds with synchronize=False and then calls
             # recreate_for_dim to change the width on purpose).
             self._reconcile_vec0_dim()
+            # Copy-first home for Lance-only rows (plan 2026-12-21
+            # §3.4, fix round): a database that ran a Lance-engine cell
+            # left vectors ONLY in the Lance table; the switch back to
+            # the all-sqlite store migrates them home before serving, so
+            # a switch never loses vectors in EITHER direction.
+            self._copy_lance_rows_home()
             self._last_data_version = int(
                 self._conn.execute("PRAGMA data_version").fetchone()[0]
             )
@@ -501,6 +514,97 @@ class SqliteVecIndex(VectorIndex):
                 self._scope_cols_available = True
             # Update the staleness marker after a successful reconcile.
             self._last_data_version = current_data_version
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def _copy_lance_rows_home(self) -> None:
+        """Migrate Lance-only rows into vec0 on ``store="sqlite"`` startup.
+
+        Rows ingested under a Lance-engine cell (or ``store="lance"``)
+        live ONLY in the Lance table; under ``store="sqlite"`` vec0 IS
+        the store of record, so the switch back must copy them home
+        before serving — copy-first, so a store switch never loses
+        vectors in EITHER direction (plan 2026-12-21 §3.4, fix round).
+        This is the inverse of the M3 vec0 feed: the same reader pair
+        (``iter_lance_vectors`` here, ``iter_vec0_vectors`` on the
+        Lance side) mirrored in the homegoing direction.
+
+        Discipline (the M3 union-fill rules, mirrored): vec0 rows are
+        never overwritten or dropped — the store of record wins; only
+        ids missing from vec0 are inserted, under ONE BEGIN IMMEDIATE
+        with rollback on failure (the M2 rebuild pattern).  A width
+        mismatch refuses typed — the re-embed contract, exactly like
+        the M3 feed.  Standalone all-sqlite databases (no Lance table)
+        are a cheap no-op: the derived Lance directory is checked
+        before the reader runs, so the optional engine is never
+        imported or touched.
+        """
+        if self._db_path == ":memory:":
+            # LanceDB requires a file-backed database; :memory: never
+            # carries a Lance table (and the reader would resolve the
+            # literal path against the cwd).
+            return
+        source = Path(self._db_path).expanduser().resolve()
+        index_path = (
+            str(self._lancedb_path) if self._lancedb_path else f"{source}.lancedb"
+        )
+        if not Path(index_path).expanduser().exists():
+            # No Lance table for this db — the standalone all-sqlite
+            # case; nothing to migrate home.
+            return
+
+        # Lazy import — the all-sqlite default must not import Lance
+        # (and the directory guard above keeps the import off the
+        # standalone path entirely).
+        from mem_core.vector.lancedb_index import iter_lance_vectors
+
+        lance_dim, lance_rows = iter_lance_vectors(
+            self._db_path,
+            lancedb_path=self._lancedb_path,
+            table_name=self._table_name,
+        )
+        if not lance_rows:
+            return
+        if lance_dim != self._dim:
+            raise VectorIndexError(
+                f"the Lance table carries {lance_dim}-dim vectors but the "
+                f"vec0 store is declared {self._dim}-dim; the lance->sqlite "
+                "store switch cannot copy mismatched widths — complete "
+                "mem-core re-embed first (plan 2026-12-21 §3.4)."
+            )
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Ids vec0 already carries — the store of record wins; only
+            # missing ids are copied (setdefault discipline, the M3
+            # union-fill rule).
+            have = {
+                row[0]
+                for row in self._conn.execute("SELECT memory_id FROM memories_vec")
+            }
+            missing = [
+                (memory_id, sqlite_vec.serialize_float32(vector), project, topic_id)
+                for memory_id, project, topic_id, vector in lance_rows
+                if memory_id not in have
+            ]
+            if missing:
+                if self._scope_cols_available:
+                    # INSERT OR IGNORE — never overwrite a vec0 row the
+                    # store of record already carries.
+                    self._conn.executemany(
+                        "INSERT OR IGNORE INTO memories_vec "
+                        "(memory_id, embedding, project, topic_id) "
+                        "VALUES (?, ?, ?, ?)",
+                        missing,
+                    )
+                else:
+                    self._conn.executemany(
+                        "INSERT OR IGNORE INTO memories_vec "
+                        "(memory_id, embedding) VALUES (?, ?)",
+                        [(mid, blob) for mid, blob, *_rest in missing],
+                    )
             self._conn.commit()
         except Exception:
             self._conn.rollback()
@@ -958,6 +1062,38 @@ class SqliteVecIndex(VectorIndex):
 # ---------------------------------------------------------------------------
 # Store-switch reader: vec0 → Lance (plan 2026-12-21 §3.3)
 # ---------------------------------------------------------------------------
+
+
+def vec0_has_rows(db_path: str | Path) -> bool:
+    """Whether *db_path* carries a non-empty vec0 ``memories_vec`` table.
+
+    The factory uses this to decide the Lance side's copy-first feed
+    (plan 2026-12-21 §3.4, fix round): a database that ran the
+    all-sqlite cell (or the ``sqlite_vec`` engine) left its vectors in
+    vec0, and the Lance-engine cells must read that mirror as the
+    source on startup.  Standalone Lance deployments (no vec0 table or
+    no rows) keep the no-source behavior.  A missing db file is the
+    standalone case (False); an extension-load failure is NOT swallowed
+    — reporting "no rows" would silently drop the E→B feed (the bug
+    class this probe exists for), and a broken vec0 extension breaks
+    the sqlite_vec engine itself.
+    """
+    source = Path(db_path).expanduser().resolve()
+    if not source.exists():
+        return False
+    conn = sqlite3.connect(str(source), check_same_thread=False)
+    try:
+        # vec0 is a virtual table — the probe needs the extension loaded
+        # (the same loader iter_vec0_vectors uses).
+        _load_vec0(conn)
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_vec'"
+        ).fetchone()
+        if exists is None:
+            return False
+        return conn.execute("SELECT 1 FROM memories_vec LIMIT 1").fetchone() is not None
+    finally:
+        conn.close()
 
 
 def iter_vec0_vectors(
