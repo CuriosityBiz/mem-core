@@ -9,7 +9,8 @@ Gates verified here:
 4. **Byte-identical double export** — fixed exported_at produces stable output.
 5. **Model mismatch** — header with fake preset values raises
    ``ExchangeModelMismatchError``; ``require_matching_model=False`` skips it.
-6. **Vectors excluded by default / included with with_vectors**.
+6. **Vectors never exported** — single-copy embeddings: export carries no
+   vectors and ``with_vectors=True`` is a typed refusal (ExchangeError).
 7. **Malformed NDJSON** → ``ExchangeFormatError``.
 8. **Sorted ordering check** — lines are correctly sorted.
 9. **sync stub** — raises ``NotImplementedError``.
@@ -177,23 +178,38 @@ class TestRoundTrip:
         assert found.topic_id == "t1"
         assert found.project == "test-proj"
 
-    def test_round_trip_with_vectors(self) -> None:
-        """Export with_vectors=True includes embedding in memory lines."""
-        src = _make_fixture_store()
-        exported = export(src, with_vectors=True)
+    def test_round_trip_with_vectors_refused_single_copy(self) -> None:
+        """with_vectors=True is a typed refusal; plain round-trip keeps content.
 
+        Single-copy embeddings (plan §10, L5b): the store carries no
+        vectors any more — they live only in the Lance table.  Exporting
+        a file that claims vectors it cannot supply would misdescribe the
+        store, so ``with_vectors=True`` raises ExchangeError.  A plain
+        round-trip still preserves every memory's content.
+        """
+        src = _make_fixture_store()
+
+        with pytest.raises(ExchangeError, match="single-copy"):
+            export(src, with_vectors=True)
+
+        exported = export(src)
+        dst = RelationalStore(":memory:")
+        import_(exported, dst, require_matching_model=False)
         lines = exported.decode("utf-8").strip().split("\n")
         memory_lines = [
             json.loads(line)
             for line in lines
             if json.loads(line).get("type") == "memory"
         ]
-
         assert len(memory_lines) == 3
         for mem_line in memory_lines:
-            assert "embedding" in mem_line
-            assert isinstance(mem_line["embedding"], list)
-            assert len(mem_line["embedding"]) == _PRESET.dim
+            assert "embedding" not in mem_line
+        # Content survives the round-trip (the store leg, not the vector leg).
+        for mem_line in memory_lines:
+            found = asyncio.run(dst.find_memory(mem_line["key"]))
+            assert found is not None
+            assert found.content == mem_line["content"]
+            assert found.embedding is None
 
 
 class TestRoundTripWithoutVectors:
@@ -343,7 +359,13 @@ class TestHeaderDerivesFromStore:
     """Export header model/dim describe the STORE, not the config preset."""
 
     def test_reembedded_store_header_reports_store_model(self) -> None:
-        """A store re-embedded to fake/384 exports a header claiming fake/384."""
+        """A store re-embedded to fake/384 exports a header claiming fake/384.
+
+        The model_id comes from the store's uniform ``embedding_model_id``.
+        The dim comes from the active preset — single-copy embeddings
+        (plan §10, L5b) mean the store carries no vectors, so it cannot
+        report a vector dim; the preset is the configured source.
+        """
         store = RelationalStore(":memory:")
         asyncio.run(store.upsert_topic("t1", "p", "T"))
         asyncio.run(
@@ -359,7 +381,7 @@ class TestHeaderDerivesFromStore:
         exported = export(store)
         header = json.loads(exported.decode("utf-8").split("\n")[0])
         assert header["embedding"]["model_id"] == "fake/384-model"
-        assert header["embedding"]["dim"] == 384
+        assert header["embedding"]["dim"] == _PRESET.dim
 
     def test_empty_store_falls_back_to_config_preset(self) -> None:
         """Empty store has no memories to describe — config preset is used."""
@@ -1231,7 +1253,10 @@ class TestRecordBuilders:
     def test_export_records_match_builders(self) -> None:
         """Every record export emits equals the builder for its row."""
         store = _make_fixture_store()
-        exported = export(store, with_vectors=True, exported_at="fixed-ts")
+        # Single-copy embeddings (plan §10 L5b): export refuses
+        # with_vectors=True — the record shape compared here is the
+        # vector-less one every export now emits.
+        exported = export(store, with_vectors=False, exported_at="fixed-ts")
         lines = exported.decode("utf-8").strip().split("\n")
         emitted = [json.loads(line) for line in lines[1:]]
         by_type: dict[str, list[dict[str, Any]]] = {}
@@ -1247,7 +1272,7 @@ class TestRecordBuilders:
 
         memories = asyncio.run(store.list_memories())
         expected_memories = sorted(
-            (build_memory_record(m, with_vectors=True) for m in memories),
+            (build_memory_record(m, with_vectors=False) for m in memories),
             key=lambda r: r["key"],
         )
         assert sorted(by_type["memory"], key=lambda r: r["key"]) == expected_memories

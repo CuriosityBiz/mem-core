@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import math
 import multiprocessing
+import os
 import sqlite3
-import struct
 import tempfile
 import time
 from collections.abc import Callable, Coroutine
@@ -41,7 +42,6 @@ from mem_core.storage.relational_store import (
 )
 from mem_core.types import Memory
 from mem_core.vector.errors import VectorIndexError
-from mem_core.vector.exact_scan_index import ExactScanIndex
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # ---------------------------------------------------------------------------
@@ -576,10 +576,15 @@ class TestTransactions:
         finally:
             store.close()
 
-    def test_embedding_state_reads_blob_dim(
+    def test_embedding_state_reads_model_id(
         self,
     ) -> None:
-        """embedding_state derives float32 dim from the blob, None on empty store."""
+        """embedding_state returns the first memory's model id, None when empty.
+
+        Single-copy embeddings (plan §10, L5b): the store carries no
+        vectors, so only ``embedding_model_id`` metadata is read — the
+        dimension lives in the Lance table schema.
+        """
         store = _make_store(":memory:")
         try:
             asyncio.run(store.upsert_topic("topic-1", "proj", "Topic"))
@@ -587,10 +592,7 @@ class TestTransactions:
             mem = _make_memory(memory_id="mem-es", idempotency_key="idem-es")
             asyncio.run(store.append(mem))
             state = asyncio.run(store.embedding_state())
-            assert state is not None
-            dim, model_id = state
-            assert dim == len(mem.embedding)
-            assert model_id == mem.embedding_model_id
+            assert state == mem.embedding_model_id
         finally:
             store.close()
 
@@ -1010,8 +1012,14 @@ class TestMemoryRoundTrip:
         finally:
             store.close()
 
-    def test_embedding_round_trip(self) -> None:
-        """Embedding round-trips through BLOB serialization."""
+    def test_embedding_not_stored_single_copy(self) -> None:
+        """append ignores the embedding field — the store carries no vectors.
+
+        Single-copy embeddings (plan §10, L5b): stored vectors live only
+        in the Lance table.  ``RelationalStore`` readers return ``None``
+        for ``embedding`` and the ``memories`` table has no embedding
+        column at all (migration 005 dropped it).
+        """
         store = _make_store(":memory:")
         try:
             asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
@@ -1025,18 +1033,13 @@ class TestMemoryRoundTrip:
             asyncio.run(store.append(mem))
             found = asyncio.run(store.find_memory("mem-emb"))
             assert found is not None
-            # Embedding was normalized, so check the stored blob matches.
-            row = store._conn.execute(
-                "SELECT embedding FROM memories WHERE memory_id = ?",
-                ("mem-emb",),
-            ).fetchone()
-            assert row is not None
-            blob = row[0]
-            dim = len(blob) // 4
-            stored = list(struct.unpack(f"<{dim}f", blob))
-            expected = normalize_embedding(original)
-            for i, (s, e) in enumerate(zip(stored, expected)):
-                assert abs(s - e) < 1e-6, f"embedding[{i}] mismatch: {s} != {e}"
+            # The store carries no vectors: readers return None.
+            assert found.embedding is None
+            # And the schema has no blob column to write to.
+            cols = {
+                row[1] for row in store._conn.execute("PRAGMA table_info(memories)")
+            }
+            assert "embedding" not in cols
         finally:
             store.close()
 
@@ -1858,30 +1861,6 @@ class _FailingRemoveVectorIndex:
         raise VectorIndexError(f"cannot remove {memory_id!r}: simulated failure")
 
 
-class _StrandDeleteNoopConn:
-    """Connection proxy that no-ops ``DELETE FROM strands``.
-
-    Simulates live strand rows surviving into the memories-row delete —
-    the real SQLite FK constraint then fires naturally, which is the
-    state ExactScanIndex.remove's ``IntegrityError`` → ``VectorIndexError``
-    branch guards against.  Every other statement passes through.
-    """
-
-    def __init__(self, conn: sqlite3.Connection) -> None:
-        self._conn = conn
-
-    def execute(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
-        if sql.startswith("DELETE FROM strands"):
-            return self._conn.execute("SELECT 1")  # strands stay live
-        return self._conn.execute(sql, parameters)
-
-    def commit(self) -> None:
-        self._conn.commit()
-
-    def close(self) -> None:
-        self._conn.close()
-
-
 def _build_wired_store(
     db_path: str,
     *,
@@ -1913,6 +1892,13 @@ class TestForget:
     def test_forget_removes_row_strands_occurrences_and_indexes(
         self, tmp_path: Path
     ) -> None:
+        # Single-copy embeddings (plan §10, L5b): the wired SqliteVecIndex
+        # derives from the shared Lance table, so the extra is required
+        # (the house _require_lance gate).
+        if importlib.util.find_spec("lancedb") is None:
+            if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+                pytest.fail("LanceDB is required by this test job")
+            pytest.skip("Install the lancedb extra to exercise the vector leg")
         """All delete sets + all three recall legs + keeper untouched."""
         db_path = str(tmp_path / "forget.db")
         store, vec, lex = _build_wired_store(
@@ -2099,50 +2085,6 @@ class TestForget:
         finally:
             store.close()
             lex.close()
-
-    def test_forget_exact_scan_strand_collision_propagates(
-        self, tmp_path: Path
-    ) -> None:
-        """exact_scan_index.py IntegrityError→VectorIndexError branch (3.14).
-
-        ExactScanIndex.remove deletes strands first, so a live reference
-        is unreachable via normal data; the adapter's strand DELETE is
-        sabotaged (strands stay live) and the real SQLite FK constraint
-        fires naturally inside remove.  forget must propagate the typed
-        error and leave the store unchanged.
-        """
-        db_path = str(tmp_path / "forget_exact.db")
-        store = RelationalStore(db_path)
-        idx = ExactScanIndex(db_path, dim=10)
-        store._vector_index = idx
-        try:
-            asyncio.run(store.upsert_topic("t1", "proj", "Topic A"))
-            mem_a = _make_memory(
-                memory_id="mem-a", topic_id="t1", idempotency_key="idem-a"
-            )
-            mem_b = _make_memory(
-                memory_id="mem-b", topic_id="t1", idempotency_key="idem-b"
-            )
-            asyncio.run(store.append(mem_a))
-            asyncio.run(store.append(mem_b))
-            asyncio.run(store.add_strand("s1", "mem-a", "mem-b", "near"))
-
-            idx._conn = _StrandDeleteNoopConn(idx._conn)  # strands stay live
-
-            with pytest.raises(VectorIndexError):
-                asyncio.run(store.forget("mem-a"))
-
-            # The branch fired on a real FK violation: nothing removed.
-            assert asyncio.run(store.find_memory("mem-a")) is not None
-            assert asyncio.run(store.find_memory("mem-b")) is not None
-            strands = store._conn.execute(
-                "SELECT COUNT(*) FROM strands "
-                "WHERE source_id = 'mem-a' OR target_id = 'mem-a'"
-            ).fetchone()[0]
-            assert strands == 1
-        finally:
-            store.close()
-            idx.close()
 
     def test_forget_unknown_id_is_silent_noop(self, tmp_path: Path) -> None:
         """Unknown id: no error, no outbox row, no vector work."""

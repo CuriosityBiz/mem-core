@@ -10,20 +10,19 @@ Verifies:
 
 from __future__ import annotations
 
-import sqlite3
+import asyncio
 from collections.abc import Generator
 from datetime import UTC, datetime
 
 import pytest
-import sqlite_vec
 from eval.fake_embedder import FakeEmbedder
 from eval.layer1 import Layer1Retriever
 from eval.metrics import batch_eval, recall_at_k
 from eval.qa_pairs import QAPair
 
-from mem_core.storage.relational_store import RelationalStore, normalize_embedding
+from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Hit, Memory
-from mem_core.vector.exact_scan_index import ExactScanIndex
+from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -36,38 +35,43 @@ def _now() -> str:
 
 _IMPORTANT_COLS = """\
     memory_id, project, topic_id, content,
-    embedding, idempotency_key, embedding_model_id,
+    idempotency_key, embedding_model_id,
     source_uri, span, observed_at,
     importance, event_from, event_to,
     created_at, category, sub_category, room_id, expired_at
 """
 
-_IMPORTANT_VALUES = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+_IMPORTANT_VALUES = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
 
 
 def _insert_memory(
-    conn: object,
+    store: RelationalStore,
     memory_id: str,
     topic_id: str,
     content: str,
-    blob: bytes,
+    embedding: list[float],
     idempotency_key: str,
     room_id: str = "",
 ) -> None:
-    """Insert a memory into the store."""
-    conn.execute(
+    """Insert a memory into the store and index its vector.
+
+    Single-copy embeddings (plan §10, L5b): the ``memories`` table keeps
+    no embedding blob — the canonical row goes in via raw SQL (the FTS
+    content triggers fire as usual) and the vector is written through
+    the wired vector index's ``index_memory`` (the only vector write).
+    """
+    store._conn.execute(
         "INSERT OR IGNORE INTO topics (topic_id, project, name) VALUES (?, ?, ?)",
         (topic_id, "test", topic_id),
     )
     now = _now()
-    conn.execute(
+    store._conn.execute(
         f"INSERT OR IGNORE INTO memories ({_IMPORTANT_COLS}) VALUES ({_IMPORTANT_VALUES})",  # noqa: E501,
         (
             memory_id,  # memory_id
             "test",  # project
             topic_id,  # topic_id
             content,  # content
-            blob,  # embedding
             idempotency_key,  # idempotency_key
             "fake",  # embedding_model_id
             "test://fixture",  # source_uri
@@ -82,6 +86,15 @@ def _insert_memory(
             room_id,  # room_id
             None,  # expired_at — new column, always NULL
         ),
+    )
+    store._conn.commit()
+    # The vector write — the index is the vector store of record.
+    vector_index = store._vector_index
+    assert vector_index is not None
+    asyncio.run(
+        vector_index.index_memory(
+            memory_id, embedding, project="test", topic_id=topic_id
+        )
     )
 
 
@@ -125,53 +138,26 @@ def provider() -> FakeEmbedder:
 
 @pytest.fixture
 def store(provider: FakeEmbedder) -> Generator[RelationalStore]:
-    """In-memory mem_core store with exact-scan vector index.
+    """In-memory mem_core store with a standalone vec0 vector index.
 
-    Both the store and the index share the same SQLite connection
-    so that the index can query the memories table that the store owns.
+    Single-copy embeddings (plan §10, L5b): the store keeps no embedding
+    blobs — vectors are written through the vector index's
+    ``index_memory`` (see ``_insert_memory``).  ``SqliteVecIndex`` on
+    ``:memory:`` is the Lance-free standalone mode (vec0-only), which
+    keeps these eval fixtures dependency-free; the index owns its own
+    connection, so no shared-connection trick is needed any more (the
+    retired exact-scan index required one to JOIN ``memories``).
     """
-    from mem_core.storage.migrations import apply_migrations
-    from mem_core.vector.exact_scan_index import _cosine_similarity
-
-    shared = sqlite3.connect(
-        "file:mem_core_test?mode=memory&cache=shared",
-        uri=True,
-        check_same_thread=False,
-    )
-    shared.execute("PRAGMA busy_timeout = 5000")
-    shared.execute("PRAGMA foreign_keys = ON")
-
-    # Run migrations on the shared connection
-    apply_migrations(shared)
-
-    # Register cosine_similarity UDF on shared connection
-    shared.create_function(
-        "mem_core_cosine_similarity",
-        2,
-        _cosine_similarity,
-    )
-
-    index = ExactScanIndex(db_path=":memory:", dim=provider.dim)
-    # Replace index's connection with shared one
-    index._conn.close()
-    index._conn = shared
-
+    index = SqliteVecIndex(":memory:", dim=provider.dim)
     store_obj = RelationalStore(
         ":memory:",
         vector_index=index,
     )
-    # Replace store's connection with shared one
-    old_store_conn = store_obj._conn
-    store_obj._conn = shared
-
-    yield store_obj
-    # Restore so close() doesn't touch shared conn
-    store_obj._conn = old_store_conn
-    old_idx_conn = index._conn
-    index._conn = sqlite3.connect(":memory:")
-    store_obj.close()
-    shared.close()
-    old_idx_conn.close()
+    try:
+        yield store_obj
+    finally:
+        store_obj.close()
+        index.close()
 
 
 # ---------------------------------------------------------------------------
@@ -197,9 +183,8 @@ class TestEndToEndFixture:
 
         memory_ids: list[str] = []
         for i, (content, emb) in enumerate(zip(contents, embeddings)):
-            blob = sqlite_vec.serialize_float32(normalize_embedding(emb))
             mid = f"mem-{i}"
-            _insert_memory(store._conn, mid, "test-topic", content, blob, f"key-{i}")
+            _insert_memory(store, mid, "test-topic", content, emb, f"key-{i}")
             memory_ids.append(mid)
 
         # Query with exact content of memory index 2
@@ -242,9 +227,8 @@ class TestEndToEndFixture:
 
         memory_ids: list[str] = []
         for i, (content, emb) in enumerate(zip(contents, embeddings)):
-            blob = sqlite_vec.serialize_float32(normalize_embedding(emb))
             mid = f"mem-{i}"
-            _insert_memory(store._conn, mid, "test-topic", content, blob, f"key-{i}")
+            _insert_memory(store, mid, "test-topic", content, emb, f"key-{i}")
             memory_ids.append(mid)
 
         retriever = Layer1Retriever(provider._inner, store, k=3)
@@ -280,8 +264,7 @@ class TestRetrievalCallableProtocol:
         """Layer1Retriever can be used as RetrievalCallable."""
         content = "test content"
         emb = provider.embed([content])[0]
-        blob = sqlite_vec.serialize_float32(normalize_embedding(emb))
-        _insert_memory(store._conn, "rc-0", "test-topic", content, blob, "rc-0")
+        _insert_memory(store, "rc-0", "test-topic", content, emb, "rc-0")
 
         retriever = Layer1Retriever(provider._inner, store, k=5)
 
@@ -307,9 +290,8 @@ class TestRetrievalCallableProtocol:
 
         for i, content in enumerate(contents):
             emb = provider.embed([content])[0]
-            blob = sqlite_vec.serialize_float32(normalize_embedding(emb))
             mid = f"batch-{i}"
-            _insert_memory(store._conn, mid, "test-topic", content, blob, mid)
+            _insert_memory(store, mid, "test-topic", content, emb, mid)
             memory_ids.append(mid)
 
         pairs: list[QAPair] = [
@@ -353,11 +335,8 @@ class TestRoomScopedSearch:
             for i in range(3):
                 content = f"{rid}-content-{i}"
                 emb = provider.embed([content])[0]
-                blob = sqlite_vec.serialize_float32(normalize_embedding(emb))
                 mid = f"{rid}-{i}"
-                _insert_memory(
-                    store._conn, mid, "test-topic", content, blob, mid, room_id=rid
-                )
+                _insert_memory(store, mid, "test-topic", content, emb, mid, room_id=rid)
 
         # Room-scoped retriever — note: mem_core uses project/topic scope
         retriever = Layer1Retriever(provider._inner, store, k=10)
@@ -386,10 +365,7 @@ class TestKOverride:
         for i in range(5):
             content = f"k-mem-{i}"
             emb = provider.embed([content])[0]
-            blob = sqlite_vec.serialize_float32(normalize_embedding(emb))
-            _insert_memory(
-                store._conn, f"dk-{i}", "test-topic", content, blob, f"dk-{i}"
-            )
+            _insert_memory(store, f"dk-{i}", "test-topic", content, emb, f"dk-{i}")
 
         retriever = Layer1Retriever(provider._inner, store, k=2)
         pair: QAPair = {
@@ -407,10 +383,7 @@ class TestKOverride:
         for i in range(5):
             content = f"pk-mem-{i}"
             emb = provider.embed([content])[0]
-            blob = sqlite_vec.serialize_float32(normalize_embedding(emb))
-            _insert_memory(
-                store._conn, f"pk-{i}", "test-topic", content, blob, f"pk-{i}"
-            )
+            _insert_memory(store, f"pk-{i}", "test-topic", content, emb, f"pk-{i}")
 
         retriever = Layer1Retriever(provider._inner, store, k=2)
         pair: QAPair = {

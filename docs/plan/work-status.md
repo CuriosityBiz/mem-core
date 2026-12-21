@@ -71,6 +71,7 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [x] R — rename tantu → mem-core, MCP extraction to loci — merged to `main` 2026-12-13
   ([PR #16](https://github.com/CuriosityBiz/mem-core/pull/16), squash `0e84b87`; MCP server lives in
   [CuriosityBiz/loci](https://github.com/CuriosityBiz/loci) over `mem_core.wiring`).
+<<<<<<< HEAD
 
 ## Phase 3 — palaces: sharing over git ([docs/plan/2026-12-13-palaces.md](docs/plan/2026-12-13-palaces.md))
 
@@ -109,9 +110,5 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 
 **Phase 3 COMPLETE** — all 21 segments landed on `plan/palaces-git-sync` (PR #19). The phase reaches `main` when PR #19 is merged.
 
-### Stage J — Judge (LLM, opt-in, gated)
-
-
-### Last
-
-- [ ] 3.21 — export guard (approved 2026-12-13, §7.5)
+- [x] L6 — docs deep pass (plan 2026-12-19 §5) — done 2026-12-20 (design/stack/rust-stack/README describe the landed state: Lance default both legs, single-copy vectors in Lance only, FTS5 + sqlite-vec as deriving rollback adapters, exact-scan retired, tantivy row removed per plan §8 Q5; LanceDB-move summary block added to design.md §3; numbers cited from the RESULTS.md L4 rows and the plan §3.2 measurement only) — *engine-default point superseded by L7 / plan §11 (2026-12-20): sqlite-vec + FTS5 are the permanent default engines, Lance is the opt-in, and neither ever retires*
+- [x] sqlite-engine permanence pass — doc-only, owner ruling 2026-12-20 (plan §11): sqlite-vec + FTS5 NEVER retire; retirement-intent and temporary-"rollback" framings removed from the lancedb-move plan (§1.2, §8 Q3 answered CLOSED, §10.3 status note), stack.md, README, adapter/migration docstrings and test docstrings — no code changes; engine-role truth unified: sqlite-vec/FTS5 = permanent default engines derived from the shared Lance table, Lance = opt-in

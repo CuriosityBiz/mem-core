@@ -24,7 +24,9 @@ Deterministic fixtures only (no LLM, no network).  Coverage target >= 80%.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -233,7 +235,7 @@ class TestOccurrenceAndEmbeddingRecordFirst:
             store.close()
 
     def test_update_embedding_records_with_row_project(self) -> None:
-        """``update_embedding`` has no project param — it SELECTs the
+        """``update_embedding_model`` has no project param — it SELECTs the
         row's project and records with it, before the write."""
         store_holder: list[RelationalStore] = []
 
@@ -256,7 +258,7 @@ class TestOccurrenceAndEmbeddingRecordFirst:
             asyncio.run(store.upsert_topic("t1", "proj-x", "Test Topic"))
             asyncio.run(store.append(_make_memory(topic_id="t1", project="proj-x")))
             spy.calls.clear()
-            asyncio.run(store.update_embedding("mem-1", [0.2] * 10, "fake-1"))
+            asyncio.run(store.update_embedding_model("mem-1", "fake-1"))
             assert spy.calls == [("mem-1", "proj-x", "upsert")]
             # The update applied.
             row = store._conn.execute(
@@ -274,7 +276,7 @@ class TestOccurrenceAndEmbeddingRecordFirst:
         store = RelationalStore(":memory:", outbox=spy)
         try:
             with pytest.raises(ValueError):
-                asyncio.run(store.update_embedding("nope", [0.1] * 10, "fake-1"))
+                asyncio.run(store.update_embedding_model("nope", "fake-1"))
         finally:
             store.close()
         assert spy.calls == []
@@ -377,7 +379,7 @@ class TestFailingRecordNeverBlocks:
             asyncio.run(store.upsert_topic("t1", "proj", "Test Topic"))
             asyncio.run(store.append(_make_memory(content=secret)))
             with caplog.at_level(logging.WARNING):
-                asyncio.run(store.update_embedding("mem-1", [0.3] * 10, "fake-2"))
+                asyncio.run(store.update_embedding_model("mem-1", "fake-2"))
         finally:
             store.close()
         assert "mem-1" in caplog.text
@@ -430,7 +432,19 @@ class TestBuildStoreWiring:
     """``build_store`` constructs the SQLite outbox beside the store
     file and injects it."""
 
-    def test_build_store_injects_outbox_beside_store(self, tmp_path: Path) -> None:
+    @pytest.fixture()
+    def lance_installed(self) -> None:
+        """House gate: build_store wires the vector leg onto the shared
+        Lance table (single-copy embeddings, plan §10 L5b), so the
+        lancedb extra is required for these wiring tests."""
+        if importlib.util.find_spec("lancedb") is None:
+            if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+                pytest.fail("LanceDB is required by this test job")
+            pytest.skip("Install the lancedb extra to exercise build_store")
+
+    def test_build_store_injects_outbox_beside_store(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         """The outbox file sits at ``<db_path>.outbox.db`` and the store
         uses it for its writes."""
         db_path = tmp_path / "store.db"
@@ -450,7 +464,9 @@ class TestBuildStoreWiring:
             vec_idx.close()
             store.close()
 
-    def test_build_store_keeps_three_tuple_return(self, tmp_path: Path) -> None:
+    def test_build_store_keeps_three_tuple_return(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         """The 3-tuple return is unchanged for existing callers."""
         store, vec_idx, lex_idx = build_store(tmp_path / "s.db", 10)
         try:
@@ -478,7 +494,7 @@ class TestNoOutboxPath:
             mid = asyncio.run(store.append(_make_memory(topic_id="t1")))
             assert mid == "mem-1"
             asyncio.run(store.add_occurrence("mem-1", "proj", "src-a", None))
-            asyncio.run(store.update_embedding("mem-1", [0.5] * 10, "fake-3"))
+            asyncio.run(store.update_embedding_model("mem-1", "fake-3"))
             found = asyncio.run(store.find_memory("mem-1"))
             assert found is not None
             assert found.embedding_model_id == "fake-3"

@@ -18,7 +18,13 @@ from typing import Any, Literal
 
 import platformdirs
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 # ---------------------------------------------------------------------------
 # Pydantic models
@@ -123,16 +129,84 @@ class RetrievalConfig(BaseModel):
 class VectorIndexConfig(BaseModel):
     """Startup selection for the derived vector index.
 
-    SQLite remains the canonical memory store and lexical index for either
-    backend. LanceDB is an optional, local-only vector index; an empty path
-    derives a sibling directory from the canonical database filename.
+    The shipped default is ``sqlite_vec`` — the bundled ``settings.yaml``
+    and this model's field default AGREE (owner decision 2026-12-20, plan
+    §11); ``lancedb`` is the opt-in engine (pair it with ``lexical_index``
+    on ``lancedb``).  SQLite remains the canonical memory store under
+    either choice, and an empty ``lancedb_path`` derives a sibling
+    directory from the canonical database filename.
+
+    Single-copy embeddings (plan §10, L5b) are unchanged by the default
+    restoration: stored vectors live ONLY in the Lance table — the SQLite
+    ``memories`` table keeps no embedding BLOBs (migration 005).  BOTH
+    engines therefore need the ``lancedb`` extra: ``sqlite_vec`` DERIVES
+    its vec0 mirror from the shared Lance table (plan §10.3), so the
+    default install still needs it.  The pre-L5 ``exact_scan`` backend is
+    RETIRED (its SQL-side scorer read the dropped BLOB column; Lance flat
+    search and the derived vec0 mirror cover the exact-scan role).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
     backend: Literal["sqlite_vec", "lancedb"] = "sqlite_vec"
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _reject_retired_backends(cls, value: object) -> object:
+        """Typed, actionable error for the retired ``exact_scan`` backend.
+
+        A generic pydantic Literal error does not say WHY the value is
+        gone; this names the retirement and points at the live engines —
+        ``sqlite_vec`` (the default engines, whose vec0 mirror derives
+        from the shared Lance table) or ``lancedb`` (the opt-in).  Same
+        message style as the coupling validator on :class:`Settings`.
+        """
+        if value == "exact_scan":
+            raise ValueError(
+                "vector_index.backend='exact_scan' is RETIRED under "
+                "single-copy embeddings (plan 2026-12-19 §10, L5b): its "
+                "SQL-side scorer read the dropped memories.embedding BLOB "
+                "column.  Use 'sqlite_vec' (the default engines — its "
+                "vec0 mirror derives from the shared Lance table) or "
+                "'lancedb' (the opt-in — both legs on one Lance table)."
+            )
+        return value
+
     lancedb_path: str = ""
     lancedb_table: str = Field(default="memories", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    lancedb_ann: Literal["none", "ivf_pq"] = "none"
+    """Vector index build mode for LanceDB (plan §3.3).
+
+    ``"none"`` keeps the default exact flat search (no vector index,
+    ``bypass_vector_index``) whose parity with sqlite-vec is a bit-identity
+    gate. ``"ivf_pq"`` is a quality-gated opt-in: it builds a LanceDB
+    IVF_PQ index and equivalence is reported as measured recall vs flat,
+    never as bit-identity. Ignored by the sqlite_vec backend.
+    """
+    lancedb_nprobes: int | None = Field(default=None, ge=1)
+    """IVF probe count for ANN queries; ``None`` uses the engine default.
+
+    Passed to the query only when an ANN index exists (``lancedb_ann``
+    != ``"none"``); ignored otherwise. Tuned via
+    ``vector_index.lancedb_nprobes`` in settings.yaml.
+
+    Honesty note: nprobes had no measurable effect on lancedb 0.42.1
+    (recall within build jitter for nprobes 1..256 at 1k rows); the
+    measured recall-vs-flat number is the quality gate for this opt-in,
+    not nprobes.
+    """
+    lancedb_compact_fragments: int = Field(default=100, ge=1)
+    """Fragment-compaction threshold for the Lance fast path (L5b).
+
+    Per-memory ``merge_insert`` writes each become their own Lance
+    fragment; when the table holds MORE than this many fragments, the
+    write path calls ``table.optimize()`` to compact them (preserving the
+    native FTS and ANN indices).  Default 100 matches the engine's own
+    "100 small fragments" warning point; the L4 reviewer probe measured
+    121 fragments → 71.5 ms flat search at 2k rows vs 2.6 ms after
+    optimize().  Applies to BOTH engines — the sqlite_vec default
+    double-writes through the same Lance table (plan §10.3).
+    """
     store_cache_max: int = Field(
         default=8,
         ge=1,
@@ -142,6 +216,21 @@ class VectorIndexConfig(BaseModel):
             "vector_index.store_cache_max in settings.yaml."
         ),
     )
+
+
+class LexicalIndexConfig(BaseModel):
+    """Startup selection for the derived lexical index.
+
+    The shipped default is ``fts5`` — the bundled ``settings.yaml`` and
+    this model's field default AGREE (owner decision 2026-12-20, plan
+    §11).  Lance native FTS is the opt-in engine: it reads the SAME Lance
+    table that carries the vector leg, so selecting it requires
+    ``vector_index.backend: "lancedb"`` (validated on :class:`Settings`).
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    backend: Literal["fts5", "lancedb"] = "fts5"
 
 
 class JudgeConfig(BaseModel):
@@ -250,7 +339,11 @@ class Settings(BaseModel):
         cache_dir: Directory where HF models are cached on first download.
         fusion: Fusion policy (RRF constant, etc.).
         retrieval: Retrieval defaults (k, etc.).
-        vector_index: Startup vector engine and optional local LanceDB location.
+        vector_index: Startup vector engine (``sqlite_vec`` shipped
+            default, ``lancedb`` opt-in) and local LanceDB location.
+        lexical_index: Startup lexical engine (``fts5`` shipped default,
+            ``lancedb`` opt-in; Lance lexical requires Lance vector —
+            shared table).
         window_policy: Window policy for document chunking —
             ``"full"``, ``"dual"``, or ``"split"``.
         chunk_cap: Maximum token count per chunk (tiktoken counting).
@@ -282,12 +375,35 @@ class Settings(BaseModel):
     fusion: FusionConfig
     retrieval: RetrievalConfig
     vector_index: VectorIndexConfig = Field(default_factory=VectorIndexConfig)
+    lexical_index: LexicalIndexConfig = Field(default_factory=LexicalIndexConfig)
     window_policy: str = Field(pattern=r"^(full|dual|split)$")
     chunk_cap: int = Field(default=8192, ge=1)
     source_topics: dict[str, str]
     default_topic: str
     sync: SyncConfig = Field(default_factory=SyncConfig)
     judge_presets: dict[str, JudgePreset] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_lexical_lance_shares_vector_table(self) -> Settings:
+        """Lance lexical reads the shared Lance table (plan 2026-12-19 §1.1).
+
+        Both retrieval legs live in one Lance table, so Lance lexical over
+        a non-Lance vector store would have no table to read — a typed
+        config error beats a runtime surprise.
+        """
+        if (
+            self.lexical_index.backend == "lancedb"
+            and self.vector_index.backend != "lancedb"
+        ):
+            raise ValueError(
+                "lexical_index.backend='lancedb' requires "
+                "vector_index.backend='lancedb' — both retrieval legs "
+                "share one Lance table (plan 2026-12-19 §1.1); opt both "
+                "legs in together (DYNACONF_VECTOR_INDEX__BACKEND=lancedb "
+                "+ DYNACONF_LEXICAL_INDEX__BACKEND=lancedb) or keep the "
+                "default engines (sqlite_vec + fts5)"
+            )
+        return self
 
     # ------------------------------------------------------------------
     # Accessors

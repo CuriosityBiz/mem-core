@@ -28,6 +28,26 @@ from mem_core.search import LocalSearch
 _DIM = 384
 
 
+@pytest.fixture()
+def lance_installed() -> None:
+    """Skip without the lancedb extra; hard-fail in the required-extra job.
+
+    The default engines are sqlite_vec + fts5 (plan §11, 2026-12-20), but
+    single-copy embeddings (plan §10) make the shared Lance table the
+    vector store of record under BOTH engine choices — the default store
+    build derives its vectors from Lance — so tests that build a store
+    through the shipped default need the real engine (house pattern:
+    tests/mem_core/vector, test_wiring.py).
+    """
+    import importlib.util
+    import os
+
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the default build path")
+
+
 # ---------------------------------------------------------------------------
 # Synthetic LongMemEval-shaped fixtures (the real 277 MB file is git-ignored)
 # ---------------------------------------------------------------------------
@@ -224,7 +244,9 @@ class TestIngest:
     def _open_store(self, tmp_path: Path) -> tuple[object, object, object]:
         return open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
 
-    def test_ingest_appends_with_event_from(self, tmp_path: Path) -> None:
+    def test_ingest_appends_with_event_from(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         store, vec, lex = self._open_store(tmp_path)
         try:
             adapter = LongMemEvalAdapter(store, vec, lex, CoreFakeEmbedder(dim=_DIM))
@@ -241,7 +263,9 @@ class TestIngest:
             vec.close()
             lex.close()
 
-    def test_ingest_dedupes_shared_sessions(self, tmp_path: Path) -> None:
+    def test_ingest_dedupes_shared_sessions(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         # Two questions sharing s1/s2/s3 — each unique session stored once.
         shared = {
             "sids": ["s1", "s2", "s3"],
@@ -283,7 +307,9 @@ class TestIngest:
 class TestHybridVsAsOfSmoke:
     """Fake-embedder smoke: +as_of filters post-question gold sessions."""
 
-    def test_as_of_drops_post_question_gold(self, tmp_path: Path) -> None:
+    def test_as_of_drops_post_question_gold(
+        self, lance_installed: None, tmp_path: Path
+    ) -> None:
         # Gold session s3 is dated AFTER question_date — hybrid finds it,
         # +as_of (question time) must not.
         store, vec, lex = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
@@ -352,3 +378,93 @@ class TestWriteFiles:
         by_id = {r["id"]: r for r in records}
         assert by_id[chunk_id("s2")]["event_from"] == "2024-05-20T14:30"
         assert by_id[chunk_id("s2")]["id"] in [chunk_id("s2")]
+
+
+# ---------------------------------------------------------------------------
+# Backend switch through the production build_store (plan 2026-12-19 L4)
+# ---------------------------------------------------------------------------
+
+
+class TestOpenLmesStoreBackend:
+    """open_lmes_store routes through build_store — backend from config/env."""
+
+    def test_default_backends_are_sqlite(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Shipped defaults construct the sqlite-vec + FTS5 legs (plan §11).
+
+        Single-copy embeddings (plan §10) are untouched by the flip: the
+        vec0 mirror derives from the shared Lance table, so the default
+        build still needs the extra (skip contract above).
+        """
+        import importlib.util
+        import os
+
+        if importlib.util.find_spec("lancedb") is None:
+            if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+                pytest.fail("LanceDB is required by this test job")
+            pytest.skip("Install the lancedb extra to exercise the default build path")
+
+        from mem_core import config
+        from mem_core.lexical.fts5_index import FTS5Index
+        from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+
+        for name in list(os.environ):
+            if name.startswith(("DYNACONF_VECTOR_INDEX", "DYNACONF_LEXICAL_INDEX")):
+                monkeypatch.delenv(name)
+        monkeypatch.setattr(config, "_settings", None)  # read bundled default
+
+        store, vec, lex = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
+        try:
+            assert isinstance(vec, SqliteVecIndex)
+            assert isinstance(lex, FTS5Index)
+            mem = _sync_call(store.find_memory, chunk_id("s1"))
+            assert mem is None  # wired, empty, searchable
+        finally:
+            store.close()
+            vec.close()
+            lex.close()
+
+    def test_lancedb_backend_via_env(self, tmp_path: Path) -> None:
+        """DYNACONF_ overrides build both legs over the one Lance table."""
+        import importlib.util
+        import os
+
+        if importlib.util.find_spec("lancedb") is None:
+            if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+                pytest.fail("LanceDB is required by this test job")
+            pytest.skip("Install the lancedb extra to exercise the real engine")
+
+        from mem_core.config import reload_settings
+        from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+        from mem_core.vector.lancedb_index import LanceDBIndex
+
+        os.environ["DYNACONF_VECTOR_INDEX__BACKEND"] = "lancedb"
+        os.environ["DYNACONF_LEXICAL_INDEX__BACKEND"] = "lancedb"
+        reload_settings()
+        store = vec = lex = None
+        try:
+            store, vec, lex = open_lmes_store(tmp_path / "lmes.db", dim=_DIM)
+            assert isinstance(vec, LanceDBIndex)
+            assert isinstance(lex, LanceLexicalIndex)
+            # The shared table carries both legs: ingest, then search text.
+            adapter = LongMemEvalAdapter(store, vec, lex, CoreFakeEmbedder(dim=_DIM))
+            adapter.ingest([_instance(answer_sids=["s2"])])
+            hits = _sync_call(store.search_lexical, "color is blue", k=3)
+            assert [h.memory_id for h in hits][:1] == [chunk_id("s2")]
+            vec_hits = _sync_call(
+                store.search_vectors,
+                _sync_call(CoreFakeEmbedder(dim=_DIM).embed, [chunk_id("s2")])[0],
+                k=3,
+            )
+            assert vec_hits
+        finally:
+            if store is not None:
+                store.close()
+            if vec is not None:
+                vec.close()
+            if lex is not None:
+                lex.close()
+            os.environ.pop("DYNACONF_VECTOR_INDEX__BACKEND", None)
+            os.environ.pop("DYNACONF_LEXICAL_INDEX__BACKEND", None)
+            reload_settings()

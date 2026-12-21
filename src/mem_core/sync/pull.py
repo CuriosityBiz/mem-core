@@ -57,23 +57,26 @@ The cycle (:func:`run_pull`), shaped after :func:`mem_core.sync.push.run_push`:
   built from the local embedding preset (:func:`mem_core.config.get_settings`'s
   ``active``) and ``require_matching_model`` stays True — the preset
   check is the guard, not an obstacle.
-* **Embed + index** — import stores zero-vector placeholders for
-  records without an embedding, so pull embeds every valid decoded text
-  in ONE :meth:`~mem_core.ports.EmbeddingProvider.embed` call (the
-  provider batches internally; the batch covers all texts, including
-  ids the import skipped as duplicates — the ``update_embedding``
-  writes are idempotent and heal zero vectors left by a crashed
-  earlier pull), writes each vector with
-  :meth:`RelationalStore.update_embedding` inside ``store.tx()``, then
-  calls ``index_memory`` AFTER the commit — a separate connection, so
-  no SQLite lock contention (the re-embed precedent).  ``index_memory``
-  stays off the :class:`~mem_core.ports.VectorIndex` port and is called
-  duck-typed the way :class:`mem_core.storer.Storer` calls it; widening
-  the port is parked.  Without this step the vector leg stays blind
+* **Embed + index** — single-copy embeddings (plan 2026-12-19 §10):
+  vectors live only in the vector index's derived table, so pull embeds
+  every valid decoded text in ONE
+  :meth:`~mem_core.ports.EmbeddingProvider.embed` call (the provider
+  batches internally; the batch covers all texts, including ids the
+  import skipped as duplicates — the ``index_memory`` write is
+  idempotent and heals missing vectors left by a crashed earlier pull),
+  records each memory's embedding model id with
+  :meth:`RelationalStore.update_embedding_model` inside ``store.tx()``
+  (the re-embed precedent, reembed.py §10.4), then calls
+  ``index_memory`` AFTER the commit — a separate connection, so no
+  SQLite lock contention.  ``index_memory`` stays off the
+  :class:`~mem_core.ports.VectorIndex` port and is called duck-typed
+  the way :class:`mem_core.storer.Storer` calls it; widening the port
+  is parked.  Without this step the vector leg stays blind
   (``vector_leg_blind: 1``) until a re-embed run.
 * **Acknowledge** — the store's write sites record an outbox row per
   fed memory (``append`` records even on the duplicate/conflict branch,
-  and every ``update_embedding`` records one), so every fed id gets a
+  and every ``update_embedding_model`` records one), so every fed id
+  gets a
   row during the run.  Once the embed and index work is durable, all
   fed ids are acknowledged at once: rows in ``local_project`` are never
   in the push set anyway, and acking clears them regardless — pulled
@@ -140,23 +143,27 @@ class PullStore(ExchangeStore, Protocol):
 
     Extends :class:`mem_core.exchange.ExchangeStore` — the protocol
     ``import_`` writes through — with the members the cycle needs
-    beyond import: ``update_embedding`` replaces the zero-vector
-    placeholder, ``tx`` groups those updates in one transaction (the
-    re-embed precedent), and ``forget`` (segment 3.16) removes a
-    memory the palace tombstoned.
+    beyond import: ``update_embedding_model`` records the embedding
+    model id (single-copy embeddings, plan 2026-12-19 §10 — the store
+    holds no vectors; the vector write goes to the index), ``tx`` groups
+    those updates in one transaction (the re-embed precedent), and
+    ``forget`` (segment 3.16) removes a
     :class:`~mem_core.storage.relational_store.RelationalStore`
     satisfies it structurally; nothing imports the concrete store.
     """
 
-    async def update_embedding(
-        self, memory_id: str, embedding: list[float], embedding_model_id: str
+    async def update_embedding_model(
+        self, memory_id: str, embedding_model_id: str
     ) -> None:
-        """Replace a memory's embedding vector and model identifier.
+        """Record a memory's embedding model identifier (metadata only).
+
+        Single-copy embeddings (plan 2026-12-19 §10): the store holds
+        no vectors — the vector itself goes to the vector index via
+        ``index_memory`` (the re-embed precedent, reembed.py §10.4).
 
         Args:
-            memory_id: The memory whose vector changes.
-            embedding: The new dense vector.
-            embedding_model_id: Which model produced it.
+            memory_id: The memory whose model id changes.
+            embedding_model_id: Which model produced the embedding.
         """
         ...
 
@@ -206,10 +213,11 @@ class PullReport:
             not ids — pull tracks the ids it fed in).
         skipped_dupes: Memories the import skipped as duplicates
             (already present under the same content-derived id).
-        embedded: Vectors written via ``update_embedding`` — one per
-            unique fed id, including duplicate-skipped ones (an
-            idempotent update that heals zero vectors from a crashed
-            earlier pull).
+        embedded: Memories with vectors written via ``index_memory``
+            (model ids via ``update_embedding_model``) — one per unique
+            fed id, including duplicate-skipped ones (an idempotent
+            update that heals missing vectors from a crashed earlier
+            pull).
         indexed: ``index_memory`` calls after the store commit.
         acknowledged: Outbox rows dropped after the work was durable —
             every fed id, so pulled memories are never pushed onward.
@@ -543,11 +551,14 @@ async def run_pull(
                 f"for {len(ids)} texts"
             )
         model_id = await provider.model_id()
-        # Store updates inside one transaction (the re-embed precedent:
-        # a crash mid-batch rolls back cleanly, no dim-mixed state).
+        # Model-id updates inside one transaction (the re-embed
+        # precedent: a crash mid-batch rolls back cleanly).  The
+        # vectors themselves live only in the vector index under
+        # single-copy embeddings (plan 2026-12-19 §10) — they are fed
+        # to ``index_memory`` after the commit below.
         with store.tx():
-            for memory_id, embedding in zip(ids, embeddings):
-                await store.update_embedding(memory_id, embedding, model_id)
+            for memory_id in ids:
+                await store.update_embedding_model(memory_id, model_id)
                 embedded += 1
         # Vector indexing AFTER the commit — index_memory uses its own
         # DB connection; nesting it inside tx() causes SQLite lock
@@ -558,7 +569,7 @@ async def run_pull(
             indexed += 1
         # The import and embed steps each recorded an outbox row per
         # fed id (append records on the duplicate branch too, and every
-        # update_embedding records one) — acknowledge them all now that
+        # update_embedding_model records one) — acknowledge them all now
         # the work is durable, so pulled memories are never pushed
         # onward.
         await outbox.acknowledge(ids)

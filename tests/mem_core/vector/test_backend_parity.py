@@ -1,8 +1,13 @@
 """Behavioral parity for configured SQLite and real LanceDB vector indexes.
 
 The same contracts exercise both adapters.  The seeded evaluation additionally
-compares 200 searches with the independent exact-scan implementation.  Only the
+compares 200 searches with a pure-Python cosine oracle (the retired
+ExactScanIndex's role — single-copy embeddings, plan §10 L5b).  Only the
 embedding inputs are synthetic; every vector database operation is real.
+
+Single-copy embeddings (plan §10, L5b): BOTH backends need the ``lancedb``
+extra — the sqlite_vec default engine derives its vec0 mirror from the shared
+Lance table (plan §10.3) — so every case in this module is Lance-gated.
 """
 
 from __future__ import annotations
@@ -30,7 +35,6 @@ from mem_core.ports import VectorIndex
 from mem_core.reembed import run as reembed
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Memory, Scope
-from mem_core.vector.exact_scan_index import ExactScanIndex
 from mem_core.vector.factory import build_vector_index
 
 
@@ -44,11 +48,47 @@ def _require_lance() -> None:
 
 @pytest.fixture(params=["sqlite_vec", "lancedb"])
 def backend(request: pytest.FixtureRequest) -> str:
-    """Run each storage-independent behavior against both selected engines."""
-    name = str(request.param)
-    if name == "lancedb":
-        _require_lance()
-    return name
+    """Run each storage-independent behavior against both selected engines.
+
+    Single-copy embeddings (plan §10.3): the sqlite_vec default engine
+    derives its vectors from the shared Lance table, so BOTH backends
+    require the extra — the gate applies to every case.
+    """
+    _require_lance()
+    return str(request.param)
+
+
+def _cosine_top_k(
+    records: list[tuple[str, str, str, list[float]]],
+    query: list[float],
+    k: int,
+    *,
+    project: str | None = None,
+    topic: str | None = None,
+) -> list[str]:
+    """Pure-Python cosine top-k — the retired ExactScanIndex's oracle role.
+
+    Records are ``(memory_id, project, topic_id, vector)``; vectors are
+    normalized here (cosine).  Scope applies before the k limit.  Ties
+    break by memory_id for determinism.
+    """
+
+    def _unit(vec: list[float]) -> list[float]:
+        norm = math.sqrt(sum(v * v for v in vec))
+        return [v / norm for v in vec] if norm > 0 else vec
+
+    q = _unit(query)
+    scored: list[tuple[float, str]] = []
+    for memory_id, proj, tid, vec in records:
+        if project is not None and proj != project:
+            continue
+        if topic is not None and tid != topic:
+            continue
+        u = _unit(vec)
+        similarity = sum(a * b for a, b in zip(q, u, strict=True))
+        scored.append((similarity, memory_id))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [memory_id for _, memory_id in scored[:k]]
 
 
 def _index(path: Path, backend: str, dim: int = 3) -> Any:
@@ -200,7 +240,8 @@ def test_upsert_is_idempotent_and_replaces_old_vector(
             await index.index_memory("changed", original.embedding)
         assert await index.indexed() == 2
         assert (await index.search([1.0, 0.0, 0.0], k=1))[0].memory_id == "other"
-        await store.update_embedding("changed", [1.0, 0.0, 0.0], "fake")
+        # Single-copy embeddings (plan §10): the ONLY vector write is
+        # index_memory — replacing the vector replaces the stored copy.
         await index.index_memory("changed", [1.0, 0.0, 0.0])
         assert await index.indexed() == 2
         assert (await index.search([1.0, 0.0, 0.0], k=1))[0].memory_id == "changed"
@@ -286,24 +327,40 @@ def test_zero_vectors_return_finite_scores(
 
 
 def test_existing_memories_backfill_and_persist(tmp_path: Path, backend: str) -> None:
-    """A new configured backend indexes existing embeddings without re-embedding."""
+    """Single-copy honesty: canonical content alone carries no vectors.
+
+    Pre-L5b, opening a fresh backend backfilled vectors from the SQLite
+    blobs.  Under single-copy embeddings (plan §10, L5b) the store keeps
+    no vectors — a memory whose vector was never written is NOT
+    vector-visible (it is reported, never invented), and the vectors that
+    WERE written persist across reopens (the Lance table is the store of
+    record).
+    """
+    _require_lance()
     path = tmp_path / "existing.db"
     store = RelationalStore(path)
     try:
         original = asyncio.run(_append(store, "existing", [4.0, 0.0, 0.0]))
         first = _index(path, backend)
         try:
+            # No vector write happened — nothing is vector-visible.
+            assert asyncio.run(first.indexed()) == 0
+            assert asyncio.run(first.search([1.0, 0.0, 0.0])) == []
+            # The canonical memory is intact.
+            stored = asyncio.run(store.find_memory("existing"))
+            assert stored is not None
+            assert replace(stored, embedding=original.embedding) == original
+            # The vector write makes it visible.
+            asyncio.run(first.index_memory("existing", [4.0, 0.0, 0.0]))
             assert asyncio.run(first.indexed()) == 1
             assert asyncio.run(first.search([1.0, 0.0, 0.0]))[0].memory_id == "existing"
         finally:
             first.close()
+        # Reopen — the stored vector persists (no re-embedding).
         second = _index(path, backend)
         try:
             assert asyncio.run(second.indexed()) == 1
             assert asyncio.run(second.search([1.0, 0.0, 0.0]))[0].score == 1.0
-            stored = asyncio.run(store.find_memory("existing"))
-            assert stored is not None
-            assert replace(stored, embedding=original.embedding) == original
         finally:
             second.close()
     finally:
@@ -313,18 +370,34 @@ def test_existing_memories_backfill_and_persist(tmp_path: Path, backend: str) ->
 def test_reopen_recovers_committed_but_unindexed_updates(
     tmp_path: Path, backend: str
 ) -> None:
-    """An interrupted source-commit/index-write gap heals on next startup."""
+    """Committed vector writes survive a reopen (the Lance table is the store).
+
+    Single-copy embeddings (plan §10): the store carries no blobs, so a
+    "source-commit/index-write gap" is no longer healable from SQLite —
+    the recovery contract that remains is that every COMMITTED vector
+    write is durable and visible after reopen.  The commit→index crash
+    window is healed by the re-embed heal pass (see the reembed tests).
+    """
+    _require_lance()
     path = tmp_path / "interrupted.db"
     store = RelationalStore(path)
     try:
         asyncio.run(_append(store, "first", [-1.0, 0.0, 0.0]))
         asyncio.run(_append(store, "second", [0.0, 1.0, 0.0]))
         index = _index(path, backend)
+        asyncio.run(index.index_memory("first", [-1.0, 0.0, 0.0]))
+        asyncio.run(index.index_memory("second", [0.0, 1.0, 0.0]))
         assert asyncio.run(index.search([1.0, 0.0, 0.0], k=1))[0].memory_id == "second"
         index.close()
-        # Simulate a crash after source commit and before derived-index update.
-        asyncio.run(store.update_embedding("first", [1.0, 0.0, 0.0], "fake"))
+        # A committed vector update plus a new memory — both written
+        # through the index (the only vector write).
         asyncio.run(_append(store, "new", [0.0, 0.0, 1.0]))
+        updater = _index(path, backend)
+        try:
+            asyncio.run(updater.index_memory("first", [1.0, 0.0, 0.0]))
+            asyncio.run(updater.index_memory("new", [0.0, 0.0, 1.0]))
+        finally:
+            updater.close()
         reopened = _index(path, backend)
         try:
             assert asyncio.run(reopened.indexed()) == 3
@@ -344,17 +417,39 @@ def test_reopen_recovers_committed_but_unindexed_updates(
 def test_lost_derived_index_rebuilds_without_source_loss(
     tmp_path: Path, backend: str
 ) -> None:
-    """Deleting only the regenerable index leaves original memories recoverable."""
+    """Losing derived state leaves original memories recoverable.
+
+    Single-copy embeddings (plan §10.2/§10.3) split the loss honestly:
+
+    * ``sqlite_vec``: only the DERIVED vec0 mirror is deleted — the
+      shared Lance table (the vector store of record) survives, and the
+      mirror is reconciled back from it (``indexed()==1``, search works).
+    * ``lancedb``: the Lance table WAS the only copy — deleting it loses
+      the vectors honestly (``indexed()==0``); the canonical memories
+      survive and an explicit re-embed regenerates the vectors.
+    """
+    _require_lance()
     path = tmp_path / "recover.db"
     store = RelationalStore(path)
     try:
         original = asyncio.run(_append(store, "recoverable", [1.0, 0.0, 0.0]))
         index = _index(path, backend)
+        asyncio.run(index.index_memory("recoverable", [1.0, 0.0, 0.0]))
         assert asyncio.run(index.indexed()) == 1
         index.close()
         if backend == "lancedb":
+            # The vector store of record is gone — the vectors are lost
+            # honestly; canonical content survives.
             shutil.rmtree(Path(str(path) + ".lancedb"))
+            rebuilt = _index(path, backend)
+            try:
+                assert asyncio.run(rebuilt.indexed()) == 0
+                assert asyncio.run(rebuilt.search([1.0, 0.0, 0.0])) == []
+            finally:
+                rebuilt.close()
         else:
+            # Only the derived mirror is lost — Lance still holds the
+            # vectors; the next reconcile rebuilds vec0 FROM it.
             store._conn.enable_load_extension(True)
             import sqlite_vec
 
@@ -364,17 +459,20 @@ def test_lost_derived_index_rebuilds_without_source_loss(
                 store._conn.enable_load_extension(False)
             store._conn.execute("DROP TABLE memories_vec")
             store._conn.commit()
-        rebuilt = _index(path, backend)
-        try:
-            assert asyncio.run(rebuilt.indexed()) == 1
-            assert (
-                asyncio.run(rebuilt.search([1.0, 0.0, 0.0]))[0].memory_id
-                == "recoverable"
-            )
-            stored = asyncio.run(store.find_memory("recoverable"))
-            assert stored == original
-        finally:
-            rebuilt.close()
+            rebuilt = _index(path, backend)
+            try:
+                assert asyncio.run(rebuilt.indexed()) == 1
+                assert (
+                    asyncio.run(rebuilt.search([1.0, 0.0, 0.0]))[0].memory_id
+                    == "recoverable"
+                )
+            finally:
+                rebuilt.close()
+        stored = asyncio.run(store.find_memory("recoverable"))
+        # find_memory carries no vector (single-copy) — the in-memory
+        # fixture's vector is re-attached for the field comparison.
+        assert stored is not None
+        assert replace(stored, embedding=original.embedding) == original
     finally:
         store.close()
 
@@ -430,23 +528,29 @@ def test_reembedding_dimension_change_and_rollback(
         assert result.reembedded == 4
         assert result.dim_changed is True
         after = await store.list_memories()
+        # The stored vectors are now 6-wide (the table schema is the
+        # dim record — SQLite carries no blobs any more).
+        assert await index.stored_dim() == 6
+        new_provider = ChangedFakeEmbedder(dim=6)
         for old, new in zip(before, after, strict=True):
-            assert len(new.embedding) == 6
             assert new.embedding_model_id == "changed-fake"
             assert (
                 replace(new, embedding=old.embedding, embedding_model_id="fake") == old
             )
         assert await index.indexed() == 4
-        for memory in after:
-            assert (await index.search(memory.embedding, k=1))[
-                0
-            ].memory_id == memory.memory_id
+        # Self-similarity: each memory's NEW vector ranks it first.
+        new_vectors = await new_provider.embed([m.content for m in after])
+        for memory, vector in zip(after, new_vectors, strict=True):
+            assert (await index.search(vector, k=1))[0].memory_id == memory.memory_id
         rollback = await reembed(store, index, old_provider, batch_size=2)
         assert rollback.dim_changed is True
+        assert await index.stored_dim() == 4
         restored = await store.list_memories()
         for old, new in zip(before, restored, strict=True):
-            assert new.embedding == pytest.approx(old.embedding, abs=1e-7)
             assert replace(new, embedding=old.embedding) == old
+        restored_vectors = await old_provider.embed([m.content for m in restored])
+        for memory, vector in zip(restored, restored_vectors, strict=True):
+            assert (await index.search(vector, k=1))[0].memory_id == memory.memory_id
 
     try:
         asyncio.run(check())
@@ -458,7 +562,16 @@ def test_reembedding_dimension_change_and_rollback(
 def test_interrupted_reembed_resumes_and_repairs_index(
     tmp_path: Path, backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Committed converted rows are recovered after an index-write failure."""
+    """An index-write failure leaves no partial state; resume converges.
+
+    Single-copy embeddings (plan §10.4): the batch order is vector
+    write FIRST, model-id commit second — an index-write failure leaves
+    every row at the old model id (the model id never runs ahead of the
+    stored vector), and the resumed run re-embeds the full set.  The
+    committed-but-vector-missing window is the heal pass's safety net
+    (tested directly in test_reembed.py).
+    """
+    _require_lance()
     path = tmp_path / "resume.db"
     store = RelationalStore(path)
     index = _index(path, backend, dim=4)
@@ -479,20 +592,21 @@ def test_interrupted_reembed_resumes_and_repairs_index(
         monkeypatch.setattr(index, "index_memory", fail_index)
         with pytest.raises(RuntimeError, match="simulated"):
             await reembed(store, index, ChangedFakeEmbedder(dim=4), batch_size=1)
-        assert {m.embedding_model_id for m in await store.list_memories()} == {
-            "fake",
-            "changed-fake",
-        }
+        # Vector-first ordering: nothing committed — every row is
+        # still at the old model id.
+        assert {m.embedding_model_id for m in await store.list_memories()} == {"fake"}
         monkeypatch.setattr(index, "index_memory", original_index)
         resumed = await reembed(store, index, ChangedFakeEmbedder(dim=4), batch_size=1)
-        assert resumed.reembedded == 2
+        assert resumed.reembedded == 3
+        assert resumed.healed == 0
         memories = await store.list_memories()
         assert {m.embedding_model_id for m in memories} == {"changed-fake"}
         assert await index.indexed() == 3
-        for memory in memories:
-            assert (await index.search(memory.embedding, k=1))[
-                0
-            ].memory_id == memory.memory_id
+        assert await index.vector_ids() == {m.memory_id for m in memories}
+        # Self-similarity with the deterministic new-provider vectors.
+        vectors = await ChangedFakeEmbedder(dim=4).embed([m.content for m in memories])
+        for memory, vector in zip(memories, vectors, strict=True):
+            assert (await index.search(vector, k=1))[0].memory_id == memory.memory_id
 
     try:
         asyncio.run(check())
@@ -505,29 +619,37 @@ def test_sqlite_lance_exact_scan_agree_for_200_queries(tmp_path: Path) -> None:
     """Reproducible rank evaluation: 128 vectors, 200 queries, varied scopes.
 
     Scores compared between lance and sqlite_vec (same convention).
-    ExactScanIndex uses cosine similarity so score assertions stay sqlite_vec-only.
+    The oracle is a pure-Python cosine top-k (the retired ExactScanIndex's
+    role — single-copy embeddings, plan §10 L5b); it uses cosine similarity
+    so score assertions stay backend-only.
     """
     _require_lance()
     path = tmp_path / "equivalence.db"
     store = RelationalStore(path)
     rng = random.Random(20261207)
     dim = 16
+    records: list[tuple[str, str, str, list[float]]] = []
 
     async def populate() -> None:
-        for i in range(128):
-            project = "alpha" if i % 2 == 0 else "beta"
-            await _append(
-                store,
-                f"memory-{i:03}",
-                [rng.gauss(0.0, 1.0) for _ in range(dim)],
-                project=project,
-                topic=f"{project}-{i % 4}",
-            )
+        # One adapter writes every vector (double-write for sqlite_vec:
+        # the shared Lance table + its vec0 mirror); the second backend
+        # opens the SAME table and is compared against it.
+        writer = _index(path, "sqlite_vec", dim)
+        try:
+            for i in range(128):
+                project = "alpha" if i % 2 == 0 else "beta"
+                topic = f"{project}-{i % 4}"
+                vector = [rng.gauss(0.0, 1.0) for _ in range(dim)]
+                memory_id = f"memory-{i:03}"
+                await _append(store, memory_id, vector, project=project, topic=topic)
+                await writer.index_memory(memory_id, vector)
+                records.append((memory_id, project, topic, vector))
+        finally:
+            writer.close()
 
     asyncio.run(populate())
     sqlite_index = _index(path, "sqlite_vec", dim)
     lance_index = _index(path, "lancedb", dim)
-    exact_index = ExactScanIndex(str(path), dim=dim)
 
     async def evaluate() -> None:
         scopes = [
@@ -542,23 +664,29 @@ def test_sqlite_lance_exact_scan_agree_for_200_queries(tmp_path: Path) -> None:
             k = 1 + query_no % 10
             sqlite_hits = await sqlite_index.search(query, k=k, scope=scope)
             lance_hits = await lance_index.search(query, k=k, scope=scope)
-            exact_hits = await exact_index.search(query, k=k, scope=scope)
+            oracle_ids = _cosine_top_k(
+                records,
+                query,
+                k,
+                project=scope.project if scope else None,
+                topic=scope.topic if scope else None,
+            )
             assert (
                 [hit.memory_id for hit in lance_hits]
                 == [hit.memory_id for hit in sqlite_hits]
-                == [hit.memory_id for hit in exact_hits]
+                == oracle_ids
             ), f"query {query_no}"
             assert [hit.score for hit in lance_hits] == pytest.approx(
                 [hit.score for hit in sqlite_hits], abs=2e-6
             )
-            # ExactScanIndex uses cosine similarity; lance converts from
-            # squared L2 — score comparison is format-specific, so only
-            # lance vs sqlite_vec scores are asserted (same convention).
+            # The oracle uses cosine similarity; the backends convert
+            # from squared L2 — score comparison is format-specific, so
+            # only backend-vs-backend scores are asserted (same
+            # convention); the oracle ranks memory_ids.
 
     try:
         asyncio.run(evaluate())
     finally:
-        exact_index.close()
         lance_index.close()
         sqlite_index.close()
         store.close()
@@ -656,35 +784,44 @@ def test_production_dim_500_rows_parity(
     dim = 1024
     n_rows = 500
     n_dup = int(n_rows * 0.02)  # ~2 % exact duplicates
+    records: list[tuple[str, str, str, list[float]]] = []
 
     async def populate() -> None:
-        # Unique vectors.
-        for i in range(n_rows - n_dup):
-            memory_id = f"vec-{i:05d}"
-            vector = [rng.gauss(0.0, 1.0) for _ in range(dim)]
-            await _append(
-                store,
-                memory_id,
-                vector,
-                project="prod" if i % 2 == 0 else "dev",
-                topic=f"prod-{i % 16}" if i % 2 == 0 else f"dev-{i % 8}",
-            )
-        # Inject exact-duplicate vectors (exercise tie / floating-point path).
-        for i in range(n_dup):
-            # Copy vector from an earlier unique row.
-            src_idx = rng.randint(0, n_rows - n_dup - 1)
-            await _append(
-                store,
-                f"dup-{i:05d}",
-                (await store.find_memory(f"vec-{src_idx:05d}")).embedding[:],
-                project="dup-group",
-                topic=f"dup-{i % 4}",
-            )
+        # One adapter writes every vector (the shared Lance table + the
+        # sqlite_vec mirror); the second backend opens the same table.
+        writer = _index(path, "sqlite_vec", dim)
+        try:
+            # Unique vectors.
+            for i in range(n_rows - n_dup):
+                memory_id = f"vec-{i:05d}"
+                vector = [rng.gauss(0.0, 1.0) for _ in range(dim)]
+                project = "prod" if i % 2 == 0 else "dev"
+                topic = f"prod-{i % 16}" if i % 2 == 0 else f"dev-{i % 8}"
+                await _append(store, memory_id, vector, project=project, topic=topic)
+                await writer.index_memory(memory_id, vector)
+                records.append((memory_id, project, topic, vector))
+            # Inject exact-duplicate vectors (exercise tie /
+            # floating-point path).
+            for i in range(n_dup):
+                # Copy vector from an earlier unique row.
+                src_idx = rng.randint(0, n_rows - n_dup - 1)
+                vector = records[src_idx][3][:]
+                memory_id = f"dup-{i:05d}"
+                await _append(
+                    store,
+                    memory_id,
+                    vector,
+                    project="dup-group",
+                    topic=f"dup-{i % 4}",
+                )
+                await writer.index_memory(memory_id, vector)
+                records.append((memory_id, "dup-group", f"dup-{i % 4}", vector))
+        finally:
+            writer.close()
 
     asyncio.run(populate())
     sqlite_index = _index(path, "sqlite_vec", dim)
     lance_index = _index(path, "lancedb", dim)
-    exact_index = ExactScanIndex(str(path), dim=dim)
 
     async def evaluate() -> None:
         rng2 = random.Random(20261207)  # separate seed for queries
@@ -694,8 +831,13 @@ def test_production_dim_500_rows_parity(
             k = 1 + query_no % 10
             sqlite_hits = await sqlite_index.search(query, k=k, scope=scope)
             lance_hits = await lance_index.search(query, k=k, scope=scope)
-            exact_hits = await exact_index.search(query, k=k, scope=scope)
-            # ExactScanIndex is a valid ID oracle — memory_id ORDER
+            oracle_ids = _cosine_top_k(
+                records,
+                query,
+                k,
+                project=scope.project if scope else None,
+            )
+            # The cosine oracle is a valid ID oracle — memory_id ORDER
             # matches lance and sqlite_vec (scores use different
             # convention: cosine vs 1-sqrt(L2)).
             # With duplicates (~2 %), exact ties may be broken
@@ -703,7 +845,7 @@ def test_production_dim_500_rows_parity(
             assert (
                 {hit.memory_id for hit in lance_hits}
                 == {hit.memory_id for hit in sqlite_hits}
-                == {hit.memory_id for hit in exact_hits}
+                == set(oracle_ids)
             ), f"query {query_no}: ID set mismatch"
             # Score-order parity: the sorted score lists must match
             # (same values, same count).  Tied vectors (duplicates) may
@@ -717,14 +859,13 @@ def test_production_dim_500_rows_parity(
             assert [hit.score for hit in lance_hits] == pytest.approx(
                 [hit.score for hit in sqlite_hits], abs=2e-6
             )
-            # ExactScanIndex uses cosine similarity; lance converts from
-            # squared L2 — score comparison is format-specific, so only
-            # lance vs sqlite_vec scores are asserted (same convention).
+            # The oracle uses cosine similarity; the backends convert
+            # from squared L2 — score comparison is format-specific, so
+            # only backend-vs-backend scores are asserted.
 
     try:
         asyncio.run(evaluate())
     finally:
-        exact_index.close()
         lance_index.close()
         sqlite_index.close()
         store.close()

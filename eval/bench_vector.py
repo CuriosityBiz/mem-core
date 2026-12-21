@@ -11,6 +11,15 @@ per docs/vector-backend-comparison.md Section 7.1-7.2:
   bench bug, not an engine property;
 * per-room scan latency (mean/p95, ``time.monotonic``).
 
+The Lance flat column (plan 2026-12-19 L4) mirrors the same room fixture
+into a file-backed canonical store and queries the production
+:class:`~mem_core.vector.lancedb_index.LanceDBIndex` over it — same
+queries, same thresholds: flat Lance ≡ vec0 ≡ exact scan is a
+bit-identity gate (RESULTS.md:411-413 precedent, 68/68).  ``--lance-ann
+ivf_pq`` adds a report-only ANN column (measured recall, never
+bit-identity — plan §3.3).  Both columns skip with a note when the
+``lancedb`` extra is not installed.
+
 Thresholds are named as module constants **before** the first measured
 run and written into ``eval/RESULTS.md`` as a preamble block preceding
 any measured row (auditable ordering; see :func:`write_preamble`).
@@ -26,6 +35,7 @@ Usage::
 
     python -m eval.bench_vector
     python -m eval.bench_vector --sizes 100 500 --queries-per-room 3
+    python -m eval.bench_vector --lance-ann ivf_pq
 
 Exit codes: 0 all thresholds pass; 1 any threshold fails; 2 argument error.
 """
@@ -33,20 +43,30 @@ Exit codes: 0 all thresholds pass; 1 any threshold fails; 2 argument error.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import importlib.util
 import random
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from eval.fake_embedder import FakeEmbedder
 from eval.metrics import DEFAULT_K, recall_at_k
 from eval.room import Room
 from eval.spatial_store import MemoryStore
+from mem_core.config import VectorIndexConfig
 from mem_core.ports import EmbeddingProvider
+from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Hit, Memory, Scope
+from mem_core.vector.factory import build_vector_index
+
+if TYPE_CHECKING:
+    from mem_core.vector.lancedb_index import LanceDBIndex
 
 # -- Thresholds: pinned before the first measured run ----------------------
 
@@ -77,6 +97,16 @@ P95_LATENCY_BUDGET_MS: dict[str, dict[int, float]] = {
     "exact_scan": {100: 60.0, 500: 150.0, 2000: 450.0, 5000: 1200.0},
     "vec0": {100: 20.0, 500: 40.0, 2000: 120.0, 5000: 300.0},
     "lexical": {100: 20.0, 500: 40.0, 2000: 120.0, 5000: 300.0},
+    # Lance columns (plan 2026-12-19 L4), pinned from the gate-3 probe
+    # (RESULTS.md:411-421): lancedb flat ran 26.0 ms/q at 20k rows (1024d
+    # random vectors) vs sqlite-vec 14.8 ms/q — ~1.75x the vec0 cost — so
+    # the vec0 budgets x2 headroom, scaled down for the 384d ladder.
+    # lance_ivf_pq shares the flat budget: below LanceDB's small-index
+    # threshold the index stays unbuilt and falls back to flat; above it
+    # the ANN leg is quality-gated — its recall is reported, never gated
+    # (plan §3.3), so only the latency budget applies.
+    "lance_flat": {100: 40.0, 500: 80.0, 2000: 240.0, 5000: 600.0},
+    "lance_ivf_pq": {100: 40.0, 500: 80.0, 2000: 240.0, 5000: 600.0},
 }
 """Per-room-size p95 latency budget (ms) per backend.
 
@@ -251,16 +281,110 @@ def _measure_latency(
 class BenchRow:
     """One measured row of the gate-2 comparison (backend x room size)."""
 
-    backend: str       # "vec0" | "exact_scan" | "lexical"
+    backend: str       # "vec0" | "exact_scan" | "lexical" | "lance_*"
     room_size: int
     k: int
     queries: int
     recall: float
-    recall_diff: float | None        # vec0 vs exact scan recall gap
-    rank_agreement: float | None     # fraction of identical top-k lists
+    recall_diff: float | None        # vs exact-scan recall gap
+    rank_agreement: float | None     # identical top-k fraction vs exact scan
     mean_ms: float
     p95_ms: float
 # fmt: on
+
+
+@dataclass(frozen=True)
+class LanceRoom:
+    """File-backed canonical store + Lance legs for one bench room.
+
+    The room's memories are mirrored into a canonical SQLite file (same
+    ids, contents, embeddings as the spatial fixture) and the production
+    Lance vector leg is built over it, so the Lance rows query the same
+    candidate set the vec0/exact-scan rows do.  ``ann`` is present only
+    with ``--lance-ann ivf_pq`` (separate derived directory — the ANN
+    build mode is fixed per :class:`~mem_core.vector.lancedb_index.LanceDBIndex`).
+    """
+
+    directory: Path
+    store: RelationalStore
+    flat: LanceDBIndex
+    ann: LanceDBIndex | None = None
+
+    def close(self) -> None:
+        """Close every handle and remove the derived directory."""
+        import shutil
+
+        for index in (self.flat, self.ann):
+            if index is not None:
+                index.close()
+        self.store.close()
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+def build_lance_room(
+    fixture: RoomFixture,
+    provider: EmbeddingProvider,
+    *,
+    dim: int,
+    directory: Path,
+    ann: str = "none",
+) -> LanceRoom:
+    """Mirror *fixture* into a canonical store with Lance legs.
+
+    Writes through the shared production ingestion path
+    (:func:`eval.adapter_longmemeval.append_records` — canonical append +
+    ``index_memory``), then builds the flat leg (``ann="none"``, bit-identity
+    gate) and optionally the IVF_PQ leg (report-only).
+    """
+    from eval.adapter_longmemeval import append_records
+
+    directory.mkdir(parents=True, exist_ok=True)
+    core_db = directory / "core.db"
+    store = RelationalStore(core_db)
+    asyncio.run(store.upsert_topic("bench", "bench", "Bench"))
+    flat = build_vector_index(
+        core_db,
+        dim=dim,
+        config=VectorIndexConfig(
+            backend="lancedb",
+            lancedb_ann="none",
+            lancedb_path=str(directory / "flat.lancedb"),
+        ),
+    )
+    ann_index: LanceDBIndex | None = None
+    if ann == "ivf_pq":
+        ann_index = build_vector_index(
+            core_db,
+            dim=dim,
+            config=VectorIndexConfig(
+                backend="lancedb",
+                lancedb_ann="ivf_pq",
+                lancedb_path=str(directory / "ivf.lancedb"),
+            ),
+        )
+    append_records(
+        store,
+        flat,
+        provider,
+        [
+            {"id": memory_id, "content": content}
+            for memory_id, content in zip(fixture.memory_ids, fixture.contents)
+        ],
+        id_prefix="",
+        project="bench",
+        topic_id="bench",
+        model_id="fake",
+    )
+    return LanceRoom(directory=directory, store=store, flat=flat, ann=ann_index)
+
+
+def _lance_search_fn(index: LanceDBIndex, k: int) -> Callable[..., list[Hit]]:
+    """Sync callable bridging one Lance query (async port → bench loop)."""
+
+    def run(query_emb: list[float]) -> list[Hit]:
+        return asyncio.run(index.search(query_emb, k=k, scope=None))
+
+    return run
 
 
 def _budget_for(backend: str, room_size: int) -> float:
@@ -277,19 +401,33 @@ def bench_room(
     k: int,
     queries_per_room: int,
     repeats: int,
+    lance: LanceRoom | None = None,
 ) -> list[BenchRow]:
-    """Benchmark one room across vec0, exact scan, and pinned lexical.
+    """Benchmark one room across vec0, exact scan, pinned lexical, and Lance.
 
-    Each query is the exact content of a target memory; vec0 and exact
-    scan are timed with recall@k / rank agreement measured, FTS5 timed
-    as the pinned reference (Section 7 gate 1).  Row p95 = worst query
-    p95; recall/agreement averaged over queries.
+    Each query is the exact content of a target memory; vec0, exact scan,
+    and (when *lance* is given) the Lance flat leg are timed with recall@k /
+    rank agreement measured against the exact-scan reference, FTS5 timed
+    as the pinned reference (Section 7 gate 1).  With ``lance.ann`` present,
+    the IVF_PQ leg is measured the same way but gated on latency only —
+    its recall is report-only (plan §3.3).  Row p95 = worst query p95;
+    recall/agreement averaged over queries.
     """
     scope: Scope = {"room_id": fixture.room_id}
     recalls: dict[str, list[float]] = {"vec0": [], "exact_scan": [], "lexical": []}
     agreements: list[bool] = []
     means: dict[str, list[float]] = {b: [] for b in recalls}
     p95s: dict[str, list[float]] = {b: [] for b in recalls}
+    # Lance legs (optional): tracked separately — lance_flat carries the
+    # vec0-style identity gates, lance_ivf_pq is report-only.
+    l_recalls: list[float] = []
+    l_agreements: list[bool] = []
+    l_means: list[float] = []
+    l_p95s: list[float] = []
+    i_recalls: list[float] = []
+    i_agreements: list[bool] = []
+    i_means: list[float] = []
+    i_p95s: list[float] = []
 
     # Quote the lexical query as an FTS5 phrase: contents contain hyphenated
     # tokens ("roombench-12") raw MATCH would parse as the NOT operator.
@@ -314,9 +452,24 @@ def bench_room(
                 store.search_lexical, lex_query, k=k, scope=scope, repeats=repeats
             ),
         }
+        if lance is not None:
+            measurements["lance_flat"] = _measure_latency(
+                _lance_search_fn(lance.flat, k), query_emb, repeats=repeats
+            )
+            if lance.ann is not None:
+                measurements["lance_ivf_pq"] = _measure_latency(
+                    _lance_search_fn(lance.ann, k), query_emb, repeats=repeats
+                )
         for backend, (mean, p95) in measurements.items():
-            means[backend].append(mean)
-            p95s[backend].append(p95)
+            if backend == "lance_flat":
+                l_means.append(mean)
+                l_p95s.append(p95)
+            elif backend == "lance_ivf_pq":
+                i_means.append(mean)
+                i_p95s.append(p95)
+            else:
+                means[backend].append(mean)
+                p95s[backend].append(p95)
 
         # Timed calls consumed their warmups; plain calls supply hits.
         vec0_hits = store.search_vectors(query_emb, k=k, scope=scope)
@@ -331,12 +484,27 @@ def bench_room(
             == [h.memory_id for h in exact_hits][:k]
         )
 
+        if lance is not None:
+            flat_hits = asyncio.run(lance.flat.search(query_emb, k=k, scope=None))
+            l_recalls.append(recall_at_k(flat_hits, relevant, k=k))
+            l_agreements.append(
+                [h.memory_id for h in flat_hits][:k]
+                == [h.memory_id for h in exact_hits][:k]
+            )
+            if lance.ann is not None:
+                ivf_hits = asyncio.run(lance.ann.search(query_emb, k=k, scope=None))
+                i_recalls.append(recall_at_k(ivf_hits, relevant, k=k))
+                i_agreements.append(
+                    [h.memory_id for h in ivf_hits][:k]
+                    == [h.memory_id for h in exact_hits][:k]
+                )
+
     n = len(recalls["vec0"])
     avg = {b: sum(v) / n for b, v in recalls.items()}
     m = {b: sum(v) / n for b, v in means.items()}
     p = {b: max(v) for b, v in p95s.items()}
     # fmt: off
-    return [
+    rows = [
         BenchRow("exact_scan", fixture.size, k, n, avg["exact_scan"], None, None,
                  m["exact_scan"], p["exact_scan"]),
         BenchRow("vec0", fixture.size, k, n, avg["vec0"],
@@ -345,18 +513,36 @@ def bench_room(
         BenchRow("lexical", fixture.size, k, n, avg["lexical"], None, None,
                  m["lexical"], p["lexical"]),
     ]
+    if lance is not None:
+        rows.append(
+            BenchRow("lance_flat", fixture.size, k, n, sum(l_recalls) / n,
+                     sum(l_recalls) / n - avg["exact_scan"],
+                     sum(l_agreements) / n,
+                     sum(l_means) / n, max(l_p95s)),
+        )
+        if lance.ann is not None:
+            rows.append(
+                BenchRow("lance_ivf_pq", fixture.size, k, n, sum(i_recalls) / n,
+                         sum(i_recalls) / n - avg["exact_scan"],
+                         sum(i_agreements) / n,
+                         sum(i_means) / n, max(i_p95s)),
+            )
+    return rows
     # fmt: on
 
 
 def row_ok(row: BenchRow) -> bool:
     """Evaluate *row* against the pinned thresholds.
 
-    vec0 rows must satisfy recall-diff, rank-agreement, and latency
-    budgets; exact-scan/lexical rows only latency (FTS5 side pinned —
-    only the vector backend varies).
+    vec0 and lance_flat rows must satisfy recall-diff, rank-agreement, and
+    latency budgets (flat Lance ≡ vec0 ≡ exact scan is a bit-identity gate,
+    plan §3.3); exact-scan/lexical rows only latency (FTS5 side pinned —
+    only the vector backend varies).  lance_ivf_pq is quality-gated:
+    recall/agreement are reported, never asserted; only the latency budget
+    applies.
     """
     ok = row.p95_ms <= _budget_for(row.backend, row.room_size)
-    if row.backend == "vec0":
+    if row.backend in ("vec0", "lance_flat"):
         assert row.recall_diff is not None
         assert row.rank_agreement is not None
         ok = (
@@ -487,6 +673,16 @@ def main(argv: list[str] | None = None) -> int:
         default=RESULTS_PATH,
         help="Results file (default: eval/RESULTS.md)",
     )
+    parser.add_argument(
+        "--lance-ann",
+        choices=("none", "ivf_pq"),
+        default="none",
+        help=(
+            "Lance ANN build mode for the optional report-only column "
+            "(default: none — flat only). 'ivf_pq' adds a lance_ivf_pq "
+            "row: measured recall vs flat, never bit-identity (plan §3.3)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if (
@@ -497,6 +693,13 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("sizes, queries-per-room, repeats and k must be >= 1")
 
+    lance_available = importlib.util.find_spec("lancedb") is not None
+    if not lance_available:
+        print(
+            "note: lancedb extra not installed — Lance columns skipped "
+            "(uv sync --extra lancedb)"
+        )
+
     provider: EmbeddingProvider = FakeEmbedder(dim=DIM)
     store = MemoryStore()
     try:
@@ -504,17 +707,34 @@ def main(argv: list[str] | None = None) -> int:
 
         fixture = build_fixture(store, provider, tuple(args.sizes))
         rows: list[BenchRow] = []
-        for size in args.sizes:
-            rows.extend(
-                bench_room(
-                    store,
-                    provider,
-                    fixture.rooms[size],
-                    k=args.k,
-                    queries_per_room=args.queries_per_room,
-                    repeats=args.repeats,
-                )
-            )
+        lance_rooms: dict[int, LanceRoom] = {}
+        with tempfile.TemporaryDirectory(prefix="bench_vector_lance_") as lance_tmp:
+            try:
+                for size in args.sizes:
+                    lance_room: LanceRoom | None = None
+                    if lance_available:
+                        lance_room = build_lance_room(
+                            fixture.rooms[size],
+                            provider,
+                            dim=DIM,
+                            directory=Path(lance_tmp) / f"room-{size}",
+                            ann=args.lance_ann,
+                        )
+                        lance_rooms[size] = lance_room
+                    rows.extend(
+                        bench_room(
+                            store,
+                            provider,
+                            fixture.rooms[size],
+                            k=args.k,
+                            queries_per_room=args.queries_per_room,
+                            repeats=args.repeats,
+                            lance=lance_room,
+                        )
+                    )
+            finally:
+                for lance_room in lance_rooms.values():
+                    lance_room.close()
         append_rows(args.results, rows)
 
         for row in rows:

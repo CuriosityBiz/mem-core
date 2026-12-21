@@ -130,6 +130,7 @@ def build_judge_pass(
     vector_index: VectorIndex,
     palace: PalaceConfig,
     checkout: Path,
+    provider: EmbeddingProvider,
 ) -> JudgePass:
     """Build the Stage J judge pass for one palace (segment 3.19's hook).
 
@@ -159,7 +160,9 @@ def build_judge_pass(
     Returns:
         The judge pass for :func:`run_cycle`'s ``judge`` parameter.
     """
-    return DuplicateJudgePass(judge, store, outbox, vector_index, palace, checkout)
+    return DuplicateJudgePass(
+        judge, store, outbox, vector_index, palace, checkout, provider
+    )
 
 
 @dataclass(frozen=True, slots=True)

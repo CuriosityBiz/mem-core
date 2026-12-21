@@ -149,6 +149,7 @@ def _pass(
             projects=projects if projects is not None else ["p1"],
         ),
         checkout=checkout,
+        provider=FakeEmbedder(),
     )
 
 
@@ -482,6 +483,7 @@ def test_construction_touches_neither_judge_nor_store(tmp_path: Path) -> None:
         vector_index=_ScriptedIndex([]),
         palace=PalaceConfig(remote="shared", projects=["p1"]),
         checkout=checkout,
+        provider=FakeEmbedder(),
     )
     assert isinstance(pass_, DuplicateJudgePass)
     assert fake._judge_calls == 0
@@ -638,6 +640,7 @@ def test_cycle_completes_when_the_judge_fails(tmp_path: Path) -> None:
         vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
         palace=PalaceConfig(remote="shared", branch="main", projects=["p1"]),
         checkout=checkout,
+        provider=FakeEmbedder(),
     )
 
     report = asyncio.run(
@@ -889,6 +892,7 @@ def test_cycle_runs_the_judge_pass_built_with_the_fake(tmp_path: Path) -> None:
         vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
         palace=PalaceConfig(remote="shared", branch="main", projects=["p1"]),
         checkout=checkout,
+        provider=FakeEmbedder(),
     )
 
     report = asyncio.run(

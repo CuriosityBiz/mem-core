@@ -47,7 +47,13 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from mem_core.config import PalaceConfig
-from mem_core.ports import DuplicateJudge, JudgeVerdict, Outbox, VectorIndex
+from mem_core.ports import (
+    DuplicateJudge,
+    EmbeddingProvider,
+    JudgeVerdict,
+    Outbox,
+    VectorIndex,
+)
 from mem_core.sync.codec import decode_judgment, encode_judgment
 from mem_core.sync.errors import PalaceFormatError
 from mem_core.sync.judge.candidates import CandidateSource, build_candidates
@@ -313,8 +319,11 @@ class DuplicateJudgePass:
 
     1. a judgment file already present → reuse, never re-judge (a
        corrupt file reads as absent and is replaced — review fix);
-    2. the memory's stored text and embedding come from the store (a
-       row for a memory the store no longer knows is skipped);
+    2. the memory's stored text comes from the store (a row for a
+       memory the store no longer knows is skipped); the query vector
+       is the memory's embedding when the store carries one, else the
+       content re-embedded through the provider (single-copy
+       embeddings, plan 2026-12-19 §10);
     3. bounded candidates via
        :func:`~mem_core.sync.judge.candidates.build_candidates`;
        none → no judge call, nothing recorded (re-checked next pass);
@@ -336,6 +345,7 @@ class DuplicateJudgePass:
         vector_index: VectorIndex,
         palace: PalaceConfig,
         checkout: Path,
+        provider: EmbeddingProvider,
     ) -> None:
         """Capture the pass dependencies — nothing runs here.
 
@@ -349,6 +359,11 @@ class DuplicateJudgePass:
                 scope (coordinator ruling, segment 3.19).
             checkout: The palace checkout directory; judgment files
                 live under ``checkout/judgments/``.
+            provider: The embedding provider — single-copy embeddings
+                (plan 2026-12-19 §10): the store carries no vectors, so
+                the pass re-embeds the memory's content for the
+                candidate search (the deterministic re-embed precedent,
+                reembed.py).
         """
         self._judge = judge
         self._store = store
@@ -356,6 +371,7 @@ class DuplicateJudgePass:
         self._vector_index = vector_index
         self._palace = palace
         self._checkout = checkout
+        self._provider = provider
 
     async def judge(self) -> JudgePassResult:
         """Run the judge pass over the pending outbound memories.
@@ -382,12 +398,20 @@ class DuplicateJudgePass:
                 reused += 1  # judged once — the record is reused
                 continue
             memory = await self._store.find_memory(row.memory_id)
-            if memory is None or not memory.embedding:
+            if memory is None:
                 skipped += 1
                 continue
+            # Single-copy embeddings (plan §10): the store holds no
+            # vectors, so the query vector is re-derived from the
+            # verbatim content — the same deterministic embed the write
+            # path produced, so the self-hit the exclusion below
+            # expects still arrives at score 1.0.
+            embedding = (
+                memory.embedding or (await self._provider.embed([memory.content]))[0]
+            )
             candidates = await build_candidates(
                 row.memory_id,
-                memory.embedding,
+                embedding,
                 self._palace.projects,
                 self._vector_index,
                 self._store,

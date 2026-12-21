@@ -28,7 +28,7 @@ The `memory_id` stays `sha256(content)` and is the join key in the Lance table (
 - Moving canonical storage to Lance. The palaces plan's risk row already assumes the canonical store stays SQLite (`2026-12-13-palaces.md:474`); issue #15's "full integration" is **not** this plan.
 - Changing ranking semantics: RRF constant, per-leg k = 2×top-k (`search.py:121`), tie-breaks.
 - Reranking, dedup collapsing, or any recall change (each needs its own evaluation run, `2026-12-13-palaces.md:456`).
-- Removing sqlite-vec or FTS5 code in this phase; they stay as the rollback path (§6, segment L6 only retires the *default*).
+- Removing sqlite-vec or FTS5 code — ever. They are the **permanent default engines** (owner decision 2026-12-20; §11 reverted L5's default flip), and Lance is the opt-in retrieval option over the same single-copy Lance table (§10.3, §11).
 - Upgrading the lancedb pin. The plan is verified against **0.42.1**, the pinned version (`pyproject.toml:21`).
 
 ## 2. Verified against the installed 0.42.1 API
@@ -73,11 +73,11 @@ Two options were evaluated.
 
 FTS5 today uses the default `unicode61` tokenizer with **no stemming, no stop-word removal, no ASCII folding**, and the query is rewritten by `fts5_escape` into quoted `\w+` tokens joined by `OR` (`fts5_index.py:54-88`), because natural-language questions otherwise match nothing (`fts5_index.py:71-76`, `RESULTS.md:1088-1094`). BM25 rank is negated to "higher is better" (`fts5_index.py:292`).
 
-LanceDB's native defaults are the opposite on three axes: stemming on, stop words removed, ASCII folding on (`table.py:2434-2446`). Probe: "Where is the API key stored?" and "api key" scored identically (stop words dropped); "runs" matched "running" (stemming); "cafe naive" matched "café naïve" (folding). None of that happens under FTS5.
+LanceDB's native defaults are the opposite on three axes: stemming on, stop words removed, ASCII folding on (`table.py:2434-2446`). Probe: "Where is the API key stored?" and "api key" scored identically (stop words dropped); "runs" matched "running" (stemming); "cafe naive" matched "café naïve" (folding). **reviewer-corrected 2026-12-19:** the original text claimed "None of that happens under FTS5" — wrong on the folding axis: FTS5's `unicode61` folds diacritics by default (`remove_diacritics=1`), so "cafe" matches "café" under FTS5 too. FTS5 does no stemming and no stop-word removal; it does fold diacritics.
 
 Decision rules for the Lance FTS leg:
 
-- Index config: `base_tokenizer="simple", stem=False, remove_stop_words=False, ascii_folding=False, lower_case=True` — the closest native equivalent of `unicode61`. Exact token-boundary behaviour (digits, underscores, CJK) is **not** asserted equal; segment L2 measures it.
+- Index config: `base_tokenizer="simple", stem=False, remove_stop_words=False, ascii_folding=True, lower_case=True` — the closest native equivalent of `unicode61`. **reviewer-corrected 2026-12-19:** `ascii_folding` flipped False→True to match FTS5's default diacritic folding (`remove_diacritics=1`); measured FTS5↔Lance mean top-k Jaccard@5 on the fixture corpus: **0.9583** folding ON vs 0.8750 folding OFF. Exact token-boundary behaviour (digits, underscores, CJK) is **not** asserted equal; segment L2 measures it.
 - Query side: keep `fts5_escape`'s tokenization (`\w+`) as the single query normalizer, and pass the tokens to Lance as a `BooleanQuery` of `SHOULD` clauses (`query.py:946-960`) or as an `operator="OR"` string. The helper and its verbatim tests (`tests/mem_core/lexical/test_fts5_index.py:157-178`) stay untouched.
 - Score: Lance `_score` is higher-is-better; the adapter must not negate it.
 - **Parity is a gate, not an assumption.** L2 ships a comparison test that runs the same corpus through FTS5 and Lance FTS and reports top-k overlap; and L4 runs the eval suite on the Lance path. If hybrid recall@3 / MRR move outside the confidence bands of `RESULTS.md:367`, the flip in L6 does not happen.
@@ -145,7 +145,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 
 **L2 Lance FTS leg** *(depends: L1)*
 **Files:** `src/mem_core/lexical/lancedb_lexical.py` (new), `src/mem_core/vector/lancedb_index.py` (text column + index upkeep only).
-**Verify:** the Lance table gains a `content` column fed from canonical `memories.content` by `_replace` and `index_memory`; `remove`/`forget` hides the row from FTS; the FTS index is re-created after every overwrite; port conformance on the new adapter; scope pushdown works; `fts5_escape` output drives the query and the "no word tokens → no hits" rule holds; FTS5-vs-Lance top-k overlap reported on the parity fixture corpus with the §3.2 config, including stemming/folding/stop-word probes that must show **no** stemming, folding or stop-word loss on the Lance side; empty query and empty index behaviour equal to `test_fts5_index.py:187-215`.
+**Verify:** the Lance table gains a `content` column fed from canonical `memories.content` by `_replace` and `index_memory`; `remove`/`forget` hides the row from FTS; the FTS index is re-created after every overwrite; port conformance on the new adapter; scope pushdown works; `fts5_escape` output drives the query and the "no word tokens → no hits" rule holds; FTS5-vs-Lance top-k overlap reported on the parity fixture corpus with the §3.2 config, including stemming/folding/stop-word probes that must show **no** stemming or stop-word loss on the Lance side and diacritic folding **on** to match FTS5's default (reviewer-corrected 2026-12-19; overlap 0.9583); empty query and empty index behaviour equal to `test_fts5_index.py:187-215`.
 **Gate:** `tests/mem_core/lexical/test_lancedb_lexical.py`; an FTS5↔Lance overlap number in the segment report.
 
 **L3 Wiring and configuration** *(depends: L2)*
@@ -161,7 +161,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 **L5 Default flip and deprecation notes** *(conditional: L4 within band)*
 **Files:** `src/mem_core/settings.yaml` (defaults to `lancedb` for both legs), `README.md` (install: the `lancedb` extra becomes required for the default; `uv sync --extra lancedb`).
 **Verify:** fresh install without the extra fails with the existing explicit missing-dependency error (`test_lancedb_recovery.py:64`), and selecting `sqlite_vec`/`fts5` explicitly restores the old default; a `--db` created under the old default opens and reconciles under the new one without a model call.
-**Notes:** sqlite-vec and FTS5 are **not removed** here; they are the rollback path.
+**Notes:** sqlite-vec and FTS5 are **not removed** here; they are the rollback path. *(Superseded by owner decision 2026-12-20, §11: this segment's flip — and the deprecation framing in its title — never stood; sqlite-vec and FTS5 are the permanent default engines.)*
 
 **L6 Documentation** *(depends: L5 or on the decision to stop at opt-in)*
 **Files:** `docs/design.md`, `docs/stack.md` (README touched in L5).
@@ -197,7 +197,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 
 1. **Acceptable quality band for the flip (decides L5).** Should Lance FTS be allowed to change hybrid recall@3 / MRR at all, or must L4 land inside the bootstrap CI of baseline B (`RESULTS.md:367`)? If "no change at all", the flip is likely blocked: the tokenizers differ in principle (§3.2) and only the measurement tells by how much.
 2. **Scope of the move.** Is the goal "LanceDB is the default for a normal install" (L5, makes the ~83 MB extra a default dependency) or "LanceDB is a complete, equal alternative behind one config line" (stop after L4, keep SQLite defaults)?
-3. **Drop sqlite-vec/FTS5 later?** This plan keeps them as the rollback path. Retiring them is a separate phase with its own migration and is not proposed here.
+3. **Drop sqlite-vec/FTS5 later?** — **CLOSED (owner decision 2026-12-20): NO retirement, ever.** As originally posed, the question framed retirement as a possible later phase; the owner ruled that the sqlite engines are the permanent default engines and Lance the opt-in retrieval option (§11). No retirement phase exists and none will be proposed.
 4. **ANN.** Agree that flat exact stays the default and ANN is a quality-gated opt-in? If you want ANN on by default, L4 must first add a real-embedding recall bench (the existing ANN numbers are random-vector, `RESULTS.md:427-428`).
 5. **tantivy row in stack.md** — remove it, since 0.42.1 FTS is native and `use_tantivy=True` raises?
 
@@ -206,3 +206,167 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 - `docs/plan/ACTIVE.md` → this file; `/seg L1` is the first runnable segment.
 - Base branch: whatever branch the owner designates; nothing here depends on the palaces branch beyond the call sites listed in §4.
 - Out-of-scope discoveries go to `docs/PARKED.md`.
+
+---
+
+## 10. Amendment: single-copy embeddings (owner decision 2026-12-19)
+
+**Owner decision.** Stored embeddings must live **only** in Lance. SQLite keeps no embedding blob. This overrides §1.1's row "Stored embeddings … SQLite, unchanged. Lance holds a derived copy" and the invariant that SQLite is the canonical source for rebuilds (§3.4, `stack.md:72`). The text column is **not** part of this decision (§10.6).
+
+### 10.1 New end-state
+
+| Data | Today (on `lancedb-move` after L3) | Amended end-state |
+|---|---|---|
+| Verbatim memory text | SQLite `memories.content`, canonical (`001_init.sql:5`); copied into the Lance `content` column (`lancedb_index.py:249-252`, `_snapshot` `:262-303`) | **Unchanged.** SQLite stays the durable text record; Lance keeps a complete derived copy. |
+| Stored embeddings | SQLite `memories.embedding BLOB NOT NULL` (`001_init.sql:29`, rebuild in `002_temporal.sql:63`); Lance `vector` column is a derived copy (`lancedb_index.py:253-256`) | **Lance only** (`lancedb_index.py:253`). SQLite `memories` has no `embedding` column. |
+| Embedding metadata | `memories.embedding_model_id` per row (`001_init.sql:31`); dim derived from `len(blob)/4` (`relational_store.py:479`) | SQLite keeps `embedding_model_id` (cheap, needed by the ingest compatibility guard `storer.py:362-415` and the export header `exchange.py:469-478`); dim moves to Lance table schema metadata beside `_SOURCE_KEY` / `_FINGERPRINT_KEY` (`lancedb_index.py:47-48`, `_schema` `:243`, metadata `:259`) as a new `mem-core.embedding_dim` key. |
+
+**Schema change and compatibility cost.** SQLite cannot drop a `NOT NULL` column in place with the migration files as written; a new migration must rebuild `memories` without `embedding` (the pattern `002_temporal.sql:84-89` already uses: create, `INSERT … SELECT`, drop, rename). Costs that must be paid in the same segment: (a) `Memory.embedding: list[float]` becomes optional (`types.py:69`); (b) `mem-core re-embed` cannot read old dim or old model from a blob any more (`reembed.py:242`, `:312`, `_blob_dim` `:331`); (c) export `with_vectors=True` must read vectors from Lance (`exchange.py:541`); (d) an old `--db` upgraded in place loses its blobs, so the upgrade must run **after** a Lance table exists for that db, or the embeddings are re-embedded on upgrade (§10.2). Sites are listed in §10.7.
+
+**Status note (PR #21 final review, 2026-12-21):** item (c) landed as a typed refusal, not a Lance read: export with `with_vectors=True` raises `ExchangeError` (`src/mem_core/exchange.py:457-468`) — vectors do not travel by NDJSON; the envelope never carries them (import ignores a legacy `embedding` field, and a fresh install re-embeds). The Lance read sketched here was never built.
+
+### 10.2 What replaces the canonical-rebuild invariant
+
+Today: lost or stale Lance table is republished from `memories.embedding` (`_snapshot` `lancedb_index.py:262-303`, `_synchronize_inner` `:412-425`). After the amendment a lost Lance table means **the stored vectors are gone**; they are regenerated, not copied:
+
+1. Read canonical `memory_id, content, project, topic_id, embedding_model_id` from SQLite.
+2. Build the pinned provider for that `embedding_model_id` (`build_embedding_provider`, `embedding/factory.py:63`).
+3. Embed `content` in fixed batches of 32 (`settings.yaml:57-59`, "Batching (mandatory)").
+4. Write the Lance table; set dim and model metadata; create FTS/ANN indices.
+
+This is deterministic only under the same model id and engine: `openai_provider.py:153` states the OpenAI-compatible (GGUF) engine is "NOT bit-identical" to the fp32 `sentence_transformers` embedding, and `stack.md:146` repeats it. Rebuilds therefore restore *equivalent* vectors, not bit-identical ones, unless the same engine is used. The re-embed path (`reembed.py:150-322`) already implements steps 1–3 and is the natural reuse; a rebuild becomes "re-embed into an empty Lance table with the stored model id".
+
+**Cost evidence.** `eval/RESULTS.md` has **no personal-scale (thousands of rows) embed-cost row**; the honest nearest numbers are the LongMemEval corpus: ~31 min for ~34.9M tokens on one invocation (`RESULTS.md:2176`) and ~13–16k tok/s raw HTTP for the GGUF engine (`RESULTS.md:2131`). A personal corpus of a few thousand short chunks is seconds-to-minutes under those rates; the number is an extrapolation and is flagged as such. L4 should add a measured "rebuild-from-content" row so the claim stops being an extrapolation.
+
+### 10.3 Rollback backends (sqlite-vec kept through L5)
+
+**Status note (owner decision 2026-12-20, §11):** the "rollback backends" label in this section — and in the §10.5 risk row that cites it — is historical. sqlite-vec and FTS5 are the permanent default engines, never a temporary rollback. The mechanics below stand unchanged: sqlite_vec DERIVES its vec0 mirror from the shared Lance table.
+
+`SqliteVecIndex` today sources vec0 from `memories.embedding` in three places: the reconcile `synchronize` (`sqlite_vec_index.py:186-262`, blob read `:223-225`), `index_memory` (`:413-500`), and `rebuild_for_scope` (`:543-575`, `INSERT … SELECT … embedding FROM memories`). `ExactScanIndex` scores `memories.embedding` directly in SQL (`exact_scan_index.py:196-238`). All three become invalid when the column is gone. The amendment keeps them usable by making them **read vectors from the Lance table**:
+
+- New internal reader: `iter_lance_vectors(db_path) -> (dim, rows[(memory_id, project, topic_id, vector_bytes)])`. It opens the same table `LanceDBIndex` owns (`lancedb._db.open_table`, table name default `memories` at `lancedb_index.py:97`), checks `_SOURCE_KEY` (`lancedb_index.py:237`) so a table from another db is refused, and reads `memory_id, project, topic_id, vector` once.
+- `synchronize` compares `memories_vec` against that row list instead of the `memories` blob query; insert path unchanged (`:248-253`).
+- `rebuild_for_scope` iterates the reader and inserts; it can no longer use `INSERT … SELECT`.
+- `index_memory(memory_id, embedding)` already receives the vector from the caller (`storer.py:487`, `reembed.py:312`); it needs no SQLite blob read and stays as is.
+- `ExactScanIndex` either loads the same rows into a temporary in-memory table before scoring or is retired; **recommend retire** — it exists as the no-`sqlite-vec` fallback (`exact_scan_index.py:290`) and with Lance as the vector store its "exact scan over the same vectors" guarantee (`exact_scan_index.py:5-9`) only holds if it reads Lance. Decision for the owner: keep via the reader, or retire with sqlite-vec as the sole rollback.
+
+Consequence: the rollback path requires the `lancedb` extra installed (the vector data is there), and rollback is now **Lance → vec0**, never SQLite → vec0. If the Lance table is lost while rolled back, §10.2 applies.
+
+### 10.4 Migration placement — recommendation: a new segment L5b
+
+Options: fold into L5 (the default flip) or add a separate segment after L5.
+
+**Recommend a separate segment `L5b — single-copy embeddings`**, conditional on L4 passing, after L5. Reasons:
+
+1. L5's gate is "a `--db` created under the old default opens and reconciles under the new one without a model call". Dropping `embedding` is the opposite: an upgrade either needs Lance populated first or needs a model call. Folding it into L5 makes that gate unverifiable.
+2. L5 is a two-file segment (`settings.yaml`, `README.md`). The amendment touches at least `relational_store.py`, `lancedb_index.py`, `sqlite_vec_index.py`, `exact_scan_index.py`, `reembed.py`, `exchange.py`, `types.py`, `storer.py` and one migration (§10.7); that breaks the two-substantive-files sizing rule (§5).
+3. Rollback safety: until L5b, the pre-flip state (SQLite blobs, Lance derived) is the recovery for a bad L4/L5. Removing blobs before the default flip is proven removes that recovery.
+4. The parity suite `tests/mem_core/vector/test_backend_parity.py:412,458` pins dim-change behaviour on SQLite blobs; a separate segment lets the suite change once, with its own gate, instead of inside the flip.
+
+**Updated re-embed / dim-change flow (single store).** Today: `recreate_for_dim` empties the derived table and leaves SQLite blobs intact (`lancedb_index.py:580-585`, "canonical embeddings remain untouched"; `reembed.py:267`), then each row is `update_embedding` + `index_memory` (`reembed.py:298-312`), and interrupted runs heal from stored blobs (`reembed.py:312`, Step 6b). After the amendment:
+
+- `recreate_for_dim(new_dim)` creates a new Lance table version with the new fixed-width `vector` schema (`_schema` `:251-254`) **and keeps the old table until the first batch commits** (Lance versions are cheap; `mode="overwrite"` at `_replace` `:304` must not be used here because it drops versions). Alternative: a new table name suffixed by dim, swapped by a metadata pointer.
+- Each batch: embed, `merge_insert` vectors into the new table, update `embedding_model_id` in SQLite **in one logical step**; SQLite `tx()` (`relational_store.py:212`) cannot span a Lance write, so the heal rule becomes "rows whose `embedding_model_id` differs from the table's model metadata are re-embedded" — the same rule as today (`reembed.py:220-238`) with the model id read from SQLite, not the blob.
+- The crash window no longer loses data: rows not yet converted keep their old vectors in the old table version; rows converted exist in the new one. A run that dies between the two writes leaves a row with the new model id but no vector in the new table; the heal pass re-embeds it (content is intact).
+- `update_embedding` (`relational_store.py:886-937`) becomes `update_embedding_model(memory_id, model_id)` — no blob to write.
+
+### 10.5 Risks
+
+| Risk | Mitigation |
+|---|---|
+| **Model unavailability.** If the pinned model for a lost table cannot be loaded (hub download fails, Lemonade server down, `settings.yaml:50-52`), embeddings are unrecoverable until it returns. Content is intact; search falls back to the lexical leg (FTS on Lance `content`, or FTS5). | Table metadata records model id + dim; rebuild refuses a *different* model unless `re-embed` is requested explicitly; document that a lost Lance dir plus a dead model equals lexical-only retrieval. |
+| **Non-deterministic rebuild across engines** (`openai_provider.py:153`, `stack.md:146`) | Record engine beside model id in table metadata; rebuild uses the same engine or logs the change. |
+| **Lance schema/version drift.** Fixed-width `vector` schema is dim-specific (`lancedb_index.py:253-256`); a table written by a future version with extra columns must still open. `_SOURCE_KEY` check (`:237`) guards cross-db reuse, not version. | Add a `mem-core.schema_version` metadata key and a test "older table opens read-only and is upgraded, never silently overwritten". |
+| **Every SQLite-embedding read/write site must change** (list in §10.7); missing one raises `sqlite3.OperationalError: no such column` at runtime, not at import. | L5b gate: `grep -n "embedding" src/mem_core/storage` returns only `embedding_model_id`; full suite with and without `--extra lancedb`; `tests/mem_core/vector/test_backend_parity.py` and `test_reembed.py` rewritten for the Lance source. |
+| **Rollback backends depend on Lance** (§10.3 — "rollback" label superseded by §11: the default engines themselves require Lance) | `build_vector_index` raises the existing explicit missing-dependency error when `sqlite_vec` is selected without lancedb installed (`test_lancedb_recovery.py:64` pattern). |
+| **Exchange interop.** NDJSON export with `with_vectors=True` (`exchange.py:541`) and import (`exchange.py:606-613`) are the cross-install path; with no blob, export must open Lance. | L5b adds an export round-trip test; import writes vectors into Lance through `index_memory`. |
+
+### 10.6 Owner line: "LanceDB should be able to hold both the vectors and raw text" — it already does
+
+Landed design on `lancedb-move`: the shared Lance table carries a `content` column fed from canonical `memories.content` by `_snapshot` (`lancedb_index.py:268`, `:298`) and by `_index_memory` (`:525`, `:540`), and the vector column (`:253`). The lexical adapter `lancedb_lexical.py` builds its FTS index on that column (`lancedb_lexical.py:5-8`, `:81`, `:278`) and never writes text itself (`:105-107`). So the table is derived-but-complete: vectors + raw text for every memory.
+
+The bigger question this line implies: should Lance be the **only** text store too? Stated honestly:
+
+- Text in both stores has no size or token cost of the kind duplicated embeddings had: the Lance `content` column is the FTS source (`lancedb_lexical.py:317`) and the SQLite column is the FTS5 source (`fts5_index.py:6-11`, external-content mode, no second copy inside FTS5). Neither copy costs an embedding call.
+- **Asymmetry.** Embeddings are recomputable from content (§10.2). Content is not recomputable from anything: if Lance were the only text store, a lost Lance directory means the memories are lost, and §10.2's "re-embed" becomes "re-ingest". Single-copy **text** is a durability decision, not a storage-layout one.
+- **Recommendation.** Keep SQLite text as the durable canonical store (unchanged from §1.1). If the owner wants Lance-only text, that is a separate plan with its own backup story; it is not enabled by this amendment.
+
+### 10.7 Every code site that reads or stores embedding blobs
+
+Grepped with `grep -rn "embedding" src/mem_core`, `.embedding` and `memories_vec` usage, and `eval/`. "Touched" = must change under this amendment.
+
+**Schema**
+
+- `src/mem_core/storage/migrations/001_init.sql:29` — `embedding BLOB NOT NULL` column. **Touched** (superseded by new migration; file itself stays for fresh installs only if the new migration rebuilds the table).
+- `src/mem_core/storage/migrations/002_temporal.sql:63,84-89` — table rebuild copying `embedding`. **Not touched** (historical migration); the new migration uses the same pattern.
+
+**Store — write**
+
+- `src/mem_core/storage/relational_store.py:65-84` — `normalize_embedding`. **Not touched** (still used by Lance and vec0 query paths, `lancedb_index.py:453`, `sqlite_vec_index.py:306`).
+- `relational_store.py:284,290,304` — `_append` serializes and inserts the blob. **Touched.**
+- `relational_store.py:886-937` — `update_embedding` / `_update_embedding` writes the blob. **Touched** (becomes model-id update, §10.4).
+
+**Store — read**
+
+- `relational_store.py:464-487` — `_find_memory` reads blob, derives dim from `len(blob)//4` (`:479`). **Touched.**
+- `relational_store.py:763-783` — `_list_memories` same. **Touched.**
+- `relational_store.py:856-876` — `embedding_state` reads `embedding, embedding_model_id` for the ingest guard. **Touched** (keep model id; drop blob dim — dim comes from Lance metadata or the active preset).
+- `relational_store.py:150-151,270-271` — docstrings describing blob serialization. **Touched** (doc only).
+
+**Vector adapters**
+
+- `src/mem_core/vector/lancedb_index.py:268-298` — `_snapshot` reads `embedding` from `memories`. **Touched** (no blob; slow path becomes re-embed, §10.2).
+- `lancedb_index.py:525-537` — `_index_memory` re-reads the blob to validate dim and finiteness, although the caller passed the vector (`:495`). **Touched** (use the passed vector).
+- `lancedb_index.py:581` — docstring "canonical embeddings remain untouched". **Touched** (doc + behaviour, §10.4).
+- `src/mem_core/vector/sqlite_vec_index.py:223-225,233-234,248-253` — `synchronize` reads `memories.embedding` and compares with `memories_vec`. **Touched** (§10.3 reader).
+- `sqlite_vec_index.py:566-571` — `rebuild_for_scope` `INSERT … SELECT … FROM memories`. **Touched.**
+- `sqlite_vec_index.py:413-500` — `_index_memory` inserts into `memories_vec` from the passed vector. **Not touched.**
+- `src/mem_core/vector/exact_scan_index.py:196-238` — scores `memories.embedding` in SQL. **Touched** (reader or retire, §10.3).
+- `src/mem_core/vector/factory.py:30` — docstring on dim replacement. **Not touched** (doc may be reworded).
+
+**Re-embed and ingest**
+
+- `src/mem_core/reembed.py:242` — `old_dim = len(memories[0].embedding)`. **Touched** (dim from Lance metadata).
+- `reembed.py:312` — Step 6b re-indexes converged rows from `mem.embedding`. **Touched** (heal rule per §10.4).
+- `reembed.py:331` — `_blob_dim`. **Touched** (remove).
+- `src/mem_core/storer.py:290,362-415` — `_check_embedding_compat` via `embedding_state`. **Touched** (model id only; dim check against Lance metadata or skipped when the table is empty).
+- `storer.py:316,487` — passes fresh vectors to `index_memory`. **Not touched.**
+- `src/mem_core/types.py:69` — `Memory.embedding: list[float]`. **Touched** (optional).
+
+**Exchange**
+
+- `src/mem_core/exchange.py:469-478` — header reads `embedding_model_id` and `len(m.embedding)`. **Touched.**
+- `exchange.py:541-546` — `with_vectors=True` emits `mem.embedding`. **Touched** (vectors from Lance).
+- `exchange.py:606-613` — import "with their vectors". **Touched** (writes into Lance via `index_memory`).
+- `src/mem_core/storage/exchange_file.py:56-73` — passes `with_vectors` through. **Not touched.**
+
+**Sync path.** §4 cites `sync/pull.py:552-557` and `sync/judge/candidates.py:85-118`; **neither file exists on `lancedb-move`** (`find src -name pull.py -name candidates.py` returns nothing), so no sync site is listed here. When the palaces branch merges, its `index_memory` call passes a vector and is not touched by this amendment.
+
+**Eval**
+
+- `eval/layer4.py:134-135,369` — `memories_vec` MATCH and `room_id` update. **Not touched** (vec0 stays; `room_id` column is eval-local).
+- `eval/layer4.py:265,273,300,308` — reads `memories.embedding`. **Touched.**
+- `eval/layer6.py:222` — `SELECT memory_id, embedding FROM memories`. **Touched.**
+- `eval/spatial_store.py:141-148,259,293,327,397-434` — its **own** `memories`/`memories_vec` DDL with a blob column; archived harness (`§4`). **Not touched** (self-contained schema).
+- `eval/adapter_longmemeval.py`, `eval/run_eval.py`, `eval/run_lmes_temporal.py`, `eval/analysis.py`, `eval/judge.py` — provider imports and comments only. **Not touched.**
+
+**Tests that read or assert blobs** (all to be rewritten or kept with a fixture that populates Lance): `tests/mem_core/vector/test_backend_parity.py`, `test_lancedb_recovery.py`, `test_sqlite_vec_index.py`, `test_vec0_equivalence.py`, `test_vector_index.py` (29 blob references in the first two), `tests/mem_core/storage/test_relational_store.py`, `test_migrations.py`, `test_exchange_file.py`, `tests/mem_core/test_exchange.py`, `test_reembed.py`, `test_search.py`, `test_storer.py`, `test_wiring.py`, `tests/mem_cli/test_backend_integration.py`.
+
+### 10.8 Doc statements this amendment makes stale (for L6)
+
+- `docs/stack.md:72` — "SQLite is authoritative for verbatim text, stored embeddings" → text only.
+- `docs/stack.md:88` — "the stored embeddings; model or dimension changes still use `re-embed`" → vectors live in Lance.
+- `README.md:28` — "stored with its embedding"; `README.md:117` — "holds the canonical memories, embeddings".
+- `README.md:38-41` and this plan §1.1, §3.4, §4 (dim-change row), §6 ("rebuildable from canonical SQLite") — restated by this section.
+
+---
+
+## 11. Amendment: default restored to sqlite engines (owner decision 2026-12-20)
+
+**Owner decision.** The default flips back to the original engines — `vector_index.backend: sqlite_vec` + `lexical_index.backend: fts5` in the bundled `settings.yaml` (segment L7). LanceDB becomes the opt-in retrieval backend: set BOTH keys to `lancedb` (instance YAML, or the `DYNACONF_VECTOR_INDEX__BACKEND=lancedb` + `DYNACONF_LEXICAL_INDEX__BACKEND=lancedb` env pair for CLI/MCP). The L5 flip (§5) is reverted at the engine-selection layer only.
+
+**What does NOT change:** single-copy storage (§10, L5b) stays — vectors live ONLY in the Lance table, which remains the vector store of record under either engine choice; the `exact_scan` retirement, the coupling validator, and the missing-extra typed error are untouched.
+
+**Single-copy extra-requirement consequence:** "default sqlite" does not make the install lighter. The sqlite_vec engine DERIVES its vec0 mirror from the shared Lance table (§10.3), so the `lancedb` extra remains required under EVERY install, and a fresh install without the extra still fails with the explicit `mem-core[lancedb]` error on the default path (pinned by `test_default_missing_extra_fails_without_fallback`; `test_rollback_without_extra_requires_lancedb_too` keeps the composed-path pin).
+
+**Where the env opt-in lives now:** the bundled `settings.yaml` defaults to sqlite_vec/fts5, and the pydantic field defaults AGREE with it (the L5-era two-layer disagreement is resolved); opting in to Lance is the `DYNACONF_` pair above (eval: `eval/run_eval.py --backend lancedb`). README "Choose a retrieval backend" documents the opt-in; the default/rollback CI matrix becomes default/opt-in with the same without-extra skip-not-fail contract.

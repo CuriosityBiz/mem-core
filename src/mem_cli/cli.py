@@ -494,6 +494,7 @@ def sync(
                     vector_index=vec_idx,
                     palace=palace_config,
                     checkout=checkout,
+                    provider=embedder,
                 )
 
         if loop:

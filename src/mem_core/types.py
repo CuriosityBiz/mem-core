@@ -47,7 +47,13 @@ class Memory:
         project: Project scope this memory belongs to.
         topic_id: FK to the topics table — every memory must have one.
         content: The verbatim text. Source of truth — never modified.
-        embedding: Dense vector (length = model dimension).
+        embedding: Dense vector, or ``None`` when the record came from a
+            store that holds no vectors.  Single-copy embeddings (plan
+            2026-12-19 §10, L5b): stored vectors live ONLY in the Lance
+            table — ``RelationalStore`` readers return ``None`` here, and
+            ``append`` ignores the field (the write path feeds it to the
+            vector index via ``index_memory`` instead).  Callers that need
+            the stored vector read it from the vector index.
         idempotency_key: Content-derived hash for idempotent appends.
         importance: Numeric importance score (default 1.0).
         event_from: When this event occurred (ISO-8601, None = unknown).
@@ -68,7 +74,7 @@ class Memory:
     project: str
     topic_id: str
     content: str
-    embedding: list[float]
+    embedding: list[float] | None
     idempotency_key: str
     embedding_model_id: str
     importance: float = 1.0

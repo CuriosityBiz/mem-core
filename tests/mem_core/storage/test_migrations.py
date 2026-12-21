@@ -17,10 +17,17 @@ Gates verified here:
 10. **Concurrent second-apply is safe** — after one process applies 002,
     a second process calling ``apply_migrations`` against the same file
     sees 002 as already recorded and returns a no-op (zero failures).
+11. **Single-copy migration (005)** — a pre-L5b DB (blob era) migrates to
+    the single-copy schema: the ``embedding`` column is dropped, the legacy
+    ``memories_vec`` vec0 table is dropped (single-copy doctrine — the
+    mirror derives from Lance and is recreated on the next open), rows
+    survive, and the store opens and works afterwards with NO model call
+    (the migration is pure SQL; ``RelationalStore`` takes no embedder).
 """
 
 from __future__ import annotations
 
+import asyncio
 import multiprocessing
 import shutil
 import sqlite3
@@ -35,6 +42,7 @@ import pytest
 from mem_core.storage import migrations
 from mem_core.storage.migrations import _MIGRATIONS_TABLE, apply_migrations
 from mem_core.storage.relational_store import _FIND_STRANDS_FOR, RelationalStore
+from mem_core.types import Memory
 
 # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -110,11 +118,11 @@ def test_fk_enforces_topics_reference() -> None:
             conn.execute(
                 """
                 INSERT INTO memories
-                    (memory_id, project, topic_id, content, embedding,
+                    (memory_id, project, topic_id, content,
                      idempotency_key, embedding_model_id, event_from)
                 VALUES
                     ('mem-missing-topic', 'proj', 'no-such-topic',
-                     'hello', X'00010203', 'idem-key', 'model', NULL)
+                     'hello', 'idem-key', 'model', NULL)
                 """
             )
     finally:
@@ -135,10 +143,10 @@ def test_fk_allows_valid_topics_reference() -> None:
         conn.execute(
             """
             INSERT INTO memories
-                (memory_id, project, topic_id, content, embedding,
+                (memory_id, project, topic_id, content,
                  idempotency_key, embedding_model_id, event_from)
             VALUES
-                ('mem-1', 'proj', 't1', 'hello', X'00010203',
+                ('mem-1', 'proj', 't1', 'hello',
                  'idem-key', 'model', NULL)
             """
         )
@@ -302,6 +310,10 @@ def test_topics_columns() -> None:
 def test_memories_columns() -> None:
     """memories table columns include
     embedding_model_id, room_id, and temporal columns.
+
+    Single-copy embeddings (plan §10, L5b): migration 005 rebuilds the
+    table WITHOUT the ``embedding`` blob column — the store carries no
+    vectors; the Lance table is the vector store of record.
     """
     conn = _open_test_conn()
     try:
@@ -314,7 +326,6 @@ def test_memories_columns() -> None:
             "project",
             "topic_id",
             "content",
-            "embedding",
             "idempotency_key",
             "embedding_model_id",
             "source_uri",
@@ -330,8 +341,122 @@ def test_memories_columns() -> None:
             "expired_at",  # new column (2.1)
         }
         assert expected.issubset(cols), f"missing: {expected - cols}"
+        assert "embedding" not in cols, (
+            "migration 005 must drop the embedding blob column "
+            "(single-copy embeddings, plan §10)"
+        )
     finally:
         conn.close()
+
+
+def test_pre_l5b_db_migrates_to_single_copy(tmp_path: Path) -> None:
+    """A pre-L5b DB (blob era) opens under 005 — no model call, data intact.
+
+    Single-copy embeddings (plan §10, L5b): simulate an old database by
+    applying only migrations 001-004 and seeding a memory WITH its
+    embedding blob AND the legacy ``memories_vec`` vec0 table the blob-era
+    sqlite-vec backend left in the canonical DB, then run the real runner.
+    Migration 005 rebuilds ``memories`` without the blob column and drops
+    the legacy vec0 table (the mirror derives from Lance and is recreated
+    on the next open); the row survives, the store opens and works
+    afterwards, and NO model call happens anywhere — the migration is pure
+    SQL and ``RelationalStore`` takes no embedder.
+    """
+    import sqlite_vec
+
+    db_path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(db_path)
+    try:
+        # Phase 1 — old schema: only 001-004 applied, blob column present.
+        orig_discover = migrations._discover_migrations
+        with patch.object(
+            migrations,
+            "_discover_migrations",
+            lambda: [name for name in orig_discover() if name < "005"],
+        ):
+            applied = apply_migrations(conn)
+        assert len(applied) == 4, f"expected 001-004, got {applied}"
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+        assert "embedding" in cols
+        conn.execute(
+            "INSERT INTO topics (topic_id, project, name) VALUES ('t1', 'p', 'T')"
+        )
+        conn.execute(
+            """
+            INSERT INTO memories
+                (memory_id, project, topic_id, content, embedding,
+                 idempotency_key, embedding_model_id)
+            VALUES ('old-1', 'p', 't1', 'legacy row', X'00010203',
+                    'idem-old', 'fake')
+            """
+        )
+        # The blob-era sqlite-vec backend left a vec0 mirror table in the
+        # canonical DB (sqlite-vec is a core dependency — always loadable).
+        conn.enable_load_extension(True)
+        try:
+            conn.load_extension(sqlite_vec.loadable_path())
+        finally:
+            conn.enable_load_extension(False)
+        conn.execute(
+            "CREATE VIRTUAL TABLE memories_vec USING vec0("
+            "  memory_id TEXT PRIMARY KEY, embedding float[1])"
+        )
+        conn.commit()
+
+        # Phase 2 — the real runner now sees 005 outstanding.
+        executed = apply_migrations(conn)
+        assert executed == ["005_drop_embedding.sql"], (
+            f"expected only 005 to run, got {executed}"
+        )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+        assert "embedding" not in cols
+        # Single-copy doctrine: 005 also drops the legacy vec0 mirror so no
+        # stale blob-era copy survives on disk (it derives from Lance and
+        # SqliteVecIndex._ensure_schema recreates it on the next open).
+        tables = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "memories_vec" not in tables, (
+            "migration 005 must drop the legacy memories_vec table"
+        )
+        rows = conn.execute(
+            "SELECT memory_id, content, embedding_model_id FROM memories"
+        ).fetchall()
+        assert rows == [("old-1", "legacy row", "fake")], (
+            "the pre-existing row must survive the table rebuild"
+        )
+    finally:
+        conn.close()
+
+    # Phase 3 — the store opens the migrated DB and works.  No model call:
+    # RelationalStore takes no embedder and the migration was pure SQL.
+    with closing(RelationalStore(db_path)) as store:
+        found = asyncio.run(store.find_memory("old-1"))
+        assert found is not None
+        assert found.content == "legacy row"
+        assert found.embedding is None, (
+            "single copy: the store carries no vectors to read back"
+        )
+        assert asyncio.run(store.embedding_state()) == "fake"
+        # Fresh writes need no embedding blob.
+        new_id = asyncio.run(
+            store.append(
+                Memory(
+                    memory_id="new-1",
+                    project="p",
+                    topic_id="t1",
+                    content="new row",
+                    embedding=None,
+                    idempotency_key="idem-new",
+                    embedding_model_id="fake",
+                )
+            )
+        )
+        assert new_id == "new-1"
+        assert store.counts()["memories"] == 2
 
 
 def test_strands_columns() -> None:
@@ -373,10 +498,10 @@ def test_duplicate_insert_is_noop() -> None:
         conn.execute(
             """
             INSERT INTO memories
-                (memory_id, project, topic_id, content, embedding,
+                (memory_id, project, topic_id, content,
                  idempotency_key, embedding_model_id, event_from)
             VALUES
-                ('mem-1', 'proj', 't1', 'hello', X'00010203',
+                ('mem-1', 'proj', 't1', 'hello',
                  'idem-key', 'model', NULL)
             """
         )
@@ -384,10 +509,10 @@ def test_duplicate_insert_is_noop() -> None:
         conn.execute(
             """
             INSERT OR IGNORE INTO memories
-                (memory_id, project, topic_id, content, embedding,
+                (memory_id, project, topic_id, content,
                  idempotency_key, embedding_model_id, event_from)
             VALUES
-                ('mem-1', 'proj', 't1', 'hello', X'00010203',
+                ('mem-1', 'proj', 't1', 'hello',
                  'idem-key', 'model', NULL)
             """
         )
@@ -465,18 +590,18 @@ def test_strand_link_type_check() -> None:
         )
         mem_cols = (
             "memory_id, project, topic_id, content, "
-            "embedding, idempotency_key, "
+            "idempotency_key, "
             "embedding_model_id, event_from"
         )
         conn.execute(
             f"INSERT INTO memories ({mem_cols}) "
             "VALUES ('m1', 'proj', 't1', 'a', "
-            "X'0001', 'k1', 'm', NULL)"
+            "'k1', 'm', NULL)"
         )
         conn.execute(
             f"INSERT INTO memories ({mem_cols}) "
             "VALUES ('m2', 'proj', 't1', 'b', "
-            "X'0002', 'k2', 'm', NULL)"
+            "'k2', 'm', NULL)"
         )
         # Valid link type — must succeed.
         conn.execute(
@@ -849,10 +974,10 @@ def test_occurrences_fk_to_memories() -> None:
         conn.execute(
             """
             INSERT INTO memories
-                (memory_id, project, topic_id, content, embedding,
+                (memory_id, project, topic_id, content,
                  idempotency_key, embedding_model_id, event_from)
             VALUES
-                ('mem-1', 'p', 't1', 'hello', X'0001',
+                ('mem-1', 'p', 't1', 'hello',
                  'idem-1', 'model', NULL)
             """
         )
@@ -883,10 +1008,10 @@ def test_occurrences_unique_index_coalesce_nulls() -> None:
         conn.execute(
             """
             INSERT INTO memories
-                (memory_id, project, topic_id, content, embedding,
+                (memory_id, project, topic_id, content,
                  idempotency_key, embedding_model_id, event_from)
             VALUES
-                ('mem-1', 'p', 't1', 'hello', X'0001', 'idem-1', 'model', NULL)
+                ('mem-1', 'p', 't1', 'hello', 'idem-1', 'model', NULL)
             """
         )
         # First occurrence: NULLs.
@@ -918,10 +1043,10 @@ def test_occurrences_different_source_uri_distinct() -> None:
         conn.execute(
             """
             INSERT INTO memories
-                (memory_id, project, topic_id, content, embedding,
+                (memory_id, project, topic_id, content,
                  idempotency_key, embedding_model_id, event_from)
             VALUES
-                ('mem-1', 'p', 't1', 'hello', X'0001', 'idem-1', 'model', NULL)
+                ('mem-1', 'p', 't1', 'hello', 'idem-1', 'model', NULL)
             """
         )
         conn.execute(
@@ -1093,6 +1218,10 @@ def test_strand_lookup_indexes_upgrade_existing_database(
             conn.execute(
                 "INSERT INTO topics (topic_id, project, name) VALUES ('t1', 'p', 'T')"
             )
+            # The blob column still exists at this point (only 001-003
+            # applied) and is NOT NULL — this upgrade-path test writes a
+            # blob-era row; opening the store below applies 004+005, which
+            # rebuilds the table without the column (plan §10, L5b).
             conn.executemany(
                 """
                 INSERT INTO memories

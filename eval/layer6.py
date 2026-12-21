@@ -218,6 +218,12 @@ class Layer6Retriever:
         if cached is not None:
             return cached
 
+        # NOTE (single-copy audit): ``self._base.store`` is the eval
+        # fixture (eval.spatial_store.MemoryStore) whose self-contained
+        # schema keeps its own ``embedding BLOB`` column by design — NOT
+        # the production schema (migration 005 dropped it; vectors live
+        # only in the Lance table).  Production read paths never SELECT
+        # the blob.
         rows = self._base.store.conn.execute(
             "SELECT memory_id, embedding FROM memories WHERE room_id = ? ORDER BY rowid",  # noqa: E501,
             (room_id,),

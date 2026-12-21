@@ -44,7 +44,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -692,8 +694,9 @@ def test_palace_name_is_the_namespace_not_the_local_project(tmp_path: Path) -> N
 def test_every_imported_memory_is_embedded_in_one_batch_and_indexed(
     tmp_path: Path,
 ) -> None:
-    """ONE embed call for the whole run; vectors stored under the provider's
-    model id; index_memory called per fed id."""
+    """ONE embed call for the whole run; model ids recorded under the
+    provider's id (single-copy embeddings, plan §10 — vectors live in
+    the index); index_memory called per fed id."""
     checkout = _git_checkout(tmp_path)
     contents = ["embed one", "embed two", "embed three"]
     rels = [f"wing-a/general/unsorted/t1/m{i}.md" for i in range(3)]
@@ -722,11 +725,20 @@ def test_every_imported_memory_is_embedded_in_one_batch_and_indexed(
     for content in contents:
         row = _memory(store, _hash(content))
         assert row.embedding_model_id == asyncio.run(provider.model_id())
-        assert row.embedding is not None
-        assert any(value != 0.0 for value in row.embedding)  # not a zero placeholder
+        # Single-copy embeddings (plan 2026-12-19 §10): the store holds
+        # no vectors — the pulled vector lives in the index (asserted
+        # above via ``report.indexed`` and ``index.indexed``), and a
+        # fresh store read returns embedding=None by design.
+        assert row.embedding is None
 
 
 def test_pulled_memories_are_searchable_on_the_vector_leg(tmp_path: Path) -> None:
+    # Single-copy embeddings (plan §10 L5b): SqliteVecIndex derives from
+    # the shared Lance table — the house gate, required extra.
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the vector leg")
     """A real SqliteVecIndex search finds the pulled memory — no re-embed run
     needed (import_ alone leaves the vector leg blind)."""
     db_path = str(tmp_path / "pull-vec.db")

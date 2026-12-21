@@ -20,6 +20,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import math
 import os
 import random
@@ -33,6 +34,7 @@ from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.storer import EmbeddingMismatchError, Storer
 from mem_core.types import Provenance, VerbatimRecord
+from mem_core.vector.lancedb_index import iter_lance_vectors
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 # ---------------------------------------------------------------------------
@@ -41,6 +43,35 @@ from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 _DIM = 384
 _PROJECT = "test-proj"
+
+
+def _require_lance() -> None:
+    """Optional local skip becomes a required-extra failure in Lance CI.
+
+    Single-copy embeddings (plan §10, L5b): file-backed SqliteVecIndex
+    adapters compose the shared Lance table, so the extra is required.
+    """
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the real engine")
+
+
+def _stored_vector(vec_index: SqliteVecIndex, memory_id: str) -> list[float]:
+    """Read a memory's stored vector from the shared Lance table.
+
+    Single-copy embeddings (plan §10, L5b): the store carries no
+    vectors — the Lance table is the vector store of record.
+    """
+    _dim, rows = iter_lance_vectors(
+        vec_index._db_path,
+        lancedb_path=vec_index._lancedb_path,
+        table_name=vec_index._table_name,
+    )
+    for mid, _project, _topic, vector in rows:
+        if mid == memory_id:
+            return vector
+    raise ValueError(f"memory_id '{memory_id}' has no stored vector")
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +172,13 @@ def store(tmp_path: str) -> RelationalStore:
 
 @pytest.fixture
 def vec_index(tmp_path: str, store: RelationalStore) -> SqliteVecIndex:
-    """Create a SqliteVecIndex on the same database as *store*."""
+    """Create a SqliteVecIndex on the same database as *store*.
+
+    Single-copy embeddings (plan §10, L5b): file-backed adapters
+    compose the shared Lance table, so the extra is required — the
+    standard optional-engine skip/fail contract applies.
+    """
+    _require_lance()
     db_path = str(tmp_path) + "/mem-core.db"
     idx = SqliteVecIndex(db_path, dim=_DIM)
     return idx
@@ -269,11 +306,11 @@ class TestIngest:
         assert len(ids) == 2
         assert ids[0] == ids[1]
 
-        # The memory is stored and vec0-indexed (index_memory succeeded).
+        # The memory is stored and vector-indexed (index_memory succeeded).
         found = asyncio.run(store.find_memory(ids[0]))
         assert found is not None
         assert found.content == "Duplicate byte-identical message"
-        hits = asyncio.run(vec_index.search(found.embedding, k=10))
+        hits = asyncio.run(vec_index.search(_stored_vector(vec_index, ids[0]), k=10))
         assert len(hits) >= 1
         assert hits[0].memory_id == ids[0]
 
@@ -321,6 +358,7 @@ class TestContentDerivedId:
         tmp_path: Path,
     ) -> None:
         """Two independent ingest calls on fresh stores produce the same ids."""
+        _require_lance()
         db_path = str(tmp_path / "deterministic.db")
         try:
             s1 = RelationalStore(db_path)
@@ -539,6 +577,7 @@ class TestEmbeddingCompatibilityGuard:
         tmp_path: str,
     ) -> None:
         """No stored memories → any dim/model is accepted (no false positive)."""
+        _require_lance()
         vec_768 = SqliteVecIndex(str(tmp_path) + "/mem-core.db", dim=768)
         try:
             storer = Storer(
@@ -576,15 +615,17 @@ class TestEmbeddingCompatibilityGuard:
         store: RelationalStore,
         fake_embedder: FakeEmbedder,
     ) -> None:
-        """RelationalStore.embedding_state returns first memory's (dim, model)."""
+        """RelationalStore.embedding_state returns the first memory's model id.
+
+        Single-copy embeddings (plan §10, L5b): the store carries no
+        vectors, so only the ``embedding_model_id`` metadata is read —
+        the dimension lives in the Lance table schema.
+        """
         assert asyncio.run(store.embedding_state()) is None
         storer = Storer(records, store, fake_embedder, project=_PROJECT)
         asyncio.run(storer.ingest())
         state = asyncio.run(store.embedding_state())
-        assert state is not None
-        stored_dim, stored_model = state
-        assert stored_dim == _DIM
-        assert stored_model == "fake"
+        assert state == "fake"
 
 
 # ---------------------------------------------------------------------------
@@ -602,19 +643,21 @@ class TestVec0Parity:
         vec_index: SqliteVecIndex,
         fake_embedder: FakeEmbedder,
     ) -> None:
-        """Search vec0 with each chunk's embedding returns its memory_id."""
+        """Search vec0 with each chunk's stored embedding returns its memory_id."""
         storer = Storer(
             records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
         )
         ids = asyncio.run(storer.ingest())
 
-        # Get the actual embeddings from the store.
+        # Search with each memory's stored vector (the Lance table —
+        # the store carries no vectors).
         for mem_id in ids:
             found = asyncio.run(store.find_memory(mem_id))
             assert found is not None
 
-            # Search with the stored embedding.
-            hits = asyncio.run(vec_index.search(found.embedding, k=10))
+            hits = asyncio.run(
+                vec_index.search(_stored_vector(vec_index, mem_id), k=10)
+            )
             assert len(hits) >= 1
             assert hits[0].memory_id == mem_id
 
@@ -631,15 +674,16 @@ class TestVec0Parity:
         )
         ids = asyncio.run(storer.ingest())
 
-        # Index the first chunk's embedding again.
+        # Index the first chunk's stored vector again.
         first_mem = asyncio.run(store.find_memory(ids[0]))
         assert first_mem is not None
+        first_vector = _stored_vector(vec_index, first_mem.memory_id)
 
-        asyncio.run(vec_index.index_memory(first_mem.memory_id, first_mem.embedding))
+        asyncio.run(vec_index.index_memory(first_mem.memory_id, first_vector))
         assert asyncio.run(vec_index.indexed()) >= 1
 
         # Search should still return exactly one hit for this id.
-        hits = asyncio.run(vec_index.search(first_mem.embedding, k=10))
+        hits = asyncio.run(vec_index.search(first_vector, k=10))
         matching = [h for h in hits if h.memory_id == first_mem.memory_id]
         assert len(matching) == 1
 
@@ -1180,13 +1224,17 @@ class TestStorerForget:
 
         mem = asyncio.run(store.find_memory(target))
         assert mem is not None
-        hits = asyncio.run(vec_index.search(mem.embedding, k=10))
+        # Single-copy embeddings (plan 2026-12-19 §10): the store read
+        # carries no vector — re-derive the query the way the write
+        # path did, from the verbatim content.
+        query = asyncio.run(fake_embedder.embed([mem.content]))[0]
+        hits = asyncio.run(vec_index.search(query, k=10))
         assert any(h.memory_id == target for h in hits)
 
         asyncio.run(storer.forget(target))
 
         assert asyncio.run(store.find_memory(target)) is None
-        hits = asyncio.run(vec_index.search(mem.embedding, k=10))
+        hits = asyncio.run(vec_index.search(query, k=10))
         assert all(h.memory_id != target for h in hits)
         assert asyncio.run(store.find_memory(keeper)) is not None
 

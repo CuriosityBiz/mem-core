@@ -7,7 +7,9 @@ and the version command.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -30,6 +32,34 @@ from mem_core.sync.state import SyncState
 from mem_core.sync.state import save as save_sync_state
 
 runner = CliRunner()
+
+
+# ---------------------------------------------------------------------------
+# Optional-engine gate (house pattern: tests/mem_core/vector, test_wiring.py)
+# ---------------------------------------------------------------------------
+
+
+def _require_lance() -> None:
+    """Skip without the extra; hard-fail in the required-extra Lance job.
+
+    The default engines are sqlite-vec + FTS5 (plan §11, 2026-12-20), but
+    single-copy embeddings (plan §10) make the shared Lance table the
+    vector store of record under BOTH engine choices — the default CLI
+    flow derives its vectors from Lance — so the exit-0 tests below still
+    need the extra.  Without it the CLI reports the explicit
+    mem-core[lancedb] error (exit 1), which these flows must not treat as
+    a pass.
+    """
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the default backend")
+
+
+@pytest.fixture()
+def lance_installed() -> None:
+    _require_lance()
+
 
 # ---------------------------------------------------------------------------
 # Fixture: JSONL transcript content
@@ -175,7 +205,9 @@ def test_import_deferred() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_re_embed_fake(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_re_embed_fake(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Re-embed with --provider fake on a tmp db works (exit 0)."""
     db_path = tmp_path / "mem-core.db"
 
@@ -214,7 +246,9 @@ def test_e2e_re_embed_fake(tmp_path: Path, transcript_file: Path) -> None:
     assert "memories" in result.stdout
 
 
-def test_e2e_re_embed_dim_change(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_re_embed_dim_change(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Re-embed with different dimension works (exit 0)."""
     db_path = tmp_path / "mem-core.db"
 
@@ -256,7 +290,7 @@ def test_e2e_re_embed_dim_change(tmp_path: Path, transcript_file: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ingest_bad_file_no_traceback(tmp_path: Path) -> None:
+def test_ingest_bad_file_no_traceback(lance_installed: None, tmp_path: Path) -> None:
     """Ingesting a non-existent file prints error, exit 1, no traceback."""
     result = runner.invoke(
         app,
@@ -280,7 +314,9 @@ def test_ingest_bad_file_no_traceback(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_ingest_status_recall(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_ingest_status_recall(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Full pipeline: ingest a transcript, check status, then recall."""
     db_path = tmp_path / "mem-core.db"
 
@@ -342,7 +378,9 @@ def test_e2e_ingest_status_recall(tmp_path: Path, transcript_file: Path) -> None
     assert "score=" in lines[0]
 
 
-def test_e2e_recall_explain(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_recall_explain(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Recall with --explain prints explanation lines."""
     db_path = tmp_path / "mem-core.db"
 
@@ -377,7 +415,9 @@ def test_e2e_recall_explain(tmp_path: Path, transcript_file: Path) -> None:
     assert "fused_order:" in result.stdout
 
 
-def test_e2e_recall_no_matches(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_recall_no_matches(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Recall that returns no hits prints nothing (no traceback)."""
     db_path = tmp_path / "mem-core.db"
 
@@ -426,7 +466,9 @@ def _memories_count(db_path: Path) -> int:
     return int(line.split(":")[1].strip())
 
 
-def test_e2e_forget_removes_memory(tmp_path: Path, transcript_file: Path) -> None:
+def test_e2e_forget_removes_memory(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """Ingest → recall → forget the top hit → the id is gone from
     recall and the status count drops by one; an unknown id is a
     silent no-op with exit 0."""
@@ -522,7 +564,9 @@ def test_build_provider_rejects_unknown() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_recall_as_of(tmp_path: Path, transcript_file: Path) -> None:
+def test_recall_as_of(
+    lance_installed: None, tmp_path: Path, transcript_file: Path
+) -> None:
     """--as-of reaches the recall port: result set differs inside vs outside
     the memory's event window, and the predicate is echoed with --explain."""
     db_path = tmp_path / "mem-core.db"
@@ -664,6 +708,10 @@ def work_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     must not depend on the host's user config file).  Returns the
     remote's path — git tests initialise it themselves.
     """
+    # Single-copy embeddings (plan §10, L5b): every sync flow builds a
+    # store whose vector leg derives from the shared Lance table, so
+    # the lancedb extra is required (the house _require_lance gate).
+    _require_lance()
     remote = tmp_path / "remote.git"
     fake = SimpleNamespace(
         sync=SimpleNamespace(
