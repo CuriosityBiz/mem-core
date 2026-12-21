@@ -160,7 +160,14 @@ uv sync --extra lancedb
 
 For an installed package, use `pip install 'mem-core-mem[lancedb]'`. A missing
 extra is an explicit configuration error (`mem-core[lancedb]`), never a silent
-fallback — under either engine choice. CLI and MCP processes read the bundled
+fallback — under either engine choice.
+
+The store key decides where vectors live: the default install is
+all-sqlite (the vec0 table is the store of record — no extra needed);
+opting into `vector_index.store: lance` lets you use the Lance engines on
+both legs; switching stores never loses vectors (copy-first with a union
+fill), but changing the embedding width needs `mem-core re-embed` first.
+See [docs/stack.md](docs/stack.md) for the full matrix. CLI and MCP processes read the bundled
 settings plus `DYNACONF_` environment overrides; in a checkout use
 `uv run --extra lancedb mem-core ...` so uv retains the dependency.
 

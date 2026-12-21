@@ -74,6 +74,25 @@ Invalid pairs are rejected at config load with typed errors: the Lance
 store requires the extra, and Lance lexical requires a Lance table
 (`store: lance` or `vector_index.backend: lancedb` — engines and store
 stay independent; typed errors govern invalid pairs).
+The shipped matrix (plan 2026-12-21 §1.3 — cells A–E ship; C/D wired in
+segment M4):
+
+| Cell | `store` | vector engine | lexical engine | `lancedb` extra |
+|---|---|---|---|---|
+| A | `lance` | `sqlite_vec` | `fts5` | required |
+| B | `lance` | `lancedb` | `lancedb` | required |
+| C | `lance` | `sqlite_vec` | `lancedb` | required |
+| D | `lance` | `lancedb` | `fts5` | required |
+| E (default) | `sqlite` | `sqlite_vec` | `fts5` | none |
+
+Cells F/G/H (`store: sqlite` with a Lance engine, or Lance lexical under
+the all-sqlite store) are rejected at config load with typed errors. The
+store switch is copy-first with a union fill: rows the target store does
+not carry yet are published from the source on switch
+(`iter_vec0_vectors` on the sqlite → lance leg), a switch never deletes
+a vector, and no model call is needed. Changing the embedding width is
+the exception — a dim mismatch refuses with a typed error until
+`mem-core re-embed` completes (plan §3.4).
 `vector_index.lancedb_path: ""`
 derives `<SQLite database path>.lancedb`; `vector_index.lancedb_table` defaults
 to `memories`. The factory in `vector/factory.py` reads this configuration at

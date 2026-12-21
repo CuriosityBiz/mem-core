@@ -770,3 +770,29 @@ def test_union_fill_triggers_replace_for_null_rows(
         assert [r[0] for r in vec0_after] == [m0_id]
     finally:
         vec2.close()
+
+
+def test_store_sqlite_lance_lexical_refusal_is_typed() -> None:
+    """M4 reviewer yellow, pinned: the composed-side refusal is TYPED.
+
+    A hand-built ``store='sqlite'`` index that reaches the Lance lexical
+    leg must raise the typed VectorIndexError — config load refuses the
+    pair (cell F) and the factory refuses the Lance engine under
+    ``store='sqlite'``; this accessor is the defense in depth for
+    hand-built configs, and it must never surface an AttributeError or a
+    silent FTS5 leg (plan 2026-12-21 §2.2/§M4).  Runs on both CI legs:
+    ``store='sqlite'`` never touches the extra.
+    """
+    from mem_core.vector.errors import VectorIndexError
+    from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+
+    idx = SqliteVecIndex(":memory:", dim=DIM, store="sqlite")
+    try:
+        with pytest.raises(VectorIndexError, match="store='sqlite'"):
+            idx.index_path
+        with pytest.raises(VectorIndexError, match="store='sqlite'"):
+            idx.table_name
+        with pytest.raises(VectorIndexError, match="store='sqlite'"):
+            idx.add_overwrite_hook(lambda _table: None)
+    finally:
+        idx.close()
