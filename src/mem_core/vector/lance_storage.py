@@ -344,9 +344,6 @@ class LanceStorage:
                 self.open_existing()
             declared = self._declared_width()
             have = self._ids_with_vectors()
-            present = {
-                str(row["memory_id"]) for row in self._table.to_arrow().to_pylist()
-            }
             data_rows: list[dict[str, Any]] = []
             for memory_id, _project, _topic, vector in materialized:
                 if memory_id in have:
@@ -385,22 +382,21 @@ class LanceStorage:
                 )
             if not data_rows:
                 return 0
-            null_rows = [
-                row["memory_id"] for row in data_rows if row["memory_id"] in present
-            ]
-            if null_rows:
-                # Content-only rows exist with a NULL vector.  The merge
-                # below inserts unmatched ids only, so those rows are
-                # removed first — they carry no vector, so nothing is
-                # overwritten.  Ids are canonical TEXT; single quotes
-                # are doubled for the SQL filter.
-                quoted = ", ".join(
-                    "'" + memory_id.replace("'", "''") + "'" for memory_id in null_rows
-                )
-                self._table.delete(f"memory_id IN ({quoted})")
             data = pa.Table.from_pylist(data_rows, schema=self._table.schema)
+            # ONE merge call (reviewer: the delete-then-insert fill left a
+            # two-version window where a crash dropped the content-only
+            # row until the next startup).  Matched rows are exactly the
+            # content-only ones — every id carrying a vector was filtered
+            # out above — and the update clause is conditioned on
+            # ``target.vector IS NULL`` so a stored vector is never
+            # overwritten even if the filter and the table ever disagree.
+            # lancedb 0.42.1: ``when_matched_update_all(self, *, where:
+            # Optional[str] = None)``, ``where`` is SQL over the target
+            # row with a ``target.`` prefix (site-packages/lancedb/merge.py
+            # :43-65).
             (
                 self._table.merge_insert("memory_id")
+                .when_matched_update_all(where="target.vector IS NULL")
                 .when_not_matched_insert_all()
                 .execute(data)
             )

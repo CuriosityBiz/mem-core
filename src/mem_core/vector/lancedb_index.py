@@ -215,10 +215,11 @@ class LanceDBIndex(VectorIndex):
         # published on switch — a config switch never deletes a
         # vector.  None for standalone Lance deployments.
         # ``feed`` (any VectorStorage — a third storage plugs in here)
-        # wins over the vec0 path; the engine closes only the feed it
-        # opened itself.
+        # wins over the vec0 path.  Either way the ENGINE owns the feed
+        # from here: ``close()`` releases it (the factory-composed vec0
+        # feed is a private connection that must not outlive the engine).
         self._feed: VectorStorage | None = feed
-        self._owns_feed = False
+        self._owns_feed = feed is not None
         self._vec0_db_path: str | Path | None = vec0_db_path
         self._overwrite_hooks: list[Callable[[Any], None]] = []
         self._last_fingerprint: bytes = b""

@@ -577,3 +577,26 @@ def test_same_store_switch_writes_nothing(tmp_path: typing.Any) -> None:
         assert {r[0] for r in rows} == {"m1", "m2"}
     finally:
         engine.close()
+
+
+def test_factory_feed_is_released_on_close(tmp_path: typing.Any) -> None:
+    """The factory-composed vec0 feed closes with the engine.
+
+    The feed is a private connection the engine did not open itself;
+    ``close()`` must release it (a leaked connection keeps the WAL
+    files pinned on Windows) — the engine raises on a closed handle
+    the same way ``LanceDBIndex._guard`` does after ``close()``.
+    """
+    _require_lance()
+    db = tmp_path / "feed-close.db"
+    _canonical_db(db, ["m1"])
+    vec0 = Vec0Storage(db, dim=DIM)
+    vec0.write_vectors_sync([_row("m1")])
+    vec0.close()
+    engine = build_vector_index(db, dim=DIM, config=_lance_engine_config())
+    feed = engine._feed
+    assert feed is not None
+    engine.close()
+    assert engine._feed is None
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        feed.conn.execute("SELECT 1")  # type: ignore[union-attr]
