@@ -77,6 +77,8 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+import struct
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import sqlite_vec  # type: ignore[import-untyped]
@@ -111,6 +113,12 @@ def _load_vec0(conn: sqlite3.Connection) -> None:
         conn.load_extension(sqlite_vec.loadable_path())
     finally:
         conn.enable_load_extension(False)
+
+
+def _parse_vec0_dim(schema_sql: str) -> int | None:
+    """Extract the declared ``float[dim]`` width from a vec0 schema."""
+    match = re.search(r"float\s*\[\s*(\d+)\s*\]", schema_sql, re.IGNORECASE)
+    return int(match.group(1)) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +246,13 @@ class SqliteVecIndex(VectorIndex):
                 dim=dim,
                 lancedb_path=lancedb_path,
                 table_name=table_name,
+                # The vec0 → Lance publish source (plan 2026-12-21
+                # §3.3/§3.4): when the Lance table is missing or empty
+                # and this database's vectors live in vec0, the Lance
+                # side seeds from vec0 instead of NULLing the vectors —
+                # the first startup after a sqlite → lance store switch,
+                # and lost-table recovery.
+                vec0_db_path=path_str,
                 synchronize=False,
                 compact_fragments=compact_fragments,
             )
@@ -256,8 +271,7 @@ class SqliteVecIndex(VectorIndex):
         ).fetchone()
         if row is None or not row[0]:
             return None
-        match = re.search(r"float\s*\[\s*(\d+)\s*\]", row[0], re.IGNORECASE)
-        return int(match.group(1)) if match else None
+        return _parse_vec0_dim(row[0])
 
     def _reconcile_vec0_dim(self) -> None:
         """Enforce the dim contract when vec0 IS the store of record.
@@ -820,11 +834,12 @@ class SqliteVecIndex(VectorIndex):
             # embedding only; scope values come back empty.
             #
             # The whole read + drop + rebuild + copy runs under ONE
-            # BEGIN IMMEDIATE — the transaction pattern synchronize
-            # uses (plan 2026-12-21 §3.5): vec0 IS the store of record
-            # here, so the DROP must never commit on its own.  A crash
-            # between the DROP and the copy rolls the table back instead
-            # of losing the store.
+            # BEGIN IMMEDIATE — the transaction shape synchronize()
+            # already uses (no plan section prescribes it; §3.5 is the
+            # per-cell test list): vec0 IS the store of record here
+            # (plan 2026-12-21 §3.2), so the DROP must never commit on
+            # its own.  A crash between the DROP and the copy rolls the
+            # table back instead of losing the store.
             columns = (
                 "memory_id, embedding, project, topic_id"
                 if self._scope_cols_available
@@ -886,3 +901,73 @@ class SqliteVecIndex(VectorIndex):
         self._scope_cols_available = True
         self._conn.commit()
         return count
+
+
+# ---------------------------------------------------------------------------
+# Store-switch reader: vec0 → Lance (plan 2026-12-21 §3.3)
+# ---------------------------------------------------------------------------
+
+
+def iter_vec0_vectors(
+    db_path: str | Path,
+) -> tuple[int, list[tuple[str, str, str, list[float]]]]:
+    """Read ``(dim, rows)`` from the vec0 table one canonical db owns.
+
+    The vec0 → Lance reader — the mirror image of
+    :func:`~mem_core.vector.lancedb_index.iter_lance_vectors`, returning
+    the SAME tuple shape.  Under ``store="sqlite"`` the vec0
+    ``memories_vec`` table IS the store of record; this reader lets the
+    Lance side PUBLISH from a vec0 store — the first startup after a
+    ``sqlite`` → ``lance`` store switch (plan 2026-12-21 §3.4: copy
+    first, then switch authority) and lost-table recovery.  No model
+    call: the vectors already exist.
+
+    Opens a private connection (the vec0 extension loads on it; a WAL
+    reader never blocks the guarded writer) and widens the stored
+    little-endian float32 blobs to ``list[float]`` — the stored
+    convention the Lance table uses as well.  An old-shape table
+    without scope columns reports empty scope values; a missing table
+    yields ``(0, [])``.
+
+    Args:
+        db_path: Canonical SQLite database path.
+
+    Returns:
+        ``(dim, rows)`` — the vec0 table's declared vector width (its
+        ``float[dim]`` schema; 0 when the table is missing) and one
+        tuple per row: ``(memory_id, project, topic_id, vector)``.
+
+    Raises:
+        sqlite3.Error: the path is not a readable SQLite database.
+    """
+    source = Path(db_path).expanduser().resolve()
+    conn = sqlite3.connect(str(source), check_same_thread=False)
+    try:
+        _load_vec0(conn)
+        schema_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'memories_vec'"
+        ).fetchone()
+        if schema_row is None or not schema_row[0]:
+            return 0, []
+        dim = _parse_vec0_dim(schema_row[0]) or 0
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(memories_vec)")]
+        has_scope = "project" in columns and "topic_id" in columns
+        select = (
+            "SELECT memory_id, embedding, project, topic_id FROM memories_vec"
+            if has_scope
+            else "SELECT memory_id, embedding FROM memories_vec"
+        )
+        rows: list[tuple[str, str, str, list[float]]] = []
+        for row in conn.execute(select):
+            blob = row[1]
+            if blob is None:
+                # vec0 never stores a NULL vector; defensive skip keeps
+                # the reader aligned with iter_lance_vectors' NULL rule.
+                continue
+            vector = list(struct.unpack(f"<{len(blob) // 4}f", bytes(blob)))
+            project = str(row[2]) if has_scope and row[2] is not None else ""
+            topic = str(row[3]) if has_scope and row[3] is not None else ""
+            rows.append((str(row[0]), project, topic, vector))
+        return dim, rows
+    finally:
+        conn.close()

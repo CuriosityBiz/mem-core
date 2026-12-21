@@ -137,6 +137,7 @@ class LanceDBIndex(VectorIndex):
         dim: int = 384,
         lancedb_path: str | Path | None = None,
         table_name: str = "memories",
+        vec0_db_path: str | Path | None = None,
         ann: str = "none",
         nprobes: int | None = None,
         synchronize: bool = True,
@@ -193,6 +194,12 @@ class LanceDBIndex(VectorIndex):
             read_consistency_interval=timedelta(0),
         )
         self._table: Any = None
+        # The vec0 publish source for the store-switch rule (plan
+        # 2026-12-21 §3.3/§3.4): when this canonical database's vectors
+        # live in vec0 and the Lance table is missing or empty, the
+        # snapshot seeds its vectors from vec0 instead of NULLing them.
+        # None for standalone Lance deployments (no vec0 side exists).
+        self._vec0_db_path: str | Path | None = vec0_db_path
         self._overwrite_hooks: list[Callable[[Any], None]] = []
         self._last_fingerprint: bytes = b""
         self._last_data_version: int = 0
@@ -329,13 +336,19 @@ class LanceDBIndex(VectorIndex):
         Single-copy embeddings (plan §10): the canonical SQLite side carries
         NO vectors — this reads ``(memory_id, project, topic_id, content)``
         from ``memories`` and joins the vectors from the EXISTING Lance
-        table (the vector store of record).  Every canonical row is
-        republished so the lexical leg keeps a COMPLETE derived text copy
-        (plan §10.1).  A row whose vector is missing from the table (crash
-        gap between append and ``index_memory``, a lost table, a pre-L5b
-        migration) is republished content-only — its vector is NULL — and
-        counted; Lance skips NULL vectors in search, so the row is not
-        vector-visible until ``mem-core re-embed`` regenerates it (§10.2).
+        table (the vector store of record).  When the table is missing or
+        empty and a ``vec0_db_path`` publish source is set, the vectors
+        are joined from the vec0 store instead (plan 2026-12-21 §3.3):
+        the first startup after a ``sqlite`` → ``lance`` store switch and
+        lost-table recovery carry the stored vectors — never NULLs — and
+        a width mismatch refuses with the re-embed contract.  Every
+        canonical row is republished so the lexical leg keeps a COMPLETE
+        derived text copy (plan §10.1).  A row whose vector is missing
+        from BOTH sources (crash gap between append and ``index_memory``,
+        a pre-L5b migration) is republished content-only — its vector is
+        NULL — and counted; Lance skips NULL vectors in search, so the
+        row is not vector-visible until ``mem-core re-embed`` regenerates
+        it (§10.2).
 
         Returns:
             ``(rows, fingerprint, missing_count)`` where *rows* are the
@@ -353,6 +366,31 @@ class LanceDBIndex(VectorIndex):
                 vector = row["vector"]
                 if vector is not None:  # content-only rows carry NULL
                     existing[str(row["memory_id"])] = list(vector)
+        elif self._vec0_db_path is not None:
+            # The table is missing or empty.  When this database's
+            # vectors live in vec0 — the store of record under a previous
+            # store='sqlite' cell — take the existing map from there so
+            # the republish carries the vectors instead of NULLing them
+            # (plan 2026-12-21 §3.3/§3.4: copy first, then switch
+            # authority; no model call).  In a settled lance-store
+            # database vec0 mirrors Lance, so "vec0 populated while the
+            # table is empty" only arises at the store switch or after a
+            # lost table.  Lazy import: this module stays the Lance-only
+            # side (the reader lives behind the sqlite-vec adapter).
+            from mem_core.vector.sqlite_vec_index import iter_vec0_vectors
+
+            vec0_dim, vec0_rows = iter_vec0_vectors(self._vec0_db_path)
+            if vec0_rows:
+                if vec0_dim != self._dim:
+                    raise VectorIndexError(
+                        "vec0 store carries "
+                        f"{vec0_dim}-dim vectors but the selected provider "
+                        f"is {self._dim}-dim; the sqlite->lance store "
+                        "switch cannot publish mismatched widths — "
+                        "complete mem-core re-embed first "
+                        "(plan 2026-12-21 §3.4)."
+                    )
+                existing = {mid: vector for (mid, _proj, _topic, vector) in vec0_rows}
         result: list[dict[str, Any]] = []
         missing = 0
         rows = self._conn.execute(
