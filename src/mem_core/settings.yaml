@@ -66,15 +66,83 @@ cache_dir: "~/.cache/mem-core"
 # ---------------------------------------------------------------------------
 # Derived vector index (selected once when the application starts)
 # ---------------------------------------------------------------------------
-# Keep sqlite_vec while adopting LanceDB gradually. Install the optional
-# `lancedb` extra before selecting lancedb; missing extras fail explicitly.
-# SQLite still owns verbatim memories, metadata, and FTS5 with either choice.
-# Switching backends rebuilds vectors from SQLite without calling a model.
+# The shipped default is the sqlite-vec ENGINE (owner decision 2026-12-20,
+# plan §11 — the original retrieval engines); LanceDB is the opt-in
+# alternative: set vector_index.backend to "lancedb" AND
+# lexical_index.backend to "lancedb" (both keys must move — Lance lexical
+# requires Lance vector, validated at config load).  SQLite still owns
+# verbatim memories and metadata under either choice.
+#
+# Single-copy embeddings (plan §10, segment L5b — owner decision; unchanged
+# by the L7 default restoration): stored embeddings live ONLY in Lance —
+# the Lance table is the vector store of record even on the sqlite_vec
+# default.  The canonical `memories` table keeps NO embedding blobs
+# (migration 005 drops the column on upgrade; `embedding_model_id` stays).
+# Consequences:
+#   * The `lancedb` extra (uv sync --extra lancedb) is REQUIRED under
+#     EVERY engine choice — the sqlite_vec default DERIVES its vec0 mirror
+#     FROM the shared Lance table (plan §10.3), so "default sqlite needs no
+#     extra" is not true.  Selecting either backend without the extra fails
+#     with the explicit mem-core[lancedb] error.
+#   * The pre-L5 `exact_scan` backend is RETIRED (plan §10.3 decision):
+#     its SQL-side scorer read the dropped blob column.  Lance flat
+#     search stays the bit-identity reference; the derived vec0 mirror
+#     is the exact-scan-role fallback.
+#   * A lost Lance table loses the stored vectors: they are REGENERATED
+#     by an explicit `mem-core re-embed` from canonical content, never
+#     copied from SQLite (plan §10.2).  Canonical memories with no
+#     vector in the table are not vector-visible until then.
+#   * Switching backends no longer copies vectors from SQLite — the
+#     Lance table is already the vector store of record.
+#
+# Fragment-compaction policy (L4 reviewer finding, landed L5b): per-memory
+# merge_insert writes each become their own Lance fragment; 0.42.1 warns
+# "100 small fragments" and flat search degrades (L4 ladder: 13-45 ms at
+# 500 rows, 170 ms at 5000 vs vec0 2.4 ms; reviewer probe: 121 fragments
+# → 71.5 ms at 2k rows vs 2.6 ms after optimize).  After a fast-path
+# write, table.optimize() runs when the table holds MORE than
+# lancedb_compact_fragments fragments — 100 matches the engine's own
+# warning point, and optimize() (~8-30 ms at personal scale) is rare and
+# cheap at that cadence.  optimize() preserves the native FTS and ANN
+# indices (probe, tested); concurrent readers are safe (readers re-open
+# per search; probe of continuous reads during optimize: zero errors).
+# The slow-path republish is already compact, so no hook runs there.
 vector_index:
-  backend: "sqlite_vec"    # "sqlite_vec" (default) | "lancedb" (opt in)
+  backend: "sqlite_vec"   # "sqlite_vec" (default, plan §11) | "lancedb" (opt-in, plan L5)
   lancedb_path: ""         # empty -> <SQLite db path>.lancedb; local directory only
   lancedb_table: "memories" # table bound to one canonical SQLite database
+  # ANN build mode for the Lance vector leg (plan 2026-12-19 §3.3).  "none"
+  # keeps exact flat search — no vector index, bit-identity parity with
+  # sqlite-vec.  "ivf_pq" is a quality-gated opt-in: enable it only with a
+  # recall-vs-flat bench row behind it; equivalence is then measured recall,
+  # never bit-identity.  Ignored by the sqlite_vec backend.
+  lancedb_ann: "none"      # "none" (default, flat exact) | "ivf_pq"
+  # IVF probe count; passed to queries only when lancedb_ann != "none"
+  # (None = engine default).  Ignored while lancedb_ann == "none".
+  # Honesty note: nprobes had no measurable effect on lancedb 0.42.1
+  # (recall within build jitter for nprobes 1..256 at 1k rows); the
+  # measured recall-vs-flat number is the gate for this opt-in.
+  lancedb_nprobes: null    # positive int, e.g. 8
+  # Fragment-compaction threshold (L5b): after a merge_insert fast-path
+  # write, compact when the table holds MORE than this many fragments.
+  # Applies to both engines (the sqlite_vec engine double-writes through
+  # Lance).
+  lancedb_compact_fragments: 100
   store_cache_max: 8        # MCP process-level cache capacity (LRU by-replacement)
+
+# ---------------------------------------------------------------------------
+# Derived lexical index (selected once when the application starts)
+# ---------------------------------------------------------------------------
+# The shipped default is the FTS5 engine (owner decision 2026-12-20,
+# plan §11); "lancedb" selects LanceDB native FTS — the opt-in leg that
+# reads the SAME Lance table as the vector leg, so it requires
+# vector_index.backend: "lancedb" (validated at config load).  The
+# `lancedb` extra is REQUIRED under either engine choice: the vector leg
+# stores its vectors in the shared Lance table even on the sqlite_vec /
+# FTS5 default (plan §10.3, L5b); missing extras fail with the explicit
+# mem-core[lancedb] error.
+lexical_index:
+  backend: "fts5"          # "fts5" (default, plan §11) | "lancedb" (opt-in, plan L5)
 
 # ---------------------------------------------------------------------------
 # Fusion policy

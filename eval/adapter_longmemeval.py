@@ -4,8 +4,10 @@ Loads the (git-ignored, download-once) LongMemEval-S ``_cleaned``
 JSON, maps every question onto the harness's :class:`QAPair` schema,
 and ingests each question's haystack sessions as **one chunk per
 session** onto a wired ``mem_core`` :class:`RelationalStore` —
-``RelationalStore`` → ``SqliteVecIndex`` → ``FTS5Index``, ``upsert_topic``
-first (FTS5 is external-content on ``memories``).
+``RelationalStore`` → vector + lexical indexes via the production
+:func:`mem_core.wiring.build_store` (backend from config; ``sqlite_vec``
++ ``fts5`` default, ``lancedb`` opt-in — plan 2026-12-19 L4),
+``upsert_topic`` first (FTS5 is external-content on ``memories``).
 
 Chunking decision (segment 2.5.1, recorded in ``eval/RESULTS.md``):
 the 1.22 adapter chunked per-turn; this adapter chunks per **session**.
@@ -49,7 +51,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from eval._compat import _sync_call
 from eval.qa_pairs import QAPair, validate_qa_pair
@@ -59,6 +61,11 @@ from mem_core.ports import EmbeddingProvider
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Memory
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
+from mem_core.wiring import build_store
+
+if TYPE_CHECKING:
+    from mem_core.lexical.lancedb_lexical import LanceLexicalIndex
+    from mem_core.vector.lancedb_index import LanceDBIndex
 
 ABILITY_MAP: dict[str, str] = {
     "single-session-user": "information_extraction",
@@ -249,14 +256,25 @@ def open_lmes_store(
     dim: int,
     project: str = "longmemeval",
     topic_id: str = "longmemeval",
-) -> tuple[RelationalStore, SqliteVecIndex, FTS5Index]:
+) -> tuple[
+    RelationalStore,
+    SqliteVecIndex | LanceDBIndex,
+    FTS5Index | LanceLexicalIndex,
+]:
     """Wire a ``mem_core`` store for LongMemEval ingestion.
 
-    Recipe (mirrors ``tests/mem_core/test_search.py``):
-    ``RelationalStore`` first (migrations create ``memories`` — FTS5
-    is external-content on it), ``upsert_topic`` (topic FK), then
-    ``SqliteVecIndex`` + ``FTS5Index`` attached to a second
-    ``RelationalStore`` handle.
+    Recipe (plan 2026-12-19 L4): the production :func:`~mem_core.wiring.build_store`
+    wiring — the same construction every transport uses — driven by the
+    merged configuration (``vector_index.backend`` / ``lexical_index.backend``;
+    ``DYNACONF_`` env overrides apply, and ``eval.run_eval --backend`` sets
+    them).  The shipped defaults (``sqlite_vec`` + ``fts5``) construct
+    exactly what this function built directly before the key existed;
+    ``lancedb`` builds both retrieval legs over the one Lance table
+    (plan §1.1), recovered from the canonical SQLite at construction.
+
+    ``build_store`` creates the store first (migrations create
+    ``memories`` — FTS5 is external-content on it), then the indexes;
+    ``upsert_topic`` (topic FK) runs after, before any append.
 
     The caller owns closing the returned store (``store.close()``),
     plus ``vector_index.close()`` and ``lexical_index.close()``.
@@ -265,7 +283,7 @@ def open_lmes_store(
         (store, vector_index, lexical_index) — triple return for
         proper cleanup (segment 2.6.1).
     """
-    store = RelationalStore(db_path)
+    store, vector_index, lexical_index = build_store(db_path, dim=dim)
     _sync_call(
         store.upsert_topic,
         topic_id,
@@ -274,15 +292,7 @@ def open_lmes_store(
         category=None,
         subcategory=None,
     )
-    path = str(db_path)
-    vector_index = SqliteVecIndex(path, dim=dim)
-    lexical_index = FTS5Index(path)
-    wired = RelationalStore(
-        db_path,
-        vector_index=vector_index,
-        lexical_index=lexical_index,
-    )
-    return wired, vector_index, lexical_index
+    return store, vector_index, lexical_index
 
 
 def _embed_with_recovery(

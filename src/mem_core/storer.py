@@ -20,7 +20,9 @@ Port contracts
 * ``MemoryStore.append(memory)`` → ``str`` (ON CONFLICT DO NOTHING)
 * ``MemoryStore.find_memory(memory_id)`` → ``Memory | None`` (1.5)
 * ``VectorIndex.index_memory(memory_id, embedding)`` — always called
-  after successful append (vec0 wiring closed by 1.6, exercised here) (1.6)
+  after successful append (vec0 wiring closed by 1.6, exercised here);
+  under single-copy embeddings (plan §10, L5b) this is the ONLY place a
+  new vector is written — ``append`` stores no BLOB (1.6)
 * ``config.settings`` — ``window_policy``, ``source_topics``, ``default_topic``,
   ``batch_size`` (1.3)
 
@@ -100,12 +102,13 @@ class StorerError(Exception):
 class EmbeddingMismatchError(StorerError):
     """Raised when the ingest provider conflicts with stored embeddings.
 
-    Raised BEFORE any mutation: an ingest whose provider dimension or
-    model id differs from the memories already in the store is refused,
-    so a swapped preset can neither die mid-append (leaving
-    appended-but-unindexed rows) nor silently mix incompatible
-    embeddings into one recall corpus.  Mirrors the reembed step-3
-    dimension check (``reembed.re_embed_all``).
+    Raised BEFORE any mutation: an ingest whose provider model id differs
+    from the memories already in the store — or whose dimension differs
+    from the vector store of record (the Lance table schema, single-copy
+    embeddings plan §10) — is refused, so a swapped preset can neither
+    die mid-append (leaving appended-but-unindexed rows) nor silently
+    mix incompatible embeddings into one recall corpus.  Mirrors the
+    reembed step-3 dimension check (``reembed.re_embed_all``).
     """
 
 
@@ -135,7 +138,8 @@ class Storer:
         project: Project scope for topics and memories.
             Defaults to ``"default"``.
         vector_index: Vector index adapter for post-append indexing.
-            ``None`` → no-op (e.g. ``ExactScanIndex`` which is read-only).
+            ``None`` → no-op (the memory is stored but not vector-visible
+            until an index run; single-copy embeddings, plan §10).
 
     Usage:
         >>> from mem_core.storage.relational_store import RelationalStore
@@ -223,18 +227,22 @@ class Storer:
         batching.
 
         Compatibility guard: when new chunks will be appended and the
-        store already holds memories, the provider's dim and model id
-        are compared against the stored embedding blob dim and model id
-        (mirrors the reembed step-3 dimension check).  A mismatch raises
-        :class:`EmbeddingMismatchError` BEFORE any mutation — pure
-        replays (append-only no-ops) are exempt and never trigger it.
+        store already holds memories, the provider's model id is compared
+        against the stored ``embedding_model_id`` (mirrors the reembed
+        step-3 check).  A mismatch raises :class:`EmbeddingMismatchError`
+        BEFORE any mutation — pure replays (append-only no-ops) are exempt
+        and never trigger it.  Single-copy embeddings (plan §10, L5b):
+        the dimension half of the guard is enforced by the vector index
+        instead — the Lance table schema is the stored-dim record, checked
+        at index open/sync (``LanceDBIndex``), and ``index_memory``
+        validates every passed vector against the configured dim.
 
         Returns:
             List of memory ids (content-derived sha256 hex digests),
             one per chunk, in chunk order.
 
         Raises:
-            EmbeddingMismatchError: If the provider's dim or model id
+            EmbeddingMismatchError: If the provider's model id
                 conflicts with the embeddings already stored.
         """
         settings = self._settings()
@@ -276,18 +284,20 @@ class Storer:
         embedding_model_id = await self._provider.model_id()
 
         # Guard BEFORE any mutation (and before any embedding work): if
-        # the store already holds memories, the incoming provider's dim
-        # and model id must match the stored ones, else the store would
-        # end up with appended-but-unindexed rows (dim mismatch dies
-        # inside vec0 mid-append) or silently mixed incompatible
-        # embeddings under one recall corpus.
+        # the store already holds memories, the incoming provider's model
+        # id must match the stored one, else the store would silently mix
+        # incompatible embeddings under one recall corpus.  Dimension
+        # compatibility is enforced downstream (plan §10, L5b): the Lance
+        # table schema is the stored-dim record (checked at index
+        # open/sync) and index_memory validates every passed vector —
+        # SQLite stores no blobs to compare against any more.
         #
         # Pure replays (no chunk to embed → no append → no vector) run
         # without the guard: replay returns existing ids and mutates
         # nothing, so a provider swap cannot corrupt a replay.
         if chunks_to_embed:
             provider_dim = await self._provider.dim()
-            await self._check_embedding_compat(provider_dim, embedding_model_id)
+            await self._check_embedding_compat(embedding_model_id, provider_dim)
 
         # Batch-embed only the missing chunks — ONE call with ALL texts.
         # The provider's internal fixed-size batching (config batch_size)
@@ -361,59 +371,74 @@ class Storer:
 
     async def _check_embedding_compat(
         self,
-        provider_dim: int,
         embedding_model_id: str,
+        provider_dim: int,
     ) -> None:
         """Refuse to append vectors incompatible with the stored corpus.
 
-        Mirrors the reembed step-3 check: if the store already holds
-        memories, the incoming provider's dimension and model id are
-        compared against the stored embedding blob dimension (float32 —
-        ``len(blob) // 4``) and ``embedding_model_id``.  The blob-reading
-        itself is reused from the relational store —
+        Mirrors the reembed step-2 check: if the store already holds
+        memories, the incoming provider's model id is compared against the
+        stored ``embedding_model_id``.  The reading is reused from the
+        relational store —
         :meth:`~mem_core.storage.relational_store.RelationalStore.embedding_state`
         — not re-implemented here.
+
+        Single-copy embeddings (plan §10, L5b): the old dim half of this
+        guard read the stored BLOB dimension, which no longer exists.
+        The dimension is instead read from the vector store of record —
+        ``stored_dim()`` on the wired vector index (the Lance table
+        schema; plan §10.7 "dim check against Lance metadata") — and
+        skipped when no index is wired or no Lance TABLE exists yet:
+        ``stored_dim()`` returns None only then, because a fresh EMPTY
+        table still reports its schema width — a zero-vector store does
+        NOT skip the guard.  Without either check a dim-mismatched
+        ingest would die mid-path inside ``index_memory`` AFTER the
+        append committed, leaving appended-but-unindexed rows.
 
         Called BEFORE the first append (and before any embed call), so a
         mismatch never leaves appended-but-unindexed rows behind and
         never mixes incompatible embeddings into one recall corpus.
 
         Stores without ``embedding_state`` (e.g. alternate MemoryStore
-        adapters) skip the guard — nothing to compare against is
-        assumed.
+        adapters) skip the model half of the guard — nothing to compare
+        against is assumed.
 
         Args:
-            provider_dim: Dimension of vectors the provider produces.
             embedding_model_id: Model identifier from the provider.
+            provider_dim: Dimension of vectors the provider produces.
 
         Raises:
-            EmbeddingMismatchError: On dim or model-id mismatch.
+            EmbeddingMismatchError: On model-id or stored-dim mismatch.
         """
         # embedding_state() is a concrete RelationalStore reader, not a
         # MemoryStore port method — the port carries no bulk readers by
         # design, so the concrete method is taken via getattr (same
         # concrete-method wiring as ensure_topic / index_memory above).
         get_state = getattr(self._store, "embedding_state", None)
-        if get_state is None:
-            return
-        stored: tuple[int, str] | None = await get_state()
-        if stored is None:
-            return
-        stored_dim, stored_model_id = stored
-        if stored_dim != provider_dim:
-            raise EmbeddingMismatchError(
-                f"provider dim {provider_dim} does not match stored embedding "
-                f"dim {stored_dim} — ingest refused before any mutation; "
-                "point the provider back at the model that built this store, "
-                "or run a re-embed with the new provider first"
-            )
-        if stored_model_id != embedding_model_id:
-            raise EmbeddingMismatchError(
-                f"provider model '{embedding_model_id}' does not match stored "
-                f"embedding model '{stored_model_id}' (same dim: {provider_dim}) "
-                "— ingest refused before any mutation; mixing different "
-                "models' embeddings is not supported without a re-embed"
-            )
+        if get_state is not None:
+            stored_model_id: str | None = await get_state()
+            if stored_model_id is not None and stored_model_id != embedding_model_id:
+                raise EmbeddingMismatchError(
+                    f"provider model '{embedding_model_id}' does not match stored "
+                    f"embedding model '{stored_model_id}' — ingest refused before "
+                    "any mutation; mixing different models' embeddings is not "
+                    "supported without a re-embed"
+                )
+        # Dim half: the vector store of record (Lance table schema) is
+        # the stored-dim source (plan §10.7).  Skip only when no index
+        # is wired or no Lance TABLE exists yet (stored_dim() is None);
+        # a fresh EMPTY table still reports its schema width, so zero
+        # stored vectors does NOT skip.
+        stored_dim_fn = getattr(self._vector_index, "stored_dim", None)
+        if stored_dim_fn is not None:
+            stored_dim: int | None = await stored_dim_fn()
+            if stored_dim is not None and stored_dim != provider_dim:
+                raise EmbeddingMismatchError(
+                    f"provider dim {provider_dim} does not match stored vector "
+                    f"dim {stored_dim} — ingest refused before any mutation; "
+                    "point the provider back at the model that built this "
+                    "store, or run a re-embed with the new provider first"
+                )
 
     async def _process_chunk(
         self,

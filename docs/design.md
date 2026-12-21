@@ -28,16 +28,17 @@ carry the number and its source. The evidence base is `eval/RESULTS.md`
 
 | | archived design (v1) | this design |
 |---|---|---|
-| Retrieval | route to room → search locally → positional bias → strand spread → rerank | **hybrid vector + FTS5, RRF-fused, top-k** |
+| Retrieval | route to room → search locally → positional bias → strand spread → rerank | **hybrid vector + full-text, RRF-fused, top-k** — both legs on sqlite-vec + FTS5 by default, LanceDB an equal opt-in (§3, "The LanceDB move") |
 | Corpus organization | Rooms (centroid clusters), strands, tunnels | **Flat corpus + topic taxonomy** — every memory has a topic (product word: spool), optional category/sub-category; organization, not routing (§11) |
 | Write path | Scribe routes/places/links | **Storer (the loom)**: derive topic, chunk, embed, append |
 | Embeddings | — | **Configuration** — model id, dim, window all live in config (§5) |
 | Explainability | ExplanationRecord of a walk | ExplanationRecord of the fusion (both leg lists, fused ranks) |
 
-What survives unchanged from v1: the store (SQLite + sqlite-vec + FTS5 in one
-file), verbatim memory records with validity windows, ports-and-adapters, no LLM
-in the write path, offline by default, untrusted-content handling, the project
-scope column, Python reference first.
+What survives unchanged from v1: verbatim memory records with validity windows,
+ports-and-adapters, no LLM in the write path, offline by default, untrusted-content
+handling, the project scope column, Python reference first. The store itself moved:
+SQLite stays canonical for text and metadata, and one derived Lance table now
+carries both retrieval legs (§3, "The LanceDB move").
 
 ## 2. Why — the Phase 0 verdict
 
@@ -62,10 +63,13 @@ scorable-61 subset, paired bootstraps throughout):
 5. **Cross-encoder rerank** reorders actively (top-3 changed in 65/68 questions;
    8 gold gains vs 8 losses, net zero) for 1.2 GB and ~0.4 s/query (measured under
    the Phase-0 ONNX engine; the torch engine is slower still, §5) — cut on cost.
-6. **Infrastructure:** sqlite-vec bit-identical recall to exact scan and LanceDB
-   (~200× / 3× faster respectively); turn-based chunking over semantic (decided on
-   the 5.4× token-cost gate; its quality leg is disclosed as truncation-confounded,
-   RESULTS round 6 §E).
+6. **Infrastructure:** sqlite-vec bit-identical recall to exact scan and to
+   LanceDB **flat** search (~200× / 3× faster respectively); the bit-identity
+   holds for flat Lance only — an ANN index is a quality-gated opt-in whose
+   equivalence is measured recall, never bit-identity (§3, "The LanceDB move";
+   the exact-scan adapter was later retired with the single-copy amendment).
+   Turn-based chunking over semantic (decided on the 5.4× token-cost gate; its
+   quality leg is disclosed as truncation-confounded, RESULTS round 6 §E).
 
 ## 3. The retrieval pipeline (the only retrieval pipeline)
 
@@ -73,25 +77,57 @@ scorable-61 subset, paired bootstraps throughout):
 flowchart LR
     Q["query text"] --> E["embed via QueryEncoder
     (provider + query prefix from config)"]
-    Q --> X["FTS5 match (BM25,
+    Q --> X["Lance native FTS match (BM25,
     fts5_escape-sanitized)"]
-    E --> V["sqlite-vec kNN, top-k"]
+    E --> V["Lance flat kNN, top-k
+    (ANN a quality-gated opt-in)"]
     X --> F["RRF fuse (rank-based)"]
     V --> F
     F --> H["hits top-k
     + ExplanationRecord"]
 ```
 
-- **Two legs, rank fusion.** Vector leg: normalized embedding, vec0 KNN (exact-scan
-  fallback adapter retained). Lexical leg: BM25 over the full verbatim content.
-  RRF constant 61 (literature default, used as-is). Ranks, not scores — the legs'
-  scales never need calibration.
+- **Two legs, rank fusion — one shared Lance table; sqlite-vec + FTS5 the
+  default engines (owner decision 2026-12-20), LanceDB the opt-in backend.**
+  Default engines: vec0 exact kNN whose mirror derives from the shared Lance
+  table, plus FTS5 BM25 over the canonical content. Lance backend: normalized
+  embedding, Lance flat (exact) kNN — an ANN index is a quality-gated opt-in,
+  off by default — plus BM25 over the full verbatim content via Lance's
+  native full-text index, configured toward FTS5's tokenizer defaults.
+  sqlite-vec + FTS5 are permanent default engines, never retirement
+  candidates. RRF constant 61 (literature default, used as-is). Ranks, not
+  scores — the legs' scales never need calibration.
 - **No routing step.** Retrieval is flat, `project`-scoped or cross-project.
 - **No rerank by default.** A `Reranker` port exists (§6) as an optional adapter —
   it failed its Phase-0 gate but the port costs one ABC.
 - **Explanation:** the record names embedder, both leg lists, both ranks, the fused
   order. Retrieval explains itself, cheaply now.
 - **k and leg sizes are config.** The Phase-0 harness ran k=3; per-corpus.
+
+### The LanceDB move — what landed (2026-12-19/20)
+
+Plan [2026-12-19-lancedb-move](plan/2026-12-19-lancedb-move.md), segments
+L1–L7, all merged on `lancedb-move`:
+
+| Segment | Outcome |
+|---|---|
+| L1 | Flat-default parity (Lance flat ≡ exact battery); ANN config — `ivf_pq` a quality-gated opt-in, off by default |
+| L2 | Native FTS lexical leg on the shared table; FTS5↔Lance top-k overlap Jaccard@5 **0.958** with the plan §3.2 config (folding on) |
+| L3 | Wiring — `lexical_index.backend`; Lance lexical requires Lance vector, validated at config load |
+| L4 | Evidence gate (`eval/RESULTS.md`): Lance-flat ≡ sqlite-vec **68/68** top-3; hybrid **0.5792 / 0.6120** vs **0.5738 / 0.6284** — both diffs inside the paired CI; reconcile ≈150–160 ms per cycle at ~5k rows |
+| L5 | Default flip — both legs Lance; sqlite-vec + FTS5 selectable as rollback *(superseded by L7: the flip was reverted; the sqlite engines are the permanent default engines)* |
+| L5b | Single-copy embeddings (plan §10): vectors live only in Lance; fragment policy — `optimize()` past 100 fragments |
+| L6 | This doc pass |
+| L7 | Default restored to sqlite-vec + FTS5 — Lance becomes the opt-in backend; single-copy storage unchanged (owner decision 2026-12-20) |
+
+**End-state — single copy.** SQLite stays canonical for verbatim text,
+metadata, and strands; the stored vectors live **only** in the Lance table
+(`memories` has no `embedding` blob — migration 005), which also carries the
+lexical `content` column. A lost Lance table loses the stored vectors: they
+are regenerated by `mem-core re-embed` from content, never copied from
+SQLite. sqlite-vec + FTS5 are the permanent default engines — the vec0 mirror derives
+from the Lance table, so the `lancedb` extra is required under either choice;
+the exact-scan adapter is retired (plan §10.3).
 
 ## 4. The window table — why the embedding config matters
 
@@ -156,7 +192,9 @@ the mechanism answer (window) mattered more than the model choice. So:
   dependency weight (~2.5 GB venv vs onnxruntime's ~0.2 GB); the cut `Reranker`
   (§6) would run ~6× slower under torch (0.41 → 2.48 s/query) — the cut stands.
 - **Model changes require re-embedding** the corpus; the store tracks
-  `embedding_model_id` per batch and the app offers a re-embed maintenance run.
+  `embedding_model_id` per batch (SQLite keeps the id; the stored vectors live
+  in the Lance table — §3, "The LanceDB move") and the app offers a re-embed
+  maintenance run.
 
 ## 6. Ports
 
@@ -165,9 +203,9 @@ class EmbeddingProvider(Protocol):      # embed / embed_query / model_id / dim /
     ...
 class MemoryStore(Protocol):            # append / search_vectors / search_lexical /
     ...                                 # find_memory / upsert_room (compat) / project-scoped
-class LexicalIndex(Protocol):           # FTS5 today; adapter behind the same face
+class LexicalIndex(Protocol):           # FTS5 default; Lance native FTS opt-in
     ...
-class VectorIndex(Protocol):            # sqlite-vec today; exact-scan fallback adapter
+class VectorIndex(Protocol):            # sqlite-vec default (vec0 derived from Lance); Lance flat opt-in
     ...
 class FusionPolicy(Protocol):           # RRF today; swappable, never reweighted silently
 class QueryPreProcessor(Protocol):      # prefix application, per-model from config
@@ -240,14 +278,15 @@ flowchart LR
     T --> M
     E --> M["Memory record: verbatim content + embedding + topic/category<br>+ provenance (source_uri, span, observed_at)<br>+ validity (valid_from / valid_to)<br>+ content-derived idempotency_key"]
     M --> A["MemoryStore.append_memory<br>ON CONFLICT(idempotency_key) DO NOTHING<br>replay returns the existing id"]
-    A --> DB[("one SQLite file: memories + vec0 (kNN) + memories_fts (BM25) — contentless FTS, no double storage")]
+    A --> DB[("SQLite file: canonical memories + metadata<br>derived Lance table: the stored vectors + content (both retrieval legs)")]
 ```
 
 Write-path rules, all measured or enforced in Phase 0:
 
 1. **Verbatim, always.** The chunker slices; it never rewrites. Content lands once,
-   unmodified, in `memories`; vec0 and FTS5 index it (contentless FTS with
-   external content = `memories`).
+   unmodified, in `memories` — SQLite stays the durable text record. The Lance
+   table carries a derived `content` copy that feeds the FTS leg, and the fresh
+   vector's single stored copy (single-copy embeddings: no blob in `memories`).
 2. **Deterministic + idempotent.** Chunk boundaries and the content-derived
    `idempotency_key` make re-ingesting the same session a no-op returning the
    existing memory ids (measured: `ON CONFLICT DO NOTHING`). The pipeline can be
@@ -279,7 +318,7 @@ sequenceDiagram
     participant SRC as SessionSource
     participant ST as Storer
     participant EP as EmbeddingProvider
-    participant DB as MemoryStore (SQLite: vec0 + FTS5)
+    participant DB as MemoryStore (SQLite + derived Lance table)
     U->>H: session ends (or manual run)
     H->>SRC: open transcript (pi / exporter JSON)
     SRC-->>H: normalized messages + provenance
@@ -337,7 +376,7 @@ sequenceDiagram
     loop batches of 32 chunks
         REC->>DB: read verbatim contents (no re-chunk, no rewrite)
         REC->>EP: embed batch
-        REC->>DB: rewrite vectors at the new dim (embedding_model_id tracked)
+        REC->>DB: write vectors into the Lance table at the new dim (embedding_model_id tracked)
     end
     REC->>EV: preset smoke eval (prefix wired? recall sane?)
     EV-->>U: smoke result + old-vs-new summary
@@ -345,8 +384,10 @@ sequenceDiagram
 ```
 
 No migration framework is needed for the switch — verbatim content and provenance
-are untouched; only the vec0 column changes. This workflow is the direct product
-of section 5: upgrading over time is the design's intent, not an exception.
+are untouched; only the Lance table's vectors change (SQLite keeps the model id,
+and a heal pass re-embeds rows already at the new model id). This workflow is the
+direct product of section 5: upgrading over time is the design's intent, not an
+exception.
 
 ## 11. Organization — the topic taxonomy (spools)
 

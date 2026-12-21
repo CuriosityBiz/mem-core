@@ -3,6 +3,32 @@
 Implements the :class:`~mem_core.ports.VectorIndex` port using
 sqlite-vec's vec0 extension (0.1.9).
 
+**Single-copy embeddings (plan 2026-12-19 §10, segment L5b):** SQLite
+holds NO embedding BLOBs any more — the Lance table is the vector store
+of record.  This adapter is the **default** vector engine (owner decision
+2026-12-20, plan §11), and its vec0 table is a DERIVED MIRROR of that
+Lance table:
+
+* ``index_memory`` double-writes: the vector goes to the Lance table
+  first (via the composed :class:`~mem_core.vector.lancedb_index.
+  LanceDBIndex`, which owns the table lifecycle), then to vec0.  Lance
+  staying complete is what makes the derivation lossless.
+* ``synchronize`` reconciles vec0 FROM the Lance table
+  (:func:`~mem_core.vector.lancedb_index.iter_lance_vectors`) whenever
+  the two differ — a corrupt or empty vec0 is reconciled back from
+  Lance.  The canonical ``memories`` table is no longer a vector source.
+* Consequence (plan §10.3): the default engine requires the ``lancedb``
+  extra — constructing this adapter on a file-backed database builds
+  the Lance side, which raises the explicit
+  :class:`~mem_core.vector.errors.VectorBackendUnavailableError` when
+  the extra is missing.
+
+**``:memory:`` standalone mode:** LanceDB requires a file-backed
+database, so an in-memory adapter has no Lance side.  It runs vec0-only
+(``index_memory`` writes vec0, ``synchronize`` has no derivation source
+and is a no-op, ``rebuild_for_scope`` raises a typed error) — a test /
+eval convenience, NOT a production configuration.
+
 The vec0 virtual table mirrors the ``memories`` table's ``memory_id``
 column as a ``TEXT PRIMARY KEY`` column.  The ``embedding`` column
 holds float32 BLOBs serialized via :func:`sqlite_vec.serialize_float32`.
@@ -22,11 +48,11 @@ nearer to the query vector.
 Score convention: ``1.0 - distance`` (vec0 returns L2 distance).
 Since stored embeddings are L2-normalized, ``1 - ‖a-b‖²`` is
 monotonically related to cosine similarity, yielding identical
-rankings to the exact-scan fallback.
+rankings to the Lance flat scan over the same vectors.
 
 **Scope pushdown (1.26+):** ``project TEXT`` and ``topic_id TEXT``
-columns are stored in vec0 so scope filters are applied *before* the
-k limit.  When these columns are absent (pre-1.26 tables), a JOIN
+columns are stored in vec0 so scope filters are applied *before*
+the k limit.  When these columns are absent (pre-1.26 tables), a JOIN
 through ``memories`` provides backward-compatible scope filtering.
 
 Usage
@@ -54,6 +80,11 @@ import sqlite_vec  # type: ignore[import-untyped]
 from mem_core.ports import VectorIndex
 from mem_core.types import Hit, Scope
 from mem_core.vector.errors import VectorIndexError
+from mem_core.vector.lancedb_index import (
+    DEFAULT_COMPACT_FRAGMENTS,
+    LanceDBIndex,
+    iter_lance_vectors,
+)
 
 if typing.TYPE_CHECKING:
     pass
@@ -86,10 +117,17 @@ def _load_vec0(conn: sqlite3.Connection) -> None:
 
 
 class SqliteVecIndex(VectorIndex):
-    """sqlite-vec vec0 adapter for vector search.
+    """sqlite-vec vec0 adapter — derived mirror of the shared Lance table.
 
     Uses vec0 for KNN similarity search. Scores are ``1.0 - distance``,
     matching cosine similarity rankings for normalized vectors.
+
+    Single-copy embeddings (plan §10, L5b): on a file-backed database
+    this adapter composes a :class:`LanceDBIndex` over the SAME Lance
+    table the default backend uses.  ``index_memory`` double-writes
+    (Lance first, then vec0); ``synchronize`` reconciles vec0 from the
+    Lance table.  ``:memory:`` databases have no Lance side and run
+    vec0-only (module docstring).
 
     The constructor opens its own connection (not shared with
     :class:`~mem_core.storage.relational_store.RelationalStore`);
@@ -98,8 +136,12 @@ class SqliteVecIndex(VectorIndex):
 
     Args:
         db_path: Database file path. ``None`` or ``":memory:"`` for
-            ephemeral in-memory databases.
-        dim: Embedding dimension (must match the vec0 table declaration).
+            ephemeral in-memory databases (Lance-free standalone mode).
+        dim: Embedding dimension (must match the vec0 table declaration
+            and the Lance table schema).
+        lancedb_path: LanceDB directory; default derives
+            ``db_path + '.lancedb'`` (same resolution as the factory).
+        table_name: Shared Lance table name (factory config).
 
     Usage:
         >>> idx = SqliteVecIndex("mem-core.db", dim=384)
@@ -110,16 +152,31 @@ class SqliteVecIndex(VectorIndex):
 
     _conn: sqlite3.Connection
     _dim: int
+    _lance: LanceDBIndex | None
 
-    def __init__(self, db_path: str | None = None, *, dim: int = 384) -> None:
+    def __init__(
+        self,
+        db_path: str | None = None,
+        *,
+        dim: int = 384,
+        lancedb_path: str | None = None,
+        table_name: str = "memories",
+        compact_fragments: int = DEFAULT_COMPACT_FRAGMENTS,
+    ) -> None:
         """Create a vec0 index backed by *db_path*.
 
         Opens a fresh SQLite connection with WAL mode, busy timeout,
-        FK enforcement, and the vec0 extension loaded.
+        FK enforcement, and the vec0 extension loaded.  File-backed
+        databases also build the composed Lance side — which raises
+        :class:`~mem_core.vector.errors.VectorBackendUnavailableError`
+        when the ``lancedb`` extra is missing (the default engine derives
+        its vectors from Lance, plan §10.3).
 
         Args:
             db_path: Database file path, or ``None`` for in-memory.
             dim: Embedding dimension for the vec0 table.
+            lancedb_path: LanceDB directory override (file-backed only).
+            table_name: Shared Lance table name (file-backed only).
         """
         path_str: str | None = str(db_path) if db_path is not None else None
         self._conn = sqlite3.connect(path_str or ":memory:", check_same_thread=False)
@@ -133,8 +190,23 @@ class SqliteVecIndex(VectorIndex):
         self._last_data_version = int(
             self._conn.execute("PRAGMA data_version").fetchone()[0]
         )
-        self._last_memory_count: int = 0
-        self._last_vec_count: int = 0
+        # Lance side: file-backed only.  synchronize=False here — this
+        # adapter's synchronize() orchestrates the Lance reconcile +
+        # vec0 derivation as one sequence (and the factory calls it).
+        # A ``:memory:`` (or absent) path is Lance-free standalone mode.
+        self._lance: LanceDBIndex | None = None
+        if path_str is not None and path_str not in ("", ":memory:"):
+            self._lance = LanceDBIndex(
+                path_str,
+                dim=dim,
+                lancedb_path=lancedb_path,
+                table_name=table_name,
+                synchronize=False,
+                compact_fragments=compact_fragments,
+            )
+        self._db_path = path_str or ":memory:"
+        self._lancedb_path = lancedb_path
+        self._table_name = table_name
 
     def _check_scope_columns(self) -> bool:
         """Check whether vec0 table has scope columns (project, topic_id).
@@ -180,54 +252,71 @@ class SqliteVecIndex(VectorIndex):
         )
 
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
+        """Close the underlying SQLite connection and the Lance side."""
+        if self._lance is not None:
+            self._lance.close()
+            self._lance = None
         self._conn.close()
 
     def synchronize(self) -> None:
-        """Reconcile the derived vec0 table with committed canonical memories.
+        """Reconcile the derived vec0 table with the shared Lance table.
 
-        This startup operation also makes switching back from another vector
-        engine safe after re-embedding. A SQLite write transaction protects
-        the snapshot and atomic replacement from concurrent ingesters. The
-        unchanged case does not rewrite the index.
+        Single-copy embeddings (plan §10.3): the Lance table is the
+        vector store of record, so vec0 is reconciled FROM it — never
+        from SQLite (which holds no embedding BLOBs since L5b).  A
+        corrupt or empty vec0 is reconciled back from Lance; rows Lance
+        does not carry are dropped from vec0 (the mirror follows the
+        source of record).
 
-        Fast path: checks ``PRAGMA data_version`` plus row counts on
-        both tables (no write tx).  If nothing could have changed the
-        derived state, returns immediately.
+        Sequence: (1) the composed Lance adapter reconciles its table
+        against canonical SQLite content (its own transaction); (2) the
+        Lance rows are read once; (3) under one BEGIN IMMEDIATE the
+        vec0 table is compared and atomically replaced when it differs.
+        Steps 1-2 run OUTSIDE this adapter's write transaction — the
+        Lance side holds its own connection/transaction on the same
+        database file, and nesting them would deadlock.
+
+        ``:memory:`` standalone mode has no Lance side: nothing to
+        derive from, so this is a no-op that keeps the vec0 table.
+
+        This startup operation also makes switching back from another
+        vector engine safe after re-embedding.
         """
+        if self._lance is None:
+            # Standalone :memory: mode — no vector source to derive from.
+            self._last_data_version = int(
+                self._conn.execute("PRAGMA data_version").fetchone()[0]
+            )
+            return
+
+        # (1) Lance reconcile (own guard/transaction — must NOT nest
+        #     inside the vec0 write transaction below).
+        self._lance._synchronize()
+        # (2) Read the derivation source once.
+        _dim, lance_rows = iter_lance_vectors(
+            self._db_path,
+            lancedb_path=self._lancedb_path,
+            table_name=self._table_name,
+        )
+        # Stored vectors are unit-length by convention; the mirror stores
+        # the same float32 bytes the Lance side carries.
+        expected = [
+            (memory_id, sqlite_vec.serialize_float32(vector), project, topic_id)
+            for memory_id, project, topic_id, vector in lance_rows
+        ]
+        # Lance row order is insertion/fragment order, NOT lexical; the
+        # vec0 comparison below fetches ORDER BY memory_id.  Sort both
+        # sides by memory_id (unique TEXT PK — a total order) so a row
+        # that landed out of lexicographic order (merge_insert fast path)
+        # does not make the lists compare unequal forever and fire a full
+        # rebuild on every start.
+        expected.sort(key=lambda row: row[0])
+
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            # --- cheap staleness probe (already under BEGIN IMMEDIATE)
             current_data_version = int(
                 self._conn.execute("PRAGMA data_version").fetchone()[0]
             )
-            mem_count = int(
-                self._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-            )
-            try:
-                row = self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()
-                vec_count = int(row[0])
-            except sqlite3.OperationalError:
-                vec_count = -1  # table doesn't exist → rebuild needed
-
-            if (
-                current_data_version == self._last_data_version
-                and mem_count == self._last_memory_count
-                and vec_count == self._last_vec_count
-                and mem_count > 0  # avoid zero-count false positive
-            ):
-                self._conn.commit()
-                return  # Fast path: nothing changed.
-
-            rows = self._conn.execute(
-                "SELECT memory_id, embedding, project, topic_id "
-                "FROM memories ORDER BY memory_id"
-            ).fetchall()
-            if any(len(row[1]) != self._dim * 4 for row in rows):
-                raise VectorIndexError(
-                    "Stored embedding dimensions differ from the selected provider. "
-                    "Select the original provider or run mem-core re-embed first."
-                )
             indexed = (
                 self._conn.execute(
                     "SELECT memory_id, embedding, project, topic_id "
@@ -241,21 +330,17 @@ class SqliteVecIndex(VectorIndex):
             ).fetchone()[0]
             dimension = re.search(r"float\s*\[\s*(\d+)\s*\]", table_sql, re.IGNORECASE)
             same_dim = dimension is not None and int(dimension[1]) == self._dim
-            if indexed != rows or not same_dim:
+            if indexed != expected or not same_dim:
                 self._conn.execute("DROP TABLE memories_vec")
                 self._ensure_schema()
                 self._conn.executemany(
                     "INSERT INTO memories_vec "
                     "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
-                    rows,
+                    expected,
                 )
                 self._scope_cols_available = True
-            # Update staleness markers after a successful reconcile.
+            # Update the staleness marker after a successful reconcile.
             self._last_data_version = current_data_version
-            self._last_memory_count = mem_count
-            self._last_vec_count = int(
-                self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0]
-            )
             self._conn.commit()
         except Exception:
             self._conn.rollback()
@@ -386,11 +471,20 @@ class SqliteVecIndex(VectorIndex):
         project: str | None = None,
         topic_id: str | None = None,
     ) -> None:
-        """Index a single memory's embedding in the vec0 table.
+        """Index a single memory's embedding (Lance first, then vec0).
 
-        The sync vec0 upsert runs via :func:`asyncio.to_thread` (same
+        The sync work runs via :func:`asyncio.to_thread` (same
         pattern as :class:`RelationalStore` write methods), so indexing
         never blocks the event loop.
+
+        Single-copy embeddings (plan §10.3): on a file-backed database
+        the vector is written to the shared Lance table FIRST (the
+        vector store of record — :meth:`LanceDBIndex.index_memory`
+        validates, normalizes, and merge-inserts it), then mirrored
+        into vec0.  Lance-first ordering keeps the derivation
+        lossless: a crash between the two writes leaves vec0 behind,
+        and the next ``synchronize`` heals it from Lance.  ``:memory:``
+        standalone mode writes vec0 only.
 
         Normalizes the embedding and serializes it to a float32 BLOB
         before inserting. Uses ``INSERT OR REPLACE`` on the declared
@@ -421,6 +515,11 @@ class SqliteVecIndex(VectorIndex):
         from mem_core.storage.relational_store import (
             normalize_embedding,
         )
+
+        # Lance first: the vector store of record must stay complete, or
+        # the vec0 derivation (synchronize) would drop this row.
+        if self._lance is not None:
+            self._lance._index_memory(memory_id, embedding)
 
         normalized = normalize_embedding(embedding)
         blob = sqlite_vec.serialize_float32(normalized)
@@ -518,15 +617,53 @@ class SqliteVecIndex(VectorIndex):
         count = self._conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()
         return int(count[0]) if count else 0
 
+    # -- Concrete: re-embed support (single-copy, plan §10.4) --------------
+
+    async def stored_dim(self) -> int | None:
+        """Return the vector width the shared Lance table carries.
+
+        Delegates to the composed Lance adapter (the vector store of
+        record); ``None`` in ``:memory:`` standalone mode (no table).
+
+        Honesty note: in ``:memory:`` standalone mode there is NO dim
+        record to probe (LanceDB requires a file-backed database), so a
+        re-embed run there cannot detect a dimension change — it keeps
+        the table at the original width and a dim mismatch surfaces at
+        the vec0 write instead.  That mode is an eval/test convenience,
+        NOT a production configuration (module docstring); file-backed
+        deployments always have the Lance schema as the dim record.
+        """
+        if self._lance is None:
+            return None
+        return await self._lance.stored_dim()
+
+    async def vector_ids(self) -> set[str]:
+        """Return the memory ids that currently carry a vector.
+
+        File-backed: the ids in the shared Lance table (the derivation
+        source of record).  ``:memory:`` standalone: the vec0 ids.
+        Used by the re-embed heal pass (plan §10.4).
+        """
+        if self._lance is not None:
+            return await self._lance.vector_ids()
+        return await asyncio.to_thread(self._vector_ids_sync)
+
+    def _vector_ids_sync(self) -> set[str]:
+        """Sync vec0 id reader (standalone mode)."""
+        rows = self._conn.execute("SELECT memory_id FROM memories_vec").fetchall()
+        return {str(row[0]) for row in rows}
+
     # -- Concrete: recreate_for_dim --------------------------------------
 
     async def recreate_for_dim(self, dim: int) -> None:
-        """Rebuild the vec0 table for a new embedding dimension.
+        """Rebuild the vector store for a new embedding dimension.
 
-        Drops the existing ``memories_vec`` table (if any), updates
-        the internal dimension, and recreates the vec0 virtual table
-        with the new dimension.  All previously indexed vectors are
-        lost — re-indexing is the caller's responsibility.
+        Single-copy embeddings (plan §10.4): the shared Lance table is
+        recreated first (via the composed adapter — it becomes empty and
+        the re-embed run regenerates every vector), then the vec0 mirror
+        table is dropped and recreated at the new dimension.  All
+        previously indexed vectors are lost — re-indexing is the
+        caller's responsibility (the re-embed flow does exactly that).
 
         This is a fast, in-place table recreation — no connection
         swap, no disk move.
@@ -534,6 +671,8 @@ class SqliteVecIndex(VectorIndex):
         Args:
             dim: New embedding dimension for the vec0 table.
         """
+        if self._lance is not None:
+            await self._lance.recreate_for_dim(dim)
         self._conn.execute("DROP TABLE IF EXISTS memories_vec")
         self._dim = dim
         self._ensure_schema()
@@ -545,8 +684,10 @@ class SqliteVecIndex(VectorIndex):
 
         Drops the existing ``memories_vec`` table (if any), recreates
         it with ``project TEXT`` and ``topic_id TEXT`` metadata columns,
-        and repopulates it from the ``memories`` table so that scope
-        filters can be applied inside vec0's KNN match.
+        and repopulates it FROM the shared Lance table (single-copy
+        embeddings — plan §10.3: ``INSERT … SELECT`` from ``memories``
+        is no longer possible, the store holds no vectors), so that
+        scope filters can be applied inside vec0's KNN match.
 
         This is the single-call upgrade path for a pre-1.26 database:
         after calling this, scoped searches return results correct
@@ -554,24 +695,38 @@ class SqliteVecIndex(VectorIndex):
 
         Returns:
             Number of rows repopulated into the new vec0 table.
+
+        Raises:
+            VectorIndexError: In ``:memory:`` standalone mode — there is
+                no Lance side to derive vectors from.
         """
+        if self._lance is None:
+            raise VectorIndexError(
+                "rebuild_for_scope needs the shared Lance table (the "
+                "vector source since single-copy embeddings, plan §10.3); "
+                "an in-memory vec0 has none"
+            )
         # Drop old vec0 table.
         self._conn.execute("DROP TABLE IF EXISTS memories_vec")
 
         # Recreate with scope columns (same dimension as current).
         self._ensure_schema()
 
-        # Repopulate from memories table (relational schema guarantees
-        # project and topic_id columns exist there).
-        cursor = self._conn.execute(
-            """\
-            INSERT OR REPLACE INTO memories_vec
-                (memory_id, embedding, project, topic_id)
-            SELECT memory_id, embedding, project, topic_id
-            FROM memories
-            """
+        # Repopulate from the Lance table (the derivation source).
+        _dim, lance_rows = iter_lance_vectors(
+            self._db_path,
+            lancedb_path=self._lancedb_path,
+            table_name=self._table_name,
         )
-        count = cursor.rowcount
+        count = 0
+        for memory_id, project, topic_id, vector in lance_rows:
+            blob = sqlite_vec.serialize_float32(vector)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO memories_vec "
+                "(memory_id, embedding, project, topic_id) VALUES (?, ?, ?, ?)",
+                (memory_id, blob, project or "", topic_id or ""),
+            )
+            count += 1
         self._scope_cols_available = True
         self._conn.commit()
         return count

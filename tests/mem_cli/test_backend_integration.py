@@ -26,6 +26,7 @@ from mem_core.storage.relational_store import RelationalStore
 from mem_core.storer import Storer
 from mem_core.types import Provenance, VerbatimRecord
 from mem_core.vector.factory import build_vector_index
+from mem_core.vector.lancedb_index import iter_lance_vectors
 
 
 @pytest.fixture(params=["sqlite_vec", "lancedb"])
@@ -36,10 +37,16 @@ def configured_backend(
 ) -> Generator[str]:
     """Select a real backend by loading a standalone instance YAML file."""
     backend = str(request.param)
-    if backend == "lancedb" and importlib.util.find_spec("lancedb") is None:
+    # Single-copy embeddings (plan §10, L5b): every file-backed store builds
+    # the Lance side — even the sqlite_vec engine's vec0 mirror derives from
+    # the Lance table — so BOTH parameters need the extra.  Without it the
+    # construction raises VectorBackendUnavailableError by design (plan
+    # §10.3); the optional-engine contract skips here and hard-fails under
+    # MEM_CORE_REQUIRE_LANCEDB=1.
+    if importlib.util.find_spec("lancedb") is None:
         if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
             pytest.fail("The required LanceDB test environment lacks its extra")
-        pytest.skip("Install the lancedb extra to test the real LanceDB backend")
+        pytest.skip("Install the lancedb extra to exercise the single-copy vector path")
     # Clear inherited selection so the YAML itself controls this test instance.
     for name in list(os.environ):
         if name.startswith("DYNACONF_VECTOR_INDEX"):
@@ -146,8 +153,13 @@ def test_cli_ingest_replay_recall_and_reembed(
     try:
         memories = asyncio.run(store.list_memories())
         assert len(memories) == 1
-        assert len(memories[0].embedding) == 16
         assert "Remember the telescope is blue." in memories[0].content
+        # Single-copy embeddings (plan §10, L5b): the store carries no
+        # vectors — the re-embedded dim-16 vector lives in the Lance table.
+        dim, rows = iter_lance_vectors(db)
+        assert dim == 16
+        assert len(rows) == 1
+        assert len(rows[0][3]) == 16
     finally:
         store.close()
 
@@ -197,9 +209,17 @@ def test_sqlite_lance_sqlite_switch_retains_new_and_reembedded_memories(
         memories = asyncio.run(store.list_memories())
         assert {memory.memory_id for memory in memories} == set(old_ids + new_ids)
         assert asyncio.run(reverted.indexed()) == 2
+        # Single-copy embeddings (plan §10, L5b): the store carries no
+        # vectors — read the re-embedded dim-6 vectors from the Lance table
+        # (the vector store of record the default sqlite_vec engine
+        # derives from).
+        dim, rows = iter_lance_vectors(path)
+        assert dim == 6
+        vec_by_id = {memory_id: vector for memory_id, _p, _t, vector in rows}
         for memory in memories:
-            assert len(memory.embedding) == 6
-            hits = asyncio.run(reverted.search(memory.embedding, k=1))
+            vector = vec_by_id[memory.memory_id]
+            assert len(vector) == 6
+            hits = asyncio.run(reverted.search(vector, k=1))
             assert hits[0].memory_id == memory.memory_id
     finally:
         reverted.close()

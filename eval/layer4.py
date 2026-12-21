@@ -261,6 +261,12 @@ class Layer4Retriever:
         Returns:
             Mapping from memory ids to assigned room ids.
         """
+        # NOTE (single-copy audit): ``self._store`` is the eval fixture
+        # (eval.spatial_store.MemoryStore), whose SELF-CONTAINED schema
+        # keeps its own ``embedding BLOB`` column by design — this is NOT
+        # the production schema, where migration 005 dropped the column
+        # and vectors live only in the Lance table.  Production read
+        # paths (LocalSearch / the vec0 mirror) never SELECT the blob.
         rows = self._store.conn.execute(
             "SELECT memory_id, room_id, content, embedding FROM memories ORDER BY rowid"
         ).fetchall()
@@ -296,6 +302,8 @@ class Layer4Retriever:
             rid = room.room_id
             if room.centroid is not None:
                 room_centroids[rid] = list(room.centroid)
+                # Fixture-schema read (see the NOTE in place_all above):
+                # the eval store keeps its own embedding blobs.
                 member_rows = self._store.conn.execute(
                     "SELECT embedding FROM memories WHERE room_id = ?",
                     (rid,),
@@ -304,6 +312,7 @@ class Layer4Retriever:
             else:
                 # Room exists but has no centroid yet — compute from
                 # existing memories so that pre-seeded rooms are respected.
+                # Fixture-schema read (see the NOTE in place_all above).
                 member_rows = self._store.conn.execute(
                     "SELECT embedding FROM memories WHERE room_id = ?",
                     (rid,),

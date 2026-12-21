@@ -2,8 +2,11 @@
 
 Extends the shared parametrized suite with:
 
-1. **vec0 ≡ exact-scan** — deterministic equivalence property test
-   (200 queries, seeded RNG, no writes during comparisons).
+1. **vec0 ≡ brute-force cosine** — deterministic equivalence property
+   test (200 queries, seeded RNG, no writes during comparisons).  The
+   oracle is a pure-Python cosine top-k — the retired
+   :class:`ExactScanIndex`'s role under single-copy embeddings (plan
+   §10, L5b: SQLite holds no vectors to scan).
 2. **Re-index idempotency** — index memory X twice with different
    embeddings → ``indexed()==1``, search returns X exactly once.
 
@@ -13,18 +16,38 @@ Deterministic fixtures only (fixed fake embeddings, never real model).
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import math
 import os
 import random
 import typing
 from pathlib import Path
 
+import pytest
+
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.types import Memory
-from mem_core.vector.exact_scan_index import ExactScanIndex
 from mem_core.vector.sqlite_vec_index import SqliteVecIndex
 
 _DIM = 10  # small dim for fast tests
+
+
+# ---------------------------------------------------------------------------
+# Optional-engine gate (same contract as tests/mem_core/vector)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def lance_installed() -> None:
+    """Optional local skip becomes a required-extra failure in Lance CI.
+
+    File-backed SqliteVecIndex adapters derive their vectors from the
+    shared Lance table (plan §10.3), so the extra is required.
+    """
+    if importlib.util.find_spec("lancedb") is None:
+        if os.environ.get("MEM_CORE_REQUIRE_LANCEDB") == "1":
+            pytest.fail("LanceDB is required by this test job")
+        pytest.skip("Install the lancedb extra to exercise the real engine")
 
 
 # ---------------------------------------------------------------------------
@@ -88,24 +111,27 @@ _QUERY_BATTERY: list[list[float]] = [_fake_embedding(i, _DIM) for i in range(200
 
 
 # ---------------------------------------------------------------------------
-# Test: Vec0 ≡ Exact-scan property test (deterministic battery)
+# Test: Vec0 ≡ brute-force cosine property test (deterministic battery)
 # ---------------------------------------------------------------------------
 
 
 class TestVec0ExactEquivalence:
-    """vec0 and exact-scan produce identical rankings."""
+    """vec0 and a pure-Python cosine oracle produce identical rankings."""
 
-    def test_vec0_exact_scan_rankings_identical(self, tmp_path: Path) -> None:
-        """For every query in the battery, vec0 and exact-scan yield
-        the same memory_id ordering (rankings are bit-identical).
+    def test_vec0_exact_scan_rankings_identical(
+        self, tmp_path: Path, lance_installed: None
+    ) -> None:
+        """For every query in the battery, vec0 and the brute-force cosine
+        oracle yield the same memory_id ordering (rankings are bit-identical).
 
         Design:
         1. Build the fixture store ONCE via RelationalStore + SqliteVecIndex
            — its append() writes memories + calls index_memory.
-        2. Open both adapters fresh on the same path.
+        2. Open the adapter fresh — READS only from this point.
         3. Loop over the seeded query battery sequentially inside ONE
            asyncio.run() — reads only, no writes, each connection
-           opened once before the loop.
+           opened once before the loop.  The oracle ranks the known
+           fixture vectors with cosine similarity (scope-free).
         """
         db_path = str(tmp_path / "vec0-exact-equivalence.db")
         try:
@@ -135,8 +161,10 @@ class TestVec0ExactEquivalence:
                     ("mem-d", "proj-b", "t2"),
                     ("mem-e", "proj-a", "t3"),
                 ]
+                oracle_vectors: dict[str, list[float]] = {}
                 for i, (mid, proj, tid) in enumerate(configs):
                     emb = _fake_embedding(i * 17 + 1, _DIM)
+                    oracle_vectors[mid] = emb
                     mem = _make_memory(
                         memory_id=mid,
                         project=proj,
@@ -146,36 +174,44 @@ class TestVec0ExactEquivalence:
                         idempotency_key=f"idem-{mid}",
                     )
                     asyncio.run(store.append(mem))
-                    # vec0 index: writes to memories_vec table
+                    # vec0 index: writes to memories_vec table.
                     asyncio.run(vec_idx.index_memory(mid, emb))
             finally:
                 store.close()
                 vec_idx.close()
 
-            # Open both adapters fresh — READS only from this point.
-            exact_idx = ExactScanIndex(db_path, dim=_DIM)
+            # Open the adapter fresh — READS only from this point.
             vec0_idx = SqliteVecIndex(db_path, dim=_DIM)
             try:
                 # One asyncio.run: loops over battery sequentially.
                 async def _compare_all() -> None:
                     for q in _QUERY_BATTERY:
-                        exact_hits = await exact_idx.search(q, k=10)
                         vec0_hits = await vec0_idx.search(q, k=10)
 
-                        # Check identical rankings.
-                        assert len(exact_hits) == len(vec0_hits), (
-                            f"Row count mismatch: exact={len(exact_hits)}, "
-                            f"vec0={len(vec0_hits)}"
+                        # Oracle: cosine top-k over the unit fixture
+                        # vectors (ties break by memory_id).
+                        scored = sorted(
+                            (
+                                (-sum(a * b for a, b in zip(q, v, strict=True)), mid)
+                                for mid, v in oracle_vectors.items()
+                            ),
+                            key=lambda item: (item[0], item[1]),
                         )
-                        for i, (e, v) in enumerate(zip(exact_hits, vec0_hits)):
-                            assert e.memory_id == v.memory_id, (
+                        expected = [mid for _, mid in scored]
+
+                        # Check identical rankings.
+                        assert len(vec0_hits) == len(expected), (
+                            f"Row count mismatch: vec0={len(vec0_hits)}, "
+                            f"oracle={len(expected)}"
+                        )
+                        for i, (v, exp_id) in enumerate(zip(vec0_hits, expected)):
+                            assert v.memory_id == exp_id, (
                                 f"Rank {i + 1} mismatch: "
-                                f"exact={e.memory_id}, vec0={v.memory_id}"
+                                f"vec0={v.memory_id}, oracle={exp_id}"
                             )
 
                 asyncio.run(_compare_all())
             finally:
-                exact_idx.close()
                 vec0_idx.close()
         finally:
             if os.path.exists(db_path):
@@ -191,7 +227,9 @@ class TestReindexIdempotency:
     """Indexing the same memory_id twice with different embeddings
     replaces (indexed()==1, search returns the item exactly once)."""
 
-    def test_reindex_replaces_and_searches_once(self, tmp_path: typing.Any) -> None:
+    def test_reindex_replaces_and_searches_once(
+        self, tmp_path: typing.Any, lance_installed: None
+    ) -> None:
         """Index memory 'x' with embedding A, then re-index with embedding B.
         indexed() == 1 and search returns 'x' exactly once (with B's embedding).
         """
@@ -234,7 +272,9 @@ class TestReindexIdempotency:
         finally:
             idx.close()
 
-    def test_unique_constraint_enforced(self, tmp_path: typing.Any) -> None:
+    def test_unique_constraint_enforced(
+        self, tmp_path: typing.Any, lance_installed: None
+    ) -> None:
         """The TEXT PRIMARY KEY constraint on memory_id is enforced.
         A second INSERT OR REPLACE triggers the IntegrityError →
         DELETE+INSERT fallback path.

@@ -1,5 +1,149 @@
 <!-- bench-vector: thresholds pinned before first measured run -->
 
+## LanceDB move evidence (plan §4 L4 gate) — 2026-12-19/20
+
+Branch `nkanish2002/lancedb-move-l4-evidence` @ `b55dec3` (L1+L2+L3 merged).
+All runs offline/local; sync judge OFF (not on this branch). Harness changes:
+`eval/run_eval.py --backend sqlite|lancedb` (default sqlite = previous
+behaviour, diff-proven; Lance leg flips BOTH legs together — Lance lexical
+requires the Lance vector adapter, one shared table, plan §1.1; layer variants
+reject non-default backends — spatial harness out of scope, plan §4);
+`open_lmes_store()` now delegates to production `mem_core.wiring.build_store`
+(the evidence runs the real production wiring); `eval/bench_vector.py` gains
+`lance_flat` + `lance_ivf_pq` columns (`--lance-ann none|ivf_pq`, default
+none; `lance_flat` gated by recall_diff + rank agreement like vec0,
+ivf_pq report-only); new `eval/bench_lancedb_evidence.py` runs the five
+phases below and writes a per-question audit trail to
+`eval/data/l4-evidence/` (git-ignored data dir).
+
+Model pin: `mixedbread-ai/mxbai-embed-large-v1` (`eval/run_eval.py` →
+`DEFAULT_MODEL`), query prefix applied through the production
+`embed_query` path. Embeddings served fully offline from
+`~/.cache/tantu/sentence-transformers` (670 MB safetensors blob present;
+the harness default cache dir `~/.cache/mem-core/sentence-transformers` is
+not populated on this machine, so `--cache-dir` points at the tantu shared
+store). No downloads.
+
+### (1) Agreement — Lance-flat ≡ sqlite-vec (the gate)
+
+Corpus `corpus.json` (229 chunks), 68 questions, k=3:
+
+- **agreement: 68/68** — top-3 lists identical on every question
+- vector-only recall@3 context: vec0 0.4755 / lance 0.4755 (identical —
+  bit-identity engine; the October gate-3 precedent was 0.4608 under the
+  unprefixed protocol, see the 2026-10-18 sections below)
+- audit: `eval/data/l4-evidence/agreement-20261220T053437Z.json`
+
+### (2) Hybrid recall — production LocalSearch, paired bootstrap
+
+Protocol: `mem_core.fusion.LocalSearch` (production), prefixed embed path,
+scorable-61 (abstention excluded, `eval/metrics.py` convention). Baseline B
+(the 2026-10-17 keep/cut section below: recall 0.5515 / MRR 0.5662, layer2
+unprefixed) listed alongside for context, not re-run — different protocol
+(harness layer2, no prefix).
+
+| backend | recall@3 | MRR | recall (all-68) | MRR (all-68) | mean query latency |
+|---------|----------|-----|-----------------|--------------|--------------------|
+| sqlite  | 0.5738   | 0.6284 | 0.5221        | 0.5784       | 124.3 ms           |
+| lancedb | 0.5792   | 0.6120 | 0.5270        | 0.5637       | 104.3 ms           |
+
+Paired bootstrap (lancedb − sqlite, scorable-61, 10 000 resamples, seed 42):
+recall mean diff **+0.0055**, 95% CI [+0.0000, +0.0164], P(diff≤0)=0.3688;
+MRR mean diff **−0.0164**, 95% CI [−0.0628, +0.0246], P(diff≤0)=0.7816.
+Both diffs sit inside the paired noise band — the Lance path does not move
+hybrid recall outside CI of the sqlite path.
+
+- audit: `eval/data/l4-evidence/hybrid-20261220T050749Z.json`
+
+### (3) Per-room p95 — bench_vector ladder (clean machine, 2026-12-20T05:47Z)
+
+| backend | room | recall_diff_vs_exact | rank_agreement | mean_ms | p95_ms | ok |
+|---------|------|----------------------|----------------|---------|--------|----|
+| exact_scan | 100 | - | - | 227.4 | 233.0 | FAIL (budget 60) |
+| vec0 | 100 | +0.0000 | 0.0000 | 1.9 | 2.4 | FAIL (agreement) |
+| lexical | 100 | - | - | 6.3 | 6.7 | PASS |
+| lance_flat | 100 | +0.0000 | 1.0000 | 6.9 | 64.6 | FAIL (budget 40) |
+| exact_scan | 500 | - | - | 236.7 | 240.1 | FAIL (budget 150) |
+| vec0 | 500 | +0.0000 | 0.6000 | 1.9 | 2.4 | FAIL (agreement) |
+| lexical | 500 | - | - | 6.4 | 6.6 | PASS |
+| lance_flat | 500 | +0.0000 | 1.0000 | 13.1 | 20.5 | PASS |
+| exact_scan | 2000 | - | - | 278.6 | 280.7 | PASS |
+| vec0 | 2000 | +0.0000 | 1.0000 | 2.5 | 3.7 | PASS |
+| lexical | 2000 | - | - | 6.5 | 6.9 | PASS |
+| lance_flat | 2000 | +0.0000 | 1.0000 | 57.9 | 62.1 | PASS |
+| exact_scan | 5000 | - | - | 375.5 | 378.8 | PASS |
+| vec0 | 5000 | +0.0000 | 1.0000 | 2.4 | 3.4 | PASS |
+| lexical | 5000 | - | - | 6.5 | 6.9 | PASS |
+| lance_flat | 5000 | +0.0000 | 1.0000 | 170.5 | 194.6 | PASS |
+
+Reading, honestly:
+
+- **The L4 identity gate passes at every size**: `lance_flat` recall_diff
+  +0.0000 and rank agreement 1.0000 (lance_flat queries a room-exclusive
+  store, no scope truncation).
+- `lance_flat` p95 misses the 40 ms budget at room 100 (64.6 ms) — first-room
+  table-open overhead dominating a 5-query p95 on this machine; later rooms
+  (20.5 / 62.1 / 194.6 ms) are all within budget. Budgets were pinned at 2×
+  the vec0 budgets from the gate-3 probe ratios before measurement; left
+  untouched (plan §4).
+- **Pre-existing failures, stash-verified at `b55dec3` without these
+  changes**: (a) vec0 rank agreement 0.0000@100 / 0.6000@500 — room scoping
+  was added to the spatial store in `e67d520` (2026-12-08), AFTER the October
+  baseline: vec0's k×16 KNN is global and the room filter applies outside it,
+  so small rooms return truncated top-k lists; the October 1.0000 agreement
+  rows predate that change. (b) exact_scan latency 233/240 ms at rooms
+  100/500 vs the 60/150 ms budgets — this machine's Python cosine UDF is far
+  slower than the October calibration state (resident `loom-serve` load;
+  October ran 6.4/30.9 ms). Both are out of scope for this segment (spatial
+  harness, plan §4) and reported, not fixed.
+
+### (4) Reconcile cost after overwrite (~5k rows)
+
+Synthetic corpus 5000 rows × 384d (seed 20261219); 3 cycles; per cycle
+append 25 + re-embed 25 → slow-path republish (overwrite drops the indices;
+the wiring hooks rebuild them):
+
+- vector-only reconcile wall time per cycle: **148.6 / 159.2 / 147.7 ms**
+- full (vector + FTS rebuild) per cycle: **153.3 / 155.7 / 162.0 ms**
+- FTS-rebuild share: **~5.2 ms** at 5075 rows
+
+Reconcile stays inside the query-latency budgets after an overwrite at ~5k
+rows; the FTS rebuild is negligible next to the vector re-embed.
+
+- audit: `eval/data/l4-evidence/reconcile-20261220T053724Z.json`
+
+### (5) Native `RRFReranker(K=61)` hybrid vs our RRF — informational
+
+- top-3 agreement: **45/68 (0.6618)**; per-leg fetch 6 both sides, K=61 both
+  sides (`mem_core.fusion.RRF_K`, the pre-L3 pinned value)
+- differences by construction (plan §3.1): native tie order is score-only
+  (no `memory_id` tie-break), the native lexical leg parses the raw question
+  (our leg uses `fts5_escape` tokens), fusion keys on `_rowid`. The
+  informational number confirms keeping our fusion — a naive swap would
+  change ~a third of the result lists.
+- audit: `eval/data/l4-evidence/native_hybrid-20261220T053448Z.json`
+
+### Reproduce
+
+```
+uv sync --extra lancedb
+HF_HUB_OFFLINE=1 .venv/bin/python -m eval.bench_lancedb_evidence all \
+    --cache-dir ~/.cache/tantu/sentence-transformers
+.venv/bin/python -m eval.bench_vector            # ladder (lance columns on)
+.venv/bin/python -m eval.bench_vector --lance-ann ivf_pq   # optional ANN column
+.venv/bin/python -m eval.run_eval --backend lancedb ...     # hybrid protocol
+```
+
+### Gates (this segment)
+
+- full `pytest -q` with extra: **12 failed / 1206 passed** — failure set
+  IDENTICAL to the stash-verified base `b55dec3` (12 pre-existing:
+  1 chunking-semantic + 11 run_lmes_temporal)
+- full `pytest -q` without the extra: **12 failed / 1138 passed / 68 skipped**
+  — identical failure set; Lance-dependent tests skip cleanly
+- `MEM_CORE_REQUIRE_LANCEDB=1` on vector/lexical/wiring: **154 passed**
+- `ruff check` + `ruff format --check`: clean; `mypy src/mem_core`: no issues
+
 ## Vector gate-2 benchmark (segment 0.15)
 
 Thresholds — constants in `eval/bench_vector.py`, pinned **before**

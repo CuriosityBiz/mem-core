@@ -63,7 +63,9 @@ class ExchangeFile:
         without writing to disk.
 
         Args:
-            with_vectors: If True, include embedding vectors.
+            with_vectors: RETIRED under single-copy embeddings (plan
+                §10 L5b) — ``True`` raises ExchangeError from the core
+                export; kept in the signature for caller compatibility.
             output_path: File path to write. ``None`` → return bytes only.
 
         Returns:
