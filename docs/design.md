@@ -130,7 +130,7 @@ from the Lance table, so the `lancedb` extra is required under either choice; *(
 
 ### The store x index matrix — what landed (2026-12-21)
 
-Plan `2026-12-21-store-index-matrix` (design branch), segments M1–M5:
+Plan `2026-12-21-store-index-matrix.md` (branch `store-index-matrix-design` @ `33b7b3f`), segments M1–M5:
 
 | Segment | Outcome |
 |---|---|

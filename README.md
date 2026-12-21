@@ -178,6 +178,7 @@ instance YAML:
 
 ```yaml
 vector_index:
+  store: lance
   backend: lancedb
 lexical_index:
   backend: lancedb
@@ -187,16 +188,20 @@ The CLI and MCP processes have no instance YAML — set the same pair as
 environment variables instead:
 
 ```sh
+DYNACONF_VECTOR_INDEX__STORE=lance \
 DYNACONF_VECTOR_INDEX__BACKEND=lancedb \
 DYNACONF_LEXICAL_INDEX__BACKEND=lancedb \
 mem-core recall "..."
 ```
 
-Both keys must move together: the Lance lexical leg reads the same Lance table
-as the vector leg, so `lexical_index: lancedb` requires `vector_index: lancedb`
-(validated at config load). The `sqlite_vec` + `fts5` pair is the shipped
-default (plan §11) — the vector data still comes from the Lance table
-(single-copy, plan §10), so the `lancedb` extra stays required either way.
+Both keys need the Lance store: `vector_index.store: lance` makes the Lance
+table the store of record, and both legs read that one table. The coupling is
+the store axis, not the engine pair — `lexical_index: lancedb` requires a
+Lance table (`store: lance` or `vector_index.backend: lancedb`, validated at
+config load, plan 2026-12-21 §1.3), so `sqlite_vec` vectors with Lance
+lexical (cell C) is equally valid. The `sqlite_vec` + `fts5` pair is the
+shipped default (plan §11); under the all-sqlite store no `lancedb` extra is
+needed at all.
 
 ### How the Lance backend works
 
