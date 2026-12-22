@@ -24,6 +24,9 @@ Gates verified here:
     ``ExchangeLoopError``.
 14. **Strand weight round-trips** — non-default weight survives
     export→import; old files without ``weight`` import at 1.0.
+15. **Memory category/sub-category** — optional record fields (plan v3
+    row 3) round-trip through export→import; files without them import
+    with ``None``; category-free fixtures export the legacy bytes.
 
 Deterministic fixtures only (fake embeddings, never real model).
 Fixture memories use the ACTIVE CONFIG PRESET's model_id/dim so that
@@ -90,6 +93,8 @@ def _make_memory(
     project: str = "test-proj",
     embedding: list[float] | None = None,
     embedding_model_id: str | None = None,
+    category: str | None = None,
+    subcategory: str | None = None,
 ) -> Memory:
     """Build a deterministic Memory record for tests.
 
@@ -113,6 +118,8 @@ def _make_memory(
         importance=1.0,
         source_uri="file:///test",
         span="0-0",
+        category=category,
+        subcategory=subcategory,
     )
 
 
@@ -588,6 +595,95 @@ class TestStrandWeightRoundTrip:
         assert result["strands"] == 2
         for _s_from, _s_to, _s_type, w in asyncio.run(dst.list_strands()):
             assert w == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Memory category/sub-category (plan v3 row 3)
+# ---------------------------------------------------------------------------
+
+
+class TestMemoryCategoryRoundTrip:
+    """category/sub-category survive export→import; absent fields import None."""
+
+    def test_category_subcategory_round_trip(self) -> None:
+        """Both fields survive export→import into a fresh store."""
+        src = RelationalStore(":memory:")
+        asyncio.run(src.upsert_topic("t1", "test-proj", "Topic One"))
+        mem = _make_memory(
+            "categorized content", topic_id="t1", category="cat", subcategory="sub"
+        )
+        asyncio.run(src.append(mem))
+
+        exported = export(src, exported_at="fixed-ts")
+        dst = RelationalStore(":memory:")
+        result = import_(exported, dst)
+        assert result["memories"] == 1
+        imported = asyncio.run(dst.list_memories())
+        assert len(imported) == 1
+        assert imported[0].category == "cat"
+        assert imported[0].subcategory == "sub"
+
+    def test_partial_category_round_trip(self) -> None:
+        """Set category + unset subcategory — subcategory imports as None."""
+        src = RelationalStore(":memory:")
+        asyncio.run(src.upsert_topic("t1", "test-proj", "Topic One"))
+        asyncio.run(
+            src.append(_make_memory("half content", topic_id="t1", category="cat"))
+        )
+
+        exported = export(src, exported_at="fixed-ts")
+        dst = RelationalStore(":memory:")
+        import_(exported, dst)
+        imported = asyncio.run(dst.list_memories())
+        assert imported[0].category == "cat"
+        assert imported[0].subcategory is None
+
+    def test_old_format_without_category_fields_imports_as_before(self) -> None:
+        """Memory lines lacking the fields import with None (pre-field behaviour)."""
+        src = _make_fixture_store()
+        exported = export(src, exported_at="fixed-ts")
+
+        lines = exported.decode("utf-8").strip().split("\n")
+        records = [json.loads(line) for line in lines[1:]]
+        for rec in records:
+            if rec.get("type") == "memory":
+                rec.pop("category", None)
+                rec.pop("subcategory", None)
+        lines[1:] = [json.dumps(rec, separators=(",", ":")) for rec in records]
+        old_format = ("\n".join(lines) + "\n").encode("utf-8")
+
+        dst = RelationalStore(":memory:")
+        result = import_(old_format, dst)
+        assert result["memories"] == 3
+        for m in asyncio.run(dst.list_memories()):
+            assert m.category is None
+            assert m.subcategory is None
+
+    def test_export_bytes_unchanged_for_category_free_fixture(self) -> None:
+        """Byte-compat (plan v3 row 3): category-free fixture keeps legacy shape."""
+        src = _make_fixture_store()
+        exported = export(src, exported_at="2024-01-01T00:00:00+00:00")
+
+        lines = exported.decode("utf-8").strip().split("\n")
+        memory_recs = [
+            json.loads(line)
+            for line in lines[1:]
+            if json.loads(line).get("type") == "memory"
+        ]
+        assert len(memory_recs) == 3
+        for rec in memory_recs:
+            assert set(rec) == {
+                "type",
+                "key",
+                "content",
+                "provenance",
+                "event_from",
+                "event_to",
+                "expired_at",
+                "topic",
+                "importance",
+                "project",
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -1222,10 +1318,24 @@ class TestRecordBuilders:
         rec = build_memory_record(mem, with_vectors=True)
         assert rec["embedding"] == mem.embedding
 
-    def test_build_memory_record_has_no_category_fields(self) -> None:
-        """Memory record never carries category/subcategory (3.1.2 gate)."""
+    def test_build_memory_record_omits_unset_category_fields(self) -> None:
+        """Unset category/subcategory are omitted, not emitted as null."""
         rec = build_memory_record(_make_memory("builder content"))
         assert "category" not in rec
+        assert "subcategory" not in rec
+
+    def test_build_memory_record_emits_category_when_set(self) -> None:
+        """Set category/subcategory are emitted (plan v3 row 3)."""
+        mem = _make_memory("builder content", category="cat", subcategory="sub")
+        rec = build_memory_record(mem)
+        assert rec["category"] == "cat"
+        assert rec["subcategory"] == "sub"
+
+    def test_build_memory_record_emits_only_set_category_field(self) -> None:
+        """A set category with unset subcategory emits only ``category``."""
+        mem = _make_memory("builder content", category="cat")
+        rec = build_memory_record(mem)
+        assert rec["category"] == "cat"
         assert "subcategory" not in rec
 
     def test_build_strand_record(self) -> None:

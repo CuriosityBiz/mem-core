@@ -24,8 +24,16 @@ Memory line:
                     "observed_at": "..."},
      "event_from": "...", "event_to": "..."|null,
      "expired_at": "..."|null,  # deprecated: will be removed in a future format version
-     "topic": "topic_id_string", "importance": 1.0,
+     "topic": "topic_id_string", "category": "..."|omitted,
+     "subcategory": "..."|omitted, "importance": 1.0,
      "project": "project_name"}
+    ``category`` and ``subcategory`` are OPTIONAL creator-supplied fields
+    (plan v3 row 3): emitted only when set, omitted entirely when unset —
+    exports of category-free stores stay byte-identical.  Importers
+    default both to ``None``, so files without them import exactly as
+    before and older readers ignore the unknown keys (the same
+    non-breaking pattern as the strand ``weight`` field — mem-core-
+    export/1 stays at version /1).
     Legacy files may carry "embedding": [float, ...] on memory lines —
     it is IGNORED and never written anywhere (single-copy embeddings,
     plan §10 L5b: the store keeps no vectors).  New exports never emit
@@ -330,6 +338,13 @@ class MemoryData:
         event_to: Optional end of event (None = open-ended).
         expired_at: Optional expiration timestamp (None = not expired).
         topic: Topic id this memory belongs to.
+        category: Optional creator-supplied category (``None`` when
+            unset).  Optional format field (plan v3 row 3): emitted only
+            when set — ``build_memory_record`` omits unset ones so
+            category-free exports stay byte-identical; ``import_``
+            defaults it to ``None``.
+        subcategory: Optional creator-supplied sub-category (``None``
+            when unset) — same optional-field rules as ``category``.
         importance: Numeric importance score (default 1.0).
         project: Project scope for the memory.
         embedding: LEGACY optional embedding vector (older files).  Read
@@ -347,6 +362,8 @@ class MemoryData:
     importance: float
     project: str
     embedding: list[float] | None = None
+    category: str | None = None
+    subcategory: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,8 +453,11 @@ def build_topic_record(
 def build_memory_record(mem: Memory, *, with_vectors: bool = False) -> dict[str, Any]:
     """Build one ``memory`` NDJSON record dict from a store Memory row.
 
-    ``embedding`` is present only when ``with_vectors``; ``Memory.category``
-    and ``subcategory`` are deliberately NOT part of the record (format gate).
+    ``embedding`` is present only when ``with_vectors``.  ``category``
+    and ``subcategory`` are emitted only when set (non-``None``): unset
+    values are omitted entirely, so a category-free memory produces the
+    legacy record shape and exports of category-free stores stay
+    byte-identical (plan v3 row 3).
 
     Args:
         mem: Store memory row to build the record from.
@@ -462,11 +482,19 @@ def build_memory_record(mem: Memory, *, with_vectors: bool = False) -> dict[str,
         importance=mem.importance,
         project=mem.project,
         embedding=mem.embedding if with_vectors else None,
+        category=mem.category,
+        subcategory=mem.subcategory,
     )
     d = dataclasses.asdict(mem_data)
     d["type"] = "memory"
     if not with_vectors:
         d.pop("embedding", None)
+    # Byte-compat (plan v3 row 3): unset category/subcategory are omitted,
+    # not emitted as null — a category-free memory exports the legacy bytes.
+    if d["category"] is None:
+        del d["category"]
+    if d["subcategory"] is None:
+        del d["subcategory"]
     return d
 
 
@@ -704,6 +732,11 @@ def import_(
     Validation runs before any store mutation, so a rejected file
     leaves the store untouched.
 
+    Memory category/sub-category: optional record fields (plan v3 row 3)
+    pass through verbatim into the appended :class:`~mem_core.types.Memory`;
+    records without them import with ``None`` (exactly the pre-field
+    behaviour).
+
     Vector leg: exchange never wires a VectorIndex, and under
     single-copy embeddings (plan §10, L5b) the store carries no vectors
     at all — a file's legacy ``embedding`` field is never written
@@ -871,6 +904,10 @@ def import_(
             provenance.get("source_uri") if isinstance(provenance, dict) else None
         )
         span = provenance.get("span") if isinstance(provenance, dict) else None
+        # Optional creator-supplied fields (plan v3 row 3): absent in
+        # pre-field files → None, exactly the pre-field behaviour.
+        category = rec.get("category")
+        subcategory = rec.get("subcategory")
 
         # Single-copy embeddings (plan §10, L5b): the store carries no
         # vectors — any ``embedding`` field in the file is metadata only
@@ -892,6 +929,8 @@ def import_(
             source_uri=source_uri,
             span=span,
             observed_at=observed_at,
+            category=category,
+            subcategory=subcategory,
         )
 
         asyncio_run(store.append(memory))
