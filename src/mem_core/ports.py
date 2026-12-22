@@ -11,7 +11,7 @@ via ``asyncio.to_thread``).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
@@ -274,6 +274,97 @@ class VectorIndex(Protocol):
         Args:
             memory_id: The memory's identifier (matches memories.memory_id).
         """
+        ...
+
+
+# ---------------------------------------------------------------------------
+# 4b. VectorStorage  (plan 2026-12-22)
+# ---------------------------------------------------------------------------
+
+#: One stored vector: ``(memory_id, project, topic_id, vector)``.  Scope
+#: values are ``""`` when the store carries none; the vector is the
+#: unit-length ``list[float]`` convention both stores keep.
+VectorRow = tuple[str, str, str, list[float]]
+
+
+@runtime_checkable
+class VectorStorage(Protocol):
+    """Vector store of record — where the stored vectors live.
+
+    Separate from :class:`VectorIndex`: the index is the ENGINE that
+    answers a search, the storage is the STORE that owns the copy never
+    rebuilt from something else (plan 2026-12-21 §0; port promotion plan
+    2026-12-22).  Adapters: ``Vec0Storage`` (vec0 ``memories_vec``),
+    ``LanceStorage`` (the shared Lance table).
+
+    Copy discipline (plan 2026-12-21 §3.4): a store switch copies FIRST
+    and never overwrites.  ``write_vectors`` default inserts only the ids
+    the store does not carry — the store of record wins.  A width
+    mismatch on rows that must be written refuses with the re-embed
+    contract; a source whose ids the store already carries writes
+    nothing.  Every write is ONE transaction on the store's own
+    connection.
+
+    Methods:
+        has_vectors: Whether the store carries at least one vector.
+        declared_dim: The width record of the store schema (None: no table).
+        read_vectors: Read ``(dim, rows)``; ``(0, [])`` when no table.
+        write_vectors: Insert missing vectors; ``replace_all`` rebuilds.
+        vector_ids: Ids that currently carry a vector.
+        recreate_for_dim: Empty the store and re-declare it at a width.
+        has_scope_columns: Whether scope columns exist (vec0 only).
+    """
+
+    async def has_vectors(self) -> bool:
+        """Return True when the store carries at least one vector."""
+        ...
+
+    async def declared_dim(self) -> int | None:
+        """Return the declared vector width, or None when no table exists."""
+        ...
+
+    async def read_vectors(self) -> tuple[int, list[VectorRow]]:
+        """Read every stored vector once.
+
+        Returns:
+            ``(dim, rows)`` — the declared width (0 when no table) and
+            one ``(memory_id, project, topic_id, vector)`` per row.
+        """
+        ...
+
+    async def write_vectors(
+        self,
+        rows: Iterable[VectorRow],
+        *,
+        replace_all: bool = False,
+    ) -> int:
+        """Write vectors; never overwrite an id that already carries one.
+
+        Args:
+            rows: ``(memory_id, project, topic_id, vector)`` rows.
+            replace_all: Rebuild the whole table from *rows* in one
+                transaction (mirror derivation).  Refused by stores whose
+                republish is engine-owned.
+
+        Returns:
+            The number of vectors written.
+
+        Raises:
+            VectorIndexError: A row that must be written has a width
+                different from the store's declared width.
+        """
+        ...
+
+    async def vector_ids(self) -> set[str]:
+        """Return the memory ids that currently carry a vector."""
+        ...
+
+    async def recreate_for_dim(self, dim: int) -> None:
+        """Empty the store and re-declare it at *dim* (re-embed path)."""
+        ...
+
+    async def has_scope_columns(self) -> bool:
+        """Return True when the store carries scope columns."""
         ...
 
 

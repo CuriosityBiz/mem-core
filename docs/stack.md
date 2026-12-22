@@ -28,7 +28,7 @@ Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters li
 | 1 | `EmbeddingProvider` | `embedding/sentence_transformers_provider.py`, `embedding/openai_provider.py` | `sentence_transformers` (torch in-process), `openai` (httpx, /v1/embeddings), Ollama shim, TEI server | `build_embedding_provider(preset)` | `sentence_transformers` (preset.engine default) |
 | 2 | `MemoryStore` | `storage/relational_store.py` | stdlib sqlite3 (WAL, FTS5, sqlite-vec) | — (direct construction) | sqlite3 |
 | 3 | `LexicalIndex` | `lexical/lancedb_lexical.py`, `lexical/fts5_index.py` | SQLite FTS5 (default), Lance native FTS (opt-in) | — (direct construction) | `fts5` |
-| 4 | `VectorIndex` | `vector/lancedb_index.py`, `vector/sqlite_vec_index.py` | sqlite-vec (default, derived from the Lance table), LanceDB flat (opt-in) | `build_vector_index(db_path, dim=..., config=...)` | `sqlite_vec` |
+| 4 | `VectorIndex` | `vector/lancedb_index.py`, `vector/sqlite_vec_index.py` | sqlite-vec (default — the vec0 table is the store of record under `store: sqlite`, a derived mirror under `store: lance`), LanceDB flat (opt-in) | `build_vector_index(db_path, dim=..., config=...)` | `sqlite_vec` |
 | 5 | `FusionPolicy` | `fusion/rrf_fusion.py` | RRF, custom weighted fusion | — (direct construction) | RRF |
 | 6 | `QueryPreProcessor` | *(inline in providers)* | query prefix from preset | — (no separate adapter yet) | prefix from preset |
 | 7 | `Reranker` | `rank/openai_reranker.py` | `openai` (httpx, /v1/rerank) | `build_reranker(model_id, engine="openai")` | — (optional, cut Phase 0) |
@@ -42,7 +42,7 @@ Every engine sits behind a Protocol in `mem_core/ports.py`; concrete adapters li
 |---|---|---|---|
 | `EmbeddingProvider` | sentence-transformers (PyTorch in-process) | Ollama, TEI/other servers, fastembed (ONNX) | sentence-transformers 6.1.0, torch 2.14.1 (0.19 swap, 2026-10-20) |
 | `Reranker` (optional — cut in Phase 0, port retained) | sentence-transformers CrossEncoder | TEI server, ONNX cross-encoder (optimum) | sentence-transformers 6.1.0 |
-| `VectorIndex` | sqlite-vec (default), derived from the Lance table; LanceDB flat is the opt-in engine — the Lance table is the vector store of record either way (single-copy, plan §10) | candidates: FAISS/hnswlib/usearch, Qdrant/Milvus/Weaviate, pgvector | lancedb 0.42.1 (Apache-2.0, verified 2026-12-07); sqlite-vec 0.1.9 |
+| `VectorIndex` | sqlite-vec (default) — under `store: sqlite` (shipped default) the vec0 `memories_vec` table IS the store of record and search reads it directly (no `lancedb` dependency); under `store: lance` (opt-in) the Lance table is the store of record and sqlite-vec derives its mirror from it (single-copy, plan §10) | candidates: FAISS/hnswlib/usearch, Qdrant/Milvus/Weaviate, pgvector | lancedb 0.42.1 (Apache-2.0, verified 2026-12-07); sqlite-vec 0.1.9 |
 | `LexicalIndex` | SQLite FTS5 (default) | Lance native FTS (opt-in); ~~tantivy~~ removed 2026-12-20 — 0.42.1 FTS is Lance-native and `use_tantivy=True` raises (plan §8 Q5) | lancedb 0.42.1 |
 | `GraphStore` (strands/tunnels) | SQL tables + networkx in-process | Postgres + Apache AGE, Neo4j, SurrealDB | networkx 3.7 |
 | `RelationalStore` | stdlib `sqlite3` (WAL, busy-timeout) | asyncpg / psycopg server tier | — (stdlib) |
@@ -57,38 +57,70 @@ Rank fusion, routing, positional bias and spreading are **our own code** on top 
 
 ## 1. Storage and vector search
 
-- **stdlib `sqlite3`** — the default spine: WAL, FTS5, `busy_timeout`, loadable extensions (sqlite-vec), custom functions for score fusion. Memories, topics, strands, tunnels, trajectories live in one SQLite file per the data model — everything but the stored vectors, which live only in the derived Lance table (single-copy embeddings, plan §10). Keep transactions short per AGENT.md; the stdlib driver is synchronous — if async is ever needed at the server tier, that is a server-profile adapter concern, not a core one.
-- **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the **default** `VectorIndex` (owner decision 2026-12-20, plan §11 — the L5 Lance default was reverted at the engine layer). Its vec0 mirror is derived from the shared Lance table (`iter_lance_vectors`), so the `lancedb` extra is required under this choice too. Caveat: 0.1.10 is still **alpha** (0.1.10a4). The old exact-scan fallback adapter is **retired** (plan §10.3): its SQL-side scorer read the dropped `memories.embedding` blobs; Lance flat search is the bit-identity reference and the derived vec0 mirror takes the exact-scan role.
-- **lancedb 0.42.1** — the **opt-in** engine for both retrieval legs over the embedded Lance format (vector kNN + native FTS on one table); the default engines are sqlite-vec + FTS5 (plan §11). The `lancedb` extra is still required under every install (single-copy, plan §10): install with `uv sync --frozen --extra lancedb` or `pip install 'mem-core[lancedb]'`; a missing extra fails with the explicit `mem-core[lancedb]` error under either engine choice. This pin adds no server requirement. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; MemCore tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
+- **stdlib `sqlite3`** — the default spine: WAL, FTS5, `busy_timeout`, loadable extensions (sqlite-vec), custom functions for score fusion. Memories, topics, strands, tunnels, trajectories live in one SQLite file per the data model — and under the shipped all-sqlite default (`store: sqlite`) so do the stored vectors (the vec0 `memories_vec` table is the store of record; plan 2026-12-21 §3.2); under `store: lance` the vectors live in the derived Lance table (single-copy embeddings, plan §10). Keep transactions short per AGENT.md; the stdlib driver is synchronous — if async is ever needed at the server tier, that is a server-profile adapter concern, not a core one.
+- **sqlite-vec 0.1.9** (Alex Garcia's extension, pip package) — the **default** `VectorIndex` (owner decision 2026-12-20, plan §11 — the L5 Lance default was reverted at the engine layer). Under `store: sqlite` the vec0 table IS the store of record and needs no `lancedb` extra; under `store: lance` it is a derived mirror (`iter_lance_vectors`) and the extra is required (plan 2026-12-21 §3.2). The store switch is copy-first in both directions (§3.4): rows not yet known to the target store are published from the source on switch — `iter_vec0_vectors` on the sqlite → lance leg, `iter_lance_vectors` on the lance → sqlite leg (Lance-only rows migrate home) — a switch never deletes a vector in either direction; re-embed only for dim changes — no model call. Caveat: 0.1.10 is still **alpha** (0.1.10a4). The old exact-scan fallback adapter is **retired** (plan §10.3): its SQL-side scorer read the dropped `memories.embedding` blobs; Lance flat search is the bit-identity reference and the vec0 table takes the exact-scan role.
+- **lancedb 0.42.1** — the **opt-in** engine for the Lance store (vector kNN + native FTS on one table); the default engines are sqlite-vec + FTS5 (plan §11). The `lancedb` extra is required on the `store: lance` path (single-copy, plan §10); the all-sqlite default (`store: sqlite`) needs no extra (plan 2026-12-21 §3.2): install with `uv sync --frozen --extra lancedb` or `pip install 'mem-core[lancedb]'`; a missing extra fails with the explicit `mem-core[lancedb]` error on the Lance path. This pin adds no server requirement. Published wheels cover Linux x86-64/ARM64 (glibc 2.28+), Windows x86-64, and macOS Apple Silicon; Intel macOS has no wheel in this release and requires a source build. Wheels use CPython's `abi3` from 3.11; MemCore tests the dependency on its Python 3.14 floor. The upstream project remains active, with the pinned stable release dated 2026-11-30; the API and license were checked at adoption on 2026-12-07.
 - **Qdrant / pgvector** (server tier, via their official Python clients) — the HA vector tier.
 - **Candidate memo:** every `VectorIndex` option compared — search quality, `Scope` pushdown, write atomicity, maintenance status — plus the Phase 0/1 gates that decide between them: [vector-backend-comparison.md](archive/vector-backend-comparison.md).
 - ~~**tantivy 0.26.2**~~ — removed 2026-12-20 (plan §8 Q5): LanceDB 0.42.1's full-text index is Lance-native and `use_tantivy=True` raises, so the Python side has no Tantivy swap-in; the lexical leg is FTS5 by default with Lance native FTS as the opt-in (plan §11).
 
 ### Select and maintain the vector backend
 
-Instance YAML selects `vector_index.backend: sqlite_vec` (default) or
-`vector_index.backend: lancedb` (opt-in; pairs with
-`lexical_index.backend: lancedb` — Lance lexical requires Lance vector).
+Instance YAML selects the vector **store** (`vector_index.store: sqlite`
+(default) or `lance`) and the **engines** (`vector_index.backend:
+sqlite_vec` (default) or `lancedb` (opt-in); `lexical_index.backend:
+fts5` (default) or `lancedb`) independently — engines and store are
+separate axes (plan 2026-12-21 §2.1), and the all-sqlite default
+(`store: sqlite` + `sqlite_vec` + `fts5`) needs no `lancedb` extra.
+Invalid pairs are rejected at config load with typed errors: the Lance
+store requires the extra, and Lance lexical requires a Lance table
+(`store: lance` or `vector_index.backend: lancedb` — engines and store
+stay independent; typed errors govern invalid pairs).
+The shipped matrix (plan 2026-12-21 §1.3 — cells A–E ship; C/D wired in
+segment M4):
+
+| Cell | `store` | vector engine | lexical engine | `lancedb` extra |
+|---|---|---|---|---|
+| A | `lance` | `sqlite_vec` | `fts5` | required |
+| B | `lance` | `lancedb` | `lancedb` | required |
+| C | `lance` | `sqlite_vec` | `lancedb` | required |
+| D | `lance` | `lancedb` | `fts5` | required |
+| E (default) | `sqlite` | `sqlite_vec` | `fts5` | none |
+
+Cells F/G/H (`store: sqlite` with a Lance engine, or Lance lexical under
+the all-sqlite store) are rejected at config load with typed errors. The
+store switch is copy-first with a union fill in BOTH directions: rows
+the target store does not carry yet are published from the source on
+switch — `iter_vec0_vectors` feeds the sqlite → lance leg (every Lance
+cell, engine included), `iter_lance_vectors` feeds the lance → sqlite
+leg (Lance-only rows migrate home) — a switch never deletes a vector in
+either direction, and no model call is needed. Changing the embedding width is
+the exception — a dim mismatch refuses with a typed error until
+`mem-core re-embed` completes (plan §3.4).
 `vector_index.lancedb_path: ""`
 derives `<SQLite database path>.lancedb`; `vector_index.lancedb_table` defaults
 to `memories`. The factory in `vector/factory.py` reads this configuration at
 construction. `load_settings(path)` accepts a complete instance YAML file;
 CLI/MCP processes also support the existing dynaconf environment merge,
-including the opt-in pair
+including the full Lance cell
+`DYNACONF_VECTOR_INDEX__STORE=lance` +
 `DYNACONF_VECTOR_INDEX__BACKEND=lancedb` +
 `DYNACONF_LEXICAL_INDEX__BACKEND=lancedb`. Backend selection does not
 require editing application code. A missing dependency or unknown backend fails
 clearly instead of silently selecting a different engine.
 
-SQLite is authoritative for verbatim text, scope metadata, and strands; the
-stored vectors live **only** in the Lance table (single-copy embeddings, plan
-§10 — `memories` has no `embedding` blob). LanceDB is the vector store of
-record and the lexical leg's source (one table, both legs); it reconciles
-against SQLite on startup and before search, and the sqlite-vec default
-derives its vec0 mirror from the same Lance table. A republish copies vectors
-from the existing Lance table, never from SQLite; a canonical memory whose
+SQLite is authoritative for verbatim text, scope metadata, and strands.
+Where the stored vectors live is the store axis (plan 2026-12-21 §2.1):
+under the shipped default `store: sqlite`, the vec0 `memories_vec` table IS
+the store of record — vectors live in SQLite, search reads it directly, and
+no `lancedb` dependency is involved.  Under the opt-in `store: lance`, the
+Lance table is the vector store of record (single-copy embeddings, plan §10
+— `memories` has no `embedding` blob); Lance lexical engines read their
+text from the same table (one table, both legs — cells B/C), the sqlite-vec
+engine derives its vec0 mirror from it, and a republish copies vectors from
+the existing Lance table, never from SQLite.  A canonical memory whose
 vector is missing is not vector-visible until an explicit `mem-core re-embed`
-regenerates it from content — regenerated, never copied (plan §10.2). The two
+regenerates it from content — regenerated, never copied (plan §10.2). The
 engines do not share a transaction. Canonical reconciliation adds read work
 and is a correctness measure, not an incremental change feed. Use separate
 local directories/tables for separate SQLite instances; remote LanceDB

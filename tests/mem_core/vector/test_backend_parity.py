@@ -5,9 +5,10 @@ compares 200 searches with a pure-Python cosine oracle (the retired
 ExactScanIndex's role — single-copy embeddings, plan §10 L5b).  Only the
 embedding inputs are synthetic; every vector database operation is real.
 
-Single-copy embeddings (plan §10, L5b): BOTH backends need the ``lancedb``
-extra — the sqlite_vec default engine derives its vec0 mirror from the shared
-Lance table (plan §10.3) — so every case in this module is Lance-gated.
+Single-copy embeddings (plan §10, L5b): BOTH backends run over the Lance
+store (cells A/B, plan 2026-12-21 §1.2) — the sqlite_vec engine derives its
+vec0 mirror from the shared Lance table (plan §10.3) — so every case in
+this module is Lance-gated.
 """
 
 from __future__ import annotations
@@ -92,8 +93,16 @@ def _cosine_top_k(
 
 
 def _index(path: Path, backend: str, dim: int = 3) -> Any:
-    """Construct the production configured vector adapter."""
-    return build_vector_index(path, dim=dim, config=VectorIndexConfig(backend=backend))
+    """Construct the production configured vector adapter.
+
+    Both engines run over the LANCE store (cells A/B, plan 2026-12-21
+    §1.2): the sqlite_vec engine derives its vec0 mirror from the shared
+    Lance table, the lancedb engine searches it directly — the parity
+    surface of this module is the engine axis, not the store axis.
+    """
+    return build_vector_index(
+        path, dim=dim, config=VectorIndexConfig(store="lance", backend=backend)
+    )
 
 
 @pytest.fixture()
@@ -710,7 +719,9 @@ from mem_core.vector.factory import build_vector_index
 
 path, backend, prefix = sys.argv[1:]
 store = RelationalStore(path)
-index = build_vector_index(path, dim=3, config=VectorIndexConfig(backend=backend))
+index = build_vector_index(
+    path, dim=3, config=VectorIndexConfig(store="lance", backend=backend)
+)
 
 async def write():
     for number in range(5):

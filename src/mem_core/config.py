@@ -127,26 +127,48 @@ class RetrievalConfig(BaseModel):
 
 
 class VectorIndexConfig(BaseModel):
-    """Startup selection for the derived vector index.
+    """Startup selection for the vector index: STORE x ENGINE.
 
-    The shipped default is ``sqlite_vec`` — the bundled ``settings.yaml``
-    and this model's field default AGREE (owner decision 2026-12-20, plan
-    §11); ``lancedb`` is the opt-in engine (pair it with ``lexical_index``
-    on ``lancedb``).  SQLite remains the canonical memory store under
-    either choice, and an empty ``lancedb_path`` derives a sibling
-    directory from the canonical database filename.
+    The store x index matrix (plan 2026-12-21) separates WHERE stored
+    vectors live (``store`` — the copy that is never rebuilt) from WHAT
+    answers a search (``backend``).  The shipped default is the
+    ALL-SQLITE cell: ``store="sqlite"`` with the ``sqlite_vec`` engine —
+    the vec0 ``memories_vec`` table IS the store of record (vectors are
+    written to it directly, search reads it), so the default install
+    needs NO ``lancedb`` extra.  The bundled ``settings.yaml`` and this
+    model's field defaults AGREE on store AND engines (owner decision
+    2026-12-21; the L7 agreement lesson applies to the store key too).
 
-    Single-copy embeddings (plan §10, L5b) are unchanged by the default
-    restoration: stored vectors live ONLY in the Lance table — the SQLite
-    ``memories`` table keeps no embedding BLOBs (migration 005).  BOTH
-    engines therefore need the ``lancedb`` extra: ``sqlite_vec`` DERIVES
-    its vec0 mirror from the shared Lance table (plan §10.3), so the
-    default install still needs it.  The pre-L5 ``exact_scan`` backend is
-    RETIRED (its SQL-side scorer read the dropped BLOB column; Lance flat
-    search and the derived vec0 mirror cover the exact-scan role).
+    ``store="lance"`` keeps single-copy embeddings (plan 2026-12-19
+    §10, L5b): the shared Lance table is the store of record, the SQLite
+    ``memories`` table keeps no embedding BLOBs (migration 005), and the
+    ``lancedb`` extra is REQUIRED on that path — ``sqlite_vec`` then
+    DERIVES its vec0 mirror from the Lance table (plan §10.3) and
+    ``lancedb`` searches the table directly.  An empty ``lancedb_path``
+    derives a sibling directory from the canonical database filename.
+
+    The store is an explicit axis: engines do not imply a store (plan
+    2026-12-21 §2.1), and the engine x store x lexical matrix is
+    validated on :class:`Settings` (plan §2.2).
+
+    The pre-L5 ``exact_scan`` backend is RETIRED (its SQL-side scorer
+    read the dropped BLOB column; Lance flat search and the vec0 table
+    cover the exact-scan role).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
+
+    store: Literal["lance", "sqlite"] = "sqlite"
+    """Vector store of record — where the stored vectors live.
+
+    ``"sqlite"`` (shipped default, owner-approved 2026-12-21): the vec0
+    ``memories_vec`` table is the store of record; the ``lancedb`` extra
+    is not needed.  ``"lance"``: the shared Lance table is the store of
+    record and the vec0 table is a derived mirror reconciled from it at
+    startup (plan 2026-12-19 §10.3); the ``lancedb`` extra is required.
+    A config switch never deletes vectors — copy first, then switch
+    authority (plan 2026-12-21 §3.4).
+    """
 
     backend: Literal["sqlite_vec", "lancedb"] = "sqlite_vec"
 
@@ -157,18 +179,21 @@ class VectorIndexConfig(BaseModel):
 
         A generic pydantic Literal error does not say WHY the value is
         gone; this names the retirement and points at the live engines —
-        ``sqlite_vec`` (the default engines, whose vec0 mirror derives
-        from the shared Lance table) or ``lancedb`` (the opt-in).  Same
-        message style as the coupling validator on :class:`Settings`.
+        ``sqlite_vec`` (the default engine — the vec0 table is the store
+        under ``store='sqlite'``, a derived mirror under ``store='lance'``)
+        or ``lancedb`` (the opt-in — requires ``store='lance'``).  Same
+        message style as the store x engine matrix validator on
+        :class:`Settings`.
         """
         if value == "exact_scan":
             raise ValueError(
                 "vector_index.backend='exact_scan' is RETIRED under "
                 "single-copy embeddings (plan 2026-12-19 §10, L5b): its "
                 "SQL-side scorer read the dropped memories.embedding BLOB "
-                "column.  Use 'sqlite_vec' (the default engines — its "
-                "vec0 mirror derives from the shared Lance table) or "
-                "'lancedb' (the opt-in — both legs on one Lance table)."
+                "column.  Use 'sqlite_vec' (the default engine — the vec0 "
+                "table is the store under store='sqlite', a derived mirror "
+                "under store='lance') or 'lancedb' (the opt-in — requires "
+                "store='lance')."
             )
         return value
 
@@ -219,13 +244,17 @@ class VectorIndexConfig(BaseModel):
 
 
 class LexicalIndexConfig(BaseModel):
-    """Startup selection for the derived lexical index.
+    """Startup selection for the lexical index engine.
 
     The shipped default is ``fts5`` — the bundled ``settings.yaml`` and
     this model's field default AGREE (owner decision 2026-12-20, plan
-    §11).  Lance native FTS is the opt-in engine: it reads the SAME Lance
-    table that carries the vector leg, so selecting it requires
-    ``vector_index.backend: "lancedb"`` (validated on :class:`Settings`).
+    §11).  Lance native FTS is the opt-in engine: it reads the Lance
+    ``content`` column, so it requires a Lance table maintainer to
+    exist — ``store="lance"`` (any vector engine) or
+    ``vector_index.backend="lancedb"`` (plan 2026-12-21 §1.3,
+    validated on :class:`Settings`).  It is never required by the
+    all-sqlite default (``store="sqlite"`` + ``sqlite_vec`` keeps no
+    Lance table).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -339,11 +368,14 @@ class Settings(BaseModel):
         cache_dir: Directory where HF models are cached on first download.
         fusion: Fusion policy (RRF constant, etc.).
         retrieval: Retrieval defaults (k, etc.).
-        vector_index: Startup vector engine (``sqlite_vec`` shipped
-            default, ``lancedb`` opt-in) and local LanceDB location.
-        lexical_index: Startup lexical engine (``fts5`` shipped default,
-            ``lancedb`` opt-in; Lance lexical requires Lance vector —
-            shared table).
+        vector_index: Vector store of record (``sqlite`` shipped default
+            — the all-sqlite cell, no ``lancedb`` extra — or ``lance``
+            for the single-copy Lance store) and the vector engine
+            (``sqlite_vec`` shipped default, ``lancedb`` opt-in).
+        lexical_index: Lexical engine (``fts5`` shipped default,
+            ``lancedb`` opt-in; Lance lexical requires a Lance table —
+            ``store='lance'`` or the Lance vector engine, plan
+            2026-12-21 §1.3).
         window_policy: Window policy for document chunking —
             ``"full"``, ``"dual"``, or ``"split"``.
         chunk_cap: Maximum token count per chunk (tiktoken counting).
@@ -384,25 +416,38 @@ class Settings(BaseModel):
     judge_presets: dict[str, JudgePreset] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def _check_lexical_lance_shares_vector_table(self) -> Settings:
-        """Lance lexical reads the shared Lance table (plan 2026-12-19 §1.1).
+    def _check_store_engine_matrix(self) -> Settings:
+        """Store x engine matrix validation (plan 2026-12-21 §2.2).
 
-        Both retrieval legs live in one Lance table, so Lance lexical over
-        a non-Lance vector store would have no table to read — a typed
-        config error beats a runtime surprise.
+        The coupling rule is "Lance lexical requires a Lance TABLE"
+        (plan §1.3), replacing the old "Lance lexical requires the Lance
+        engine" check: under ``store='lance'`` every engine pair is
+        allowed (cells A-D — the store maintainer exists whatever the
+        engines), while ``store='sqlite'`` keeps no Lance table — the
+        vec0 table is the store of record.  Each rejected combination
+        raises a typed, actionable error naming the fix (same style as
+        the retired-backend Literal guard on
+        :class:`VectorIndexConfig`):
+
+        * ``store='sqlite'`` + ``vector_index.backend='lancedb'`` —
+          cells G/H (a one-time vec0 → Lance copy) are designed and
+          DEFERRED (plan §3.3).
+        * ``store='sqlite'`` + ``lexical_index.backend='lancedb'`` —
+          cell F would need a Lance table fed from SQLite vectors; the
+          all-sqlite cell keeps none (plan §2.2).
         """
-        if (
-            self.lexical_index.backend == "lancedb"
-            and self.vector_index.backend != "lancedb"
-        ):
-            raise ValueError(
-                "lexical_index.backend='lancedb' requires "
-                "vector_index.backend='lancedb' — both retrieval legs "
-                "share one Lance table (plan 2026-12-19 §1.1); opt both "
-                "legs in together (DYNACONF_VECTOR_INDEX__BACKEND=lancedb "
-                "+ DYNACONF_LEXICAL_INDEX__BACKEND=lancedb) or keep the "
-                "default engines (sqlite_vec + fts5)"
-            )
+        if self.vector_index.store == "sqlite":
+            if self.vector_index.backend == "lancedb":
+                raise ValueError(
+                    "store='sqlite' with vector_index.backend='lancedb' "
+                    "is not supported yet; use store='lance'."
+                )
+            if self.lexical_index.backend == "lancedb":
+                raise ValueError(
+                    "lexical_index.backend='lancedb' needs a Lance table; "
+                    "store='sqlite' with the sqlite_vec engine keeps none. "
+                    "Use backend='fts5' or store='lance'."
+                )
         return self
 
     # ------------------------------------------------------------------

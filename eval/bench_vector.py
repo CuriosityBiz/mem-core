@@ -346,6 +346,7 @@ def build_lance_room(
         core_db,
         dim=dim,
         config=VectorIndexConfig(
+            store="lance",
             backend="lancedb",
             lancedb_ann="none",
             lancedb_path=str(directory / "flat.lancedb"),
@@ -357,6 +358,7 @@ def build_lance_room(
             core_db,
             dim=dim,
             config=VectorIndexConfig(
+                store="lance",
                 backend="lancedb",
                 lancedb_ann="ivf_pq",
                 lancedb_path=str(directory / "ivf.lancedb"),
