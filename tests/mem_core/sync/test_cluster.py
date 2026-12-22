@@ -1,18 +1,25 @@
 """Tests for mem_core.sync.cluster — the cluster file-system layer.
 
-Segment 3.7 verify gate: bootstrap of ``cluster.json`` and
-``.gitattributes`` (idempotent, skip-if-identical, unknown manifest
+Segment 3.7 verify gate, extended by segment 4 (cluster layout v2):
+bootstrap of ``cluster.json`` and ``.gitattributes`` (the version 2
+manifest bytes pinned, idempotent, skip-if-identical, unknown manifest
 layout versions refused), the checkout scan (header recognition, never
-by name; id → path index; malformed files reported and skipped), plan
-application (write, replace, remove over memory files and occurrence
-shards) with atomic replace, the namespace jail (absolute paths,
-``..`` traversal, symlinks and anything outside the wings or
-``occurrences/`` are refused before any write), the byte-identical-tree
-hypothesis property, and the skip-rewrite rule (files that already hold
-the planned bytes are not rewritten).
+by name; id → path index; misplaced detection — a file found at the
+wrong depth still indexes and imports; a duplicate id keeps the later
+path; foreign files ignored; a topic folder named ``strands`` does not
+collide with the strand root), plan application (write, replace, remove
+over memory files, strand records and occurrence shards) with atomic
+replace, the path-shape rule (two to four segments, every folder
+segment a slug, the last ``<64 hex>.md``; a plan path at the root, with
+five segments or with a non-slug folder is refused), the namespace jail
+(absolute paths, ``..`` traversal and symlinks are refused before any
+write), the byte-identical-tree hypothesis property, and the
+skip-rewrite rule (files that already hold the planned bytes are not
+rewritten).
 """
 
 import hashlib
+import json
 import logging
 import os
 import sys
@@ -31,6 +38,7 @@ from mem_core.sync.cluster import (
     ClusterFiles,
     MemoryFileChange,
     OccurrenceShardChange,
+    StrandFileChange,
 )
 from mem_core.sync.errors import (
     ClusterError,
@@ -50,6 +58,12 @@ def _sha256_hex(text: str) -> str:
 
 _HEX_ID = _sha256_hex("a note")
 """A valid memory id: 64 lowercase hex characters (the sha256 id rule)."""
+
+_HEX_ID_B = _sha256_hex("another note")
+"""A second valid memory id (strand endpoints)."""
+
+_HEX_ID_C = _sha256_hex("a third note")
+"""A third valid memory id (strand endpoints)."""
 
 
 def _valid_record(content: str = "a note") -> dict:
@@ -94,16 +108,40 @@ def memory_records(draw: st.DrawFn) -> dict:
     }
 
 
-def _canonical_path(record: dict, category: str | None = None) -> str:
+def _canonical_path(
+    record: dict,
+    category: str | None = None,
+    subcategory: str | None = None,
+) -> str:
     """The cluster path :func:`layout.memory_path` gives a record."""
     return layout.memory_path(
-        project=record["project"],
-        category=category,
-        subcategory=None,
         topic=record["topic"],
-        text=record["content"],
+        category=category,
+        subcategory=subcategory,
         memory_id=record["key"],
     )
+
+
+def _write_memory(
+    root: Path,
+    record: dict,
+    *,
+    category: str | None = None,
+    subcategory: str | None = None,
+    at: str | None = None,
+) -> str:
+    """Write one encoded memory file; returns its cluster-relative path.
+
+    ``at`` overrides the canonical path — the misplaced fixtures use it
+    to park a file where its header does not imply it should be.
+    """
+    rel = at if at is not None else _canonical_path(record, category, subcategory)
+    target = root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(
+        codec.encode_memory_file(record, category=category, subcategory=subcategory)
+    )
+    return rel
 
 
 def _tree_snapshot(root: Path) -> dict[str, bytes]:
@@ -121,6 +159,15 @@ def _mtime_ns(root: Path, rel: str) -> int:
 
 class TestBootstrap:
     """cluster.json and .gitattributes are written once and validated."""
+
+    def test_manifest_bytes_are_the_version_2_manifest(self, tmp_path: Path) -> None:
+        ClusterFiles(tmp_path).bootstrap()
+        manifest = (tmp_path / MANIFEST_NAME).read_bytes()
+        assert manifest == b'{"format":"mem-core-cluster/1","layout_version":2}\n'
+        assert json.loads(manifest) == {
+            "format": "mem-core-cluster/1",
+            "layout_version": 2,
+        }
 
     def test_writes_manifest_and_gitattributes(self, tmp_path: Path) -> None:
         files = ClusterFiles(tmp_path)
@@ -181,6 +228,76 @@ class TestScan:
         (notes / "welcome.md").write_bytes(b"hello\n")
         index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {record["key"]: rel}
+        assert index.misplaced == ()
+        assert index.skipped == ()
+
+    def test_memory_at_every_depth_is_indexed_in_place(self, tmp_path: Path) -> None:
+        # Plan v3 §2: a memory sits at the topic level, the category
+        # level, the sub-category level or the full depth — the depth
+        # comes from the header, and each file indexes where it lies.
+        topic_level = _valid_record("topic level note")
+        category_level = _valid_record("category level note")
+        full_depth = _valid_record("full depth note")
+        rel_topic = _write_memory(tmp_path, topic_level)
+        rel_category = _write_memory(tmp_path, category_level, category="index")
+        rel_full = _write_memory(
+            tmp_path, full_depth, category="index", subcategory="sqlite-vec"
+        )
+        assert rel_topic == f"claude/{topic_level['key']}.md"
+        assert rel_category == f"claude/index/{category_level['key']}.md"
+        assert rel_full == f"claude/index/sqlite-vec/{full_depth['key']}.md"
+        index = ClusterFiles(tmp_path).scan()
+        assert index.by_id == {
+            topic_level["key"]: rel_topic,
+            category_level["key"]: rel_category,
+            full_depth["key"]: rel_full,
+        }
+        assert index.misplaced == ()
+        assert index.skipped == ()
+
+    def test_misplaced_file_is_reported_and_still_indexed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The header claims a category, so the file belongs at the
+        # category level; it lies at the topic level.  The header is the
+        # identity: it indexes anyway, the path is reported, never moved.
+        record = _valid_record()
+        rel_topic_level = _write_memory(
+            tmp_path, record, category="index", at=f"claude/{record['key']}.md"
+        )
+        # A second misplacement: a well-shaped path under the wrong topic.
+        other = _valid_record("another note")
+        rel_wrong_topic = _write_memory(
+            tmp_path, other, at=f"elsewhere/{other['key']}.md"
+        )
+        with caplog.at_level(logging.WARNING):
+            index = ClusterFiles(tmp_path).scan()
+        assert index.by_id == {
+            record["key"]: rel_topic_level,
+            other["key"]: rel_wrong_topic,
+        }
+        assert index.misplaced == (rel_topic_level, rel_wrong_topic)
+        assert index.skipped == ()
+        # Logged by path, never moved, and never carrying content.
+        assert rel_topic_level in caplog.text
+        assert rel_wrong_topic in caplog.text
+        assert (tmp_path / rel_topic_level).is_file()
+        assert not (tmp_path / f"claude/index/{record['key']}.md").exists()
+
+    def test_topic_folder_named_strands_does_not_collide(self, tmp_path: Path) -> None:
+        # A topic may be called strands: its memory files live in the
+        # same folder as the strand records, and the two are told apart
+        # by shape — <64 hex>.json directly under strands/ is a strand
+        # record, *.md anywhere is a memory.
+        record = {**_valid_record(), "topic": "strands"}
+        rel = _write_memory(tmp_path, record)
+        assert rel == f"strands/{_HEX_ID}.md"
+        (tmp_path / f"strands/{_HEX_ID_B}.json").write_bytes(
+            codec.encode_strand_record(_HEX_ID_B, _HEX_ID, _HEX_ID_C, "near", 1.0)
+        )
+        index = ClusterFiles(tmp_path).scan()
+        assert index.by_id == {_HEX_ID: rel}
+        assert index.misplaced == ()
         assert index.skipped == ()
 
     def test_hand_edited_file_is_reported_and_skipped(self, tmp_path: Path) -> None:
@@ -191,6 +308,7 @@ class TestScan:
         )
         index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {}
+        assert index.misplaced == ()
         assert index.skipped == ("wing/hand-edited.md",)
 
     def test_git_directory_is_pruned(self, tmp_path: Path) -> None:
@@ -229,6 +347,8 @@ class TestScan:
             (directory / "file.md").write_bytes(data)
         index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {_sha256_hex("a note"): "bbb/file.md"}
+        # Both copies lie away from the path the header implies.
+        assert index.misplaced == ("aaa/file.md", "bbb/file.md")
 
     def test_logs_never_carry_content(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -326,6 +446,25 @@ class TestApplyPlan:
             (tmp_path / "occurrences" / "alice").iterdir()
         )
 
+    def test_memory_plan_paths_at_every_depth_are_accepted(
+        self, tmp_path: Path
+    ) -> None:
+        # The shape rule accepts the topic level, the category level and
+        # the full depth (plan v3 §2).
+        record = _valid_record()
+        paths = (
+            _canonical_path(record),
+            _canonical_path(record, category="index"),
+            _canonical_path(record, category="index", subcategory="sqlite-vec"),
+        )
+        files = ClusterFiles(tmp_path)
+        result = files.apply_plan(
+            [MemoryFileChange(ClusterAction.WRITE, path, record) for path in paths]
+        )
+        assert result.written == paths
+        for path in paths:
+            assert (tmp_path / path).read_bytes() == codec.encode_memory_file(record)
+
     def test_missing_record_is_refused(self, tmp_path: Path) -> None:
         with pytest.raises(ClusterFormatError):
             ClusterFiles(tmp_path).apply_plan(
@@ -366,19 +505,37 @@ class TestApplyPlan:
     @pytest.mark.parametrize(
         "bad_path",
         [
-            "/wing/hall/room/drawer/file.md",
-            "../wing/hall/room/drawer/file.md",
-            "wing/hall/room/drawer/../../../escape.md",
-            "wing/hall/room/drawer/./file.md",
-            "wing//hall/room/drawer/file.md",
-            "wing\\hall\\room\\drawer\\file.md",
-            "C:/wing/hall/room/drawer/file.md",
+            # A plan path at the root: a memory lives under a topic.
+            f"{_HEX_ID}.md",
             "README.md",
-            "notes/team.md",
-            "judgments/abc.json",
-            "tombstones/abc.json",
-            "wing/hall/room/drawer/file.txt",
-            "wing/hall/room/drawer",
+            # Five segments: past the full depth.
+            f"a/b/c/d/{_HEX_ID}.md",
+            f"claude/index/sqlite-vec/deep/{_HEX_ID}.md",
+            # A non-slug folder.
+            f"My Topic/{_HEX_ID}.md",
+            f"con/{_HEX_ID}.md",
+            f"a--b/{_HEX_ID}.md",
+            f"trailing-/{_HEX_ID}.md",
+            # A file name that is not <64 hex>.md.
+            f"claude/{'0' * 63}.md",
+            f"claude/{'0' * 65}.md",
+            f"claude/{_HEX_ID.upper()}.md",
+            f"claude/{_HEX_ID}.txt",
+            f"claude/{_HEX_ID}.json",
+            # The jail: absolute paths, traversal, separators, colons.
+            f"/claude/{_HEX_ID}.md",
+            f"../claude/{_HEX_ID}.md",
+            "claude/../../escape.md",
+            f"claude/./{_HEX_ID}.md",
+            f"claude//{_HEX_ID}.md",
+            f"claude\\{_HEX_ID}.md",
+            f"C:/claude/{_HEX_ID}.md",
+            # Fixed roots are not the memory namespace.
+            f"judgments/{_HEX_ID}.json",
+            f"occurrences/alice/{_HEX_ID[:2]}.jsonl",
+            f"strands/{_HEX_ID}.json",
+            # Not a file name at all.
+            "claude/index",
         ],
     )
     def test_paths_outside_the_namespace_are_refused(
@@ -435,11 +592,7 @@ class TestApplyPlan:
         record = _valid_record()
         with pytest.raises(ClusterError):
             ClusterFiles(checkout).apply_plan(
-                [
-                    MemoryFileChange(
-                        ClusterAction.WRITE, "link/hall/room/drawer/file.md", record
-                    )
-                ]
+                [MemoryFileChange(ClusterAction.WRITE, f"link/{_HEX_ID}.md", record)]
             )
         assert _tree_snapshot(outside) == {}
 
@@ -448,6 +601,106 @@ class TestApplyPlan:
         # a known change kind is refused before any write.
         with pytest.raises(ClusterFormatError):
             ClusterFiles(tmp_path).apply_plan([object()])  # type: ignore[list-item]
+        assert _tree_snapshot(tmp_path) == {}
+
+    # -- strand records -------------------------------------------------------
+
+    def test_strand_write_derives_the_path_and_bytes(self, tmp_path: Path) -> None:
+        # The path is derived, never supplied: strands/<strand_id>.json.
+        files = ClusterFiles(tmp_path)
+        change = StrandFileChange(
+            ClusterAction.WRITE, _HEX_ID, _HEX_ID_B, _HEX_ID_C, "near", 0.5
+        )
+        result = files.apply_plan([change])
+        rel = f"strands/{_HEX_ID}.json"
+        assert result.written == (rel,)
+        assert (tmp_path / rel).read_bytes() == codec.encode_strand_record(
+            _HEX_ID, _HEX_ID_B, _HEX_ID_C, "near", 0.5
+        )
+
+    def test_strand_remove_is_idempotent(self, tmp_path: Path) -> None:
+        files = ClusterFiles(tmp_path)
+        files.apply_plan(
+            [
+                StrandFileChange(
+                    ClusterAction.WRITE, _HEX_ID, _HEX_ID_B, _HEX_ID_C, "caused", 1.0
+                )
+            ]
+        )
+        remove = [StrandFileChange(ClusterAction.REMOVE, _HEX_ID)]
+        result = files.apply_plan(remove)
+        assert result.removed == (f"strands/{_HEX_ID}.json",)
+        assert not (tmp_path / f"strands/{_HEX_ID}.json").exists()
+        result = files.apply_plan(remove)
+        assert result.removed == ()
+        assert result.skipped == (f"strands/{_HEX_ID}.json",)
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            "",
+            "xyz",
+            "0" * 63,
+            "0" * 65,
+            "AB" * 32,
+            "g" * 64,
+        ],
+    )
+    def test_bad_strand_id_is_refused(self, tmp_path: Path, bad_id: str) -> None:
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan(
+                [
+                    StrandFileChange(
+                        ClusterAction.WRITE, bad_id, _HEX_ID_B, _HEX_ID_C, "near", 1.0
+                    )
+                ]
+            )
+        assert _tree_snapshot(tmp_path) == {}
+
+    def test_strand_write_without_a_record_is_refused(self, tmp_path: Path) -> None:
+        # A valid strand_id, so the missing-endpoints rule is what fires.
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan(
+                [StrandFileChange(ClusterAction.WRITE, _HEX_ID)]
+            )
+        assert _tree_snapshot(tmp_path) == {}
+
+    @pytest.mark.parametrize("link_type", ["", "adjacent", "NEAR", "near "])
+    def test_bad_strand_link_type_is_refused(
+        self, tmp_path: Path, link_type: str
+    ) -> None:
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan(
+                [
+                    StrandFileChange(
+                        ClusterAction.WRITE,
+                        _HEX_ID,
+                        _HEX_ID_B,
+                        _HEX_ID_C,
+                        link_type,
+                        1.0,
+                    )
+                ]
+            )
+        assert _tree_snapshot(tmp_path) == {}
+
+    @pytest.mark.parametrize("weight", [float("nan"), float("inf")])
+    def test_nonfinite_strand_weight_is_refused(
+        self, tmp_path: Path, weight: float
+    ) -> None:
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan(
+                [
+                    StrandFileChange(
+                        ClusterAction.WRITE,
+                        _HEX_ID,
+                        _HEX_ID_B,
+                        _HEX_ID_C,
+                        "near",
+                        weight,
+                    )
+                ]
+            )
         assert _tree_snapshot(tmp_path) == {}
 
     def test_failed_replace_leaves_nothing_behind(

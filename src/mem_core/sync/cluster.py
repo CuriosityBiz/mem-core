@@ -2,28 +2,37 @@
 
 Three concerns, all plain file-system work on a checked-out cluster repo:
 
-* **Bootstrap** — write ``cluster.json`` (the codec's manifest bytes,
-  verbatim) and ``.gitattributes`` (which mark memory files and
-  occurrence shards off limits to line-ending conversion, so git cannot
-  alter them on any platform — ACTIVE.md §3.3).  A manifest that is
-  already present is validated through :func:`~mem_core.sync.codec.decode_manifest`,
+* **Bootstrap** — write ``cluster.json`` (the codec's version 2
+  manifest bytes, verbatim: ``format`` ``mem-core-cluster/1`` and
+  ``layout_version`` 2) and ``.gitattributes`` (which mark memory files
+  and occurrence shards off limits to line-ending conversion, so git
+  cannot alter them on any platform — ACTIVE.md §3.3).  A manifest that
+  is already present is validated through :func:`~mem_core.sync.codec.decode_manifest`,
   so an unknown layout version raises
   :class:`~mem_core.sync.errors.ClusterLayoutVersionError`.
 * **Scan** — walk the checkout for ``*.md`` files, recognise memory
-  files by their header (never by name) and build an id → path index.
-  A recognised file whose text no longer hashes to its id is reported
-  and skipped; its bytes are never touched.
-* **Apply** — carry out a plan (write, replace or remove a memory file
-  or an occurrence shard) with atomic replaces.  The plan is a plain
-  value object built by the push engine (segment 3.8); this module only
-  validates and applies it.
+  files by their header (never by name) and build an id → path index,
+  plus the misplaced paths — files whose location differs from what
+  their header implies (logged, never moved: the header is the
+  identity, the path is only where the file lies).  A recognised file
+  whose text no longer hashes to its id is reported and skipped; its
+  bytes are never touched.
+* **Apply** — carry out a plan (write, replace or remove a memory file,
+  a strand record or an occurrence shard) with atomic replaces.  The
+  plan is a plain value object built by the push engine (segment 3.8);
+  this module only validates and applies it.
 
 Namespace rule: only paths inside the cluster namespace are ever written
-— memory files under a wing (the project slug ``layout.memory_path``
-produces) and ``occurrences/<observer>/<id[:2]>.jsonl`` shards.  A
-README or notes the team keeps in the same repo, ``judgments/`` and
-``tombstones/`` are outside the write namespace and are left alone
-(ACTIVE.md §3.3).  The plan is untrusted input: every path is jailed
+— memory files in the layout v2 topic tree (two to four segments:
+``<topic>/<memory_id>.md``, ``<topic>/<category>/<memory_id>.md`` or
+``<topic>/<category>/<subcategory>/<memory_id>.md`` — every folder
+segment a slug, the file ``<64 hex>.md``), strand records under
+``strands/`` (``<64 hex>.json``; fixed roots are recognised by shape,
+never by name, so a topic folder named ``strands`` cannot collide with
+the strand root) and ``occurrences/<observer>/<id[:2]>.jsonl`` shards.
+A README or notes the team keeps in the same repo and ``judgments/``
+are outside the write namespace and are left alone (ACTIVE.md §3.3).
+The plan is untrusted input: every path is jailed
 (absolute paths, ``..`` traversal, Windows separators and symlink
 escapes are refused) and every record is encoded before anything is
 written, so a rejected plan changes nothing at all.
@@ -95,9 +104,15 @@ _TEMP_FILE_PREFIX = ".cluster-tmp-"
 """Prefix of the atomic writer's temporary files (see
 :meth:`ClusterFiles._atomic_write` and :meth:`ClusterFiles._sweep_temp_files`)."""
 
-_MEMORY_PATH_SEGMENTS = 5
-"""``wing/hall/room/drawer/file.md`` — what :func:`layout.memory_path`
-produces, and the only shape a memory-file path may take here."""
+_MEMORY_FILE_NAME = re.compile(r"[0-9a-f]{64}\.md")
+"""The memory-file name rule: ``<64 lowercase hex>.md`` — the file name
+is the memory id (plan v3 §2), and nothing else names a memory file."""
+
+_STRANDS_DIR = "strands"
+"""Root directory of the strand record files (``strands/<strand_id>.json``,
+one file per strand row).  A topic folder may carry the same name; the
+two are told apart by file shape (``<64 hex>.json`` directly under this
+root is a strand record, ``*.md`` anywhere is a memory)."""
 
 
 class ClusterAction(enum.StrEnum):
@@ -121,9 +136,12 @@ class MemoryFileChange:
     Attributes:
         action: write, replace or remove.
         path: the cluster-relative POSIX path of the file, in the shape
-            :func:`~mem_core.sync.layout.memory_path` produces
-            (``wing/hall/room/drawer/file.md``).  The builder (3.8)
-            decides where the memory lives; this module only validates.
+            :func:`~mem_core.sync.layout.memory_path` produces — two to
+            four segments, ``<topic>/<memory_id>.md`` at the topic level
+            up to ``<topic>/<category>/<subcategory>/<memory_id>.md`` at
+            the full depth, every folder segment a slug and the file
+            ``<64 hex>.md``.  The builder (3.8) decides where the memory
+            lives; this module only validates.
         record: the exchange memory record, encoded through
             :func:`~mem_core.sync.codec.encode_memory_file`.  Required
             for write and replace; ignored for remove.
@@ -136,6 +154,41 @@ class MemoryFileChange:
     record: Mapping[str, Any] | None = None
     category: str | None = None
     subcategory: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StrandFileChange:
+    """One planned change to a strand record file.
+
+    The path is derived, never supplied: ``strands/<strand_id>.json``
+    (plan v3 §2 — one file per strand row).  Fixed roots are recognised
+    by shape, not by name: a ``<64 hex>.json`` file directly under the
+    ``strands/`` root is a strand record and a ``*.md`` file anywhere is
+    a memory, so a topic folder named ``strands`` cannot collide with
+    the strand root.
+
+    Attributes:
+        action: write, replace or remove.
+        strand_id: the strand's id — 64 lowercase hex characters (the
+            sha256 id rule) — which names the file under ``strands/``.
+            Validated before the path is derived.
+        source_id: the strand's source memory id.  Required for write
+            and replace; ignored for remove.
+        target_id: the strand's target memory id.  Required for write
+            and replace; ignored for remove.
+        link_type: one of ``near``, ``caused``, ``supersedes`` (the
+            store's fixed strand schema).  Required for write and
+            replace; ignored for remove.
+        weight: the strand's finite weight.  Required for write and
+            replace; ignored for remove.
+    """
+
+    action: ClusterAction
+    strand_id: str
+    source_id: str | None = None
+    target_id: str | None = None
+    link_type: str | None = None
+    weight: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +222,7 @@ class OccurrenceShardChange:
 #: The plain value object a plan is made of.  Building plans — reading
 #: the outbox, detecting missing memories — is segment 3.8's job; this
 #: module only validates and applies them.
-PlanChange = MemoryFileChange | OccurrenceShardChange
+PlanChange = MemoryFileChange | OccurrenceShardChange | StrandFileChange
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,13 +252,20 @@ class ClusterIndex:
     Attributes:
         by_id: memory id → cluster-relative POSIX path, in sorted path
             order (deterministic; on a duplicate id the later path
-            wins and a warning is logged).
+            wins and a warning is logged).  A file found at the wrong
+            depth still indexes here — the header is the identity, the
+            path is only where the file lies.
+        misplaced: paths of recognised memory files whose location
+            differs from what their header implies (computed by running
+            the header through :func:`~mem_core.sync.layout.memory_path`).
+            Logged, never moved — the file imports where it lies.
         skipped: paths of files recognised as memory files that failed
             to decode (a hand-edited text, say) — reported, never
             imported, never touched.
     """
 
     by_id: dict[str, str]
+    misplaced: tuple[str, ...]
     skipped: tuple[str, ...]
 
 
@@ -237,16 +297,45 @@ def _check_observer(observer: str) -> None:
         raise ClusterFormatError(f"observer is not a plain slug segment: {observer!r}")
 
 
-def _check_memory_id(memory_id: str) -> None:
+def _check_hex_id(value: str, what: str) -> None:
     """Refuse anything that is not 64 lowercase hex characters.
 
-    The shard path derives from ``memory_id[:2]``, so the id must
-    carry the documented sha256 shape — nothing else may name a shard.
+    Memory and strand ids are sha256 hex digests and file names derive
+    from them (``<id>.md``, ``<id>.json``), so the id must carry the
+    documented sha256 shape — nothing else may name a file.
     """
-    if not _MEMORY_ID_PATTERN.fullmatch(memory_id):
+    if not _MEMORY_ID_PATTERN.fullmatch(value):
         raise ClusterFormatError(
-            f"memory_id is not 64 lowercase hex characters: {memory_id!r}"
+            f"{what} is not 64 lowercase hex characters: {value!r}"
         )
+
+
+def _check_memory_path_shape(rel: str) -> None:
+    """Refuse a plan path that is not one of the layout v2 memory shapes.
+
+    A memory file lives at the topic level, the category level, the
+    sub-category level or the full depth (plan v3 §2): two to four
+    segments, every folder segment a plain slug (what
+    :func:`~mem_core.sync.layout.slugify` produces unchanged), and the
+    last segment ``<64 hex>.md`` — the id rule.  A plan path at the
+    root, one with five segments, or one with a non-slug folder is
+    refused.  The caller jails the path first, so segments are known
+    non-empty and separator-free; the slug check still guards the
+    emptiness rule (``slugify("")`` is ``""``).
+    """
+    parts = rel.split("/")
+    if not 2 <= len(parts) <= 4:
+        raise ClusterFormatError(
+            "memory plan path is not a topic-level to full-depth path "
+            f"(two to four segments): {rel!r}"
+        )
+    if not _MEMORY_FILE_NAME.fullmatch(parts[-1]):
+        raise ClusterFormatError(
+            f"memory plan file name is not <64 lowercase hex>.md: {rel!r}"
+        )
+    for segment in parts[:-1]:
+        if not segment or layout.slugify(segment) != segment:
+            raise ClusterFormatError(f"memory plan folder is not a plain slug: {rel!r}")
 
 
 def _memory_file_bytes(change: MemoryFileChange) -> bytes:
@@ -255,6 +344,26 @@ def _memory_file_bytes(change: MemoryFileChange) -> bytes:
         raise ClusterFormatError(f"memory change for {change.path!r} carries no record")
     return codec.encode_memory_file(
         change.record, category=change.category, subcategory=change.subcategory
+    )
+
+
+def _strand_file_bytes(change: StrandFileChange) -> bytes:
+    """Encode the bytes a strand-file change plans to write."""
+    if (
+        change.source_id is None
+        or change.target_id is None
+        or change.link_type is None
+        or change.weight is None
+    ):
+        raise ClusterFormatError(
+            f"strand change for {change.strand_id!r} carries no record"
+        )
+    return codec.encode_strand_record(
+        change.strand_id,
+        change.source_id,
+        change.target_id,
+        change.link_type,
+        change.weight,
     )
 
 
@@ -279,11 +388,7 @@ def _prepare(change: PlanChange) -> tuple[str, bytes | None]:
     if isinstance(change, MemoryFileChange):
         rel = change.path
         _check_relative_path(rel)
-        parts = rel.split("/")
-        if len(parts) != _MEMORY_PATH_SEGMENTS or not parts[-1].endswith(".md"):
-            raise ClusterFormatError(
-                f"plan path is outside the cluster namespace: {rel!r}"
-            )
+        _check_memory_path_shape(rel)
         data = (
             None
             if change.action is ClusterAction.REMOVE
@@ -291,7 +396,7 @@ def _prepare(change: PlanChange) -> tuple[str, bytes | None]:
         )
         return rel, data
     if isinstance(change, OccurrenceShardChange):
-        _check_memory_id(change.memory_id)
+        _check_hex_id(change.memory_id, "memory_id")
         _check_observer(change.observer)
         shard_name = codec.occurrence_shard_name(change.memory_id)
         rel = f"{_OCCURRENCES_DIR}/{change.observer}/{shard_name}"
@@ -302,6 +407,18 @@ def _prepare(change: PlanChange) -> tuple[str, bytes | None]:
             None
             if change.action is ClusterAction.REMOVE
             else _occurrence_shard_bytes(change)
+        )
+        return rel, data
+    if isinstance(change, StrandFileChange):
+        _check_hex_id(change.strand_id, "strand_id")
+        rel = f"{_STRANDS_DIR}/{change.strand_id}.json"
+        # The hex check above guarantees the derived path is inside the
+        # namespace; the path jail stays as a backstop.
+        _check_relative_path(rel)
+        data = (
+            None
+            if change.action is ClusterAction.REMOVE
+            else _strand_file_bytes(change)
         )
         return rel, data
     raise ClusterFormatError(f"unknown plan change: {change!r}")
@@ -360,13 +477,19 @@ class ClusterFiles:
         Walks every ``*.md`` file (the ``.git`` directory is pruned),
         in sorted order for determinism.  Recognition is by header,
         never by file name (:func:`codec.is_memory_file`), so READMEs
-        and notes are never mistaken for memories.  A recognised file
-        that fails to decode — the text no longer hashes to the id, or
-        the file is malformed — is logged (path and error only, never
-        content) and listed in :attr:`ClusterIndex.skipped`; its bytes
-        are never touched.
+        and notes are never mistaken for memories, and a file found at
+        the wrong depth still imports — the header is the identity, the
+        path is only where the file lies.  A recognised file whose
+        location differs from what its header implies
+        (:func:`layout.memory_path` of the header fields) is listed in
+        :attr:`ClusterIndex.misplaced`, logged, and never moved.  A
+        recognised file that fails to decode — the text no longer
+        hashes to the id, or the file is malformed — is logged (path and
+        error only, never content) and listed in
+        :attr:`ClusterIndex.skipped`; its bytes are never touched.
         """
         by_id: dict[str, str] = {}
+        misplaced: list[str] = []
         skipped: list[str] = []
         for path in sorted(self._iter_markdown_files()):
             rel = path.relative_to(self._root).as_posix()
@@ -384,6 +507,19 @@ class ClusterFiles:
                 _LOG.warning("skipping malformed memory file %s: %s", rel, exc)
                 skipped.append(rel)
                 continue
+            expected = layout.memory_path(
+                topic=decoded.topic,
+                category=decoded.category,
+                subcategory=decoded.subcategory,
+                memory_id=decoded.memory_id,
+            )
+            if expected != rel:
+                _LOG.warning(
+                    "misplaced memory file %s: header implies %s; left where it lies",
+                    rel,
+                    expected,
+                )
+                misplaced.append(rel)
             previous = by_id.get(decoded.memory_id)
             if previous is not None:
                 _LOG.warning(
@@ -393,7 +529,9 @@ class ClusterFiles:
                     rel,
                 )
             by_id[decoded.memory_id] = rel
-        return ClusterIndex(by_id=by_id, skipped=tuple(skipped))
+        return ClusterIndex(
+            by_id=by_id, misplaced=tuple(misplaced), skipped=tuple(skipped)
+        )
 
     # -- plan application ----------------------------------------------------
 
