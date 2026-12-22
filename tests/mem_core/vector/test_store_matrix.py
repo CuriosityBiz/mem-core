@@ -1028,3 +1028,54 @@ def test_round_trip_b_e_b_keeps_every_vector(
         lex3.close()
         vec3.close()
         store3.close()
+
+
+def test_ephemeral_memory_store_switch_refuses_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviewer 5-row scenario: an ephemeral store cannot feed Lance.
+
+    ``store='sqlite'`` on ``:memory:`` keeps 5 rows in the ephemeral
+    database; the ``store='lance'`` build attempt must raise the TYPED
+    VectorIndexError — never a silent recall loss, never a re-embed
+    demand.  The failure is a typed refusal: the rows stay exactly where
+    they are, nothing is silently lost, and the error carries the full
+    file-backed copy-first repair (F1, plan 2026-12-21 §3.4 switch rule).
+    """
+    from mem_core.config import VectorIndexConfig
+    from mem_core.vector.errors import VectorIndexError
+    from mem_core.vector.factory import build_vector_index
+
+    _require_lance()
+    # Phase E on an ephemeral database: 5 rows, vectors in the ephemeral
+    # vec0 store (the store of record under store='sqlite').
+    store, vec_idx, _lex = _build_store_for(
+        tmp_path, monkeypatch, store="sqlite", db_name=":memory:"
+    )
+    try:
+        _seed_topics(store)
+        for memory_id, project, unit in _corpus()[:5]:
+            _append_and_index(store, vec_idx, memory_id, project, unit)
+        assert len(asyncio.run(store.search_vectors(_corpus()[0][2], k=5))) == 5
+    finally:
+        vec_idx.close()
+        store.close()
+
+    # The Lance build attempt: typed refusal, full repair guidance — the
+    # 5 rows are not lost silently and no re-embed is demanded.
+    cfg = VectorIndexConfig(store="lance", backend="lancedb")
+    with pytest.raises(
+        VectorIndexError, match="vec0 store is not file-backed"
+    ) as excinfo:
+        build_vector_index(":memory:", dim=DIM, config=cfg)
+    message = str(excinfo.value)
+    for fragment in (
+        "store='sqlite'",
+        "mem-core exchange",
+        "sqlite_vec",
+        "'import'",
+        "store='lance'",
+        "copied into the Lance table on startup",
+    ):
+        assert fragment in message, f"refusal is missing repair fragment: {fragment}"
+    assert "re-embed" not in message, "typed refusal must not demand a re-embed"

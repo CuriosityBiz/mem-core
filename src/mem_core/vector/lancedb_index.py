@@ -166,7 +166,17 @@ class LanceDBIndex(VectorIndex):
         if compact_fragments < 1:
             raise ValueError("Fragment-compaction threshold must be a positive integer")
         if str(db_path) in ("", ":memory:"):
-            raise VectorIndexError("LanceDB requires a file-backed canonical SQLite DB")
+            raise VectorIndexError(
+                "vec0 store is not file-backed: cannot copy vectors from a "
+                ":memory:/ephemeral database. File-backed copy-first alternative: "
+                "set store='sqlite' (vec0 is the store of record, no Lance engine), "
+                "run 'mem-core exchange' (+ loci_recall path) once to materialize "
+                "a .json export, initialize the 'sqlite_vec' engine on a fresh "
+                "file-backed DB, re-ingest from the JSON export via the exchange "
+                "'import' CLI path, then switch to store='lance' - the vec0 rows "
+                "are copied into the Lance table on startup "
+                "(plan 2026-12-21 section 3.4 switch rule)."
+            )
         source = Path(db_path).expanduser().resolve()
         if not source.is_file():
             raise VectorIndexError("Create the canonical SQLite memory store first")
