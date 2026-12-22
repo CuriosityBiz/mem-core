@@ -1,20 +1,27 @@
-"""Cluster storage layout — pure path functions for memory files.
+"""Cluster storage layout v2 — pure path functions for memory files.
 
-Computes where a memory lives in the cluster repo:
-``<wing>/<hall>/<room>/<drawer>/<file>.md`` (plan §3.2, ACTIVE.md).  Every
+Computes where a memory lives in the cluster repo (cluster layout
+version 2, plan v3 §2): the folder tree is ``<topic>``,
+``<topic>/<category>``, ``<topic>/<category>/<subcategory>`` or the full
+depth, and a memory file is always ``<memory_id>.md`` inside its folder.
+The depth is decided by whether the memory carries a category and a
+sub-category: an unset level is removed instead of adding a stand-in
+folder, so a memory without either sits at the topic level.  Every
 function here is pure: the result depends only on its inputs, there is no
 filesystem access and no network access, and paths are always joined with
 ``/`` (the git path separator on every platform).
 
-Slugs are safe on Linux, macOS and Windows: path separators, ``..``, control
-characters and the Windows reserved character set are removed, Windows
-reserved names sanitize to the empty string, trailing dots and spaces cannot
-survive, every segment has a length cap, and text is Unicode-normalised
-(NFKC) and case-folded so a case-insensitive filesystem cannot hold two
-spellings of one directory.
+Slugs are safe on Linux, macOS and Windows: path separators, ``..``,
+control characters and the Windows reserved character set are removed,
+Windows reserved names sanitize to the empty string, trailing dots and
+spaces cannot survive, every segment has a length cap, and text is
+Unicode-normalised (NFKC) and case-folded so a case-insensitive
+filesystem cannot hold two spellings of one directory.  Two values that
+slug alike share one folder; their headers keep the distinct values, so
+nothing is lost.
 
-This module is a storage layout only — it decides nothing about recall and
-carries no ``room_id``-style concept.
+This module is a storage layout only — it decides nothing about recall
+and routes nothing.
 """
 
 from __future__ import annotations
@@ -22,28 +29,22 @@ from __future__ import annotations
 import re
 import unicodedata
 
-#: Length cap for every directory segment (wing, hall, room, drawer).  At the
-#: UTF-8 worst case of four bytes per character this stays below the 255-byte
-#: ``NAME_MAX`` shared by ext4, APFS and NTFS.
+#: Length cap for every directory segment (topic, category, sub-category).
+#: At the UTF-8 worst case of four bytes per character this stays below the
+#: 255-byte ``NAME_MAX`` shared by ext4, APFS and NTFS.
 MAX_SEGMENT_LENGTH = 60
 
-_OPENING_WORDS_LIMIT = 30
-"""The opening-words slug of a file name is cut at a word boundary within
-this many characters (plan §3.2: "cut at a word boundary within 30
-characters")."""
-
-_ID_SUFFIX_LENGTH = 12
-"""A file name carries the first this-many characters of the memory id."""
-
-_DEFAULT_HALL = "general"
-"""Hall for a memory whose creator gave no category."""
-
-_DEFAULT_ROOM = "unsorted"
-"""Room for a memory whose creator gave no sub-category."""
-
 _DEFAULT_SEGMENT = "memory"
-"""Fallback segment for a wing or drawer whose source text sanitizes to
-nothing (unset, punctuation-only, or a Windows reserved name)."""
+"""Fallback segment for a level whose source text sanitizes to nothing
+(punctuation-only, or a Windows reserved name).  An unset category or
+sub-category is a different thing: it removes the level instead of taking
+the fallback."""
+
+_MEMORY_ID_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+"""The id rule: a sha256 hex digest — 64 lowercase hex characters, and
+nothing after them (the ``\\Z`` anchor; ``match`` anchors the start).  The
+file name is the memory id, so an id outside this shape is refused rather
+than turned into a path."""
 
 _WINDOWS_RESERVED = frozenset(
     {
@@ -55,10 +56,10 @@ _WINDOWS_RESERVED = frozenset(
         *(f"lpt{i}" for i in range(1, 10)),
     }
 )
-"""Windows reserved device names, case-insensitive.  A slug never contains a
-dot, so the stem check reduces to an exact match; on Windows a name is
-reserved with any extension, but slugs carry none, and file names end in the
-id suffix plus ``.md``, which keeps their stem off the reserved set."""
+"""Windows reserved device names, case-insensitive.  A slug never contains
+a dot, so the stem check reduces to an exact match; the file name is the
+64-character hex id plus ``.md``, whose stem is off the reserved set by
+construction."""
 
 _HYPHEN_RUN = re.compile(r"-{2,}")
 
@@ -109,103 +110,37 @@ def slugify(text: str, max_length: int = MAX_SEGMENT_LENGTH) -> str:
     return slug
 
 
-def _opening_words_slug(text: str) -> str:
-    """Slug of the opening words of ``text``, cut at a word boundary.
-
-    Words are appended while the joined slug stays within
-    ``_OPENING_WORDS_LIMIT`` characters; the first word that would overflow
-    ends the run, so the cut never lands inside a word.  If the first word
-    alone exceeds the limit it is hard-cut at the limit.  Punctuation-only or
-    empty text yields the empty string.
-    """
-    normalized = _normalize(text)
-    slug = ""
-    first_piece = ""
-    for word in normalized.split():
-        piece = _sanitize_chars(word)
-        if not piece:
-            continue
-        if not first_piece:
-            first_piece = piece
-        candidate = f"{slug}-{piece}" if slug else piece
-        if len(candidate) > _OPENING_WORDS_LIMIT:
-            break
-        slug = candidate
-    if slug:
-        return slug
-    return first_piece[:_OPENING_WORDS_LIMIT]
-
-
-def memory_file_name(text: str, memory_id: str) -> str:
-    """Return the file name for one memory: ``<words>-<suffix>.md``.
-
-    ``words`` is the opening-words slug (see :func:`_opening_words_slug`);
-    ``suffix`` is the first :data:`_ID_SUFFIX_LENGTH` characters of the id
-    after the same normalisation and sanitisation as any slug — the identity
-    for the system's sha256 hex ids — so an id outside the hexadecimal id
-    space can never inject a separator or ``..`` (invariant 7) and the
-    suffix stays within its cap even when normalisation expands it.  A text
-    whose opening words leave an empty slug, or whose opening words form a
-    Windows reserved name, is named ``memory-<suffix>.md``; a suffix that
-    sanitizes to nothing drops the hyphen.  The name is computed only from
-    the text and the id, so it is the same for everyone.
-
-    Pure function: no filesystem access, same input, same output, always.
-    """
-    words = _opening_words_slug(text)
-    if words in _WINDOWS_RESERVED:
-        # A stem that is exactly a reserved name is unsafe on Windows even
-        # with the .md extension; fall back to the memory prefix.
-        words = ""
-    suffix = _sanitize_chars(_normalize(memory_id))[:_ID_SUFFIX_LENGTH].rstrip("-")
-    if words and suffix:
-        return f"{words}-{suffix}.md"
-    if words:
-        return f"{words}.md"
-    if suffix:
-        return f"memory-{suffix}.md"
-    return "memory.md"
-
-
-def _segment(value: str | None, fallback: str) -> str:
-    """Slug of ``value``, or ``fallback`` when unset or unsanitizable.
-
-    ``None``, the empty string and whitespace-only all count as unset; a
-    value that sanitizes to nothing (punctuation-only, or a Windows reserved
-    name) also takes the fallback.
-    """
-    if value is None:
-        return fallback
-    return slugify(value) or fallback
-
-
 def memory_path(
     *,
-    project: str,
+    topic: str,
     category: str | None,
     subcategory: str | None,
-    topic: str,
-    text: str,
     memory_id: str,
 ) -> str:
     """Return the cluster-relative path of one memory file.
 
-    The path is ``<wing>/<hall>/<room>/<drawer>/<file>.md`` (plan §3.2):
-    the wing is the slug of the project name, the hall the slug of the
-    creator-supplied category (``general`` when none was given), the room
-    the slug of the sub-category (``unsorted`` when none was given; a
-    sub-category without a category stands in ``general`` under that room),
-    the drawer the slug of the topic, and the file the
-    :func:`memory_file_name` of the text and id.  A wing or drawer whose
-    source sanitizes to nothing falls back to ``memory``.
+    The path is ``<topic>/<category>/<subcategory>/<memory_id>.md`` (plan
+    v3 §2): the topic level is the slug of the topic; the category level
+    appears only when ``category`` is set, the sub-category level only when
+    ``subcategory`` is set; the file is the memory id plus ``.md``.  An
+    unset category or sub-category (``None``) removes that level instead of
+    adding a stand-in folder; a set value whose slug comes out empty
+    (punctuation-only, or a Windows reserved name) takes the fallback
+    segment ``memory`` for that level only.  ``memory_id`` must be 64
+    lowercase hex characters — the sha256 id rule — and anything else is
+    refused with a ``ValueError``, so an id can never inject a separator or
+    ``..`` into the path.
 
     Category and sub-category come from the creator and nothing here infers
     or reads them from config.  Pure function: no filesystem access, a new
     memory maps to exactly one path and always the same one.
     """
-    wing = slugify(project) or _DEFAULT_SEGMENT
-    hall = _segment(category, _DEFAULT_HALL)
-    room = _segment(subcategory, _DEFAULT_ROOM)
-    drawer = slugify(topic) or _DEFAULT_SEGMENT
-    file_name = memory_file_name(text, memory_id)
-    return "/".join((wing, hall, room, drawer, file_name))
+    if not _MEMORY_ID_PATTERN.match(memory_id):
+        raise ValueError(f"memory_id is not 64 lowercase hex characters: {memory_id!r}")
+    segments = [slugify(topic) or _DEFAULT_SEGMENT]
+    if category is not None:
+        segments.append(slugify(category) or _DEFAULT_SEGMENT)
+    if subcategory is not None:
+        segments.append(slugify(subcategory) or _DEFAULT_SEGMENT)
+    segments.append(f"{memory_id}.md")
+    return "/".join(segments)

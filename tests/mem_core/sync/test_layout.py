@@ -1,28 +1,27 @@
-"""Tests for mem_core.sync.layout — the cluster layout pure path functions.
+"""Tests for mem_core.sync.layout — the cluster layout v2 pure path functions.
 
-Segment 3.2 verify gate: golden examples from the plan tree, slug safety on
-Linux/macOS/Windows, unset category/sub-category mapping, and hypothesis
-properties for determinism and path safety on hostile unicode.
+Depth tests for the four placements of the plan v3 §2 tree (topic level,
+category level, sub-category level, full depth), determinism, the fallback
+segment for empty and reserved slugs, the id rule (64 lowercase hex), and
+the slug rules unchanged from layout v1.
 """
+
+import re
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from mem_core.sync import layout
-from mem_core.sync.layout import (
-    MAX_SEGMENT_LENGTH,
-    memory_file_name,
-    memory_path,
-    slugify,
-)
+from mem_core.sync.layout import MAX_SEGMENT_LENGTH, memory_path, slugify
 
-_GOLDEN_ID_1 = "3f9a1c5d90b2" + "0" * 52
-_GOLDEN_ID_2 = "9b0d4e7f1a2c" + "1" * 52
+_ID_1 = "3f9a1c5d90b2" + "0" * 52
+_ID_2 = "9b0d4e7f1a2c" + "1" * 52
+_ID_3 = "7c21e0ab55f1" + "2" * 52
+_ID_4 = "c1d2e3f4a5b6" + "3" * 52
 
 # Independent pins — deliberately not imported from the implementation.
-_OPENING_WORDS_LIMIT = 30
-_ID_SUFFIX_LENGTH = 12
+_HEX_ID_PATTERN = re.compile(r"[0-9a-f]{64}")
 _WINDOWS_RESERVED = frozenset(
     {
         "con",
@@ -54,66 +53,226 @@ _FORBIDDEN_IO_TOKENS = (
     "llm",
 )
 
+_HEX_ID = st.text(alphabet="0123456789abcdef", min_size=64, max_size=64)
+
 _PATH_ARGS = st.fixed_dictionaries(
     {
-        "project": st.text(),
+        "topic": st.text(),
         "category": st.one_of(st.none(), st.text()),
         "subcategory": st.one_of(st.none(), st.text()),
-        "topic": st.text(),
-        "text": st.text(),
-        "memory_id": st.text(),
+        "memory_id": _HEX_ID,
     }
 )
 
 
-class TestGoldenExamples:
-    """The golden paths of the plan tree (ACTIVE.md §3.2, golden tree)."""
+class TestDepthPlacements:
+    """The four placements of the plan v3 §2 tree, at every depth."""
 
-    def test_golden_general_unsorted_claude_path(self) -> None:
-        """Unset category/sub-category, topic 'claude': the first golden file."""
+    def test_topic_level_no_category_no_subcategory(self) -> None:
+        """A memory without category or sub-category sits at the topic level."""
         path = memory_path(
-            project="memcore",
+            topic="claude",
             category=None,
             subcategory=None,
-            topic="claude",
-            text="decided to keep sqlite vec as the primary store for vector data",
-            memory_id=_GOLDEN_ID_1,
+            memory_id=_ID_1,
         )
-        assert (
-            path == "memcore/general/unsorted/claude/"
-            "decided-to-keep-sqlite-vec-as-3f9a1c5d90b2.md"
-        )
+        assert path == f"claude/{_ID_1}.md"
 
-    def test_golden_work_coding_claude_follows_the_30_char_rule(self) -> None:
-        """Second golden tree entry, corrected by the coordinator ruling:
-
-        the rule text wins — the opening-words slug is cut at a word boundary
-        within 30 characters, so the 32-character golden string
-        ``use-a-single-sqlite-file-per-sto`` is not reproduced; the
-        rule-correct form stops at ``use-a-single-sqlite-file-per`` (28).
-        """
+    def test_category_level_category_without_subcategory(self) -> None:
+        """A memory with a category but no sub-category adds one level."""
         path = memory_path(
-            project="memcore",
-            category="work",
-            subcategory="coding",
-            topic="claude",
-            text="use a single sqlite file per storage engine, not per database",
-            memory_id=_GOLDEN_ID_2,
+            topic="sql",
+            category="index",
+            subcategory=None,
+            memory_id=_ID_1,
+        )
+        assert path == f"sql/index/{_ID_1}.md"
+
+    def test_subcategory_level_without_category_removes_the_category_level(
+        self,
+    ) -> None:
+        """An unset category removes that level instead of standing in for
+        it; a set sub-category then sits directly under the topic."""
+        path = memory_path(
+            topic="sql",
+            category=None,
+            subcategory="sqlite-vec",
+            memory_id=_ID_1,
+        )
+        assert path == f"sql/sqlite-vec/{_ID_1}.md"
+
+    def test_full_depth_category_and_subcategory(self) -> None:
+        """A memory with both levels sits at the full depth."""
+        path = memory_path(
+            topic="sql",
+            category="index",
+            subcategory="sqlite-vec",
+            memory_id=_ID_2,
+        )
+        assert path == f"sql/index/sqlite-vec/{_ID_2}.md"
+
+    def test_golden_folder_of_the_plan_tree(self) -> None:
+        """The example topic folder of plan v3 §2, one memory per depth."""
+        base = "sql"
+        assert (
+            memory_path(topic=base, category=None, subcategory=None, memory_id=_ID_2)
+            == f"{base}/{_ID_2}.md"
         )
         assert (
-            path == "memcore/work/coding/claude/"
-            "use-a-single-sqlite-file-per-9b0d4e7f1a2c.md"
+            memory_path(topic=base, category="index", subcategory=None, memory_id=_ID_1)
+            == f"{base}/index/{_ID_1}.md"
         )
-        assert "use-a-single-sqlite-file-per-sto" not in path
+        assert (
+            memory_path(
+                topic=base,
+                category="index",
+                subcategory="sqlite-vec",
+                memory_id=_ID_3,
+            )
+            == f"{base}/index/sqlite-vec/{_ID_3}.md"
+        )
+        assert (
+            memory_path(
+                topic=base,
+                category="migrations",
+                subcategory=None,
+                memory_id=_ID_4,
+            )
+            == f"{base}/migrations/{_ID_4}.md"
+        )
 
-    def test_golden_opening_words_slugs_are_within_the_limit(self) -> None:
-        """Both golden slugs fit the 30-character word-boundary rule."""
-        assert len("decided-to-keep-sqlite-vec-as") == 29 <= _OPENING_WORDS_LIMIT
-        assert len("use-a-single-sqlite-file-per") == 28 <= _OPENING_WORDS_LIMIT
+    def test_file_name_is_the_id(self) -> None:
+        """The file name carries the id — the rule a deleted path names its
+        memory by — and nothing else (no opening words, no id suffix)."""
+        path = memory_path(
+            topic="claude",
+            category=None,
+            subcategory=None,
+            memory_id=_ID_1,
+        )
+        file_name = path.rsplit("/", 1)[-1]
+        assert file_name == f"{_ID_1}.md"
+        assert "decided" not in file_name
+
+
+class TestFallbackSegment:
+    """Empty and reserved values take the fallback segment ``memory``;
+    unset (``None``) removes the level instead."""
+
+    @pytest.mark.parametrize("blank", ["", "   ", "***", "CON", "com9", "\U0001f600"])
+    def test_blank_or_reserved_topic_falls_back_to_memory(self, blank: str) -> None:
+        path = memory_path(
+            topic=blank,
+            category=None,
+            subcategory=None,
+            memory_id=_ID_1,
+        )
+        assert path == f"memory/{_ID_1}.md"
+
+    @pytest.mark.parametrize("junk", ["", "   ", "***", "CON"])
+    def test_empty_or_reserved_category_takes_the_memory_level(self, junk: str) -> None:
+        path = memory_path(
+            topic="sql",
+            category=junk,
+            subcategory=None,
+            memory_id=_ID_1,
+        )
+        assert path == f"sql/memory/{_ID_1}.md"
+
+    @pytest.mark.parametrize("junk", ["", "   ", "***", "LPT1"])
+    def test_empty_or_reserved_subcategory_takes_the_memory_level(
+        self, junk: str
+    ) -> None:
+        path = memory_path(
+            topic="sql",
+            category="index",
+            subcategory=junk,
+            memory_id=_ID_1,
+        )
+        assert path == f"sql/index/memory/{_ID_1}.md"
+
+    def test_unset_levels_remove_rather_than_fall_back(self) -> None:
+        """``None`` is not an empty slug: it removes the level, so neither
+        ``general`` nor ``unsorted`` nor a stand-in ``memory`` appears."""
+        path = memory_path(
+            topic="sql",
+            category=None,
+            subcategory=None,
+            memory_id=_ID_1,
+        )
+        assert path == f"sql/{_ID_1}.md"
+        for stand_in in ("general", "unsorted"):
+            assert stand_in not in path
+
+    def test_values_that_slug_alike_share_one_folder(self) -> None:
+        """Plan v3 §2: ``C++`` and ``c`` share a folder; the headers keep
+        the distinct values, so nothing is lost."""
+        a = memory_path(topic="C++", category=None, subcategory=None, memory_id=_ID_1)
+        b = memory_path(topic="c", category=None, subcategory=None, memory_id=_ID_1)
+        assert a == b == f"c/{_ID_1}.md"
+
+    def test_case_and_normalisation_variants_share_one_folder(self) -> None:
+        """Case-folding and NFKC merge spellings, as in layout v1."""
+        assert (
+            memory_path(topic="WORK", category=None, subcategory=None, memory_id=_ID_1)
+            == memory_path(
+                topic="Work", category=None, subcategory=None, memory_id=_ID_1
+            )
+            == f"work/{_ID_1}.md"
+        )
+
+
+class TestIdRule:
+    """The file name is the id: 64 lowercase hex characters or nothing."""
+
+    @pytest.mark.parametrize("memory_id", [_ID_1, _ID_2, "0" * 64, "a" * 64])
+    def test_valid_ids_are_accepted(self, memory_id: str) -> None:
+        path = memory_path(
+            topic="t", category=None, subcategory=None, memory_id=memory_id
+        )
+        assert path.endswith(f"/{memory_id}.md")
+
+    @pytest.mark.parametrize(
+        "memory_id",
+        [
+            "",  # empty
+            "abc",  # short
+            "0" * 63,  # one short of 64
+            "0" * 65,  # one over 64
+            "A" * 64,  # uppercase is not lowercase hex
+            "0123456789abcdefG" + "0" * 47,  # one non-hex character
+            "3f9a1c5d90b2" + "0" * 51 + "z",  # non-hex character at the end
+            " " + _ID_1,  # leading whitespace
+            _ID_1 + " ",  # trailing whitespace
+            "../../etc/passwd",  # traversal attempt
+            "a/b",  # separator attempt
+            "con",  # a Windows reserved name is not a valid id either
+        ],
+    )
+    def test_non_hex_id_raises(self, memory_id: str) -> None:
+        with pytest.raises(ValueError, match="64 lowercase hex"):
+            memory_path(
+                topic="t",
+                category=None,
+                subcategory=None,
+                memory_id=memory_id,
+            )
+
+    def test_a_refused_id_never_reaches_the_path(self) -> None:
+        """The id validation runs before any path assembly, so no hostile
+        id can produce a path at all (invariant 7)."""
+        with pytest.raises(ValueError):
+            memory_path(
+                topic="t",
+                category="../../etc",
+                subcategory=None,
+                memory_id=".." + "0" * 63,
+            )
 
 
 class TestSlugify:
-    """Slug sanitiser: safe on Linux, macOS and Windows."""
+    """Slug sanitiser: safe on Linux, macOS and Windows — unchanged from
+    layout v1."""
 
     @pytest.mark.parametrize(
         "raw",
@@ -211,148 +370,6 @@ class TestSlugify:
         assert slugify("\U0001f600\U0001f680") == ""
 
 
-class TestUnsetMapping:
-    """Unset category/sub-category map to general/unsorted; fallbacks pinned."""
-
-    @pytest.mark.parametrize("unset", [None, "", "   ", "\t\n "])
-    def test_unset_category_maps_to_general(self, unset: str | None) -> None:
-        path = memory_path(
-            project="memcore",
-            category=unset,
-            subcategory=None,
-            topic="claude",
-            text="hello world",
-            memory_id=_GOLDEN_ID_1,
-        )
-        assert path.startswith("memcore/general/unsorted/claude/")
-
-    @pytest.mark.parametrize("unset", [None, "", "   ", "\t\n "])
-    def test_unset_subcategory_maps_to_unsorted(self, unset: str | None) -> None:
-        path = memory_path(
-            project="memcore",
-            category="work",
-            subcategory=unset,
-            topic="claude",
-            text="hello world",
-            memory_id=_GOLDEN_ID_1,
-        )
-        assert path.startswith("memcore/work/unsorted/claude/")
-
-    def test_subcategory_without_category_stands_in_general_under_that_room(
-        self,
-    ) -> None:
-        path = memory_path(
-            project="p",
-            category=None,
-            subcategory="coding",
-            topic="t",
-            text="x",
-            memory_id="abc",
-        )
-        assert path == "p/general/coding/t/x-abc.md"
-
-    @pytest.mark.parametrize("junk", ["***", "...", "CON", "  \t "])
-    def test_unsanitizable_category_falls_back_to_general(self, junk: str) -> None:
-        path = memory_path(
-            project="p",
-            category=junk,
-            subcategory=None,
-            topic="t",
-            text="x",
-            memory_id="abc",
-        )
-        assert path.startswith("p/general/unsorted/t/")
-
-    @pytest.mark.parametrize("junk", ["***", "...", "CON"])
-    def test_unsanitizable_subcategory_falls_back_to_unsorted(self, junk: str) -> None:
-        path = memory_path(
-            project="p",
-            category="work",
-            subcategory=junk,
-            topic="t",
-            text="x",
-            memory_id="abc",
-        )
-        assert path.startswith("p/work/unsorted/t/")
-
-    @pytest.mark.parametrize("blank", ["", "   ", "***", "CON"])
-    def test_blank_or_reserved_project_falls_back_to_memory_wing(
-        self, blank: str
-    ) -> None:
-        path = memory_path(
-            project=blank,
-            category=None,
-            subcategory=None,
-            topic="t",
-            text="x",
-            memory_id="abc",
-        )
-        assert path.startswith("memory/general/unsorted/t/")
-
-    @pytest.mark.parametrize("blank", ["", "   ", "***", "CON"])
-    def test_blank_or_reserved_topic_falls_back_to_memory_drawer(
-        self, blank: str
-    ) -> None:
-        path = memory_path(
-            project="p",
-            category=None,
-            subcategory=None,
-            topic=blank,
-            text="x",
-            memory_id="abc",
-        )
-        assert path == "p/general/unsorted/memory/x-abc.md"
-
-
-class TestMemoryFileName:
-    """File names: opening words plus 12 id characters, never empty or unsafe."""
-
-    def test_opening_words_plus_id_suffix(self) -> None:
-        assert (
-            memory_file_name("hello world", _GOLDEN_ID_1)
-            == "hello-world-3f9a1c5d90b2.md"
-        )
-
-    @pytest.mark.parametrize("text", ["", "   \n ", "***", "\U0001f600"])
-    def test_empty_opening_words_fall_back_to_memory_prefix(self, text: str) -> None:
-        assert memory_file_name(text, _GOLDEN_ID_1) == "memory-3f9a1c5d90b2.md"
-
-    def test_id_shorter_than_twelve_chars_used_as_is(self) -> None:
-        assert memory_file_name("hi there", "abc") == "hi-there-abc.md"
-
-    def test_empty_id_drops_the_hyphen(self) -> None:
-        assert memory_file_name("hi there", "") == "hi-there.md"
-        assert memory_file_name("", "") == "memory.md"
-
-    def test_hostile_id_cannot_inject_separators(self) -> None:
-        """The id suffix is sanitized like any slug (invariant 7)."""
-        assert memory_file_name("hi", "../../etc") == "hi-etc.md"
-        assert memory_file_name("hi", "../") == "hi.md"
-        assert memory_file_name("hi", "a\\b:c*?") == "hi-a-b-c.md"
-
-    def test_normalisation_expansion_cannot_grow_the_suffix(self) -> None:
-        """The fi ligature normalises to two letters; the suffix stays at 12."""
-        assert memory_file_name("hi", "\ufb01" * 12) == "hi-fifififififi.md"
-
-    def test_opening_words_cut_at_word_boundary_within_limit(self) -> None:
-        name = memory_file_name(
-            "use a single sqlite file per storage engine, not per database",
-            _GOLDEN_ID_2,
-        )
-        assert name == "use-a-single-sqlite-file-per-9b0d4e7f1a2c.md"
-
-    def test_first_word_longer_than_limit_is_hard_cut(self) -> None:
-        name = memory_file_name("x" * 40 + " y", "abc")
-        assert name == "x" * _OPENING_WORDS_LIMIT + "-abc.md"
-
-    def test_reserved_opening_words_fall_back_to_memory_prefix(self) -> None:
-        """A stem that is exactly a reserved name is unsafe on Windows even
-        with the .md extension; a multi-word slug is not reserved."""
-        assert memory_file_name("CON", _GOLDEN_ID_1) == "memory-3f9a1c5d90b2.md"
-        assert memory_file_name("CON", "") == "memory.md"
-        assert memory_file_name("CON plan", _GOLDEN_ID_1) == "con-plan-3f9a1c5d90b2.md"
-
-
 class TestNoIoAndNoModelInLayout:
     """The layout module performs no I/O and imports no model runtime."""
 
@@ -374,12 +391,26 @@ def test_property_path_is_deterministic(args: dict[str, str | None]) -> None:
 
 @given(args=_PATH_ARGS)
 @settings(max_examples=100)
+def test_property_depth_follows_set_levels(args: dict[str, str | None]) -> None:
+    """The path has 2 + (category set) + (subcategory set) segments: the
+    topic level plus one segment per set level, then the file."""
+    path = memory_path(**args)  # type: ignore[arg-type]
+    category = args["category"]
+    subcategory = args["subcategory"]
+    expected_depth = 2 + (category is not None) + (subcategory is not None)
+    assert len(path.split("/")) == expected_depth
+
+
+@given(args=_PATH_ARGS)
+@settings(max_examples=100)
 def test_property_path_is_safe_on_all_platforms(args: dict[str, str | None]) -> None:
     """Every segment is a valid, non-empty, non-traversing directory name on
-    Linux, macOS and Windows; the file name always ends in .md."""
+    Linux, macOS and Windows; the file name is exactly ``<id>.md``."""
     path = memory_path(**args)  # type: ignore[arg-type]
+    memory_id = args["memory_id"]
+    assert isinstance(memory_id, str)
     segments = path.split("/")
-    assert len(segments) == 5
+    assert 2 <= len(segments) <= 4
     directories, file_name = segments[:-1], segments[-1]
     for segment in directories:
         assert segment != ""
@@ -388,19 +419,17 @@ def test_property_path_is_safe_on_all_platforms(args: dict[str, str | None]) -> 
         assert len(segment) <= MAX_SEGMENT_LENGTH
         assert segment == segment.strip(". ")
         assert segment not in _WINDOWS_RESERVED
-    assert file_name.endswith(".md")
-    assert ".." not in file_name
-    assert not _FORBIDDEN_NAME_CHARS & set(file_name)
-    assert len(file_name) <= _OPENING_WORDS_LIMIT + 1 + _ID_SUFFIX_LENGTH + 3
+    assert file_name == f"{memory_id}.md"
+    assert _HEX_ID_PATTERN.fullmatch(memory_id)
 
 
-@given(text=st.text())
+@given(memory_id=_HEX_ID)
 @settings(max_examples=100)
-def test_property_opening_words_within_limit(text: str) -> None:
-    """The opening-words part of a file name never exceeds 30 characters."""
-    suffix = "0123456789ab"
-    name = memory_file_name(text, suffix)
-    stem = name[: -len(".md")]
-    assert stem.endswith("-" + suffix)
-    words_part = stem[: -len(suffix) - 1]
-    assert len(words_part) <= _OPENING_WORDS_LIMIT
+def test_property_id_rule_accepts_exactly_the_pinned_shape(memory_id: str) -> None:
+    """Every generated id is 64 lowercase hex and produces a valid path;
+    mutating one character out of the hex alphabet is refused."""
+    path = memory_path(topic="t", category="c", subcategory="s", memory_id=memory_id)
+    assert path == f"t/c/s/{memory_id}.md"
+    mutated = ("g" if memory_id[0] != "g" else "0") + memory_id[1:]
+    with pytest.raises(ValueError):
+        memory_path(topic="t", category="c", subcategory="s", memory_id=mutated)
