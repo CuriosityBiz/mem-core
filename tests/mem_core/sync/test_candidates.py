@@ -2,8 +2,8 @@
 
 Carries the candidate half of the segment's Verify clauses:
 
-* candidates come from the vector index within the palace's local
-  scope — one project-scoped search per ``palace.projects`` wing,
+* candidates come from the vector index within the cluster's local
+  scope — one project-scoped search per ``cluster.projects`` wing,
   merged, floored, capped and self-excluded (the scope reading is the
   coordinator's ruling: wings, not ``local_project``);
 * the selection is deterministic — ``(-score, memory_id)`` ordering,
@@ -101,12 +101,12 @@ def test_ruled_constants() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Scope — the palace's wings, one search each
+# Scope — the cluster's wings, one search each
 # ---------------------------------------------------------------------------
 
 
-def test_one_project_scoped_search_per_palace_project() -> None:
-    """The palace's scope is ``palace.projects`` (coordinator ruling):
+def test_one_project_scoped_search_per_cluster_project() -> None:
+    """The cluster's scope is ``cluster.projects`` (coordinator ruling):
     one search per project, each with ``Scope(project=<wing>)`` and the
     memory's own embedding — ``local_project`` is never searched."""
     result, index, _store = _run(

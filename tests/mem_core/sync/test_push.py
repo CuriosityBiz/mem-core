@@ -45,16 +45,16 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync import codec, layout
 from mem_core.sync import push as push_module
 from mem_core.sync import state as state_module
-from mem_core.sync.git_palace import GitPalaceTransport
+from mem_core.sync.cluster import ClusterAction, ClusterFiles
+from mem_core.sync.git_cluster import GitClusterTransport
 from mem_core.sync.judge.verdicts import judgment_path, write_judgment
-from mem_core.sync.palace import PalaceAction, PalaceFiles
 from mem_core.sync.pull import run_pull
 from mem_core.sync.push import PushPlan, build_plan, build_push_plan, run_push
 from mem_core.sync.state import SyncState, load, save, state_path
@@ -67,7 +67,7 @@ from mem_core.types import Memory, OutboxRow
 
 def _checkout(tmp_path: Path) -> Path:
     """A checkout directory that exists but is not a git repo."""
-    checkout = tmp_path / "palace"
+    checkout = tmp_path / "cluster"
     checkout.mkdir()
     return checkout
 
@@ -82,14 +82,14 @@ def test_state_path_is_sibling_never_inside(tmp_path: Path) -> None:
     checkout = _checkout(tmp_path)
     path = state_path(checkout)
     assert path.parent == checkout.parent
-    assert path.name == "palace.sync.json"
+    assert path.name == "cluster.sync.json"
     assert not path.is_relative_to(checkout)
 
 
 def test_state_path_trailing_slash_normalises(tmp_path: Path) -> None:
     """A trailing slash on the checkout never doubles the separator."""
-    path = state_path(Path(str(tmp_path / "palace") + "/"))
-    assert path == tmp_path / "palace.sync.json"
+    path = state_path(Path(str(tmp_path / "cluster") + "/"))
+    assert path == tmp_path / "cluster.sync.json"
 
 
 def test_saved_state_is_never_inside_the_checkout(tmp_path: Path) -> None:
@@ -290,7 +290,7 @@ def test_roundtrip_property(
 ) -> None:
     """Any state value survives save/load with the sorted-projects rule."""
     with tempfile.TemporaryDirectory() as work:
-        checkout = Path(work) / "palace"
+        checkout = Path(work) / "cluster"
         checkout.mkdir()
         state = SyncState(
             last_synced_commit=commit,
@@ -383,7 +383,7 @@ def test_first_sync_exports_every_memory_of_the_mapped_projects() -> None:
     assert set(by_key) == {mem.memory_id for mem in memories}
     for mem in memories:
         change = by_key[mem.memory_id]
-        assert change.action is PalaceAction.WRITE
+        assert change.action is ClusterAction.WRITE
         assert change.path == layout.memory_path(
             project=mem.project,
             category=mem.category,
@@ -399,13 +399,13 @@ def test_first_sync_exports_every_memory_of_the_mapped_projects() -> None:
     assert plan.fully_exported_projects == ("p1", "p2")
 
 
-def test_upsert_row_of_a_memory_missing_from_palace_is_a_write() -> None:
+def test_upsert_row_of_a_memory_missing_from_cluster_is_a_write() -> None:
     """An upsert row whose memory exists becomes a WRITE at its path."""
     mem = _memory("row write")
     plan = _plan([_row(mem.memory_id)], [mem])
     assert len(plan.changes) == 1
     change = plan.changes[0]
-    assert change.action is PalaceAction.WRITE
+    assert change.action is ClusterAction.WRITE
     assert change.path == layout.memory_path(
         project=mem.project,
         category=None,
@@ -418,7 +418,7 @@ def test_upsert_row_of_a_memory_missing_from_palace_is_a_write() -> None:
     assert plan.stray_ids == ()
 
 
-def test_upsert_row_of_a_memory_in_palace_updates_where_it_lies() -> None:
+def test_upsert_row_of_a_memory_in_cluster_updates_where_it_lies() -> None:
     """An indexed memory is REPLACED at its indexed path — never a second
     copy (§3.2:158)."""
     mem = _memory("row replace")
@@ -426,22 +426,22 @@ def test_upsert_row_of_a_memory_in_palace_updates_where_it_lies() -> None:
     plan = _plan([_row(mem.memory_id)], [mem], {mem.memory_id: lying})
     assert len(plan.changes) == 1
     change = plan.changes[0]
-    assert change.action is PalaceAction.REPLACE
+    assert change.action is ClusterAction.REPLACE
     assert change.path == lying
     assert plan.ack_ids == (mem.memory_id,)
 
 
 def test_backfill_of_a_missing_memory_is_a_write() -> None:
-    """A memory of a push-set project the palace lacks gets a WRITE."""
+    """A memory of a push-set project the cluster lacks gets a WRITE."""
     mem = _memory("backfill me")
     plan = _plan([], [mem])
     assert len(plan.changes) == 1
-    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.changes[0].action is ClusterAction.WRITE
     assert plan.ack_ids == ()
 
 
 def test_row_and_backfill_dedupe_to_one_change_per_memory() -> None:
-    """A row whose memory is also missing from the palace yields one change."""
+    """A row whose memory is also missing from the cluster yields one change."""
     mem = _memory("dedupe")
     plan = _plan([_row(mem.memory_id)], [mem])
     assert _ids(plan) == [mem.memory_id]
@@ -463,7 +463,7 @@ def test_upsert_row_also_plans_the_tombstone_removal() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Stray rows — dropped, no palace write
+# Stray rows — dropped, no cluster write
 # ---------------------------------------------------------------------------
 
 
@@ -495,7 +495,7 @@ def test_stale_delete_row_with_indexed_memory_removes_and_tombstones() -> None:
     assert plan.ack_ids == (mem.memory_id,)
     assert len(plan.changes) == 1
     change = plan.changes[0]
-    assert change.action is PalaceAction.REMOVE
+    assert change.action is ClusterAction.REMOVE
     assert change.path == lying
     assert change.record is None
     assert len(plan.tombstones) == 1
@@ -506,7 +506,7 @@ def test_stale_delete_row_with_indexed_memory_removes_and_tombstones() -> None:
 
 
 def test_stale_delete_row_without_indexed_memory_tombstones_only() -> None:
-    """A delete row whose memory the palace does not hold plans the
+    """A delete row whose memory the cluster does not hold plans the
     tombstone alone — no REMOVE, no backfill re-export."""
     mem = replace(_memory("delete unindexed"), created_at="2026-12-17T00:00:00+00:00")
     plan = _plan([_row(mem.memory_id, op="delete")], [mem])
@@ -535,7 +535,7 @@ def test_delete_row_of_a_forgotten_memory_tombstones_harmlessly() -> None:
 
 def test_forgotten_memory_with_an_indexed_file_removes_and_tombstones() -> None:
     """The real forget shape: ``store.forget`` leaves the store WITHOUT
-    the memory while the palace still holds its file — the delete row
+    the memory while the cluster still holds its file — the delete row
     plans the REMOVE regardless (there is no ``mem is not None``
     guard) plus the tombstone, acknowledged."""
     gone = _hash("forgotten but indexed")
@@ -545,7 +545,7 @@ def test_forgotten_memory_with_an_indexed_file_removes_and_tombstones() -> None:
     assert plan.ack_ids == (gone,)
     assert len(plan.changes) == 1
     change = plan.changes[0]
-    assert change.action is PalaceAction.REMOVE
+    assert change.action is ClusterAction.REMOVE
     assert change.path == kept
     assert change.record is None
     assert len(plan.tombstones) == 1
@@ -563,7 +563,7 @@ def test_delete_row_of_a_re_saved_memory_upserts_and_clears_the_tombstone() -> N
     assert plan.stray_ids == ()
     assert plan.ack_ids == (mem.memory_id,)
     assert len(plan.changes) == 1
-    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.changes[0].action is ClusterAction.WRITE
     assert plan.tombstones == ()
     assert plan.tombstone_removals == (f"tombstones/{mem.memory_id}.json",)
 
@@ -622,14 +622,14 @@ def test_row_for_a_memory_outside_the_push_set_is_stray() -> None:
 
 
 def test_project_added_later_is_backfilled_once() -> None:
-    """A palace already holding p1 backfills only the new project's
+    """A cluster already holding p1 backfills only the new project's
     memories — the full export of p2 happens once."""
     a = _memory("already there", project="p1")
     b = _memory("new project", project="p2")
     index = {a.memory_id: "p1/general/unsorted/t1/some-file.md"}
     plan = _plan([], [a, b], index, push=("p1", "p2"))
     assert _ids(plan) == [b.memory_id]
-    assert plan.changes[0].action is PalaceAction.WRITE
+    assert plan.changes[0].action is ClusterAction.WRITE
     assert plan.fully_exported_projects == ("p1", "p2")
 
 
@@ -647,7 +647,7 @@ def test_empty_project_counts_as_exported_in_full() -> None:
 
 def test_no_record_ever_carries_an_embedding() -> None:
     """The planned record drops the embedding and keeps the exchange
-    record shape (§3.3 — the palace stores no vectors)."""
+    record shape (§3.3 — the cluster stores no vectors)."""
     mem = _memory("no vectors")
     plan = _plan([], [mem])
     record = plan.changes[0].record
@@ -776,9 +776,9 @@ def test_plan_invariants_property(
         mem = unique[record["key"]]
         if mem.memory_id in index:
             assert change.path == index[mem.memory_id]
-            assert change.action is PalaceAction.REPLACE
+            assert change.action is ClusterAction.REPLACE
         else:
-            assert change.action is PalaceAction.WRITE
+            assert change.action is ClusterAction.WRITE
             assert change.path == layout.memory_path(
                 project=mem.project,
                 category=mem.category,
@@ -808,15 +808,15 @@ def _store_with(memories: list[Memory]) -> RelationalStore:
 
 def test_wrapper_empty_everything_is_an_empty_plan(tmp_path: Path) -> None:
     """No rows, no memories, empty checkout: the plan is empty."""
-    checkout = tmp_path / "palace"
+    checkout = tmp_path / "cluster"
     checkout.mkdir()
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     plan = asyncio.run(
         build_push_plan(
             RelationalStore(":memory:"),
             outbox,
-            PalaceFiles(checkout),
-            PalaceConfig(remote="x", branch="main", projects=[], local_project="p"),
+            ClusterFiles(checkout),
+            ClusterConfig(remote="x", branch="main", projects=[], local_project="p"),
             source_paths=False,
         )
     )
@@ -826,7 +826,7 @@ def test_wrapper_empty_everything_is_an_empty_plan(tmp_path: Path) -> None:
 def test_wrapper_pending_row_plus_backfill(tmp_path: Path) -> None:
     """A pending row and a second missing memory both reach the plan;
     the row is acked, the backfill is not a row."""
-    checkout = tmp_path / "palace"
+    checkout = tmp_path / "cluster"
     checkout.mkdir()
     a = _memory("wrapper a", project="p1", topic_id="t-p1")
     b = _memory("wrapper b", project="p1", topic_id="t-p1")
@@ -837,8 +837,8 @@ def test_wrapper_pending_row_plus_backfill(tmp_path: Path) -> None:
         build_push_plan(
             store,
             outbox,
-            PalaceFiles(checkout),
-            PalaceConfig(
+            ClusterFiles(checkout),
+            ClusterConfig(
                 remote="x", branch="main", projects=["p1"], local_project="local"
             ),
             source_paths=False,
@@ -852,7 +852,7 @@ def test_wrapper_pending_row_plus_backfill(tmp_path: Path) -> None:
 def test_wrapper_row_for_local_project_never_reaches_the_plan(tmp_path: Path) -> None:
     """The outbox query is scoped to the push set, so a local_project
     row is not returned — and its memory is never exported."""
-    checkout = tmp_path / "palace"
+    checkout = tmp_path / "cluster"
     checkout.mkdir()
     local = _memory("wrapper local", project="local", topic_id="t-local")
     store = _store_with([local])
@@ -862,8 +862,8 @@ def test_wrapper_row_for_local_project_never_reaches_the_plan(tmp_path: Path) ->
         build_push_plan(
             store,
             outbox,
-            PalaceFiles(checkout),
-            PalaceConfig(
+            ClusterFiles(checkout),
+            ClusterConfig(
                 remote="x", branch="main", projects=["p1"], local_project="local"
             ),
             source_paths=False,
@@ -876,7 +876,7 @@ def test_wrapper_row_for_local_project_never_reaches_the_plan(tmp_path: Path) ->
 
 def test_wrapper_stray_row_for_an_unknown_memory(tmp_path: Path) -> None:
     """A row for a memory no store knows comes back as a stray."""
-    checkout = tmp_path / "palace"
+    checkout = tmp_path / "cluster"
     checkout.mkdir()
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     ghost = _hash("wrapper ghost")
@@ -885,8 +885,8 @@ def test_wrapper_stray_row_for_an_unknown_memory(tmp_path: Path) -> None:
         build_push_plan(
             RelationalStore(":memory:"),
             outbox,
-            PalaceFiles(checkout),
-            PalaceConfig(
+            ClusterFiles(checkout),
+            ClusterConfig(
                 remote="x", branch="main", projects=["p1"], local_project="local"
             ),
             source_paths=False,
@@ -944,7 +944,7 @@ def _commit_and_push(seed: Path, file_name: str) -> str:
 
 
 class _FakeTransport:
-    """Scripted PalaceTransport — ``push()`` pops the next result.
+    """Scripted ClusterTransport — ``push()`` pops the next result.
 
     An empty result list makes any push call an error, so a test that
     expects *no* push proves it by the transport never being asked.
@@ -970,8 +970,8 @@ class _FakeTransport:
         return self._results.pop(0)
 
 
-def _palace_cfg(remote: str) -> PalaceConfig:
-    return PalaceConfig(
+def _cluster_cfg(remote: str) -> ClusterConfig:
+    return ClusterConfig(
         remote=remote, branch="main", projects=["p1"], local_project="local"
     )
 
@@ -981,15 +981,15 @@ def _run_cycle(
     outbox: SQLiteOutbox,
     checkout: Path,
     transport: object,
-    palace: PalaceConfig,
+    cluster: ClusterConfig,
 ) -> object:
     return asyncio.run(
         run_push(
             store,
             outbox,
-            PalaceFiles(checkout),
+            ClusterFiles(checkout),
             transport,
-            palace,
+            cluster,
             checkout=checkout,
             source_paths=False,
             now="2026-12-18T00:00:00+00:00",
@@ -1016,10 +1016,10 @@ def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
     save(checkout, SyncState(exported_projects=("legacy",)))  # union source
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.noop is False
     assert report.pushed is True
@@ -1033,7 +1033,7 @@ def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
     assert report.head == head
     # The fixed commit-message form — a count only, never content.
     assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
-        "palace: push 2 memories"
+        "cluster: push 2 memories"
     )
     # Both memory files are on the remote — plus the bootstrap root
     # files the first push committed (audit gap 3).
@@ -1048,7 +1048,7 @@ def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
             memory_id=m.memory_id,
         )
         for m in (a, b)
-    } | {"palace.json", ".gitattributes"}
+    } | {"cluster.json", ".gitattributes"}
     # Rows acknowledged; state recorded.
     assert asyncio.run(outbox.pending_count()) == 0
     state = load(checkout)
@@ -1070,7 +1070,7 @@ def test_empty_plan_makes_no_commit_and_no_push(tmp_path: Path) -> None:
         SQLiteOutbox(tmp_path / "outbox.db"),
         checkout,
         transport,
-        _palace_cfg("unused"),
+        _cluster_cfg("unused"),
     )
     assert report.noop is True
     assert transport.push_calls == 0
@@ -1079,7 +1079,7 @@ def test_empty_plan_makes_no_commit_and_no_push(tmp_path: Path) -> None:
 
 def test_stray_only_acks_without_commit_or_push(tmp_path: Path) -> None:
     """A stray row is dropped and acknowledged at once — it writes
-    nothing to the palace, so there is no commit and no push."""
+    nothing to the cluster, so there is no commit and no push."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     transport = _FakeTransport([])
@@ -1088,7 +1088,7 @@ def test_stray_only_acks_without_commit_or_push(tmp_path: Path) -> None:
     asyncio.run(outbox.record(ghost, "p1", "upsert"))
 
     report = _run_cycle(
-        RelationalStore(":memory:"), outbox, checkout, transport, _palace_cfg("x")
+        RelationalStore(":memory:"), outbox, checkout, transport, _cluster_cfg("x")
     )
 
     assert report.noop is False
@@ -1102,35 +1102,35 @@ def test_stray_only_acks_without_commit_or_push(tmp_path: Path) -> None:
 
 @_NEEDS_GIT
 def test_first_push_bootstraps_the_root_files(tmp_path: Path) -> None:
-    """A first push into an empty palace leaves the manifest and the
+    """A first push into an empty cluster leaves the manifest and the
     gitattributes behind (outcome audit gap 3): the remote holds
-    ``palace.json`` and ``.gitattributes`` alongside the memory file,
+    ``cluster.json`` and ``.gitattributes`` alongside the memory file,
     the manifest carries the codec's bytes, and a fresh clone of the
     remote sees both in its working tree — the first sync of a real
-    palace now produces the §3.2 root files instead of a bare tree."""
+    cluster now produces the §3.2 root files instead of a bare tree."""
     remote = _init_bare_remote(tmp_path)
     checkout = _clone_checkout(tmp_path, remote, "checkout")
     a = _memory("bootstrap a", project="p1", topic_id="t-p1")
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.pushed is True
     assert report.committed is True
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
-    assert "palace.json" in remote_files.splitlines()
+    assert "cluster.json" in remote_files.splitlines()
     assert ".gitattributes" in remote_files.splitlines()
     # The manifest on the remote is the codec's bytes (whitespace aside
     # — the git plumbing strips the capture).
-    assert _git("-C", str(remote), "show", "main:palace.json") == (
+    assert _git("-C", str(remote), "show", "main:cluster.json") == (
         codec.encode_manifest().decode("utf-8").strip()
     )
     fresh = _clone_checkout(tmp_path, remote, "fresh")
-    assert (fresh / "palace.json").is_file()
+    assert (fresh / "cluster.json").is_file()
     assert (fresh / ".gitattributes").is_file()
     store.close()
 
@@ -1147,38 +1147,38 @@ def test_second_push_bootstraps_idempotently_without_churn(tmp_path: Path) -> No
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    first = _run_cycle(store, outbox, checkout, transport, palace)
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
     head_before = _git("-C", str(remote), "rev-parse", "main")
-    manifest_mtime = (checkout / "palace.json").stat().st_mtime_ns
+    manifest_mtime = (checkout / "cluster.json").stat().st_mtime_ns
     gitattr_mtime = (checkout / ".gitattributes").stat().st_mtime_ns
 
     # Nothing pending and p1 fully exported: the plan is empty.
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
     assert second.noop is True
     assert second.pushed is False
     assert _git("-C", str(remote), "rev-parse", "main") == head_before
-    assert (checkout / "palace.json").stat().st_mtime_ns == manifest_mtime
+    assert (checkout / "cluster.json").stat().st_mtime_ns == manifest_mtime
     assert (checkout / ".gitattributes").stat().st_mtime_ns == gitattr_mtime
     store.close()
 
 
 @_NEEDS_GIT
-def test_pull_tolerates_a_manifest_less_palace(tmp_path: Path) -> None:
+def test_pull_tolerates_a_manifest_less_cluster(tmp_path: Path) -> None:
     """The landed pull behaviour, documented (outcome audit gap 3):
-    pull never reads ``palace.json`` — a palace without the manifest
+    pull never reads ``cluster.json`` — a cluster without the manifest
     pulls fine, because the import is header-recognised memory files
     over changed paths and the manifest validation lives in
-    ``PalaceFiles.bootstrap`` (the push side, which now calls it).  A
+    ``ClusterFiles.bootstrap`` (the push side, which now calls it).  A
     real first sync therefore gets its manifest from the push-side
     bootstrap; this test pins that its absence never breaks a pull."""
     remote = _init_bare_remote(tmp_path)
     seed = _clone_checkout(tmp_path, remote, "seed")
     # A valid memory file on the remote — and deliberately no
-    # palace.json/.gitattributes (the seed never ran a push).
+    # cluster.json/.gitattributes (the seed never ran a push).
     content = "manifest-less memory"
     record = {
         "type": "memory",
@@ -1206,9 +1206,9 @@ def test_pull_tolerates_a_manifest_less_palace(tmp_path: Path) -> None:
     _git("-C", str(seed), "commit", "-m", "seed the memory")
     _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
-    assert "palace.json" not in remote_files.splitlines()
+    assert "cluster.json" not in remote_files.splitlines()
 
-    palace = _palace_cfg(str(remote))
+    cluster = _cluster_cfg(str(remote))
     fresh = _clone_checkout(tmp_path, remote, "fresh")
     store = RelationalStore(str(tmp_path / "fresh.db"))
     outbox = SQLiteOutbox(tmp_path / "fresh-outbox.db")
@@ -1216,9 +1216,9 @@ def test_pull_tolerates_a_manifest_less_palace(tmp_path: Path) -> None:
         run_pull(
             store,
             outbox,
-            GitPalaceTransport(palace, fresh),
-            palace,
-            palace_name="palace",
+            GitClusterTransport(cluster, fresh),
+            cluster,
+            cluster_name="cluster",
             checkout=fresh,
             provider=FakeEmbedder(dim=8),
             vector_index=_RecordingIndex(),
@@ -1233,7 +1233,7 @@ def test_pull_tolerates_a_manifest_less_palace(tmp_path: Path) -> None:
 @_NEEDS_GIT
 def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> None:
     """A foreign untracked file in the checkout is never swept into the
-    palace commit — staging is scoped to the plan's wing roots, so the
+    cluster commit — staging is scoped to the plan's wing roots, so the
     file stays untracked and absent from the remote after a successful
     push.  A later run whose plan is fully skipped (the tree dirty only
     from the foreign file) makes no commit either."""
@@ -1244,10 +1244,10 @@ def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> 
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    first = _run_cycle(store, outbox, checkout, transport, palace)
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
     assert first.committed is True
     # The foreign file is still untracked; the memory landed, the notes
@@ -1272,7 +1272,7 @@ def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> 
     # skipped — the tree is dirty only from the foreign file, so this
     # run commits nothing and pushes nothing new.
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
     assert second.pushed is True
     assert second.committed is False
     assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
@@ -1280,7 +1280,7 @@ def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> 
 
 @_NEEDS_GIT
 def test_judgment_files_are_staged_committed_and_pushed(tmp_path: Path) -> None:
-    """The judge pass's judgment files ride the palace commit
+    """The judge pass's judgment files ride the cluster commit
     (outcome-audit gap 2): ``judgments/`` joins the staging roots when
     the checkout holds files, the files land on the remote, and the
     commit-message count stays the memory-only form — judgments are not
@@ -1295,10 +1295,10 @@ def test_judgment_files_are_staged_committed_and_pushed(tmp_path: Path) -> None:
     # The judge pass wrote the judgment before the push (cycle order:
     # pull → judge → push) — untracked in the checkout at push time.
     assert write_judgment(checkout, a.memory_id, b.memory_id, "same", 0.9) is True
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.pushed is True
     assert report.committed is True
@@ -1306,7 +1306,7 @@ def test_judgment_files_are_staged_committed_and_pushed(tmp_path: Path) -> None:
     # The fixed count-only message form — 2 memories; the judgment is
     # NOT counted (judgments are not plan changes).
     assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
-        "palace: push 2 memories"
+        "cluster: push 2 memories"
     )
     judgment_rel = judgment_path(a.memory_id)
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
@@ -1317,7 +1317,7 @@ def test_judgment_files_are_staged_committed_and_pushed(tmp_path: Path) -> None:
         a.memory_id, b.memory_id, "same", 0.9
     )
     # scan() still ignores judgment files (it walks *.md only).
-    index = PalaceFiles(checkout).scan()
+    index = ClusterFiles(checkout).scan()
     assert judgment_rel not in index.by_id.values()
     assert judgment_rel not in index.skipped
 
@@ -1335,10 +1335,10 @@ def test_empty_judgments_dir_never_joins_the_staging_roots(tmp_path: Path) -> No
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.pushed is True
     assert report.committed is True
@@ -1372,10 +1372,10 @@ def test_crash_between_commit_and_ack_replays_as_noop(tmp_path: Path) -> None:
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    first = _run_cycle(store, outbox, checkout, transport, palace)
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
     assert first.committed is True
     head = _git("-C", str(checkout), "rev-parse", "HEAD")
@@ -1383,7 +1383,7 @@ def test_crash_between_commit_and_ack_replays_as_noop(tmp_path: Path) -> None:
 
     # The crash: the push landed, the acknowledge did not.
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert second.pushed is True
     assert second.committed is False
@@ -1414,7 +1414,7 @@ def test_replay_after_rejection_succeeds_fake_transport(tmp_path: Path) -> None:
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
     transport = _FakeTransport([False, True])
 
-    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+    report = _run_cycle(store, outbox, checkout, transport, _cluster_cfg(str(remote)))
 
     assert report.pushed is True
     assert report.retries == 1
@@ -1454,10 +1454,10 @@ def test_real_rejection_replays_same_plan_and_succeeds(tmp_path: Path) -> None:
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.pushed is True
     assert report.retries == 1
@@ -1491,7 +1491,7 @@ def test_replay_stops_after_two_retries_and_reports(tmp_path: Path) -> None:
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
     transport = _FakeTransport([False, False, False, False])
 
-    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+    report = _run_cycle(store, outbox, checkout, transport, _cluster_cfg(str(remote)))
 
     assert report.pushed is False
     assert report.retries == 2
@@ -1519,10 +1519,10 @@ def test_delete_cycle_removes_file_pushes_tombstone_and_acks(
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    first = _run_cycle(store, outbox, checkout, transport, palace)
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
     assert first.committed is True
 
@@ -1530,7 +1530,7 @@ def test_delete_cycle_removes_file_pushes_tombstone_and_acks(
     # the deletion — the file out, the tombstone in.
     asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
     deleted_at = asyncio.run(outbox.pending(["p1"]))[0].updated_at
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert second.pushed is True
     assert second.committed is True
@@ -1556,7 +1556,7 @@ def test_delete_cycle_removes_file_pushes_tombstone_and_acks(
     assert a.content.encode("utf-8") not in tombstone_bytes
     # The commit counts the tombstone entry: REMOVE + tombstone = 2.
     assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
-        "palace: push 2 memories"
+        "cluster: push 2 memories"
     )
     assert asyncio.run(outbox.pending_count()) == 0
 
@@ -1572,10 +1572,10 @@ def test_never_synced_delete_pushes_a_harmless_tombstone(tmp_path: Path) -> None
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     gone = _hash("never synced")
     asyncio.run(outbox.record(gone, "p1", "delete"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.pushed is True
     assert report.committed is True
@@ -1585,7 +1585,7 @@ def test_never_synced_delete_pushes_a_harmless_tombstone(tmp_path: Path) -> None
     # The bootstrap root files ride the first commit (audit gap 3).
     assert remote_files.splitlines() == [
         ".gitattributes",
-        "palace.json",
+        "cluster.json",
         f"tombstones/{gone}.json",
     ]
     assert asyncio.run(outbox.pending_count()) == 0
@@ -1602,7 +1602,7 @@ def test_resurrected_memory_rewrites_the_file_and_clears_the_tombstone(
     remote = _init_bare_remote(tmp_path)
     checkout = _clone_checkout(tmp_path, remote, "checkout")
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
-    palace = _palace_cfg(str(remote))
+    cluster = _cluster_cfg(str(remote))
 
     # The first forget: a stale delete row tombstones the memory.
     old = replace(
@@ -1612,7 +1612,7 @@ def test_resurrected_memory_rewrites_the_file_and_clears_the_tombstone(
     store1 = _store_with([old])
     asyncio.run(outbox.record(old.memory_id, "p1", "delete"))
     first = _run_cycle(
-        store1, outbox, checkout, GitPalaceTransport(palace, checkout), palace
+        store1, outbox, checkout, GitClusterTransport(cluster, checkout), cluster
     )
     assert first.pushed is True
     assert (checkout / "tombstones" / f"{old.memory_id}.json").is_file()
@@ -1622,7 +1622,7 @@ def test_resurrected_memory_rewrites_the_file_and_clears_the_tombstone(
     store2 = _store_with([fresh])
     asyncio.run(outbox.record(fresh.memory_id, "p1", "delete"))
     second = _run_cycle(
-        store2, outbox, checkout, GitPalaceTransport(palace, checkout), palace
+        store2, outbox, checkout, GitClusterTransport(cluster, checkout), cluster
     )
 
     assert second.pushed is True
@@ -1661,7 +1661,7 @@ def test_replay_after_reset_rewrites_the_tombstone(tmp_path: Path) -> None:
     asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
     transport = _FakeTransport([False, True])
 
-    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg(str(remote)))
+    report = _run_cycle(store, outbox, checkout, transport, _cluster_cfg(str(remote)))
 
     assert report.pushed is True
     assert report.retries == 1
@@ -1689,15 +1689,15 @@ def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None
     remote = _init_bare_remote(tmp_path)
     seed = _clone_checkout(tmp_path, remote, "seed")
     checkout = _clone_checkout(tmp_path, remote, "checkout")
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
     a = _memory("rebuild replay a", project="p1", topic_id="t-p1")
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
 
-    first = _run_cycle(store, outbox, checkout, transport, palace)
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
     stale_path = layout.memory_path(
         project=a.project,
@@ -1711,7 +1711,7 @@ def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None
     assert stale_path in remote_files.splitlines()
 
     # The remote relocates the file while our checkout sits at the
-    # old tip — a rename inside the same wing (the palace namespace
+    # old tip — a rename inside the same wing (the cluster namespace
     # jail fixes the path shape, so the move stays in-directory).
     _git("-C", str(seed), "pull", "-q", "origin", "main")
     new_path = stale_path.rsplit("/", 1)[0] + "/relocated.md"
@@ -1722,7 +1722,7 @@ def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None
     # A fresh upsert row keeps the next push non-empty; the push is
     # rejected (the remote moved) and the replay rebuilds.
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert second.pushed is True
     assert second.retries == 1
@@ -1730,9 +1730,9 @@ def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None
     # The file lands at its relocated path only — the stale plan's
     # path would have planted a second copy of the same memory id.
     # The bootstrap root files are on the remote from the first push.
-    assert remote_files.splitlines() == [".gitattributes", new_path, "palace.json"]
+    assert remote_files.splitlines() == [".gitattributes", "cluster.json", new_path]
     head_files = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
-    assert head_files.splitlines() == [".gitattributes", new_path, "palace.json"]
+    assert head_files.splitlines() == [".gitattributes", "cluster.json", new_path]
     assert asyncio.run(outbox.pending_count()) == 0
 
 
@@ -1743,25 +1743,25 @@ def test_a_second_delete_of_a_tombstoned_memory_is_not_rechurned(
     """The tombstone echo (review fix): a delete row recorded after
     the remote already holds the tombstone keeps the remote's
     ``deleted_at`` — the tombstone bytes stay identical, the apply
-    skips the write, no new commit churns the palace, and the row is
+    skips the write, no new commit churns the cluster, and the row is
     acknowledged."""
     remote = _init_bare_remote(tmp_path)
     checkout = _clone_checkout(tmp_path, remote, "checkout")
     a = _memory("echo a", project="p1", topic_id="t-p1")
     store = _store_with([a])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
     asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
-    first = _run_cycle(store, outbox, checkout, transport, palace)
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
 
     # The forget: the tombstone lands on the remote under its first
     # delete time.
     asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
     deleted_at = asyncio.run(outbox.pending(["p1"]))[0].updated_at
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
     assert second.pushed is True
     tombstone_file = checkout / "tombstones" / f"{a.memory_id}.json"
     original = tombstone_file.read_bytes()
@@ -1770,7 +1770,7 @@ def test_a_second_delete_of_a_tombstoned_memory_is_not_rechurned(
     # A second delete row — a pull-side forget echoes a newer row
     # timestamp; the remote tombstone must not be rewritten under it.
     asyncio.run(outbox.record(a.memory_id, "p1", "delete"))
-    third = _run_cycle(store, outbox, checkout, transport, palace)
+    third = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert third.pushed is True
     assert third.committed is False  # byte-identical: nothing to commit
@@ -1809,7 +1809,7 @@ def test_forget_then_push_removes_the_file_despite_the_store_losing_it(
     tmp_path: Path,
 ) -> None:
     """The real forget flow: ``store.forget`` deletes the store row and
-    records the delete row through the wired outbox — the palace still
+    records the delete row through the wired outbox — the cluster still
     indexes the file, so the next cycle plans the REMOVE regardless of
     the store no longer knowing the memory, and pushes the tombstone;
     the remote ends up holding the tombstone only."""
@@ -1820,10 +1820,10 @@ def test_forget_then_push_removes_the_file_despite_the_store_losing_it(
     asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
     mem = _memory("forget me", project="p1", topic_id="t-p1")
     asyncio.run(store.append(mem))  # records the upsert row
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    first = _run_cycle(store, outbox, checkout, transport, palace)
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
     assert first.written == 1
 
@@ -1834,7 +1834,7 @@ def test_forget_then_push_removes_the_file_despite_the_store_losing_it(
     pending = asyncio.run(outbox.pending(["p1"]))
     assert [(r.memory_id, r.op) for r in pending] == [(mem.memory_id, "delete")]
 
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
     assert second.pushed is True
     assert second.removed == 1
     assert second.tombstones_written == 1
@@ -1851,7 +1851,7 @@ def test_forget_then_push_removes_the_file_despite_the_store_losing_it(
     assert f"tombstones/{mem.memory_id}.json" in remote_files.splitlines()
     # REMOVE + tombstone — the count-only commit form.
     assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
-        "palace: push 2 memories"
+        "cluster: push 2 memories"
     )
     assert asyncio.run(outbox.pending_count()) == 0
     store.close()
@@ -1874,15 +1874,15 @@ def test_forget_then_resave_then_push_repropagates_and_clears_the_tombstone(
     asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
     mem = _memory("resave me", project="p1", topic_id="t-p1")
     asyncio.run(store.append(mem))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
     # Push 1: the file lands.
-    assert _run_cycle(store, outbox, checkout, transport, palace).pushed is True
+    assert _run_cycle(store, outbox, checkout, transport, cluster).pushed is True
 
     # Forget + push 2: file out, tombstone in (checkout and remote).
     asyncio.run(store.forget(mem.memory_id))
-    second = _run_cycle(store, outbox, checkout, transport, palace)
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
     assert second.removed == 1
     assert second.tombstones_written == 1
     tombstone_rel = f"tombstones/{mem.memory_id}.json"
@@ -1900,7 +1900,7 @@ def test_forget_then_resave_then_push_repropagates_and_clears_the_tombstone(
 
     # Push 3: the file is back and the tombstone is gone — from the
     # checkout and from the remote.
-    third = _run_cycle(store, outbox, checkout, transport, palace)
+    third = _run_cycle(store, outbox, checkout, transport, cluster)
     assert third.pushed is True
     assert third.written == 1
     assert third.tombstones_removed == 1
@@ -1927,9 +1927,9 @@ def test_forget_then_resave_then_push_repropagates_and_clears_the_tombstone(
         run_pull(
             fresh_store,
             fresh_outbox,
-            GitPalaceTransport(palace, fresh),
-            palace,
-            palace_name="palace",
+            GitClusterTransport(cluster, fresh),
+            cluster,
+            cluster_name="cluster",
             checkout=fresh,
             provider=FakeEmbedder(dim=8),
             vector_index=_RecordingIndex(),
@@ -2053,9 +2053,9 @@ def test_tombstoned_upsert_never_resurrects_across_rejection(
     _git("-C", str(seed), "commit", "-m", "tombstone")
     _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
 
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     # One rejection, one replay — the rebuild saw the tombstone and
     # dropped the upsert instead of resurrecting the memory.
@@ -2085,7 +2085,7 @@ def test_tombstoned_upsert_never_resurrects_across_rejection(
     # The next cycle converges: the delete intent propagates with the
     # tombstone aligned to the remote's (skipped, byte-identical) and
     # acks — no churn, no rewrite.
-    again = _run_cycle(store, outbox, checkout, transport, palace)
+    again = _run_cycle(store, outbox, checkout, transport, cluster)
     assert again.pushed is True
     assert again.tombstones_written == 0
     assert again.tombstones_skipped == 1
@@ -2125,10 +2125,10 @@ def test_first_sync_against_a_tombstoned_remote_never_resurrects(
     store = _file_store(tmp_path / "mem.db", outbox)
     asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
     asyncio.run(store.append(victim))  # records the pending upsert row
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     # The drop leaves an empty plan: nothing to push — but the stale
     # local copy is forgotten, not resurrected.
@@ -2154,7 +2154,7 @@ def test_first_sync_against_a_tombstoned_remote_never_resurrects(
 
     # Convergence (as in the race probe): the aligned tombstone is
     # skipped, the delete row acks, the remote timestamp is untouched.
-    again = _run_cycle(store, outbox, checkout, transport, palace)
+    again = _run_cycle(store, outbox, checkout, transport, cluster)
     assert again.pushed is True
     assert again.tombstones_written == 0
     assert again.tombstones_skipped == 1
@@ -2189,10 +2189,10 @@ def test_genuine_resave_postdating_the_tombstone_still_resurrects(
     store = _store_with([resaved])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(resaved.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.pushed is True
     assert report.forgotten_ids == ()
@@ -2327,7 +2327,7 @@ def test_secret_in_source_uri_held_only_when_shared_verbatim() -> None:
 
 
 def test_secret_in_topic_id_is_held_via_the_record_scan() -> None:
-    """The record travels to the palace whole — a secret carried in a
+    """The record travels to the cluster whole — a secret carried in a
     field beyond content (here ``topic_id``, which also names the
     drawer path) is held too, not just the content (review fix)."""
     sneaky = _memory("a clean memory", topic_id="api_key=abcdefghijklmnopqrst")
@@ -2369,7 +2369,7 @@ def test_resurrected_secret_memory_is_held_too() -> None:
 
 
 def test_held_only_plan_is_a_noop_that_reports_the_hold(tmp_path: Path) -> None:
-    """A plan whose only work is a hold is a noop for the palace (no
+    """A plan whose only work is a hold is a noop for the cluster (no
     commit, no push) — but the hold is reported by id, not silent
     (scout Gotcha 6)."""
     checkout = tmp_path / "checkout"
@@ -2380,7 +2380,7 @@ def test_held_only_plan_is_a_noop_that_reports_the_hold(tmp_path: Path) -> None:
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
 
-    report = _run_cycle(store, outbox, checkout, transport, _palace_cfg("unused"))
+    report = _run_cycle(store, outbox, checkout, transport, _cluster_cfg("unused"))
 
     assert report.noop is True
     assert report.held_ids == (secret.memory_id,)
@@ -2394,7 +2394,7 @@ def test_held_memory_content_never_reaches_the_logs(
 ) -> None:
     """The hold is logged by id only — the secret's text never appears
     in any log record, even at DEBUG (design.md §13.6; AGENT.md:
-    palace content is never logged)."""
+    cluster content is never logged)."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     transport = _FakeTransport([])
@@ -2404,7 +2404,7 @@ def test_held_memory_content_never_reaches_the_logs(
     asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
 
     with caplog.at_level(logging.DEBUG):
-        report = _run_cycle(store, outbox, checkout, transport, _palace_cfg("unused"))
+        report = _run_cycle(store, outbox, checkout, transport, _cluster_cfg("unused"))
 
     assert report.held_ids == (secret.memory_id,)
     assert caplog.records  # the hold is actually logged
@@ -2429,10 +2429,10 @@ def test_held_memory_never_reaches_the_remote_and_is_reported_by_id(
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(clean.memory_id, "p1", "upsert"))
     asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
-    report = _run_cycle(store, outbox, checkout, transport, palace)
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
 
     assert report.pushed is True
     assert report.held_ids == (secret.memory_id,)
@@ -2450,7 +2450,7 @@ def test_held_memory_never_reaches_the_remote_and_is_reported_by_id(
             text=clean.content,
             memory_id=clean.memory_id,
         ),
-        "palace.json",
+        "cluster.json",
         ".gitattributes",
     }
     # The secret's content is nowhere in the checkout's working tree.
@@ -2474,16 +2474,16 @@ def test_override_cycle_pushes_the_held_memory(tmp_path: Path) -> None:
     store = _store_with([secret])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
     asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
-    palace = _palace_cfg(str(remote))
-    transport = GitPalaceTransport(palace, checkout)
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
 
     report = asyncio.run(
         run_push(
             store,
             outbox,
-            PalaceFiles(checkout),
+            ClusterFiles(checkout),
             transport,
-            palace,
+            cluster,
             checkout=checkout,
             source_paths=False,
             allow_holdbacks=True,
@@ -2505,7 +2505,7 @@ def test_override_cycle_pushes_the_held_memory(tmp_path: Path) -> None:
             text=secret.content,
             memory_id=secret.memory_id,
         ),
-        "palace.json",
+        "cluster.json",
         ".gitattributes",
     }
     assert asyncio.run(outbox.pending_count()) == 0

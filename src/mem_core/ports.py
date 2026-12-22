@@ -627,7 +627,7 @@ class Exchange(Protocol):
 
 @runtime_checkable
 class Outbox(Protocol):
-    """Local change-record interface for sync (palaces plan §3.1).
+    """Local change-record interface for sync (clusters plan §3.1).
 
     Every store write site records a memory's pending state here before
     it changes the memory; the sync engine drains rows only after a push
@@ -691,7 +691,7 @@ class Outbox(Protocol):
     async def acknowledge(self, ids: list[str]) -> int:
         """Drop rows whose push succeeded.
 
-        Call only after the palace push succeeds (at-least-once); a row
+        Call only after the cluster push succeeds (at-least-once); a row
         dropped here that was never pushed is lost.
 
         Args:
@@ -705,15 +705,15 @@ class Outbox(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# 12. PalaceTransport
+# 12. ClusterTransport
 # ---------------------------------------------------------------------------
 
 
 @runtime_checkable
-class PalaceTransport(Protocol):
-    """Git transport for one palace remote (palaces plan §3.6).
+class ClusterTransport(Protocol):
+    """Git transport for one cluster remote (clusters plan §3.6).
 
-    The transport moves a palace checkout between the local machine and
+    The transport moves a cluster checkout between the local machine and
     its remote git repository: ``open`` clones when the checkout is
     absent, ``fetch_fast_forward`` updates it by fast-forward when it is
     present, ``changed_paths`` reports what moved since a synced commit
@@ -729,9 +729,9 @@ class PalaceTransport(Protocol):
 
     Methods:
         open: Clone the remote when the checkout is absent.
-        fetch_fast_forward: Fetch the palace branch and fast-forward.
+        fetch_fast_forward: Fetch the cluster branch and fast-forward.
         changed_paths: Status and path of every change since a commit.
-        push: Push the checkout's HEAD onto the palace branch.
+        push: Push the checkout's HEAD onto the cluster branch.
     """
 
     async def open(self) -> None:
@@ -747,7 +747,7 @@ class PalaceTransport(Protocol):
         ...
 
     async def fetch_fast_forward(self) -> None:
-        """Fetch the palace branch and fast-forward the checkout onto it.
+        """Fetch the cluster branch and fast-forward the checkout onto it.
 
         A diverged checkout is a failure, not a merge: the transport
         never resolves conflicts — the sync cycle's conflict rule (plan
@@ -776,7 +776,7 @@ class PalaceTransport(Protocol):
         ...
 
     async def push(self) -> bool:
-        """Push the checkout's HEAD onto the palace branch.
+        """Push the checkout's HEAD onto the cluster branch.
 
         Returns:
             ``True`` when the remote accepted the push (including
@@ -800,7 +800,7 @@ class JudgeCandidate:
 
     Candidates come from the caller's bounded selection — the top
     ``max_candidates`` local neighbours above a cosine floor, within
-    the palace's scope (plan §3.7) — never from the judge itself.
+    the cluster's scope (plan §3.7) — never from the judge itself.
 
     Attributes:
         memory_id: Id of the candidate memory.
@@ -877,7 +877,7 @@ class DuplicateJudge(Protocol):
                 inside explicit delimiters (invariant 7).
             candidates: Bounded neighbours — the caller caps the count
                 (``max_candidates``) and the cosine floor, within the
-                palace's scope.  May be empty: no candidates, no
+                cluster's scope.  May be empty: no candidates, no
                 verdicts.
 
         Returns:

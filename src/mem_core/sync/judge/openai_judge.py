@@ -267,7 +267,7 @@ class OpenAIJudge:
 
         Only the request *shape* is logged (model, candidate count,
         status) — memory or candidate content is never logged
-        (palace content never logged, plan §6).
+        (cluster content never logged, plan §6).
 
         Args:
             memory_id: Id of the memory being judged.

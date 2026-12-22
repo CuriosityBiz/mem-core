@@ -108,7 +108,7 @@ The repository rename and protocol extraction are tracked in
 
 ```
 mem-core/
-src/mem_core/   storer, recall, fusion, storage, sync (palaces), wiring (no UI/transport deps)
+src/mem_core/   storer, recall, fusion, storage, sync (clusters), wiring (no UI/transport deps)
 src/mem_cli/    mem-core ingest | recall | status | export | sync  (used by hooks)
 app/              Tauri desktop app (topic & strand browser, retrieval inspector)
 ui/               frontend for the Tauri app
@@ -121,7 +121,7 @@ eval/             evaluation harness (imports mem_core directly)
 - **`app/` + `ui/`** — the Tauri shell and its frontend for the inspector (Phase 3).
 - **`eval/`** — Phase 0 harness (landed); the evaluation machinery that decided the design.
 
-**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands — and, under the shipped all-sqlite default, the stored vectors too (the vec0 `memories_vec` table is the store of record; plan 2026-12-21 §3.2). `vector_index.store: lance` instead stores the vectors in a Lance table (single-copy embeddings, plan 2026-12-19 §10) and the vec0 table becomes a derived mirror; a store switch is copy-first in BOTH directions — rows not yet known to the target store are published from the source on switch (the vec0 mirror feeds the Lance table on the Lance-engine cells; the Lance table feeds vec0 when switching back to the all-sqlite store), so a switch never deletes a vector in either direction; re-embed only for dim changes, no model call (plan 2026-12-21 §3.4). Retrieval engines default to sqlite-vec + FTS5 (plan §11); LanceDB native kNN + full-text BM25 is the opt-in engine (plan §5 L5). The `lancedb` extra is required only on the `store: lance` / Lance-engine paths — the all-sqlite default needs none. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file. Vectors do not travel in the envelope: a `with_vectors=True` export refuses with a typed `ExchangeError` (a fresh install re-embeds). Cross-machine sharing runs through **palaces** ([docs/design.md](docs/design.md) §13): a shared git repo of one Markdown file per memory — `mem-core sync <palace>` pulls, embeds and pushes with counts-only reports, and no LLM anywhere in the path.
+**Storage:** one SQLite file (WAL mode) holds the canonical memories, topics, and strands — and, under the shipped all-sqlite default, the stored vectors too (the vec0 `memories_vec` table is the store of record; plan 2026-12-21 §3.2). `vector_index.store: lance` instead stores the vectors in a Lance table (single-copy embeddings, plan 2026-12-19 §10) and the vec0 table becomes a derived mirror; a store switch is copy-first in BOTH directions — rows not yet known to the target store are published from the source on switch (the vec0 mirror feeds the Lance table on the Lance-engine cells; the Lance table feeds vec0 when switching back to the all-sqlite store), so a switch never deletes a vector in either direction; re-embed only for dim changes, no model call (plan 2026-12-21 §3.4). Retrieval engines default to sqlite-vec + FTS5 (plan §11); LanceDB native kNN + full-text BM25 is the opt-in engine (plan §5 L5). The `lancedb` extra is required only on the `store: lance` / Lance-engine paths — the all-sqlite default needs none. Export/sync runs through the `Exchange` port — canonical NDJSON envelopes to file, git, or S3 — never a live database file. Vectors do not travel in the envelope: a `with_vectors=True` export refuses with a typed `ExchangeError` (a fresh install re-embeds). Cross-machine sharing runs through **clusters** ([docs/design.md](docs/design.md) §13): a shared git repo of one Markdown file per memory — `mem-core sync <cluster>` pulls, embeds and pushes with counts-only reports, and no LLM anywhere in the path.
 
 **Swappable parts:** every engine — embeddings, vector index, full-text search, topic classifiers, document miners, transports — sits behind a port in `mem-core`, so the system can grow from a local library to a server profile without changing core logic. The catalogue of defaults, alternatives and the growth ladder is in [docs/stack.md](docs/stack.md).
 
@@ -139,16 +139,16 @@ mem-core recall "why did we change session auth?"
 mem-core topics             # topic taxonomy browser
 mem-core status             # store stats
 mem-core export --to git     # memories to a git remote / S3 / file
-mem-core sync team-otter           # one palace cycle: pull, judge (off), push — counts only
+mem-core sync team-otter           # one cluster cycle: pull, judge (off), push — counts only
 mem-core sync team-otter --dry-run # print the push plan, write nothing
-mem-core sync-status team-otter    # the palace checkout's sync state
+mem-core sync-status team-otter    # the cluster checkout's sync state
 ```
 
 MCP tools `loci_status`, `loci_recall`, `loci_save`, `loci_fetch` (live) are served by the `loci` package over the same core; see that repo. Planned: `loci_topics`, `loci_export`.
 
 ### Scheduled sync
 
-mem-core installs no scheduler of its own — any scheduler can run one cycle of `mem-core sync <palace>`. A crontab entry:
+mem-core installs no scheduler of its own — any scheduler can run one cycle of `mem-core sync <cluster>`. A crontab entry:
 
 ```cron
 # every 15 minutes; use the full path to mem-core — cron's PATH is minimal

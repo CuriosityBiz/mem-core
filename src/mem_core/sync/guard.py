@@ -4,7 +4,7 @@ A memory that leaves the machine cannot be recalled from a shared repo
 (plan §7.5), which is why the guard was kept: it is the plan's last
 line against a secret reaching a shared repo (plan §6 risk row —
 "A secret or a private memory reaches a shared repo").  Until this
-segment landed, the palace project list was the only gate.
+segment landed, the cluster project list was the only gate.
 
 The guard is a **pure text scan**: module-level compiled patterns, no
 filesystem access, no settings, no clock and no LLM (invariant 1 —

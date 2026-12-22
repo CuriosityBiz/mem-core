@@ -1,6 +1,6 @@
-"""Palace git transport — the git adapter behind ``PalaceTransport``.
+"""Cluster git transport — the git adapter behind ``ClusterTransport``.
 
-Segment 3.6 of the palaces plan: the transport moves one palace checkout
+Segment 3.6 of the clusters plan: the transport moves one cluster checkout
 between the local machine and its remote git repository.  It is mem_core's
 first process launcher — every git call runs through
 ``asyncio.create_subprocess_exec`` with an argument list, never a shell
@@ -22,7 +22,7 @@ is superseded by this adapter.
 
 Typed failures are module-local here, mirroring ``exchange.py``'s
 module-local ``ExchangeError`` family; ``sync/errors.py`` stays the
-Palace* record-format family.  Every error message carries the failing
+Cluster* record-format family.  Every error message carries the failing
 command's stderr tail only — never the full output, and never memory
 content.
 """
@@ -34,19 +34,19 @@ import re
 import shutil
 from pathlib import Path
 
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 
 # ---------------------------------------------------------------------------
-# Typed transport errors (module-local; sync/errors.py keeps the Palace*
+# Typed transport errors (module-local; sync/errors.py keeps the Cluster*
 # record-format family — see the module docstring)
 # ---------------------------------------------------------------------------
 
 
-class PalaceTransportError(Exception):
-    """Base exception for palace git-transport failures."""
+class ClusterTransportError(Exception):
+    """Base exception for cluster git-transport failures."""
 
 
-class GitMissingError(PalaceTransportError):
+class GitMissingError(ClusterTransportError):
     """The git executable is not present.
 
     Raised when the OS cannot launch the git executable at all — the
@@ -54,7 +54,7 @@ class GitMissingError(PalaceTransportError):
     """
 
 
-class GitCommandError(PalaceTransportError):
+class GitCommandError(ClusterTransportError):
     """A git command exited non-zero.
 
     The message carries the tail of the command's stderr only — never
@@ -62,14 +62,14 @@ class GitCommandError(PalaceTransportError):
     """
 
 
-class GitTimeoutError(PalaceTransportError):
+class GitTimeoutError(ClusterTransportError):
     """A git command ran past the transport timeout and was killed."""
 
 
-class DivergedError(PalaceTransportError):
+class DivergedError(ClusterTransportError):
     """The checkout diverged from the remote branch — fast-forward refused.
 
-    Raised by :meth:`GitPalaceTransport.fetch_fast_forward` when
+    Raised by :meth:`GitClusterTransport.fetch_fast_forward` when
     ``merge --ff-only`` refuses because the checkout carries local
     commits the remote does not have (typically an unpushed crash
     leftover).  The engine recovers by taking the remote tree (fetch +
@@ -120,8 +120,8 @@ worktree, unrelated histories) stay :class:`GitCommandError` — only the
 
 
 # Review fix: git echoes the remote URL in failure messages ("fatal:
-# unable to access 'https://user:token@host/palace.git/': ..."), and
-# the loop logs every palace failure's message — a token-bearing
+# unable to access 'https://user:token@host/cluster.git/': ..."), and
+# the loop logs every cluster failure's message — a token-bearing
 # remote would leak it into the logs.  Redact the whole userinfo;
 # scheme, host and path stay for debugging.
 _USERINFO_IN_URL = re.compile(r"://[^/\s@]*@")
@@ -188,8 +188,8 @@ def _is_diverged(stderr: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-class GitPalaceTransport:
-    """Drives one palace checkout's git remote (palace plan §3.6).
+class GitClusterTransport:
+    """Drives one cluster checkout's git remote (cluster plan §3.6).
 
     Every git call runs through ``asyncio.create_subprocess_exec`` with
     an argument list — never a shell (invariant 6) — and no git library
@@ -207,19 +207,19 @@ class GitPalaceTransport:
 
     def __init__(
         self,
-        palace: PalaceConfig,
+        cluster: ClusterConfig,
         checkout: Path,
         *,
         git: str = "git",
         timeout: float = _GIT_TIMEOUT_SECONDS,
     ) -> None:
-        """Bind the transport to one palace and its local checkout.
+        """Bind the transport to one cluster and its local checkout.
 
         Args:
-            palace: The palace configuration; only ``remote`` and
+            cluster: The cluster configuration; only ``remote`` and
                 ``branch`` are used — projects and scopes are the sync
                 engine's concern, never the transport's.
-            checkout: Local directory the palace clones into and syncs
+            checkout: Local directory the cluster clones into and syncs
                 in; its parent directory must exist (``git clone``
                 creates only the final directory).
             git: Git executable to launch — ``"git"`` by default; tests
@@ -227,8 +227,8 @@ class GitPalaceTransport:
                 of the adapter, not a protocol member.
             timeout: Per-command timeout, in seconds.
         """
-        self._remote = palace.remote
-        self._branch = palace.branch
+        self._remote = cluster.remote
+        self._branch = cluster.branch
         self._checkout = checkout
         self._git = git
         self._timeout = timeout
@@ -258,7 +258,7 @@ class GitPalaceTransport:
         await self._run("clone", ["clone", self._remote, str(self._checkout)])
 
     async def fetch_fast_forward(self) -> None:
-        """Fetch the palace branch and fast-forward the checkout onto it.
+        """Fetch the cluster branch and fast-forward the checkout onto it.
 
         The fetch uses an explicit refspec that mirrors the remote branch
         into ``refs/remotes/origin/<branch>`` (force-updated, like a
@@ -317,7 +317,7 @@ class GitPalaceTransport:
         return _parse_name_status(output)
 
     async def push(self) -> bool:
-        """Push the checkout's HEAD onto the palace branch.
+        """Push the checkout's HEAD onto the cluster branch.
 
         Returns ``True`` when the remote accepted the push (including
         "Everything up-to-date").  A non-fast-forward rejection — the

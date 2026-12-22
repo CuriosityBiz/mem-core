@@ -1,6 +1,6 @@
-"""Palace codec — pure encode/decode for every palace file shape.
+"""Cluster codec — pure encode/decode for every cluster file shape.
 
-One module, one concern: turning palace records into bytes and bytes back
+One module, one concern: turning cluster records into bytes and bytes back
 into validated records (plan §3.3-§3.4, ACTIVE.md).  Every function here
 is pure — no filesystem access, no network, no model, no generated
 timestamps: every time value comes from the record, never from the clock.
@@ -19,7 +19,7 @@ so the same record always gives the same bytes on every platform and run.
 Header field set (defined once here, per the plan's §3.3 tension between
 "the header carries the same fields as the exchange record" and the
 creator-supplied category): the exchange memory record fields, MINUS
-``content`` (the text is the body) and MINUS ``embedding`` (the palace
+``content`` (the text is the body) and MINUS ``embedding`` (the cluster
 stores no vectors — a record or header carrying one is invalid), PLUS
 ``category`` and ``subcategory`` (creator-supplied, not part of the
 exchange record — the format gate keeps them out of it).  A field with no
@@ -41,24 +41,24 @@ Oversize cap
 ------------
 :data:`MAX_TEXT_BYTES` is 64 KiB of UTF-8 text.  A memory is a short
 verbatim note; 64 KiB is far larger than any note the system produces,
-while keeping every palace file bounded for git.  Text over the cap is
-rejected on write and on read with :class:`~mem_core.sync.errors.PalaceOversizeError`.
+while keeping every cluster file bounded for git.  Text over the cap is
+rejected on write and on read with :class:`~mem_core.sync.errors.ClusterOversizeError`.
 
 Id rule
 -------
 ``key`` must equal ``sha256(text)`` — the content-derived id every store
 record carries.  A file whose text does not hash to its header id was
 changed by hand; decoding raises
-:class:`~mem_core.sync.errors.PalaceIdMismatchError` and the file is
+:class:`~mem_core.sync.errors.ClusterIdMismatchError` and the file is
 reported, never imported.  Encoding checks the same rule, so a written
 file always satisfies it.
 
 Input contract: every string value must be UTF-8-encodable, which store
 records always are; lone surrogates are outside the codec's contract.
 
-Ancillary palace files
+Ancillary cluster files
 ----------------------
-The manifest (``palace.json``: format marker and layout version only —
+The manifest (``cluster.json``: format marker and layout version only —
 never an embedding model), occurrence lines (one JSON object per line,
 the exchange ``OccurrenceData`` shape, sharded by ``memory_id[:2]``),
 judgment records (minimal and round-trippable; segment 3.19 consumes
@@ -81,25 +81,25 @@ import yaml
 
 from mem_core.exchange import OccurrenceData
 from mem_core.sync.errors import (
-    PalaceBOMError,
-    PalaceDecodeError,
-    PalaceFormatError,
-    PalaceIdMismatchError,
-    PalaceLayoutVersionError,
-    PalaceOversizeError,
+    ClusterBOMError,
+    ClusterDecodeError,
+    ClusterFormatError,
+    ClusterIdMismatchError,
+    ClusterLayoutVersionError,
+    ClusterOversizeError,
 )
 
-#: Format marker for palace files (the manifest's ``format`` field).
-FORMAT_MARKER = "mem-core-palace/1"
+#: Format marker for cluster files (the manifest's ``format`` field).
+FORMAT_MARKER = "mem-core-cluster/1"
 
 #: Layout version this build writes.  A manifest or header declaring any
 #: other version is rejected with
-#: :class:`~mem_core.sync.errors.PalaceLayoutVersionError`.
+#: :class:`~mem_core.sync.errors.ClusterLayoutVersionError`.
 LAYOUT_VERSION = 1
 
 #: Size cap for one memory's text, in UTF-8 bytes (see the module
 #: docstring).  64 KiB — far larger than any short verbatim note, small
-#: enough to keep every palace file bounded for git.
+#: enough to keep every cluster file bounded for git.
 MAX_TEXT_BYTES = 65_536
 
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -151,7 +151,7 @@ _TIME_KEYS = ("event_from", "event_to", "expired_at")
 class DecodedMemory:
     """A validated memory file: header fields plus the verbatim text.
 
-    ``category`` and ``subcategory`` are the creator-supplied palace
+    ``category`` and ``subcategory`` are the creator-supplied cluster
     fields; they are deliberately NOT part of the exchange record (the
     format gate keeps them out of it), so use
     :func:`memory_record_from_decoded` to rebuild the exchange record
@@ -195,21 +195,21 @@ class DecodedMemory:
 
 
 def _decode_bytes(data: bytes) -> str:
-    """Decode palace file bytes to text: no BOM, strict UTF-8.
+    """Decode cluster file bytes to text: no BOM, strict UTF-8.
 
-    Raises :class:`~mem_core.sync.errors.PalaceBOMError` for a leading
+    Raises :class:`~mem_core.sync.errors.ClusterBOMError` for a leading
     U+FEFF (the codec never emits one) and
-    :class:`~mem_core.sync.errors.PalaceDecodeError` for non-UTF-8 bytes —
+    :class:`~mem_core.sync.errors.ClusterDecodeError` for non-UTF-8 bytes —
     a bare ``UnicodeDecodeError`` never leaks.
     """
     if data.startswith(_UTF8_BOM):
-        raise PalaceBOMError(
-            "palace file starts with a UTF-8 BOM — the codec never emits one"
+        raise ClusterBOMError(
+            "cluster file starts with a UTF-8 BOM — the codec never emits one"
         )
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as err:
-        raise PalaceDecodeError(f"palace file is not valid UTF-8: {err}") from err
+        raise ClusterDecodeError(f"cluster file is not valid UTF-8: {err}") from err
 
 
 def _escape_value(value: str) -> str:
@@ -251,25 +251,25 @@ def _parse_header_block(block: str) -> dict[str, Any]:
     inspection — ``yaml.safe_load`` alone cannot tell a quoted string
     from an unquoted one).  Keys must be strings; anything else — a
     sequence, a mapping, an alias, an unquoted scalar — raises
-    :class:`~mem_core.sync.errors.PalaceFormatError`.  The raw mapping is
+    :class:`~mem_core.sync.errors.ClusterFormatError`.  The raw mapping is
     returned unvalidated beyond the style rule; field-set checks belong
     to the caller.
     """
     try:
         node = yaml.compose(block, Loader=yaml.SafeLoader)
     except yaml.YAMLError as err:
-        raise PalaceFormatError(f"header is not valid YAML: {err}") from err
+        raise ClusterFormatError(f"header is not valid YAML: {err}") from err
     if not isinstance(node, yaml.MappingNode):
-        raise PalaceFormatError("header is not a YAML mapping")
+        raise ClusterFormatError("header is not a YAML mapping")
     raw: dict[str, Any] = {}
     for key_node, value_node in node.value:
         if not isinstance(key_node, yaml.ScalarNode):
-            raise PalaceFormatError("header key is not a scalar")
+            raise ClusterFormatError("header key is not a scalar")
         key = key_node.value
         if not isinstance(key, str):
-            raise PalaceFormatError("header key is not a string")
+            raise ClusterFormatError("header key is not a string")
         if not isinstance(value_node, yaml.ScalarNode) or value_node.style != '"':
-            raise PalaceFormatError(
+            raise ClusterFormatError(
                 f"header field {key!r} must be a double-quoted string"
             )
         raw[key] = value_node.value
@@ -286,7 +286,7 @@ def _split_memory_file(text: str) -> tuple[str, str]:
     as is — the id rule, not the newline, detects hand edits.
     """
     if not text.startswith(_OPEN):
-        raise PalaceFormatError("file does not start with the '---' fence")
+        raise ClusterFormatError("file does not start with the '---' fence")
     rest = text[len(_OPEN) :]
     if rest.startswith(_OPEN):
         header_block = ""
@@ -294,11 +294,11 @@ def _split_memory_file(text: str) -> tuple[str, str]:
     else:
         idx = rest.find(_CLOSE)
         if idx == -1:
-            raise PalaceFormatError("front-matter header has no closing '---' fence")
+            raise ClusterFormatError("front-matter header has no closing '---' fence")
         header_block = rest[:idx]
         after = rest[idx + len(_CLOSE) :]
     if not after.startswith(_BLANK):
-        raise PalaceFormatError("header must be followed by a blank line, then text")
+        raise ClusterFormatError("header must be followed by a blank line, then text")
     body = after[len(_BLANK) :]
     if body.endswith("\n"):
         body = body[:-1]
@@ -310,23 +310,23 @@ def _validate_optional_str(name: str, value: Any) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise PalaceFormatError(f"{name} must be a string or null")
+        raise ClusterFormatError(f"{name} must be a string or null")
     return value
 
 
 def _require_nonempty_str(name: str, value: Any) -> str:
     """Return ``value`` if it is a non-empty string, else raise."""
     if not isinstance(value, str):
-        raise PalaceFormatError(f"{name} must be a non-empty string")
+        raise ClusterFormatError(f"{name} must be a non-empty string")
     if not value:
-        raise PalaceFormatError(f"{name} must be a non-empty string")
+        raise ClusterFormatError(f"{name} must be a non-empty string")
     return value
 
 
 def _decode_json_payload(
     data: bytes, *, known: frozenset[str], what: str
 ) -> dict[str, Any]:
-    """Decode a structured palace file: no BOM, UTF-8, exact JSON object.
+    """Decode a structured cluster file: no BOM, UTF-8, exact JSON object.
 
     The field set must be exactly ``known`` — extra fields (an embedding
     model in a manifest, content in a tombstone) are rejected, as are
@@ -336,20 +336,20 @@ def _decode_json_payload(
     try:
         raw = json.loads(text)
     except json.JSONDecodeError as err:
-        raise PalaceFormatError(f"{what} is not valid JSON: {err}") from err
+        raise ClusterFormatError(f"{what} is not valid JSON: {err}") from err
     if not isinstance(raw, dict):
-        raise PalaceFormatError(f"{what} must be a JSON object")
+        raise ClusterFormatError(f"{what} must be a JSON object")
     unknown = sorted(set(raw) - known)
     if unknown:
-        raise PalaceFormatError(f"{what} has unknown field(s): {unknown}")
+        raise ClusterFormatError(f"{what} has unknown field(s): {unknown}")
     missing = sorted(known - set(raw))
     if missing:
-        raise PalaceFormatError(f"{what} is missing field(s): {missing}")
+        raise ClusterFormatError(f"{what} is missing field(s): {missing}")
     return raw
 
 
 def _encode_json_payload(payload: dict[str, Any]) -> bytes:
-    """Serialise a palace JSON payload: fixed key order, LF, one newline."""
+    """Serialise a cluster JSON payload: fixed key order, LF, one newline."""
     line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return (line + "\n").encode("utf-8")
 
@@ -379,37 +379,37 @@ def encode_memory_file(
     verbatim ``content``, and one final newline — always LF, UTF-8, no
     BOM, byte-identical for the same record everywhere.
 
-    Raises :class:`~mem_core.sync.errors.PalaceFormatError` for a record
+    Raises :class:`~mem_core.sync.errors.ClusterFormatError` for a record
     that does not match the shape (including one carrying an embedding —
-    the palace stores no vectors),
-    :class:`~mem_core.sync.errors.PalaceOversizeError` for text over
+    the cluster stores no vectors),
+    :class:`~mem_core.sync.errors.ClusterOversizeError` for text over
     :data:`MAX_TEXT_BYTES`, and
-    :class:`~mem_core.sync.errors.PalaceIdMismatchError` when ``key`` is
+    :class:`~mem_core.sync.errors.ClusterIdMismatchError` when ``key`` is
     not ``sha256(content)`` — a written file always satisfies the id
     rule.  Pure function: complete bytes or a raise, never a partial
     value.
     """
     if not isinstance(record, Mapping):
-        raise PalaceFormatError("memory record must be a mapping")
+        raise ClusterFormatError("memory record must be a mapping")
     if record.get("embedding") is not None:
-        raise PalaceFormatError(
-            "a record that carries an embedding is invalid — the palace "
+        raise ClusterFormatError(
+            "a record that carries an embedding is invalid — the cluster "
             "stores no vectors"
         )
     key = _require_nonempty_str("record key", record.get("key"))
     content = record.get("content")
     if not isinstance(content, str):
-        raise PalaceFormatError("record content must be a string")
+        raise ClusterFormatError("record content must be a string")
     project = _require_nonempty_str("record project", record.get("project"))
     topic = _require_nonempty_str("record topic", record.get("topic"))
     importance = record.get("importance")
     if isinstance(importance, bool) or not isinstance(importance, (int, float)):
-        raise PalaceFormatError("record importance must be a number")
+        raise ClusterFormatError("record importance must be a number")
     provenance = record.get("provenance")
     if provenance is None:
         provenance = {}
     if not isinstance(provenance, Mapping):
-        raise PalaceFormatError("record provenance must be a mapping")
+        raise ClusterFormatError("record provenance must be a mapping")
     prov: dict[str, str | None] = {}
     for name in _PROVENANCE_KEYS:
         prov[name] = _validate_optional_str(f"provenance {name}", provenance.get(name))
@@ -421,12 +421,12 @@ def encode_memory_file(
 
     text_bytes = content.encode("utf-8")
     if len(text_bytes) > MAX_TEXT_BYTES:
-        raise PalaceOversizeError(
+        raise ClusterOversizeError(
             f"memory text is {len(text_bytes)} bytes, over the "
             f"{MAX_TEXT_BYTES}-byte cap"
         )
     if hashlib.sha256(text_bytes).hexdigest() != key:
-        raise PalaceIdMismatchError(
+        raise ClusterIdMismatchError(
             "record key is not sha256 of content — refusing to write a "
             "file the reader would reject"
         )
@@ -471,7 +471,7 @@ def decode_memory_file(data: bytes) -> DecodedMemory:
     ``embedding`` field is invalid), the layout version, the oversize
     cap, and finally the id rule — ``key`` must equal ``sha256(text)``,
     so a hand-edited file raises
-    :class:`~mem_core.sync.errors.PalaceIdMismatchError` and is reported,
+    :class:`~mem_core.sync.errors.ClusterIdMismatchError` and is reported,
     never imported.  The text is returned exactly as stored, including
     trailing spaces, tabs and line breaks.  Pure function: a validated
     value or a raise, never a partial one.
@@ -482,27 +482,27 @@ def decode_memory_file(data: bytes) -> DecodedMemory:
 
     layout = header.get(_LAYOUT_FIELD)
     if layout != str(LAYOUT_VERSION):
-        raise PalaceLayoutVersionError(
-            f"unknown palace layout version {layout!r}; this build writes "
+        raise ClusterLayoutVersionError(
+            f"unknown cluster layout version {layout!r}; this build writes "
             f"{LAYOUT_VERSION}"
         )
     if "embedding" in header:
-        raise PalaceFormatError(
-            "a palace header that carries an embedding is invalid — the "
-            "palace stores no vectors"
+        raise ClusterFormatError(
+            "a cluster header that carries an embedding is invalid — the "
+            "cluster stores no vectors"
         )
     unknown = sorted(set(header) - _KNOWN_MEMORY_FIELDS)
     if unknown:
-        raise PalaceFormatError(f"unknown header field(s): {unknown}")
+        raise ClusterFormatError(f"unknown header field(s): {unknown}")
     missing = sorted(_REQUIRED_MEMORY_FIELDS - set(header))
     if missing:
-        raise PalaceFormatError(f"header is missing field(s): {missing}")
+        raise ClusterFormatError(f"header is missing field(s): {missing}")
 
     if len(body.encode("utf-8")) > MAX_TEXT_BYTES:
-        raise PalaceOversizeError(f"memory text is over the {MAX_TEXT_BYTES}-byte cap")
+        raise ClusterOversizeError(f"memory text is over the {MAX_TEXT_BYTES}-byte cap")
     memory_id = header[_KEY_FIELD]
     if hashlib.sha256(body.encode("utf-8")).hexdigest() != memory_id:
-        raise PalaceIdMismatchError(
+        raise ClusterIdMismatchError(
             "file text does not hash to the header id — hand-edited or "
             "corrupted; reported, never imported"
         )
@@ -511,11 +511,11 @@ def decode_memory_file(data: bytes) -> DecodedMemory:
     try:
         importance = float(raw_importance)
     except ValueError as err:
-        raise PalaceFormatError(
+        raise ClusterFormatError(
             f"header importance {raw_importance!r} is not a number"
         ) from err
     if not math.isfinite(importance):
-        raise PalaceFormatError(f"header importance {raw_importance!r} is not finite")
+        raise ClusterFormatError(f"header importance {raw_importance!r} is not finite")
 
     def opt(name: str) -> str | None:
         value = header.get(name)
@@ -554,9 +554,9 @@ def is_memory_file(data: bytes) -> bool:
         text = _decode_bytes(data)
         header_block, _body = _split_memory_file(text)
         header = _parse_header_block(header_block)
-    except PalaceDecodeError:
+    except ClusterDecodeError:
         return False
-    except PalaceFormatError:
+    except ClusterFormatError:
         return False
     layout = header.get(_LAYOUT_FIELD)
     key = header.get(_KEY_FIELD)
@@ -568,13 +568,13 @@ def is_memory_file(data: bytes) -> bool:
 def memory_record_from_decoded(decoded: DecodedMemory) -> dict[str, Any]:
     """Rebuild the exchange memory record from a decoded file.
 
-    This is the conversion step the plan names: the palace header adds
+    This is the conversion step the plan names: the cluster header adds
     ``category``/``subcategory`` and drops ``content`` and ``embedding``
     relative to the exchange record, so the import step (segment 3.9)
     uses this to hand :func:`mem_core.exchange.import_` the record shape
     it already validates.  ``category`` and ``subcategory`` are
     deliberately absent from the result — the exchange format gate keeps
-    them out of the record.  The result carries no embedding: the palace
+    them out of the record.  The result carries no embedding: the cluster
     stores no vectors and importing memories are embedded locally.
     """
     record: dict[str, Any] = {
@@ -597,22 +597,22 @@ def memory_record_from_decoded(decoded: DecodedMemory) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Manifest (palace.json)
+# Manifest (cluster.json)
 # ---------------------------------------------------------------------------
 
 
 def encode_manifest() -> bytes:
-    """Encode the palace manifest: format marker and layout version only.
+    """Encode the cluster manifest: format marker and layout version only.
 
     No embedding model ever appears in the manifest (ACTIVE.md §3.2) —
-    members run different models, so the palace describes no vectors.
+    members run different models, so the cluster describes no vectors.
     """
     payload = {"format": FORMAT_MARKER, "layout_version": LAYOUT_VERSION}
     return _encode_json_payload(payload)
 
 
 def decode_manifest(data: bytes) -> dict[str, Any]:
-    """Decode and validate the palace manifest.
+    """Decode and validate the cluster manifest.
 
     Returns ``{"format": ..., "layout_version": ...}``.  A manifest with
     unknown fields (an embedding model, say), a foreign format marker or
@@ -621,13 +621,13 @@ def decode_manifest(data: bytes) -> dict[str, Any]:
     raw = _decode_json_payload(data, known=_MANIFEST_FIELDS, what="manifest")
     fmt = raw["format"]
     if not isinstance(fmt, str) or fmt != FORMAT_MARKER:
-        raise PalaceFormatError(f"manifest format {fmt!r} is not {FORMAT_MARKER!r}")
+        raise ClusterFormatError(f"manifest format {fmt!r} is not {FORMAT_MARKER!r}")
     version = raw["layout_version"]
     if isinstance(version, bool) or not isinstance(version, int):
-        raise PalaceFormatError("manifest layout_version must be an integer")
+        raise ClusterFormatError("manifest layout_version must be an integer")
     if version != LAYOUT_VERSION:
-        raise PalaceLayoutVersionError(
-            f"unknown palace layout version {version}; this build writes "
+        raise ClusterLayoutVersionError(
+            f"unknown cluster layout version {version}; this build writes "
             f"{LAYOUT_VERSION}"
         )
     return {"format": fmt, "layout_version": version}
@@ -658,7 +658,7 @@ def encode_occurrence_line(
 
     The line is the exchange ``OccurrenceData`` shape — ``memory_id``,
     ``project``, ``source_uri``, ``observed_at`` — serialised with a
-    fixed key order.  Occurrences are palace-only and per observer: each
+    fixed key order.  Occurrences are cluster-only and per observer: each
     user exports their own store's occurrences and nobody re-exports
     what they pulled.  The caller assembles the shard file by joining
     lines with ``\\n`` and ending it with one final newline.
@@ -681,22 +681,22 @@ def decode_occurrence_line(line: str) -> OccurrenceData:
 
     The field set must be exactly the ``OccurrenceData`` shape; a line
     with an unknown or missing field, or a mis-typed one, raises
-    :class:`~mem_core.sync.errors.PalaceFormatError`.
+    :class:`~mem_core.sync.errors.ClusterFormatError`.
     """
     if not isinstance(line, str):
-        raise PalaceFormatError("occurrence line must be a string")
+        raise ClusterFormatError("occurrence line must be a string")
     try:
         raw = json.loads(line)
     except json.JSONDecodeError as err:
-        raise PalaceFormatError(f"occurrence line is not valid JSON: {err}") from err
+        raise ClusterFormatError(f"occurrence line is not valid JSON: {err}") from err
     if not isinstance(raw, dict):
-        raise PalaceFormatError("occurrence line must be a JSON object")
+        raise ClusterFormatError("occurrence line must be a JSON object")
     unknown = sorted(set(raw) - _OCCURRENCE_FIELDS)
     if unknown:
-        raise PalaceFormatError(f"occurrence line has unknown field(s): {unknown}")
+        raise ClusterFormatError(f"occurrence line has unknown field(s): {unknown}")
     missing = sorted(_OCCURRENCE_FIELDS - set(raw))
     if missing:
-        raise PalaceFormatError(f"occurrence line is missing field(s): {missing}")
+        raise ClusterFormatError(f"occurrence line is missing field(s): {missing}")
     memory_id = _require_nonempty_str("occurrence memory_id", raw["memory_id"])
     project = _require_nonempty_str("occurrence project", raw["project"])
     source_uri = _validate_optional_str("occurrence source_uri", raw["source_uri"])
@@ -730,13 +730,13 @@ def encode_judgment(
     _require_nonempty_str("judgment memory_id", memory_id)
     _require_nonempty_str("judgment candidate_id", candidate_id)
     if not isinstance(verdict, str) or verdict not in _JUDGMENT_VERDICTS:
-        raise PalaceFormatError(
+        raise ClusterFormatError(
             f"judgment verdict {verdict!r} is not one of {sorted(_JUDGMENT_VERDICTS)}"
         )
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
-        raise PalaceFormatError("judgment confidence must be a number")
+        raise ClusterFormatError("judgment confidence must be a number")
     if not math.isfinite(confidence):
-        raise PalaceFormatError("judgment confidence must be finite")
+        raise ClusterFormatError("judgment confidence must be finite")
     payload = {
         "memory_id": memory_id,
         "candidate_id": candidate_id,
@@ -752,21 +752,21 @@ def decode_judgment(data: bytes) -> dict[str, Any]:
     Returns the record with ``confidence`` as a float.  An unknown field,
     a missing field, a verdict outside the fixed schema or a
     non-finite confidence raises
-    :class:`~mem_core.sync.errors.PalaceFormatError`.
+    :class:`~mem_core.sync.errors.ClusterFormatError`.
     """
     raw = _decode_json_payload(data, known=_JUDGMENT_FIELDS, what="judgment record")
     memory_id = _require_nonempty_str("judgment memory_id", raw["memory_id"])
     candidate_id = _require_nonempty_str("judgment candidate_id", raw["candidate_id"])
     verdict = raw["verdict"]
     if not isinstance(verdict, str) or verdict not in _JUDGMENT_VERDICTS:
-        raise PalaceFormatError(
+        raise ClusterFormatError(
             f"judgment verdict {verdict!r} is not one of {sorted(_JUDGMENT_VERDICTS)}"
         )
     confidence = raw["confidence"]
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
-        raise PalaceFormatError("judgment confidence must be a number")
+        raise ClusterFormatError("judgment confidence must be a number")
     if not math.isfinite(confidence):
-        raise PalaceFormatError("judgment confidence must be finite")
+        raise ClusterFormatError("judgment confidence must be finite")
     return {
         "memory_id": memory_id,
         "candidate_id": candidate_id,
@@ -800,7 +800,7 @@ def decode_tombstone(data: bytes) -> dict[str, str]:
     """Decode and validate one tombstone: ``{"memory_id", "deleted_at"}``.
 
     A tombstone carrying anything else — content above all — raises
-    :class:`~mem_core.sync.errors.PalaceFormatError`.
+    :class:`~mem_core.sync.errors.ClusterFormatError`.
     """
     raw = _decode_json_payload(data, known=_TOMBSTONE_FIELDS, what="tombstone")
     memory_id = _require_nonempty_str("tombstone memory_id", raw["memory_id"])

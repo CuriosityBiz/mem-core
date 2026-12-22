@@ -184,7 +184,7 @@ class VerbatimRecord:
     subcategory: str | None = None
 
 
-# Sync-outbox operation kinds (palaces plan §3.1).  Named alias so the
+# Sync-outbox operation kinds (clusters plan §3.1).  Named alias so the
 # Outbox port, the SQLite implementation and OutboxRow share one type.
 OutboxOp = Literal["upsert", "delete"]
 

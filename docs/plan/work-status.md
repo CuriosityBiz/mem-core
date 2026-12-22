@@ -1,6 +1,6 @@
 # Work status
 
-Maintained by `/seg` step 7 — the live segment tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-12-13-palaces.md](docs/plan/2026-12-13-palaces.md) (Phase 3 — palaces: sharing memories across users over git, segments 3.1–3.21; adopted 2026-12-13 via PR #19). Phase 2 plan: [docs/plan/2026-11-08-reasoning-memory.md](docs/plan/2026-11-08-reasoning-memory.md) (landed; see PR #5 below). Phase 1 plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (historical record; open 1.28 carried into Phase 2 as segment 2.0).
+Maintained by `/seg` step 7 — the live segment tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-12-13-clusters.md](docs/plan/2026-12-13-clusters.md) (Phase 3 — clusters: sharing memories across users over git, segments 3.1–3.21; adopted 2026-12-13 via PR #19). Phase 2 plan: [docs/plan/2026-11-08-reasoning-memory.md](docs/plan/2026-11-08-reasoning-memory.md) (landed; see PR #5 below). Phase 1 plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (historical record; open 1.28 carried into Phase 2 as segment 2.0).
 
 - [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
 - [x] 0.2 — dataset contract (transcript export + QA-pair schema) — done 2026-10-10 (26 tests, cov 99.5%)
@@ -73,7 +73,7 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
   [CuriosityBiz/loci](https://github.com/CuriosityBiz/loci) over `mem_core.wiring`).
 <<<<<<< HEAD
 
-## Phase 3 — palaces: sharing over git ([docs/plan/2026-12-13-palaces.md](docs/plan/2026-12-13-palaces.md))
+## Phase 3 — clusters: sharing over git ([docs/plan/2026-12-13-clusters.md](docs/plan/2026-12-13-clusters.md))
 
 Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the whole plan is implemented). Segments branch off it and merge back `--no-ff`; the phase lands on `main` when PR #19 is merged.
 
@@ -82,15 +82,15 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 - [x] 3.1 — outbox interface (port) + SQLite implementation — done 2026-12-18 (25 outbox tests, adapter cov 97%, 547 tests cov 81.77%, ruff/mypy clean, reviewer PASS round 1; OutboxOp/OutboxRow in types.py, additive)
 - [x] 3.1.1 — outbox call sites in the store — done 2026-12-18 (14 call-site tests, 1166 tests cov 87.81%, ruff/mypy clean, reviewer PASS round 1; 3 minor non-blocking notes parked in the review)
 - [x] 3.1.2 — category and sub-category from the creator — done 2026-12-18 (3 tests, 1169 tests cov 87.82%, ruff/mypy clean, reviewer PASS round 1; NULL adjudicated as "two empty values")
-- [x] 3.2 — palace layout (pure path functions) — done 2026-12-18 (76 layout tests cov 100%, 1245 tests cov 87.98%, ruff/mypy clean, reviewer PASS round 1; plan golden example corrected to the 30-char rule)
+- [x] 3.2 — cluster layout (pure path functions) — done 2026-12-18 (76 layout tests cov 100%, 1245 tests cov 87.98%, ruff/mypy clean, reviewer PASS round 1; plan golden example corrected to the 30-char rule)
 - [x] 3.3 — exchange record builders — done 2026-12-18 (4 public builders, exports byte-identical verified independently by the reviewer, exchange.py 999 lines, 1252 tests cov 88.00%, ruff/mypy clean, reviewer PASS round 1; note for 3.4: do not add to exchange.py)
-- [x] 3.4 — palace codec and errors *contract-wide (≤4 files)* — done 2026-12-18: codec.py + errors.py pure encode/decode (memory files, manifest, occurrence lines, judgments, tombstones; no I/O, no clock, byte-deterministic LF/UTF-8, forced double-quoted header, sha256 id rule, 64 KiB MAX_TEXT_BYTES cap); PyYAML 6.0.3 promoted to direct dep + uv.lock regenerated; 84 codec tests, CI-scope suite 731 passed 28 skipped cov 88.69% ≥ 80, ruff + mypy clean, reviewer PASS round 1 (3 non-blocking nits parked: non-finite importance round-trip, duplicate header keys last-wins, error message echoes header names only)
+- [x] 3.4 — cluster codec and errors *contract-wide (≤4 files)* — done 2026-12-18: codec.py + errors.py pure encode/decode (memory files, manifest, occurrence lines, judgments, tombstones; no I/O, no clock, byte-deterministic LF/UTF-8, forced double-quoted header, sha256 id rule, 64 KiB MAX_TEXT_BYTES cap); PyYAML 6.0.3 promoted to direct dep + uv.lock regenerated; 84 codec tests, CI-scope suite 731 passed 28 skipped cov 88.69% ≥ 80, ruff + mypy clean, reviewer PASS round 1 (3 non-blocking nits parked: non-finite importance round-trip, duplicate header keys last-wins, error message echoes header names only)
 
 ### Stage G — Git transport, sync, CLI (no LLM)
 
-- [x] 3.5 — configuration *contract-wide (≤4 files)* — done 2026-12-18 (SyncConfig/PalaceConfig/JudgePreset + top-level judge_presets, platformdirs user-file merge, 9 new tests, 1345 tests cov 88.40%, ruff/mypy clean, reviewer PASS round 1; uv.lock byproduct accepted)
-- [x] 3.6 — palace transport and the git adapter — done 2026-12-18 (PalaceTransport port + subprocess git adapter, 23 tests, 1368 tests cov 89.22%, ruff/mypy clean, reviewer PASS round 1 on glm-5.3 (owner-approved deviation, glm-5.4 pin rejected by Orca launch env))
-- [x] 3.7 — palace files — done 2026-12-18 (palace.py + 44 tests, palace.py cov 100%, 1412 tests cov 88.93%, ruff/mypy clean, reviewer PASS round 1; *.jsonl -text accepted, record at 3.12; 3 hygiene nits follow up separately: observer/memory-id validation, tmp-file sweep)
+- [x] 3.5 — configuration *contract-wide (≤4 files)* — done 2026-12-18 (SyncConfig/ClusterConfig/JudgePreset + top-level judge_presets, platformdirs user-file merge, 9 new tests, 1345 tests cov 88.40%, ruff/mypy clean, reviewer PASS round 1; uv.lock byproduct accepted)
+- [x] 3.6 — cluster transport and the git adapter — done 2026-12-18 (ClusterTransport port + subprocess git adapter, 23 tests, 1368 tests cov 89.22%, ruff/mypy clean, reviewer PASS round 1 on glm-5.3 (owner-approved deviation, glm-5.4 pin rejected by Orca launch env))
+- [x] 3.7 — cluster files — done 2026-12-18 (cluster.py + 44 tests, cluster.py cov 100%, 1412 tests cov 88.93%, ruff/mypy clean, reviewer PASS round 1; *.jsonl -text accepted, record at 3.12; 3 hygiene nits follow up separately: observer/memory-id validation, tmp-file sweep)
 - [x] 3.8 — push — done 2026-12-18 (push engine: state + plan builder + cycle w/ bounded replay; 47 push tests, 1477 tests cov 89.28%, ruff/mypy clean; reviewer FAIL round 1 -> FIX round 1 (staging scoped to wing roots, git add -A -- paths; foreign files never committed) -> PASS round 2; edge note: project slug colliding with a foreign repo dir swept too — parked)
 - [x] 3.9 — pull — done 2026-12-18 (pull.py: fetch ff, incremental paths, decode skip+count, project/topic rewrite, namespaced topics, one-batch embed+index, ack-after-durable, state head; 19 tests, CI cov 90.78%, ruff/mypy clean, reviewer PASS round 1; 3 non-blocking notes parked: crash-before-ack row window when local_project in push set, dup-memory re-embed, _read_head None-on-any-git-failure)
 - [x] 3.10 — sync cycle and trigger loop — done 2026-12-18 (engine.py run_cycle + loop.py run_loop; 27 tests, 1523 tests cov 89.66%, ruff/mypy clean, reviewer PASS round 1; parked: bootstrap no production caller, global pending_count threshold, interval/backoff constants pending settings field)

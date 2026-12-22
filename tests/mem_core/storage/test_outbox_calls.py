@@ -402,7 +402,7 @@ class TestFailingRecordNeverBlocks:
 class TestDeleteRecordFailsClosed:
     """Review fix: the delete row IS the forget intent.  A failing
     delete record propagates BEFORE any store mutation — swallowing it
-    would leave the memory gone locally while its palace file stays
+    would leave the memory gone locally while its cluster file stays
     forever (no tombstone, no propagation, other members keep the
     content).  Upsert records keep the never-block convention."""
 

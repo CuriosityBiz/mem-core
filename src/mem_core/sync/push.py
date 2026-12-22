@@ -9,7 +9,7 @@ sources and nothing else:
   tombstone is a no-op, but one left standing at HEAD would make a
   fresh member's first-pull tombstone pass exclude the re-saved file);
   a ``delete`` row (segment 3.16) becomes a **tombstone**: the indexed
-  memory file is removed when the palace holds one — regardless of
+  memory file is removed when the cluster holds one — regardless of
   whether the store still knows the memory, because a real forget
   leaves the store without it — and ``tombstones/<memory_id>.json``
   is written: the id and the delete time (the row's ``updated_at``),
@@ -18,22 +18,22 @@ sources and nothing else:
   a fresh occurrence: it takes the upsert path and clears the
   tombstone residue instead.  Everything else (an ``upsert`` whose
   memory is gone, a row whose project left the push set) is a
-  **stray** and is dropped: acknowledged without any palace write,
+  **stray** and is dropped: acknowledged without any cluster write,
   leaving no file behind.
 * the **backfill** — any memory of a push-set project that is missing
-  from the palace (which is all of them on a first sync, and all of
-  them for a project added to a palace afterwards).
+  from the cluster (which is all of them on a first sync, and all of
+  them for a project added to a cluster afterwards).
 
-The push set is ``palace.projects`` minus ``palace.local_project``
+The push set is ``cluster.projects`` minus ``cluster.local_project``
 (§3.5:291 — local_project is excluded, pulls never propagate onward);
 a project outside it is never exported.  A memory already present in
-the palace is updated **where it lies**: the plan reuses the path the
-palace scan indexed it at and never writes a second copy (§3.2:158).
+the cluster is updated **where it lies**: the plan reuses the path the
+cluster scan indexed it at and never writes a second copy (§3.2:158).
 A memory's file path for a new file comes from
 :func:`~mem_core.sync.layout.memory_path`; the record comes from
 :func:`~mem_core.exchange.build_memory_record` (never the bulk
 ``exchange.export``, which is a different format), and **no record
-ever carries an embedding** — the palace stores no vectors (§3.3).
+ever carries an embedding** — the cluster stores no vectors (§3.3).
 Provenance follows ``sync.source_paths``: ``False`` minimises
 ``provenance.source_uri`` to its basename (home-directory paths of
 other people do not belong in a shared repo), ``True`` shares it
@@ -59,8 +59,8 @@ Cycle decisions, recorded for the review:
   run left behind); a clean tree makes no commit (§3.4: "a sync that
   changes nothing makes no commit and no push").  Staging is scoped to
   the plan's wing roots — ``git add -A -- <roots>`` — so a foreign
-  untracked file in the checkout is never swept into the palace commit;
-  a scoped re-check then skips the commit when the palace namespace
+  untracked file in the checkout is never swept into the cluster commit;
+  a scoped re-check then skips the commit when the cluster namespace
   itself is unchanged (the tree is dirty only from foreign files).
 * **Replay** — on a rejection the engine fetches and resets onto the
   remote tree with **its own** git plumbing, then rebuilds the plan
@@ -84,9 +84,9 @@ deterministic value, so a replay re-writes identical bytes and the
   engine never reads a clock for them).  The file layer's plan jail
   accepts only memory-file and occurrence paths, so the engine writes
   and unlinks tombstone files itself with the same atomic convention
-  (the ``.palace-tmp-`` prefix — the next apply's sweep catches crash
+  (the ``.cluster-tmp-`` prefix — the next apply's sweep catches crash
   leftovers).  ``scan`` indexes only ``*.md``, so tombstones stay
-  invisible to :class:`~mem_core.sync.palace.PalaceIndex`; the pull
+  invisible to :class:`~mem_core.sync.cluster.ClusterIndex`; the pull
   side (3.16) is what applies them.  A memory never synced still
   tombstones — the delete intent propagates harmlessly.
 * **Dry-run** — the engine's dry-run counts are approximate for
@@ -129,25 +129,25 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.exchange import build_memory_record
-from mem_core.ports import Outbox, PalaceTransport
+from mem_core.ports import ClusterTransport, Outbox
 from mem_core.sync import codec, guard, layout
-from mem_core.sync.errors import PalaceFormatError
-from mem_core.sync.git_palace import (
+from mem_core.sync.cluster import (
+    GITATTRIBUTES_NAME,
+    MANIFEST_NAME,
+    ClusterAction,
+    ClusterFiles,
+    MemoryFileChange,
+)
+from mem_core.sync.errors import ClusterFormatError
+from mem_core.sync.git_cluster import (
     GitCommandError,
     GitMissingError,
     GitTimeoutError,
     _stderr_tail,
 )
 from mem_core.sync.judge.verdicts import JUDGMENTS_ROOT
-from mem_core.sync.palace import (
-    GITATTRIBUTES_NAME,
-    MANIFEST_NAME,
-    MemoryFileChange,
-    PalaceAction,
-    PalaceFiles,
-)
 from mem_core.sync.state import SyncState, load, save
 from mem_core.types import Memory, OutboxRow
 
@@ -202,14 +202,14 @@ class TombstoneWrite:
     """One planned tombstone file — id and delete time, never content.
 
     The push engine writes these directly (the file layer's plan jail
-    accepts only memory-file and occurrence paths, and palace.py is
+    accepts only memory-file and occurrence paths, and cluster.py is
     out of segment 3.16's scope), and the replay re-applies them from
     the plan rebuilt on the post-reset tree after a ``reset --hard``
     wiped them.
 
     Attributes:
         memory_id: The id the tombstone records.
-        path: Palace-relative POSIX path —
+        path: Cluster-relative POSIX path —
             ``tombstones/<memory_id>.json`` (:func:`tombstone_path`).
         data: The encoded file bytes from
             :func:`~mem_core.sync.codec.encode_tombstone` — byte-
@@ -242,7 +242,7 @@ class PushPlan:
             per delete row whose delete intent stands (the memory is
             absent, or stale against the delete event).  Id and time
             only, never content.
-        tombstone_removals: Palace-relative tombstone paths to unlink
+        tombstone_removals: Cluster-relative tombstone paths to unlink
             when a delete row turned out to be a fresh re-save after
             the forget — the resurrection clears the residue.
             Idempotent: a missing tombstone is a no-op.
@@ -250,7 +250,7 @@ class PushPlan:
             acknowledge **after** a successful push (at-least-once: a
             crash before the acknowledge repeats the same plan as
             no-ops).
-        stray_ids: Outbox row ids dropped without any palace write —
+        stray_ids: Outbox row ids dropped without any cluster write —
             safe to acknowledge at once, with or without a push.
         held_ids: Memory ids the export guard held back from this plan
             (segment 3.21) — their text matches a common credential
@@ -266,7 +266,7 @@ class PushPlan:
             row) re-propagates the delete intent aligned, without
             churn.  Ids only, never content.
         fully_exported_projects: The push-set projects for which the
-            palace holds (once this plan is applied) every memory of
+            cluster holds (once this plan is applied) every memory of
             the project — the projects already exported in full, to
             record in the sync state after a successful push.
     """
@@ -286,8 +286,8 @@ class PushPlan:
 # ---------------------------------------------------------------------------
 
 
-def _push_set(palace: PalaceConfig) -> list[str]:
-    """The projects a palace pushes: ``projects`` minus ``local_project``.
+def _push_set(cluster: ClusterConfig) -> list[str]:
+    """The projects a cluster pushes: ``projects`` minus ``local_project``.
 
     ``local_project`` is excluded (§3.5:291 — one local scope on pull,
     pulls never propagate onward).  Duplicates are dropped, config
@@ -296,8 +296,8 @@ def _push_set(palace: PalaceConfig) -> list[str]:
     """
     seen: set[str] = set()
     result: list[str] = []
-    for project in palace.projects:
-        if project == palace.local_project or project in seen:
+    for project in cluster.projects:
+        if project == cluster.local_project or project in seen:
             continue
         seen.add(project)
         result.append(project)
@@ -352,24 +352,24 @@ def _minimise_source(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _change_for(
-    mem: Memory, palace_index: Mapping[str, str], *, source_paths: bool
+    mem: Memory, cluster_index: Mapping[str, str], *, source_paths: bool
 ) -> MemoryFileChange:
     """Build the one file change for one memory.
 
-    A memory the palace already holds is updated **where it lies**: the
+    A memory the cluster already holds is updated **where it lies**: the
     indexed path is reused with a ``REPLACE`` action, so a second copy
     is never written (§3.2:158).  A missing memory gets a ``WRITE`` at
     the path :func:`~mem_core.sync.layout.memory_path` computes.  The
     record comes from :func:`~mem_core.exchange.build_memory_record`
-    with vectors off — the palace stores no vectors, and the codec
+    with vectors off — the cluster stores no vectors, and the codec
     refuses a record that carries one (double guard).
     """
-    existing = palace_index.get(mem.memory_id)
+    existing = cluster_index.get(mem.memory_id)
     if existing is not None:
-        action = PalaceAction.REPLACE
+        action = ClusterAction.REPLACE
         path = existing
     else:
-        action = PalaceAction.WRITE
+        action = ClusterAction.WRITE
         path = layout.memory_path(
             project=mem.project,
             category=mem.category,
@@ -398,7 +398,7 @@ def _holds_secret(mem: Memory, *, source_paths: bool) -> bool:
     output, minimised exactly the way the file layer will write it —
     plus the derived file path: the record's fields beyond content
     (topic, category, provenance observer) and the file name (a slug
-    of the opening words) reach the palace unscanned otherwise, and a
+    of the opening words) reach the cluster unscanned otherwise, and a
     ``scheme://user:password@`` ``source_uri`` would leak unscanned
     when provenance is shared verbatim (``source_paths=True``); when
     it is minimised to its basename the URI never leaves, so the
@@ -448,7 +448,7 @@ def _mark_stale(stale_ids: list[str], stale_set: set[str], memory_id: str) -> No
 
 
 TOMBSTONES_ROOT = "tombstones"
-"""The palace namespace root for tombstone files (segment 3.16).
+"""The cluster namespace root for tombstone files (segment 3.16).
 
 Also the staging root the push engine adds when the plan carries
 tombstone work; the pull side imports :func:`tombstone_path` to
@@ -457,7 +457,7 @@ recognise tombstones among the changed paths.
 
 
 def tombstone_path(memory_id: str) -> str:
-    """The palace-relative path of one memory's tombstone file.
+    """The cluster-relative path of one memory's tombstone file.
 
     ``tombstones/<memory_id>.json`` — a plain two-segment path the
     file layer's namespace jail deliberately does **not** accept (it
@@ -468,10 +468,10 @@ def tombstone_path(memory_id: str) -> str:
         memory_id: The memory the tombstone records.
 
     Returns:
-        The palace-relative POSIX path.
+        The cluster-relative POSIX path.
 
     Raises:
-        PalaceFormatError: When the id is not a plain path segment —
+        ClusterFormatError: When the id is not a plain path segment —
             the tombstone path is built without the file layer's jail,
             so the segment check happens here (AGENT.md invariant 7:
             the jail applies before any write).
@@ -483,7 +483,9 @@ def tombstone_path(memory_id: str) -> str:
         or "\\" in memory_id
         or ":" in memory_id
     ):
-        raise PalaceFormatError(f"memory id is not a plain path segment: {memory_id!r}")
+        raise ClusterFormatError(
+            f"memory id is not a plain path segment: {memory_id!r}"
+        )
     return f"{TOMBSTONES_ROOT}/{memory_id}.json"
 
 
@@ -515,7 +517,7 @@ def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
     tombstone directory exists — ``git add`` refuses a pathspec that
     matches nothing, and the removal no-ops without one.
 
-    ``palace.json`` and ``.gitattributes`` live at the checkout root,
+    ``cluster.json`` and ``.gitattributes`` live at the checkout root,
     outside every wing (:func:`run_push` bootstraps them before the
     plan build, so the first push commits them).  They join the list
     on existence, not on "written this run": a noop push can leave a
@@ -529,7 +531,7 @@ def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
     joins the same way whenever the directory holds files: the judge
     pass writes judgment files outside the file layer's write jail, so
     they need the same scoped staging the tombstones got.  Carrying
-    them is what makes one member's judgment reach the palace and
+    them is what makes one member's judgment reach the cluster and
     every member reuse it instead of re-judging (plan §3.7 judged-
     once, cross-member — outcome-audit gap 2).  Judgments are NOT
     plan changes: the commit-message count stays the memory-only form
@@ -571,7 +573,7 @@ def _align_tombstones(checkout: Path, plan: PushPlan) -> PushPlan:
         data = tombstone.data
         try:
             existing = codec.decode_tombstone((checkout / tombstone.path).read_bytes())
-        except OSError, PalaceFormatError:
+        except OSError, ClusterFormatError:
             pass
         else:
             if existing["memory_id"] == tombstone.memory_id:
@@ -608,7 +610,7 @@ def _read_tombstones(checkout: Path) -> dict[str, str]:
         memory_id = path.stem
         try:
             decoded = codec.decode_tombstone(path.read_bytes())
-        except OSError, PalaceFormatError:
+        except OSError, ClusterFormatError:
             result[memory_id] = ""
             continue
         result[memory_id] = (
@@ -684,7 +686,7 @@ def _superseded_by_tombstone(mem: Memory, tombstones: Mapping[str, str]) -> bool
 def build_plan(
     rows: Sequence[OutboxRow],
     memories: Sequence[Memory],
-    palace_index: Mapping[str, str],
+    cluster_index: Mapping[str, str],
     *,
     push_projects: Sequence[str],
     source_paths: bool,
@@ -698,9 +700,9 @@ def build_plan(
             ``enqueued_at`` order :meth:`~mem_core.ports.Outbox.pending`
             returns them.
         memories: Every memory of the store (filtered here by project).
-        palace_index: The id → path index of the current checkout
-            (:attr:`~mem_core.sync.palace.PalaceIndex.by_id`).
-        push_projects: The push set — ``palace.projects`` minus
+        cluster_index: The id → path index of the current checkout
+            (:attr:`~mem_core.sync.cluster.ClusterIndex.by_id`).
+        push_projects: The push set — ``cluster.projects`` minus
             ``local_project``, in config order.
         source_paths: Share ``provenance.source_uri`` verbatim
             (``True``) or minimised to its basename (``False``).
@@ -726,18 +728,18 @@ def build_plan(
         locally, and the tombstone stays in place.  A
         ``delete`` row whose project is in the push set carries the
         deletion intent (segment 3.16): the indexed file (when the
-        palace holds one) is planned REMOVE **regardless of whether
+        cluster holds one) is planned REMOVE **regardless of whether
         the store still knows the memory** — a real forget leaves the
         store without it — and the row writes a :class:`TombstoneWrite`
         whose ``deleted_at`` is the row's ``updated_at``, unless the
         memory was stored again after the delete event (a fresh
         re-save), which takes the upsert path and plans the
         tombstone-removal instead.  A delete row for a memory the
-        palace does not hold tombstones harmlessly — the delete intent
+        cluster does not hold tombstones harmlessly — the delete intent
         still propagates.  Tombstoned ids are planned, so the backfill
         never re-exports them.  Every other row is a stray, dropped without a
-        palace write.  The backfill then adds one change per remaining
-        memory of a push-set project the palace does not hold,
+        cluster write.  The backfill then adds one change per remaining
+        memory of a push-set project the cluster does not hold,
         deduplicated against the row changes, so a memory id appears in
         at most one change.  A duplicate row for one memory (which the
         coalescing outbox never produces) is resolved by its first
@@ -801,7 +803,7 @@ def build_plan(
                 )
             else:
                 changes.append(
-                    _change_for(mem, palace_index, source_paths=source_paths)
+                    _change_for(mem, cluster_index, source_paths=source_paths)
                 )
                 planned.add(mem.memory_id)
                 # A tombstone for this id may stand at HEAD (a forget was
@@ -834,7 +836,7 @@ def build_plan(
                     )
                 else:
                     changes.append(
-                        _change_for(mem, palace_index, source_paths=source_paths)
+                        _change_for(mem, cluster_index, source_paths=source_paths)
                     )
                     planned.add(mem.memory_id)
                     tombstone_removals.append(tombstone_path(mem.memory_id))
@@ -846,10 +848,10 @@ def build_plan(
                 # row must still remove the indexed file.  The indexed
                 # file — present or not in the store — is planned
                 # REMOVE, and the tombstone is harmless either way.
-                indexed = palace_index.get(row.memory_id)
+                indexed = cluster_index.get(row.memory_id)
                 if indexed is not None:
                     changes.append(
-                        MemoryFileChange(action=PalaceAction.REMOVE, path=indexed)
+                        MemoryFileChange(action=ClusterAction.REMOVE, path=indexed)
                     )
                 mid = row.memory_id
                 tombstones.append(
@@ -862,7 +864,7 @@ def build_plan(
                 planned.add(mid)
                 ack_ids.append(mid)
         else:
-            # Stray: dropped, acknowledged without any palace write.
+            # Stray: dropped, acknowledged without any cluster write.
             # Covers upsert+absent and any row whose memory's project
             # left the push set — a memory outside the push set is never
             # exported, so its row is dropped rather than left to spin
@@ -876,7 +878,7 @@ def build_plan(
         if mem.project not in push_set:
             continue
         if (
-            mem.memory_id in palace_index
+            mem.memory_id in cluster_index
             or mem.memory_id in planned
             or mem.memory_id in stale_set
         ):
@@ -904,13 +906,13 @@ def build_plan(
                 mem.memory_id,
             )
             continue
-        changes.append(_change_for(mem, palace_index, source_paths=source_paths))
+        changes.append(_change_for(mem, cluster_index, source_paths=source_paths))
         planned.add(mem.memory_id)
 
     ids_by_project: dict[str, list[str]] = {}
     for mem in memories:
         ids_by_project.setdefault(mem.project, []).append(mem.memory_id)
-    covered = set(palace_index) | planned
+    covered = set(cluster_index) | planned
     fully_exported = tuple(
         sorted(
             project
@@ -939,8 +941,8 @@ def build_plan(
 async def build_push_plan(
     store: PushStore,
     outbox: Outbox,
-    files: PalaceFiles,
-    palace: PalaceConfig,
+    files: ClusterFiles,
+    cluster: ClusterConfig,
     *,
     source_paths: bool,
     allow_holdbacks: bool = False,
@@ -949,9 +951,9 @@ async def build_push_plan(
     """Fetch the plan inputs and build the push plan (plan §3.4:3).
 
     Reads the pending rows for the push set from the outbox, every
-    memory from the store, and the palace index from the checkout (the
-    sync-class :class:`~mem_core.sync.palace.PalaceFiles` call runs via
-    :func:`asyncio.to_thread`, palace.py:320), then delegates to
+    memory from the store, and the cluster index from the checkout (the
+    sync-class :class:`~mem_core.sync.cluster.ClusterFiles` call runs via
+    :func:`asyncio.to_thread`, cluster.py:320), then delegates to
     :func:`build_plan`.  When *checkout* is given, its ``tombstones/``
     state is read too (review fix — the resurrection hole), so
     :func:`build_plan` can drop tombstone-superseded upserts.  Read-only:
@@ -961,11 +963,11 @@ async def build_push_plan(
     Args:
         store: The local memory store.
         outbox: The sync outbox.
-        files: The palace checkout's file layer.
-        palace: The palace configuration (projects and scopes).
+        files: The cluster checkout's file layer.
+        cluster: The cluster configuration (projects and scopes).
         source_paths: Share provenance URIs verbatim or minimised.
         allow_holdbacks: Override — skip the export guard (3.21).
-        checkout: The palace checkout directory; when given, its
+        checkout: The cluster checkout directory; when given, its
             ``tombstones/`` state is read (the IO happens here — the
             pure builder applies the staleness rule).  ``None`` skips
             the read, and the plan then cannot know the remote delete
@@ -974,7 +976,7 @@ async def build_push_plan(
     Returns:
         The :class:`PushPlan` for one push run.
     """
-    push_projects = _push_set(palace)
+    push_projects = _push_set(cluster)
     rows = await outbox.pending(push_projects)
     memories = await store.list_memories()
     index = await asyncio.to_thread(files.scan)
@@ -1013,17 +1015,17 @@ MAX_REPLAY_RETRIES = 2
 """Bounded replay budget for a rejected push (plan §3.4:4 "bounded
 retries"; coordinator ruling — mirrors the review-round bound)."""
 
-_COMMIT_MESSAGE = "palace: push {count} memories"
+_COMMIT_MESSAGE = "cluster: push {count} memories"
 """The fixed commit-message form (coordinator ruling on scout Gotcha 9).
 
 A count only — never memory content, never even a memory id: the
-message must not leak what the palace gained.  Worker-picked; fixed
+message must not leak what the cluster gained.  Worker-picked; fixed
 for good.
 """
 
 _GIT_TIMEOUT = 120.0
 """Per-command timeout in seconds for the engine's own git calls;
-mirrors ``git_palace``'s default."""
+mirrors ``git_cluster``'s default."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1157,16 +1159,16 @@ class _CheckoutGit:
 
 
 async def _commit_if_dirty(git: _CheckoutGit, roots: Sequence[str], count: int) -> bool:
-    """Stage the palace namespace and commit when it differs from HEAD.
+    """Stage the cluster namespace and commit when it differs from HEAD.
 
     The commit condition is the worktree state, not the plan's shape: a
-    non-empty ``git status --porcelain`` means the palace may have
+    non-empty ``git status --porcelain`` means the cluster may have
     something to commit — the apply's writes and removals, plus any
     untracked leftover a crashed run left behind.  Staging is scoped to
     *roots* (the plan's wing roots, the conditional tombstones root and
     the conditional judgments root from :func:`_staging_roots`), so a
     foreign untracked file in the checkout is never swept into the
-    palace commit: ``git add -A -- <roots>`` stages every change under
+    cluster commit: ``git add -A -- <roots>`` stages every change under
     those directories only, and the scoped re-check skips the commit
     when the namespace itself is unchanged — the tree is dirty only
     from foreign files.  Judgment files may ride along in such a commit
@@ -1182,7 +1184,7 @@ async def _commit_if_dirty(git: _CheckoutGit, roots: Sequence[str], count: int) 
     if not status.strip():
         return False
     if not roots:
-        # No palace namespace in the plan — whatever is dirty is foreign.
+        # No cluster namespace in the plan — whatever is dirty is foreign.
         return False
     await git.run("add", ["add", "-A", "--", *roots])
     scoped = await git.run("status", ["status", "--porcelain", "--", *roots])
@@ -1193,10 +1195,10 @@ async def _commit_if_dirty(git: _CheckoutGit, roots: Sequence[str], count: int) 
 
 
 async def _take_remote_tree(git: _CheckoutGit, branch: str) -> None:
-    """Fetch the palace branch and reset the checkout onto it (§3.4:4).
+    """Fetch the cluster branch and reset the checkout onto it (§3.4:4).
 
     The replay's fetch is the engine's own — not
-    :meth:`~mem_core.sync.git_palace.GitPalaceTransport.fetch_fast_forward`
+    :meth:`~mem_core.sync.git_cluster.GitClusterTransport.fetch_fast_forward`
     — because that refuses a diverged checkout, and a diverged checkout
     is exactly what a rejected push leaves behind.  ``fetch`` records
     the remote tip in ``FETCH_HEAD``; ``reset --hard`` takes it,
@@ -1208,11 +1210,11 @@ async def _take_remote_tree(git: _CheckoutGit, branch: str) -> None:
     await git.run("reset", ["reset", "--hard", "FETCH_HEAD"])
 
 
-_TEMP_FILE_PREFIX = ".palace-tmp-"
+_TEMP_FILE_PREFIX = ".cluster-tmp-"
 """Prefix of the atomic writer's temporary files — deliberately the
-same value as ``palace._TEMP_FILE_PREFIX`` (private there, duplicated
+same value as ``cluster._TEMP_FILE_PREFIX`` (private there, duplicated
 here): a crash leftover from either writer is swept by the next
-:meth:`~mem_core.sync.palace.PalaceFiles.apply_plan`, which walks the
+:meth:`~mem_core.sync.cluster.ClusterFiles.apply_plan`, which walks the
 whole checkout.
 """
 
@@ -1225,10 +1227,10 @@ def _atomic_write(path: Path, data: bytes) -> None:
     atomic within a filesystem, and it also works on Windows where
     ``os.rename`` fails if the destination exists (AGENT.md invariant
     6).  A crash between the temporary write and the replace can leave
-    a ``.palace-tmp-`` file behind; the next plan apply sweeps it.
+    a ``.cluster-tmp-`` file behind; the next plan apply sweeps it.
 
-    Mirrors ``PalaceFiles._atomic_write`` — the tombstone writer cannot
-    reuse it because the method is private to palace.py and the file
+    Mirrors ``ClusterFiles._atomic_write`` — the tombstone writer cannot
+    reuse it because the method is private to cluster.py and the file
     layer is out of this segment's scope.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1251,7 +1253,7 @@ def _apply_tombstones(checkout: Path, plan: PushPlan) -> tuple[int, int, int]:
 
     The file layer's plan jail accepts only memory-file and occurrence
     paths, so tombstones never travel as
-    :class:`~mem_core.sync.palace.MemoryFileChange` — the engine writes
+    :class:`~mem_core.sync.cluster.MemoryFileChange` — the engine writes
     and unlinks them itself, with the same atomic convention and
     idempotence as the file layer: a file already holding the planned
     bytes is skipped (an idempotent replay), and a replay after
@@ -1318,9 +1320,9 @@ async def _forget_superseded(store: PushStore, plan: PushPlan) -> tuple[str, ...
 async def run_push(
     store: PushStore,
     outbox: Outbox,
-    files: PalaceFiles,
-    transport: PalaceTransport,
-    palace: PalaceConfig,
+    files: ClusterFiles,
+    transport: ClusterTransport,
+    cluster: ClusterConfig,
     *,
     checkout: Path,
     source_paths: bool,
@@ -1331,12 +1333,12 @@ async def run_push(
 ) -> PushReport:
     """Run one push cycle (plan §3.4:3-4) and return its report.
 
-    The cycle: bootstrap the root files (:meth:`PalaceFiles.bootstrap`
+    The cycle: bootstrap the root files (:meth:`ClusterFiles.bootstrap`
     — idempotent by design: an existing manifest is validated and
     identical bytes are not rewritten, so the call is a no-op once the
-    palace holds them), build the plan (:func:`build_push_plan`), apply
+    cluster holds them), build the plan (:func:`build_push_plan`), apply
     it to the checkout — memory-file changes through
-    :class:`~mem_core.sync.palace.PalaceFiles` (a sync class: every
+    :class:`~mem_core.sync.cluster.ClusterFiles` (a sync class: every
     call goes through :func:`asyncio.to_thread`), tombstone work
     written and unlinked directly (:func:`_apply_tombstones` — the
     file layer's plan jail does not accept ``tombstones/`` paths) —
@@ -1357,7 +1359,7 @@ async def run_push(
     import) and the push plan is idempotent.
 
     Stray rows are acknowledged at once — they write nothing to the
-    palace and need no push.  An empty plan (no changes, no strays)
+    cluster and need no push.  An empty plan (no changes, no strays)
     makes no commit, no push and no state write (§3.4).  Upserts a
     tombstone at HEAD supersedes (review fix — the resurrection hole)
     are dropped from the plan by :func:`build_push_plan`, and this
@@ -1365,16 +1367,16 @@ async def run_push(
     before any noop return and on every replay rebuild, regardless of
     the push outcome: the local copy is stale either way, and the
     forget's delete rows re-propagate the intent aligned.  The caller
-    must have opened the checkout (:meth:`PalaceTransport.open`) — the
+    must have opened the checkout (:meth:`ClusterTransport.open`) — the
     cycle assumes ``.git`` is present and never clones itself.
 
     Args:
         store: The local memory store.
         outbox: The sync outbox.
-        files: The palace checkout's file layer.
-        transport: The palace git transport (the push).
-        palace: The palace configuration (branch, projects, scopes).
-        checkout: The palace checkout directory; the sync state file
+        files: The cluster checkout's file layer.
+        transport: The cluster git transport (the push).
+        cluster: The cluster configuration (branch, projects, scopes).
+        checkout: The cluster checkout directory; the sync state file
             lives beside it (``<checkout>.sync.json``).
         source_paths: Share provenance URIs verbatim or minimised.
         allow_holdbacks: Override — push memories the export guard
@@ -1389,7 +1391,7 @@ async def run_push(
         The :class:`PushReport` — counts and ids only.
     """
     # Bootstrap (outcome audit gap 3): a first push into an empty
-    # palace must leave the manifest and the gitattributes behind.
+    # cluster must leave the manifest and the gitattributes behind.
     # ``bootstrap`` is idempotent by design — an existing manifest is
     # validated (an unknown layout version raises), identical bytes
     # are not rewritten — so it runs unconditionally here, before the
@@ -1403,7 +1405,7 @@ async def run_push(
         store,
         outbox,
         files,
-        palace,
+        cluster,
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
         checkout=checkout,
@@ -1422,7 +1424,7 @@ async def run_push(
         )
     has_tombstone_work = bool(plan.tombstones or plan.tombstone_removals)
     if not plan.changes and not has_tombstone_work and not plan.stray_ids:
-        # A held-only plan is a noop for the palace (nothing to write,
+        # A held-only plan is a noop for the cluster (nothing to write,
         # commit or push) — but the holds are reported, not silent.
         _LOG.debug("push: empty plan — no commit, no push")
         return PushReport(noop=True, held_ids=plan.held_ids, forgotten_ids=forgotten)
@@ -1441,11 +1443,11 @@ async def run_push(
     ts_written, ts_skipped, ts_removed = await asyncio.to_thread(
         _apply_tombstones, checkout, plan
     )
-    # Stage only the palace namespace — the wings the plan writes, the
+    # Stage only the cluster namespace — the wings the plan writes, the
     # tombstones root when the plan writes tombstones or the checkout
     # holds one to clean, and the judgments root when the checkout holds
     # judgment files (the judge pass's output — staged so a member's
-    # judgments reach the palace and every member reuses them; they are
+    # judgments reach the cluster and every member reuses them; they are
     # not plan changes, so the commit-message count below excludes
     # them).  A plain upsert plans its tombstone removal
     # unconditionally (idempotent), but the tombstone root joins the
@@ -1464,9 +1466,9 @@ async def run_push(
     while not pushed and retries < MAX_REPLAY_RETRIES:
         retries += 1
         _LOG.debug("push: rejected — replay %d of %d", retries, MAX_REPLAY_RETRIES)
-        await _take_remote_tree(engine_git, palace.branch)
+        await _take_remote_tree(engine_git, cluster.branch)
         # Rebuild the plan against the post-reset tree (review fix):
-        # the first plan was built against the pre-fetch palace index,
+        # the first plan was built against the pre-fetch cluster index,
         # and the reset may have moved, added or removed files — a stale
         # plan would write a second copy of a file the remote relocated.
         # The rebuild is pure over (rows, memories, index), so it
@@ -1477,7 +1479,7 @@ async def run_push(
             store,
             outbox,
             files,
-            palace,
+            cluster,
             source_paths=source_paths,
             allow_holdbacks=allow_holdbacks,
             checkout=checkout,

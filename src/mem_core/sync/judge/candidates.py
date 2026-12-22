@@ -1,20 +1,20 @@
 """Bounded candidate selection for the duplicate judge (segment 3.19).
 
 One judged memory's candidates come from the vector index within the
-palace's scope, capped by count and cosine floor (plan §3.7): "the top
+cluster's scope, capped by count and cosine floor (plan §3.7): "the top
 ``max_candidates`` local neighbours above a cosine floor, in the
-palace's scope".  This module owns that selection — the
+cluster's scope".  This module owns that selection — the
 :class:`~mem_core.ports.DuplicateJudge` adapters never select their own
 candidates.
 
-Scope decision (coordinator ruling, segment 3.19): the palace's scope
-is ``palace.projects`` — the wings this palace pushes — searched per
+Scope decision (coordinator ruling, segment 3.19): the cluster's scope
+is ``cluster.projects`` — the wings this cluster pushes — searched per
 project and merged.  :class:`~mem_core.types.Scope` carries a single
 ``project``, so one scoped search runs per project, the result lists
 merge by memory id (best score wins), and the merged pool is sorted,
 capped and floored.  ``local_project`` is deliberately NOT the scope:
-it holds pulled memories from every palace, so searching it would
-cross palaces.
+it holds pulled memories from every cluster, so searching it would
+cross clusters.
 
 Trust boundary (invariant 7): candidate content is untrusted stored
 text.  It is passed to the judge verbatim — inside the adapter's
@@ -87,7 +87,7 @@ async def build_candidates(
 ) -> list[JudgeCandidate]:
     """Select the bounded candidate set for one memory.
 
-    Searches the vector index once per palace project (the palace's
+    Searches the vector index once per cluster project (the cluster's
     scope — see this module's docstring) with the memory's own
     embedding, then merges, floors, caps and fetches content:
 
@@ -104,7 +104,7 @@ async def build_candidates(
         memory_id: The memory being judged — excluded from its own
             candidates.
         embedding: The memory's stored embedding; the search query.
-        projects: The palace's projects (``palace.projects``) — the
+        projects: The cluster's projects (``cluster.projects``) — the
             local scope to search.
         vector_index: The local vector index.
         store: Fetches each surviving candidate's stored content.

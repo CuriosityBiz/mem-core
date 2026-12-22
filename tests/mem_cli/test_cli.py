@@ -22,7 +22,7 @@ from typer.testing import CliRunner
 from mem_cli import app
 from mem_cli import cli as cli_module
 from mem_cli.cli import _build_provider
-from mem_core.config import JudgePreset, PalaceConfig
+from mem_core.config import ClusterConfig, JudgePreset
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync.engine import CycleReport
 from mem_core.sync.judge.verdicts import DuplicateJudgePass
@@ -679,7 +679,7 @@ def _git(*args: str, cwd: Path | None = None) -> str:
 
 
 def _init_bare_remote(path: Path) -> Path:
-    """Create a bare remote at *path* whose HEAD names the palace branch."""
+    """Create a bare remote at *path* whose HEAD names the cluster branch."""
     _git("init", "--bare", "-b", "main", str(path))
     return path
 
@@ -687,7 +687,7 @@ def _init_bare_remote(path: Path) -> Path:
 def _seed_empty_commit(remote: Path, tmp_path: Path) -> str:
     """Push one empty commit to *remote* so a fetch has a ref to follow.
 
-    The palace layout needs no files for a first sync; an empty commit
+    The cluster layout needs no files for a first sync; an empty commit
     gives ``refs/heads/main`` a tip without planting memory files.
     """
     seed = tmp_path / "seed"
@@ -701,10 +701,10 @@ def _seed_empty_commit(remote: Path, tmp_path: Path) -> str:
 
 @pytest.fixture()
 def work_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Configure palace 'work' at a local bare remote; no network.
+    """Configure cluster 'work' at a local bare remote; no network.
 
     The CLI reads settings through ``mem_cli.cli.get_settings``; the
-    fake keeps the palace table deterministic (the cached real settings
+    fake keeps the cluster table deterministic (the cached real settings
     must not depend on the host's user config file).  Returns the
     remote's path — git tests initialise it themselves.
     """
@@ -715,8 +715,8 @@ def work_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     remote = tmp_path / "remote.git"
     fake = SimpleNamespace(
         sync=SimpleNamespace(
-            palaces={
-                "work": PalaceConfig(
+            clusters={
+                "work": ClusterConfig(
                     remote=str(remote), branch="main", projects=["default"]
                 )
             },
@@ -731,10 +731,10 @@ def work_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _empty_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point the CLI at a settings object with no palaces configured."""
+    """Point the CLI at a settings object with no clusters configured."""
     fake = SimpleNamespace(
         sync=SimpleNamespace(
-            palaces={},
+            clusters={},
             outbox_threshold=200,
             source_paths=False,
             judge=SimpleNamespace(enabled=False, active_preset=""),
@@ -751,7 +751,7 @@ def test_help_sync() -> None:
     # CI runners color-force the rich console (ANSI inside hyphenated
     # option names); strip ANSI so the assertion is render-stable.
     plain = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
-    assert "Sync a palace" in plain
+    assert "Sync a cluster" in plain
     for flag in [
         "--db",
         "--provider",
@@ -770,21 +770,21 @@ def test_help_sync_status() -> None:
     assert "sync state" in result.stdout
 
 
-def test_sync_unknown_palace(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unknown palace exits 1 in the handler's error style."""
+def test_sync_unknown_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unknown cluster exits 1 in the handler's error style."""
     _empty_settings(monkeypatch)
     result = runner.invoke(app, ["sync", "nowhere"])
     assert result.exit_code == 1
-    assert "error: unknown palace: 'nowhere'" in result.stderr
+    assert "error: unknown cluster: 'nowhere'" in result.stderr
     assert "Traceback" not in result.stderr
 
 
-def test_sync_status_unknown_palace(monkeypatch: pytest.MonkeyPatch) -> None:
-    """sync-status rejects an unknown palace in the same error style."""
+def test_sync_status_unknown_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    """sync-status rejects an unknown cluster in the same error style."""
     _empty_settings(monkeypatch)
     result = runner.invoke(app, ["sync-status", "nowhere"])
     assert result.exit_code == 1
-    assert "error: unknown palace: 'nowhere'" in result.stderr
+    assert "error: unknown cluster: 'nowhere'" in result.stderr
     assert "Traceback" not in result.stderr
 
 
@@ -824,7 +824,7 @@ def test_sync_loop_passes_flags_and_defaults(
 
     monkeypatch.setattr("mem_cli.cli.run_loop", _fake_loop)
     monkeypatch.setattr(
-        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+        "mem_cli.cli._cluster_checkout", lambda name: tmp_path / "checkout"
     )
 
     explicit = runner.invoke(
@@ -879,17 +879,17 @@ def test_sync_loop_runner_calls_run_cycle(
         outbox: object,
         transport: object,
         files: object,
-        palace: object,
+        cluster: object,
         **kwargs: object,
     ) -> CycleReport:
-        captured["palace"] = palace
+        captured["cluster"] = cluster
         captured["kwargs"] = kwargs
         return CycleReport(dry_run=True, planned_changes=1)
 
     monkeypatch.setattr("mem_cli.cli.run_loop", _fake_loop)
     monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
     monkeypatch.setattr(
-        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+        "mem_cli.cli._cluster_checkout", lambda name: tmp_path / "checkout"
     )
     monkeypatch.setattr(
         "mem_cli.cli._echo_cycle_report", lambda report: captured.update(echoed=report)
@@ -908,7 +908,7 @@ def test_sync_loop_runner_calls_run_cycle(
         ],
     )
     assert result.exit_code == 0, result.stdout + result.stderr
-    assert captured["kwargs"]["palace_name"] == "work"  # type: ignore[index]
+    assert captured["kwargs"]["cluster_name"] == "work"  # type: ignore[index]
     assert captured["kwargs"]["checkout"] == tmp_path / "checkout"  # type: ignore[index]
     assert captured["kwargs"]["source_paths"] is False  # type: ignore[index]
     assert captured["kwargs"].get("dry_run", False) is False  # type: ignore[union-attr]
@@ -941,7 +941,7 @@ def test_sync_judge_disabled_builds_no_judge(
 
     monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
     monkeypatch.setattr(
-        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+        "mem_cli.cli._cluster_checkout", lambda name: tmp_path / "checkout"
     )
 
     result = runner.invoke(
@@ -973,7 +973,7 @@ def test_sync_judge_enabled_empty_preset_warns_and_runs_judge_free(
 
     monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
     monkeypatch.setattr(
-        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+        "mem_cli.cli._cluster_checkout", lambda name: tmp_path / "checkout"
     )
 
     with caplog.at_level(logging.WARNING):
@@ -1019,7 +1019,7 @@ def test_sync_judge_enabled_with_preset_builds_the_pass(
 
     monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
     monkeypatch.setattr(
-        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+        "mem_cli.cli._cluster_checkout", lambda name: tmp_path / "checkout"
     )
 
     result = runner.invoke(
@@ -1061,7 +1061,7 @@ def test_sync_loop_passes_the_judge_pass(
     monkeypatch.setattr("mem_cli.cli.run_loop", _fake_loop)
     monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
     monkeypatch.setattr(
-        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+        "mem_cli.cli._cluster_checkout", lambda name: tmp_path / "checkout"
     )
 
     result = runner.invoke(
@@ -1106,10 +1106,10 @@ def test_sync_status_first_run(
 ) -> None:
     """No state file is a first run: every field prints as '-'."""
     checkout = tmp_path / "checkout"
-    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+    monkeypatch.setattr("mem_cli.cli._cluster_checkout", lambda name: checkout)
     result = runner.invoke(app, ["sync-status", "work"])
     assert result.exit_code == 0, result.stdout + result.stderr
-    assert "palace: work" in result.stdout
+    assert "cluster: work" in result.stdout
     assert "last_synced_commit: -" in result.stdout
     assert "last_run: -" in result.stdout
     assert "exported_projects: -" in result.stdout
@@ -1129,7 +1129,7 @@ def test_sync_status_shows_state(
             exported_projects=("proj-a", "proj-b"),
         ),
     )
-    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+    monkeypatch.setattr("mem_cli.cli._cluster_checkout", lambda name: checkout)
     result = runner.invoke(app, ["sync-status", "work"])
     assert result.exit_code == 0, result.stdout + result.stderr
     assert "last_synced_commit: abc1234" in result.stdout
@@ -1146,7 +1146,7 @@ def test_sync_dry_run_errors_on_an_absent_checkout(
     remote = _init_bare_remote(work_settings)
     _seed_empty_commit(remote, tmp_path)
     checkout = tmp_path / "checkout"
-    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+    monkeypatch.setattr("mem_cli.cli._cluster_checkout", lambda name: checkout)
 
     result = runner.invoke(
         app,
@@ -1176,7 +1176,7 @@ def test_sync_dry_run_plans_against_an_existing_checkout(
     _git("clone", "-q", str(remote), str(checkout))
     _git("-C", str(checkout), "config", "user.email", "t@example.invalid")
     _git("-C", str(checkout), "config", "user.name", "t")
-    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+    monkeypatch.setattr("mem_cli.cli._cluster_checkout", lambda name: checkout)
 
     result = runner.invoke(
         app,
@@ -1213,7 +1213,7 @@ def test_sync_push_e2e(
     _git("clone", "-q", str(remote), str(checkout))
     _git("-C", str(checkout), "config", "user.email", "t@example.invalid")
     _git("-C", str(checkout), "config", "user.name", "t")
-    monkeypatch.setattr("mem_cli.cli._palace_checkout", lambda name: checkout)
+    monkeypatch.setattr("mem_cli.cli._cluster_checkout", lambda name: checkout)
 
     db_path = tmp_path / "mem-core.db"
     ingested = runner.invoke(
@@ -1229,9 +1229,9 @@ def test_sync_push_e2e(
     assert "committed=True" in result.stdout
     assert "pushed=True" in result.stdout
 
-    # The remote advanced and the palace's wing holds the memories.
+    # The remote advanced and the cluster's wing holds the memories.
     assert _git("-C", str(remote), "rev-parse", "main").strip() != seed_sha
-    assert list((checkout / "default").rglob("*.md")), "no memory files in palace"
+    assert list((checkout / "default").rglob("*.md")), "no memory files in cluster"
 
     # Counts and ids only — never memory content (plan §3.4).
     assert "authenticate" not in result.stdout
@@ -1251,7 +1251,7 @@ def test_sync_push_e2e(
         (CycleReport(push=PushReport(committed=True, pushed=False, retries=2)), 2),
         # The judge pass failed.
         (CycleReport(judge_status="failed"), 2),
-        # Palace files were quarantined as invalid.
+        # Cluster files were quarantined as invalid.
         (CycleReport(pull=PullReport(skipped_invalid=1)), 2),
         # A converged cycle — the empty plan is a success.
         (CycleReport(push=PushReport(noop=True)), 0),
@@ -1270,7 +1270,7 @@ def test_sync_exit_code_follows_the_report(
 ) -> None:
     """The one-shot sync exits 2 exactly when the report says the sync
     failed (review fix): a push rejected after replays, a failed judge
-    pass, or quarantined palace files.  Scripts/CI can now detect a
+    pass, or quarantined cluster files.  Scripts/CI can now detect a
     failed sync; a converged cycle stays exit 0."""
 
     async def _fake_cycle(*args: object, **kwargs: object) -> CycleReport:
@@ -1278,7 +1278,7 @@ def test_sync_exit_code_follows_the_report(
 
     monkeypatch.setattr("mem_cli.cli.run_cycle", _fake_cycle)
     monkeypatch.setattr(
-        "mem_cli.cli._palace_checkout", lambda name: tmp_path / "checkout"
+        "mem_cli.cli._cluster_checkout", lambda name: tmp_path / "checkout"
     )
     result = runner.invoke(
         app,

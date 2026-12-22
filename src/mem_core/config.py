@@ -8,7 +8,7 @@ is hard-coded as a literal anywhere else in the codebase.
 
 Design sources: design.md §3 (fusion constant), §5 (config object —
 model presets, cache dir, batch size), §9 (window policy, source→topic
-map, query prefixes), plan ACTIVE.md §3.5 (palace ↔ project routing).
+map, query prefixes), plan ACTIVE.md §3.5 (cluster ↔ project routing).
 """
 
 from __future__ import annotations
@@ -282,18 +282,18 @@ class JudgeConfig(BaseModel):
     active_preset: str = ""
 
 
-class PalaceConfig(BaseModel):
-    """One palace — a remote git repository that memories sync with.
+class ClusterConfig(BaseModel):
+    """One cluster — a remote git repository that memories sync with.
 
     Attributes:
         remote: Any git remote: SSH, HTTPS or a local path.  Required —
             both plan examples declare it.
         branch: Branch to sync.  Defaults to ``"main"`` (the personal
-            palace example omits it).
-        projects: Local projects pushed to this palace; each is a wing
-            in the palace.
+            cluster example omits it).
+        projects: Local projects pushed to this cluster; each is a wing
+            in the cluster.
         local_project: Local scope that pulled memories land in.  Empty
-            string means "the palace name" — resolved to the palace's
+            string means "the cluster name" — resolved to the cluster's
             dict key by :class:`SyncConfig`'s validator, because
             pydantic does not pass dict keys into item validators.
     """
@@ -307,20 +307,20 @@ class PalaceConfig(BaseModel):
 
 
 class SyncConfig(BaseModel):
-    """The ``sync`` block — palace ↔ project routing configuration.
+    """The ``sync`` block — cluster ↔ project routing configuration.
 
     Every field carries a default so a user settings file containing
-    only ``sync.palaces`` validates: dynaconf merges a user-level file
+    only ``sync.clusters`` validates: dynaconf merges a user-level file
     shallowly at top level, so a user ``sync:`` block replaces the
     package ``sync:`` block wholesale and the pydantic defaults refill
     whatever the user file omits (the package defaults in settings.yaml
     equal these field defaults, so nothing resets silently).
 
-    Rules that keep this small (plan ACTIVE.md §3.5): a palace is one
-    local scope on pull (:attr:`PalaceConfig.local_project`), pulls
+    Rules that keep this small (plan ACTIVE.md §3.5): a cluster is one
+    local scope on pull (:attr:`ClusterConfig.local_project`), pulls
     never propagate onward — ``local_project`` is excluded from the
     push set — and pulled topics are namespaced locally
-    (``<palace>:<topic_id>``).
+    (``<cluster>:<topic_id>``).
 
     Attributes:
         outbox_threshold: Starting guess — the sync loop runs early at
@@ -329,7 +329,7 @@ class SyncConfig(BaseModel):
             basename only).
         observer: Empty string means the checkout's git user.name.
         judge: The judge pass (Stage J), off by default.
-        palaces: Palaces keyed by name.
+        clusters: Clusters keyed by name.
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -338,19 +338,19 @@ class SyncConfig(BaseModel):
     source_paths: bool = False
     observer: str = ""
     judge: JudgeConfig = Field(default_factory=JudgeConfig)
-    palaces: dict[str, PalaceConfig] = Field(default_factory=dict)
+    clusters: dict[str, ClusterConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _fill_local_projects(self) -> SyncConfig:
-        """Resolve an empty ``local_project`` to the palace's dict key.
+        """Resolve an empty ``local_project`` to the cluster's dict key.
 
-        The palace name is the dict key, which pydantic does not pass
+        The cluster name is the dict key, which pydantic does not pass
         into item validators — an empty (defaulted) ``local_project``
-        therefore defaults to the palace name here.
+        therefore defaults to the cluster name here.
         """
-        for name, palace in self.palaces.items():
-            if not palace.local_project:
-                palace.local_project = name
+        for name, cluster in self.clusters.items():
+            if not cluster.local_project:
+                cluster.local_project = name
         return self
 
 
@@ -385,7 +385,7 @@ class Settings(BaseModel):
             Documented default: 8192 (``DEFAULT_CHUNK_CAP`` in chunking).
         source_topics: Map of source identifier → topic id.
         default_topic: Topic used when a source is not in ``source_topics``.
-        sync: Palace ↔ project routing configuration (plan ACTIVE.md
+        sync: Cluster ↔ project routing configuration (plan ACTIVE.md
             §3.5), off and empty by default.
         judge_presets: Named judge presets (``{"ollama-cloud":
             JudgePreset, ...}``) selected by name from

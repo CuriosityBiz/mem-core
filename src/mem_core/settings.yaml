@@ -192,15 +192,15 @@ source_topics:
 default_topic: "uncategorized"
 
 # ---------------------------------------------------------------------------
-# Palace sync (plan ACTIVE.md §3.5 — palace ↔ project routing, Stage G)
+# Cluster sync (plan ACTIVE.md §3.5 — cluster ↔ project routing, Stage G)
 # ---------------------------------------------------------------------------
 # The values below equal the SyncConfig pydantic defaults in config.py:
 # dynaconf merges a user-level settings file shallowly at top level, so a
 # user `sync:` block replaces this one wholesale — a user file adding only
-# `sync.palaces` resets the keys it omits back to the pydantic defaults,
+# `sync.clusters` resets the keys it omits back to the pydantic defaults,
 # which must therefore match these values.  Repeat any key you want to keep
 # in a user file that redefines `sync:`.
-# With no palace configured the offline default is unchanged — nothing on
+# With no cluster configured the offline default is unchanged — nothing on
 # the write path or in the CLI reads this block yet.
 
 sync:
@@ -211,12 +211,12 @@ sync:
     enabled: false
     active_preset: "gemma4-31b"  # 3.20 gate J pin (2026-12-19): cheapest PASSING cloud candidate — precision(same)=1.0000, min category 0.8333, $0.0019 per 48-pair run at ollama.com list prices; local entry excluded from the pin per owner. Judge stays opt-in (enabled false).
 
-  palaces: {}
+  clusters: {}
   #   team-otter:
   #     remote: "git@github.com:acme/team-otter-memory.git"   # any git remote: SSH, HTTPS or a local path
-  #     branch: "main"               # default; the personal palace example omits it
-  #     projects: ["memcore"]        # local projects pushed to this palace; each is a wing
-  #     local_project: "team-otter"  # pulled memories land here (default: palace name)
+  #     branch: "main"               # default; the personal cluster example omits it
+  #     projects: ["memcore"]        # local projects pushed to this cluster; each is a wing
+  #     local_project: "team-otter"  # pulled memories land here (default: cluster name)
   #   personal:
   #     remote: "git@github.com:me/personal-memory.git"
   #     projects: ["searches", "questions", "notes"]

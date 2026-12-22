@@ -1,4 +1,4 @@
-"""Tests for mem_core.sync.layout — the palace layout pure path functions.
+"""Tests for mem_core.sync.layout — the cluster layout pure path functions.
 
 Segment 3.2 verify gate: golden examples from the plan tree, slug safety on
 Linux/macOS/Windows, unset category/sub-category mapping, and hypothesis

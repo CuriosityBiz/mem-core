@@ -12,8 +12,8 @@ cycle when either trigger fires:
 
 Threshold scope — coordinator ruling on scout Gotcha 7: the trigger
 uses :meth:`~mem_core.ports.Outbox.pending_count`, the GLOBAL count
-across all projects and palaces.  §3.6 words it "the pending outbox
-count", not a per-palace count, so the assumption is recorded here.
+across all projects and clusters.  §3.6 words it "the pending outbox
+count", not a per-cluster count, so the assumption is recorded here.
 
 Trigger note (review fix): the threshold fires only when the count
 above the threshold GREW since the last wake — a held memory's row
@@ -21,18 +21,18 @@ stays pending forever (the guard holds it back and the row is never
 acked), and counting it every tick would fire a full cycle every
 tick, forever.  A failed round still retries on the raw count (the
 ``failures`` counter), so a stuck push is not mistaken for idle work;
-the interval trigger keeps re-running every palace regardless.
+the interval trigger keeps re-running every cluster regardless.
 
 Shape:
 
-* ``runners`` maps a palace name to a zero-argument async callable
-  that runs one palace's cycle — the caller builds it from
+* ``runners`` maps a cluster name to a zero-argument async callable
+  that runs one cluster's cycle — the caller builds it from
   :func:`mem_core.sync.engine.run_cycle` plus the wiring.  The loop
   imports no wiring and no UI package (invariants 4 and 5).
-* **Per-palace isolation** — each runner is awaited under its own
-  guard: one palace raising never stops the others' run in the same
+* **Per-cluster isolation** — each runner is awaited under its own
+  guard: one cluster raising never stops the others' run in the same
   round, and the round is marked failed so the next wait backs off.
-  The error is logged with the palace name and the exception message
+  The error is logged with the cluster name and the exception message
   only — never memory content.
 * **Backoff** — after a failed round the loop waits
   ``backoff_base * 2 ** (consecutive_failures - 1)`` capped at
@@ -71,10 +71,10 @@ from mem_core.ports import Outbox
 
 _LOG = logging.getLogger(__name__)
 
-PalaceRunner = Callable[[], Awaitable[None]]
-"""Zero-argument async callable that runs one palace's sync cycle.
+ClusterRunner = Callable[[], Awaitable[None]]
+"""Zero-argument async callable that runs one cluster's sync cycle.
 
-Raises on failure — the loop isolates the error, logs it (palace name
+Raises on failure — the loop isolates the error, logs it (cluster name
 and exception message only) and backs off; a raised
 :class:`asyncio.CancelledError` or :class:`KeyboardInterrupt` is never
 isolated: it is the interrupt, and it stops the loop.
@@ -140,7 +140,7 @@ def parse_interval(text: str) -> float:
 
 
 async def run_loop(
-    runners: Mapping[str, PalaceRunner],
+    runners: Mapping[str, ClusterRunner],
     outbox: Outbox,
     *,
     threshold: int,
@@ -159,8 +159,8 @@ async def run_loop(
     count that never drains, like a held row, stops firing the
     threshold, while a failed round retries on the raw count) — and
     the elapsed time since the last clean round against ``interval``
-    — and when either fires, runs every palace's runner with
-    per-palace error isolation.  A round
+    — and when either fires, runs every cluster's runner with
+    per-cluster error isolation.  A round
     with a failure backs off (exponential from ``backoff_base``, capped
     at ``max_backoff``) and keeps the interval deadline; a clean round
     resets the failure counter, stamps ``last_run`` and waits ``tick``.
@@ -176,7 +176,7 @@ async def run_loop(
     ``asyncio.run`` finishes normally.
 
     Args:
-        runners: Palace name → zero-argument async cycle callable, in
+        runners: Cluster name → zero-argument async cycle callable, in
             the order the round should run them.  The caller builds
             each from :func:`mem_core.sync.engine.run_cycle` plus the
             wiring; the loop imports no wiring (invariants 4 and 5).
@@ -194,11 +194,11 @@ async def run_loop(
         max_backoff: Cap of the exponential backoff.
 
     Returns:
-        ``None`` — the loop stops only on interrupt; every palace error
+        ``None`` — the loop stops only on interrupt; every cluster error
         is isolated, logged and backed off from instead.
     """
     _LOG.info(
-        "loop: started — %d palace(s), threshold %d, interval %gs",
+        "loop: started — %d cluster(s), threshold %d, interval %gs",
         len(runners),
         threshold,
         interval,
@@ -228,15 +228,15 @@ async def run_loop(
                         try:
                             await runner()
                         except Exception as exc:
-                            # One palace's failure must not kill the
+                            # One cluster's failure must not kill the
                             # others' run — log name + message only.
                             failed += 1
-                            _LOG.warning("loop: palace %s failed: %s", name, exc)
+                            _LOG.warning("loop: cluster %s failed: %s", name, exc)
                     if failed:
                         failures += 1
                         wait = min(backoff_base * 2 ** (failures - 1), max_backoff)
                         _LOG.info(
-                            "loop: %d palace run(s) failed — backing off %gs",
+                            "loop: %d cluster run(s) failed — backing off %gs",
                             failed,
                             wait,
                         )
@@ -245,7 +245,7 @@ async def run_loop(
                         last_run = monotonic()
             except Exception as exc:
                 # The tick itself failed (e.g. the outbox) — the loop
-                # survives it like a palace error and backs off.
+                # survives it like a cluster error and backs off.
                 _LOG.warning("loop: tick failed: %s", exc)
                 failures += 1
                 wait = min(backoff_base * 2 ** (failures - 1), max_backoff)

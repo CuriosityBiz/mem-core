@@ -398,7 +398,7 @@ def _sort_key(record: dict[str, Any]) -> tuple[str, ...]:
 
 
 # ---------------------------------------------------------------------------
-# Record builders (shared by snapshot export and the palace codec)
+# Record builders (shared by snapshot export and the cluster codec)
 # ---------------------------------------------------------------------------
 
 

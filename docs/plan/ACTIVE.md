@@ -1,1 +1,1 @@
-2026-12-13-palaces.md
+2026-12-13-clusters.md

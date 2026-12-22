@@ -1,7 +1,7 @@
 """Sync state — the small per-checkout state file (segment 3.8).
 
-One palace checkout carries one sync state file holding three values
-(the palaces plan §3.8 Notes): the last synced commit, the last run
+One cluster checkout carries one sync state file holding three values
+(the clusters plan §3.8 Notes): the last synced commit, the last run
 timestamp, and the projects already exported in full.  The file lives
 *beside* the checkout — ``<checkout>.sync.json``, the sibling-path
 convention the outbox already uses (``<store>.outbox.db`` beside the
@@ -17,18 +17,18 @@ The state is derived runtime data, not a source of truth:
   wrong type) is logged as a warning and that field falls back to its
   default; the remaining valid fields survive.  Nothing is ever raised
   at the caller — the next sync rebuilds what it needs, because the
-  push plan re-exports anything the palace lacks.
+  push plan re-exports anything the cluster lacks.
 
 Writes are **atomic**: the bytes go to a temporary file in the target's
 own directory, are flushed and fsynced, then moved into place with
-``os.replace`` — mirroring ``palace.PalaceFiles._atomic_write``.  A
+``os.replace`` — mirroring ``cluster.ClusterFiles._atomic_write``.  A
 crash mid-write leaves a ``.sync-tmp-`` leftover beside the checkout
 that the next :func:`save` overwrites via the replace; the file is
 never inside the checkout, so no sweep inside it applies.
 
 No clock is read here: ``last_run`` is stamped by the caller (the push
 engine), keeping this module a pure value-plus-file layer with the same
-no-clock discipline as ``palace.py``.
+no-clock discipline as ``cluster.py``.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ _TEMP_FILE_PREFIX = ".sync-tmp-"
 
 @dataclass(frozen=True, slots=True)
 class SyncState:
-    """The three values a palace checkout's sync state file holds.
+    """The three values a cluster checkout's sync state file holds.
 
     Attributes:
         last_synced_commit: Commit id of the last synced commit, or
@@ -61,7 +61,7 @@ class SyncState:
         last_run: ISO-8601 timestamp of the last sync run, stamped by
             the caller — this module reads no clock.
         exported_projects: The projects already exported in full to the
-            palace, kept sorted and deduplicated for determinism.
+            cluster, kept sorted and deduplicated for determinism.
     """
 
     last_synced_commit: str | None = None
@@ -77,7 +77,7 @@ def state_path(checkout: Path) -> Path:
     §3.8).  Follows the outbox's ``<store>.outbox.db`` convention.
 
     Args:
-        checkout: The palace checkout directory.
+        checkout: The cluster checkout directory.
 
     Returns:
         The state file's path.
@@ -92,11 +92,11 @@ def load(checkout: Path) -> SyncState:
     silently.  A corrupt file logs a warning naming the path only (never
     content) and falls back per field: a field that is absent or of the
     wrong type takes its default, and the remaining valid fields survive.
-    Nothing raises — the push plan re-exports anything the palace lacks,
+    Nothing raises — the push plan re-exports anything the cluster lacks,
     so a lost state file costs a re-export, never corruption.
 
     Args:
-        checkout: The palace checkout directory.
+        checkout: The cluster checkout directory.
 
     Returns:
         The stored state, or a fresh one when absent or corrupt.
@@ -127,12 +127,12 @@ def save(checkout: Path, state: SyncState) -> None:
     are flushed and fsynced, then moved into place with ``os.replace``
     — atomic within a filesystem, and it works on Windows where
     ``os.rename`` fails if the destination exists (AGENT.md invariant 6),
-    mirroring ``palace.PalaceFiles._atomic_write``.  ``exported_projects``
+    mirroring ``cluster.ClusterFiles._atomic_write``.  ``exported_projects``
     is written sorted and deduplicated, so the same set of projects
     always yields the same bytes.
 
     Args:
-        checkout: The palace checkout directory.
+        checkout: The cluster checkout directory.
         state: The state to persist.
     """
     path = state_path(checkout)

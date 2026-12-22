@@ -1,6 +1,6 @@
-"""Tests for mem_core.sync.palace — the palace file-system layer.
+"""Tests for mem_core.sync.cluster — the cluster file-system layer.
 
-Segment 3.7 verify gate: bootstrap of ``palace.json`` and
+Segment 3.7 verify gate: bootstrap of ``cluster.json`` and
 ``.gitattributes`` (idempotent, skip-if-identical, unknown manifest
 layout versions refused), the checkout scan (header recognition, never
 by name; id → path index; malformed files reported and skipped), plan
@@ -24,18 +24,18 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from mem_core.sync import codec, layout
-from mem_core.sync.errors import (
-    PalaceError,
-    PalaceFormatError,
-    PalaceLayoutVersionError,
-)
-from mem_core.sync.palace import (
+from mem_core.sync.cluster import (
     GITATTRIBUTES_BYTES,
     MANIFEST_NAME,
+    ClusterAction,
+    ClusterFiles,
     MemoryFileChange,
     OccurrenceShardChange,
-    PalaceAction,
-    PalaceFiles,
+)
+from mem_core.sync.errors import (
+    ClusterError,
+    ClusterFormatError,
+    ClusterLayoutVersionError,
 )
 
 _surrogates_free = st.characters(exclude_categories=("Cs",))
@@ -95,7 +95,7 @@ def memory_records(draw: st.DrawFn) -> dict:
 
 
 def _canonical_path(record: dict, category: str | None = None) -> str:
-    """The palace path :func:`layout.memory_path` gives a record."""
+    """The cluster path :func:`layout.memory_path` gives a record."""
     return layout.memory_path(
         project=record["project"],
         category=category,
@@ -120,10 +120,10 @@ def _mtime_ns(root: Path, rel: str) -> int:
 
 
 class TestBootstrap:
-    """palace.json and .gitattributes are written once and validated."""
+    """cluster.json and .gitattributes are written once and validated."""
 
     def test_writes_manifest_and_gitattributes(self, tmp_path: Path) -> None:
-        files = PalaceFiles(tmp_path)
+        files = ClusterFiles(tmp_path)
         files.bootstrap()
         assert (tmp_path / MANIFEST_NAME).read_bytes() == codec.encode_manifest()
         attributes = (tmp_path / ".gitattributes").read_bytes()
@@ -132,7 +132,7 @@ class TestBootstrap:
         assert attributes.endswith(b"\n")
 
     def test_is_idempotent_and_preserves_mtimes(self, tmp_path: Path) -> None:
-        files = PalaceFiles(tmp_path)
+        files = ClusterFiles(tmp_path)
         files.bootstrap()
         before = {
             name: ((tmp_path / name).read_bytes(), (tmp_path / name).stat().st_mtime_ns)
@@ -146,10 +146,10 @@ class TestBootstrap:
         assert before == after
 
     def test_unknown_manifest_layout_version_is_refused(self, tmp_path: Path) -> None:
-        foreign = b'{"format": "mem-core-palace/1", "layout_version": 99}\n'
+        foreign = b'{"format": "mem-core-cluster/1", "layout_version": 99}\n'
         (tmp_path / MANIFEST_NAME).write_bytes(foreign)
-        with pytest.raises(PalaceLayoutVersionError):
-            PalaceFiles(tmp_path).bootstrap()
+        with pytest.raises(ClusterLayoutVersionError):
+            ClusterFiles(tmp_path).bootstrap()
         assert (tmp_path / MANIFEST_NAME).read_bytes() == foreign
         assert not (tmp_path / ".gitattributes").exists()
 
@@ -157,12 +157,12 @@ class TestBootstrap:
         (tmp_path / MANIFEST_NAME).write_bytes(
             b'{"format": "other/1", "layout_version": 1}\n'
         )
-        with pytest.raises(PalaceFormatError):
-            PalaceFiles(tmp_path).bootstrap()
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).bootstrap()
 
     def test_missing_checkout_raises(self, tmp_path: Path) -> None:
-        with pytest.raises(PalaceError):
-            PalaceFiles(tmp_path / "nope").bootstrap()
+        with pytest.raises(ClusterError):
+            ClusterFiles(tmp_path / "nope").bootstrap()
 
 
 class TestScan:
@@ -179,7 +179,7 @@ class TestScan:
         notes = tmp_path / "notes"
         notes.mkdir()
         (notes / "welcome.md").write_bytes(b"hello\n")
-        index = PalaceFiles(tmp_path).scan()
+        index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {record["key"]: rel}
         assert index.skipped == ()
 
@@ -189,7 +189,7 @@ class TestScan:
         (tmp_path / "wing" / "hand-edited.md").write_bytes(
             data.replace(b"a note", b"tampered text")
         )
-        index = PalaceFiles(tmp_path).scan()
+        index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {}
         assert index.skipped == ("wing/hand-edited.md",)
 
@@ -198,7 +198,7 @@ class TestScan:
         git_dir = tmp_path / ".git"
         git_dir.mkdir()
         (git_dir / "hidden.md").write_bytes(data)
-        index = PalaceFiles(tmp_path).scan()
+        index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {}
 
     def test_unreadable_file_is_reported_and_skipped(
@@ -216,7 +216,7 @@ class TestScan:
             return real_read_bytes(self)
 
         monkeypatch.setattr(Path, "read_bytes", failing)
-        index = PalaceFiles(tmp_path).scan()
+        index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {}
         assert index.skipped == ("wing/file.md",)
 
@@ -227,7 +227,7 @@ class TestScan:
         for directory in (first, second):
             directory.mkdir()
             (directory / "file.md").write_bytes(data)
-        index = PalaceFiles(tmp_path).scan()
+        index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {_sha256_hex("a note"): "bbb/file.md"}
 
     def test_logs_never_carry_content(
@@ -241,7 +241,7 @@ class TestScan:
             )
         )
         with caplog.at_level(logging.INFO):
-            PalaceFiles(tmp_path).scan()
+            ClusterFiles(tmp_path).scan()
         assert caplog.records, "expected a warning for the malformed file"
         assert secret not in caplog.text
 
@@ -252,8 +252,8 @@ class TestApplyPlan:
     def test_write_creates_the_file(self, tmp_path: Path) -> None:
         record = _valid_record()
         rel = _canonical_path(record)
-        files = PalaceFiles(tmp_path)
-        result = files.apply_plan([MemoryFileChange(PalaceAction.WRITE, rel, record)])
+        files = ClusterFiles(tmp_path)
+        result = files.apply_plan([MemoryFileChange(ClusterAction.WRITE, rel, record)])
         assert result.written == (rel,)
         assert result.skipped == ()
         assert (tmp_path / rel).read_bytes() == codec.encode_memory_file(record)
@@ -263,8 +263,8 @@ class TestApplyPlan:
     ) -> None:
         record = _valid_record()
         rel = _canonical_path(record)
-        files = PalaceFiles(tmp_path)
-        plan = [MemoryFileChange(PalaceAction.WRITE, rel, record)]
+        files = ClusterFiles(tmp_path)
+        plan = [MemoryFileChange(ClusterAction.WRITE, rel, record)]
         files.apply_plan(plan)
         before = _mtime_ns(tmp_path, rel)
         result = files.apply_plan(plan)
@@ -275,19 +275,19 @@ class TestApplyPlan:
     def test_replace_overwrites_with_new_bytes(self, tmp_path: Path) -> None:
         old = _valid_record("old text")
         rel = _canonical_path(old)
-        files = PalaceFiles(tmp_path)
-        files.apply_plan([MemoryFileChange(PalaceAction.WRITE, rel, old)])
+        files = ClusterFiles(tmp_path)
+        files.apply_plan([MemoryFileChange(ClusterAction.WRITE, rel, old)])
         new = _valid_record("new text")
-        result = files.apply_plan([MemoryFileChange(PalaceAction.REPLACE, rel, new)])
+        result = files.apply_plan([MemoryFileChange(ClusterAction.REPLACE, rel, new)])
         assert result.written == (rel,)
         assert (tmp_path / rel).read_bytes() == codec.encode_memory_file(new)
 
     def test_remove_deletes_and_is_idempotent(self, tmp_path: Path) -> None:
         record = _valid_record()
         rel = _canonical_path(record)
-        files = PalaceFiles(tmp_path)
-        files.apply_plan([MemoryFileChange(PalaceAction.WRITE, rel, record)])
-        remove = [MemoryFileChange(PalaceAction.REMOVE, rel)]
+        files = ClusterFiles(tmp_path)
+        files.apply_plan([MemoryFileChange(ClusterAction.WRITE, rel, record)])
+        remove = [MemoryFileChange(ClusterAction.REMOVE, rel)]
         result = files.apply_plan(remove)
         assert result.removed == (rel,)
         assert not (tmp_path / rel).exists()
@@ -302,9 +302,9 @@ class TestApplyPlan:
                 _HEX_ID, "memcore", None, "2026-12-18T00:00:00+00:00"
             ),
         ]
-        files = PalaceFiles(tmp_path)
+        files = ClusterFiles(tmp_path)
         result = files.apply_plan(
-            [OccurrenceShardChange(PalaceAction.WRITE, "alice", _HEX_ID, tuple(lines))]
+            [OccurrenceShardChange(ClusterAction.WRITE, "alice", _HEX_ID, tuple(lines))]
         )
         rel = f"occurrences/alice/{_HEX_ID[:2]}.jsonl"
         assert result.written == (rel,)
@@ -314,12 +314,12 @@ class TestApplyPlan:
 
     def test_occurrence_remove(self, tmp_path: Path) -> None:
         line = codec.encode_occurrence_line(_HEX_ID, "memcore", None, None)
-        files = PalaceFiles(tmp_path)
+        files = ClusterFiles(tmp_path)
         files.apply_plan(
-            [OccurrenceShardChange(PalaceAction.WRITE, "alice", _HEX_ID, (line,))]
+            [OccurrenceShardChange(ClusterAction.WRITE, "alice", _HEX_ID, (line,))]
         )
         result = files.apply_plan(
-            [OccurrenceShardChange(PalaceAction.REMOVE, "alice", _HEX_ID)]
+            [OccurrenceShardChange(ClusterAction.REMOVE, "alice", _HEX_ID)]
         )
         assert result.removed == (f"occurrences/alice/{_HEX_ID[:2]}.jsonl",)
         assert not (tmp_path / "occurrences").exists() or not any(
@@ -327,20 +327,20 @@ class TestApplyPlan:
         )
 
     def test_missing_record_is_refused(self, tmp_path: Path) -> None:
-        with pytest.raises(PalaceFormatError):
-            PalaceFiles(tmp_path).apply_plan(
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan(
                 [
                     MemoryFileChange(
-                        PalaceAction.WRITE, _canonical_path(_valid_record()), None
+                        ClusterAction.WRITE, _canonical_path(_valid_record()), None
                     )
                 ]
             )
 
     def test_empty_occurrence_lines_are_refused(self, tmp_path: Path) -> None:
         # A valid id and observer, so the empty-lines rule is what fires.
-        with pytest.raises(PalaceFormatError):
-            PalaceFiles(tmp_path).apply_plan(
-                [OccurrenceShardChange(PalaceAction.WRITE, "alice", _HEX_ID, ())]
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan(
+                [OccurrenceShardChange(ClusterAction.WRITE, "alice", _HEX_ID, ())]
             )
 
     @pytest.mark.parametrize(
@@ -357,9 +357,9 @@ class TestApplyPlan:
     )
     def test_bad_memory_id_is_refused(self, tmp_path: Path, bad_id: str) -> None:
         line = codec.encode_occurrence_line(_HEX_ID, "memcore", None, None)
-        with pytest.raises(PalaceFormatError):
-            PalaceFiles(tmp_path).apply_plan(
-                [OccurrenceShardChange(PalaceAction.WRITE, "alice", bad_id, (line,))]
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan(
+                [OccurrenceShardChange(ClusterAction.WRITE, "alice", bad_id, (line,))]
             )
         assert _tree_snapshot(tmp_path) == {}
 
@@ -386,12 +386,12 @@ class TestApplyPlan:
     ) -> None:
         record = _valid_record()
         good = _canonical_path(record)
-        files = PalaceFiles(tmp_path)
-        with pytest.raises(PalaceError):
+        files = ClusterFiles(tmp_path)
+        with pytest.raises(ClusterError):
             files.apply_plan(
                 [
-                    MemoryFileChange(PalaceAction.WRITE, good, record),
-                    MemoryFileChange(PalaceAction.WRITE, bad_path, record),
+                    MemoryFileChange(ClusterAction.WRITE, good, record),
+                    MemoryFileChange(ClusterAction.WRITE, bad_path, record),
                 ]
             )
         assert _tree_snapshot(tmp_path) == {}
@@ -417,9 +417,9 @@ class TestApplyPlan:
     def test_bad_observer_is_refused(self, tmp_path: Path, observer: str) -> None:
         # A valid id, so the observer rule is what fires.
         line = codec.encode_occurrence_line(_HEX_ID, "memcore", None, None)
-        with pytest.raises(PalaceError):
-            PalaceFiles(tmp_path).apply_plan(
-                [OccurrenceShardChange(PalaceAction.WRITE, observer, _HEX_ID, (line,))]
+        with pytest.raises(ClusterError):
+            ClusterFiles(tmp_path).apply_plan(
+                [OccurrenceShardChange(ClusterAction.WRITE, observer, _HEX_ID, (line,))]
             )
         assert _tree_snapshot(tmp_path) == {}
 
@@ -433,11 +433,11 @@ class TestApplyPlan:
         checkout.mkdir()
         (checkout / "link").symlink_to(outside, target_is_directory=True)
         record = _valid_record()
-        with pytest.raises(PalaceError):
-            PalaceFiles(checkout).apply_plan(
+        with pytest.raises(ClusterError):
+            ClusterFiles(checkout).apply_plan(
                 [
                     MemoryFileChange(
-                        PalaceAction.WRITE, "link/hall/room/drawer/file.md", record
+                        ClusterAction.WRITE, "link/hall/room/drawer/file.md", record
                     )
                 ]
             )
@@ -446,8 +446,8 @@ class TestApplyPlan:
     def test_unknown_change_kind_is_refused(self, tmp_path: Path) -> None:
         # The plan is untrusted input (invariant 7): anything that is not
         # a known change kind is refused before any write.
-        with pytest.raises(PalaceFormatError):
-            PalaceFiles(tmp_path).apply_plan([object()])  # type: ignore[list-item]
+        with pytest.raises(ClusterFormatError):
+            ClusterFiles(tmp_path).apply_plan([object()])  # type: ignore[list-item]
         assert _tree_snapshot(tmp_path) == {}
 
     def test_failed_replace_leaves_nothing_behind(
@@ -461,19 +461,19 @@ class TestApplyPlan:
 
         monkeypatch.setattr(os, "replace", boom)
         with pytest.raises(OSError):
-            PalaceFiles(tmp_path).apply_plan(
-                [MemoryFileChange(PalaceAction.WRITE, rel, record)]
+            ClusterFiles(tmp_path).apply_plan(
+                [MemoryFileChange(ClusterAction.WRITE, rel, record)]
             )
         assert not (tmp_path / rel).exists()
-        assert list(tmp_path.rglob(".palace-tmp-*")) == []
+        assert list(tmp_path.rglob(".cluster-tmp-*")) == []
 
     def test_atomic_replace_leaves_no_temp_files(self, tmp_path: Path) -> None:
         record = _valid_record()
         rel = _canonical_path(record)
-        PalaceFiles(tmp_path).apply_plan(
-            [MemoryFileChange(PalaceAction.WRITE, rel, record)]
+        ClusterFiles(tmp_path).apply_plan(
+            [MemoryFileChange(ClusterAction.WRITE, rel, record)]
         )
-        leftovers = [p.name for p in tmp_path.rglob(".palace-tmp-*")]
+        leftovers = [p.name for p in tmp_path.rglob(".cluster-tmp-*")]
         assert leftovers == []
 
     def test_scan_never_indexes_temp_leftovers(self, tmp_path: Path) -> None:
@@ -483,8 +483,8 @@ class TestApplyPlan:
         drawer = _canonical_path(record).rsplit("/", 1)[0]
         target = tmp_path / drawer
         target.mkdir(parents=True)
-        (target / ".palace-tmp-abcdef").write_bytes(codec.encode_memory_file(record))
-        index = PalaceFiles(tmp_path).scan()
+        (target / ".cluster-tmp-abcdef").write_bytes(codec.encode_memory_file(record))
+        index = ClusterFiles(tmp_path).scan()
         assert index.by_id == {}
         assert index.skipped == ()
 
@@ -494,17 +494,17 @@ class TestApplyPlan:
         drawer = rel.rsplit("/", 1)[0]
         target = tmp_path / drawer
         target.mkdir(parents=True)
-        leftover = target / ".palace-tmp-abcdef"
+        leftover = target / ".cluster-tmp-abcdef"
         leftover.write_bytes(codec.encode_memory_file(_valid_record("stale")))
-        result = PalaceFiles(tmp_path).apply_plan(
-            [MemoryFileChange(PalaceAction.WRITE, rel, record)]
+        result = ClusterFiles(tmp_path).apply_plan(
+            [MemoryFileChange(ClusterAction.WRITE, rel, record)]
         )
         assert not leftover.exists()
-        assert result.swept == (f"{drawer}/.palace-tmp-abcdef",)
+        assert result.swept == (f"{drawer}/.cluster-tmp-abcdef",)
         assert result.written == (rel,)
         assert leftover.name not in result.skipped
         assert leftover.name not in result.removed
-        assert list(tmp_path.rglob(".palace-tmp-*")) == []
+        assert list(tmp_path.rglob(".cluster-tmp-*")) == []
 
     def test_sweep_failure_is_not_fatal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -516,18 +516,18 @@ class TestApplyPlan:
         drawer = rel.rsplit("/", 1)[0]
         target = tmp_path / drawer
         target.mkdir(parents=True)
-        leftover = target / ".palace-tmp-abcdef"
+        leftover = target / ".cluster-tmp-abcdef"
         leftover.write_bytes(b"stale")
         real_unlink = Path.unlink
 
         def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
-            if self.name.startswith(".palace-tmp-"):
+            if self.name.startswith(".cluster-tmp-"):
                 raise PermissionError("denied")
             real_unlink(self, *args, **kwargs)  # type: ignore[arg-type]
 
         monkeypatch.setattr(Path, "unlink", failing_unlink)
-        result = PalaceFiles(tmp_path).apply_plan(
-            [MemoryFileChange(PalaceAction.WRITE, rel, record)]
+        result = ClusterFiles(tmp_path).apply_plan(
+            [MemoryFileChange(ClusterAction.WRITE, rel, record)]
         )
         assert result.swept == ()
         assert result.written == (rel,)
@@ -540,14 +540,14 @@ class TestDeterminism:
     @given(records=st.lists(memory_records(), min_size=1, max_size=4))
     @settings(max_examples=100)
     def test_same_plan_same_starting_tree(self, records: list[dict]) -> None:
-        # One change per palace path: the plan builder (3.8) never writes
+        # One change per cluster path: the plan builder (3.8) never writes
         # two different records to one path, and the skip-rewrite claim
         # below only holds for such a plan.
         by_path: dict[str, dict] = {}
         for record in records:
             by_path[_canonical_path(record)] = record
         plan = tuple(
-            MemoryFileChange(PalaceAction.WRITE, path, record)
+            MemoryFileChange(ClusterAction.WRITE, path, record)
             for path, record in by_path.items()
         )
         with (
@@ -556,15 +556,15 @@ class TestDeterminism:
         ):
             first_root, second_root = Path(first), Path(second)
             for root in (first_root, second_root):
-                PalaceFiles(root).bootstrap()
-            result_one = PalaceFiles(first_root).apply_plan(plan)
-            result_two = PalaceFiles(second_root).apply_plan(plan)
+                ClusterFiles(root).bootstrap()
+            result_one = ClusterFiles(first_root).apply_plan(plan)
+            result_two = ClusterFiles(second_root).apply_plan(plan)
             assert _tree_snapshot(first_root) == _tree_snapshot(second_root)
             assert result_one == result_two
             # Re-applying the same plan to the same tree: every change is
             # a skip, and the tree is byte-identical afterwards.
             before = _tree_snapshot(first_root)
-            again = PalaceFiles(first_root).apply_plan(plan)
+            again = ClusterFiles(first_root).apply_plan(plan)
             assert again.written == ()
             assert again.removed == ()
             assert _tree_snapshot(first_root) == before
@@ -580,7 +580,7 @@ class TestDeterminism:
             by_shard[record["key"][:2]] = record
         changes = tuple(
             OccurrenceShardChange(
-                PalaceAction.WRITE,
+                ClusterAction.WRITE,
                 "alice",
                 record["key"],
                 (
@@ -599,6 +599,6 @@ class TestDeterminism:
             tempfile.TemporaryDirectory() as second,
         ):
             first_root, second_root = Path(first), Path(second)
-            PalaceFiles(first_root).apply_plan(changes)
-            PalaceFiles(second_root).apply_plan(changes)
+            ClusterFiles(first_root).apply_plan(changes)
+            ClusterFiles(second_root).apply_plan(changes)
             assert _tree_snapshot(first_root) == _tree_snapshot(second_root)

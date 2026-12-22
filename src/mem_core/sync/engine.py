@@ -15,7 +15,7 @@ Cycle decisions, recorded for the review:
   and acknowledges the rows it records, so pulled memories never
   propagate onward (§3.5); push then builds its plan from what
   remains.  A diverged checkout — ``run_pull``'s fast-forward raising
-  :class:`~mem_core.sync.git_palace.DivergedError` — is recovered here,
+  :class:`~mem_core.sync.git_cluster.DivergedError` — is recovered here,
   before the push step: the engine takes the remote tree (the same
   fetch + ``reset --hard`` recovery the push replay uses, safe because
   every local write is an idempotent upsert the pure plan re-derives
@@ -44,15 +44,15 @@ Cycle decisions, recorded for the review:
   fix): a dry-run writes nothing, and a clone is a write.  Nothing
   is imported, acknowledged, committed, pushed or state-written, and
   the judge does not run.  The report carries plan counts only.
-* **Bootstrap** — ``PalaceFiles.bootstrap()`` runs inside
+* **Bootstrap** — ``ClusterFiles.bootstrap()`` runs inside
   :func:`~mem_core.sync.push.run_push` (outcome audit gap 3): a first
-  push into an empty palace leaves ``palace.json`` and
+  push into an empty cluster leaves ``cluster.json`` and
   ``.gitattributes`` behind, and the push engine stages them through
   its root-level staging entries.  The engine itself still never
   calls it — the dry-run path builds the plan read-only, and a
   dry-run writes nothing.
 * **Errors** — transport and record errors propagate to the caller:
-  the loop (``mem_core.sync.loop``) isolates them per palace and backs
+  the loop (``mem_core.sync.loop``) isolates them per cluster and backs
   off; the CLI surfaces them.  The engine retries nothing beyond the
   divergence recovery above and the push replay already inside
   ``run_push``.
@@ -69,18 +69,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.ports import (
+    ClusterTransport,
     DuplicateJudge,
     EmbeddingProvider,
     Outbox,
-    PalaceTransport,
     VectorIndex,
 )
-from mem_core.sync.errors import PalaceError
-from mem_core.sync.git_palace import DivergedError
+from mem_core.sync.cluster import ClusterFiles
+from mem_core.sync.errors import ClusterError
+from mem_core.sync.git_cluster import DivergedError
 from mem_core.sync.judge.verdicts import DuplicateJudgePass, JudgeStore
-from mem_core.sync.palace import PalaceFiles
 from mem_core.sync.pull import PullReport, PullStore, run_pull
 from mem_core.sync.push import (
     _GIT_TIMEOUT,
@@ -128,11 +128,11 @@ def build_judge_pass(
     store: JudgeStore,
     outbox: Outbox,
     vector_index: VectorIndex,
-    palace: PalaceConfig,
+    cluster: ClusterConfig,
     checkout: Path,
     provider: EmbeddingProvider,
 ) -> JudgePass:
-    """Build the Stage J judge pass for one palace (segment 3.19's hook).
+    """Build the Stage J judge pass for one cluster (segment 3.19's hook).
 
     The mechanical hook segment 3.19 owes the engine: the first
     legitimate import of the judge package from outside it (the source
@@ -153,15 +153,15 @@ def build_judge_pass(
         store: Reads memories and adds the opt-in ``near`` strands.
         outbox: The pending rows to judge.
         vector_index: The local vector index for candidates.
-        palace: The palace config; ``projects`` is the candidate scope.
-        checkout: The palace checkout directory; judgment files live
+        cluster: The cluster config; ``projects`` is the candidate scope.
+        checkout: The cluster checkout directory; judgment files live
             under ``checkout/judgments/``.
 
     Returns:
         The judge pass for :func:`run_cycle`'s ``judge`` parameter.
     """
     return DuplicateJudgePass(
-        judge, store, outbox, vector_index, palace, checkout, provider
+        judge, store, outbox, vector_index, cluster, checkout, provider
     )
 
 
@@ -224,11 +224,11 @@ async def _run_judge(judge: JudgePass | None) -> Literal["off", "ok", "failed"]:
 async def run_cycle(
     store: CycleStore,
     outbox: Outbox,
-    transport: PalaceTransport,
-    files: PalaceFiles,
-    palace: PalaceConfig,
+    transport: ClusterTransport,
+    files: ClusterFiles,
+    cluster: ClusterConfig,
     *,
-    palace_name: str,
+    cluster_name: str,
     checkout: Path,
     provider: EmbeddingProvider,
     vector_index: VectorIndex,
@@ -240,9 +240,9 @@ async def run_cycle(
     git: str = "git",
     timeout: float = _GIT_TIMEOUT,
 ) -> CycleReport:
-    """Run one sync cycle for one palace (plan §3.4, §3.6, segment 3.10).
+    """Run one sync cycle for one cluster (plan §3.4, §3.6, segment 3.10).
 
-    The cycle: open the checkout (:meth:`~mem_core.ports.PalaceTransport.open`
+    The cycle: open the checkout (:meth:`~mem_core.ports.ClusterTransport.open`
     clones when absent), **pull** (:func:`~mem_core.sync.pull.run_pull`),
     run the **judge** seam (:class:`JudgePass`, a no-op while Stage J is
     off; a judge error never fails the cycle — 3.19's hook), then
@@ -254,7 +254,7 @@ async def run_cycle(
     ``dry_run=True`` takes the §3.6 path instead: open, refresh the
     checkout from the remote, build the push plan read-only
     (:func:`~mem_core.sync.push.build_push_plan`) and return its
-    counts.  An absent checkout raises :class:`PalaceError` instead
+    counts.  An absent checkout raises :class:`ClusterError` instead
     of being cloned (review fix — a dry-run writes nothing, and a
     clone is a write).  Nothing is imported, acknowledged, committed,
     pushed or state-written, and the judge does not run — the report
@@ -263,9 +263,9 @@ async def run_cycle(
 
     This is the single core entry the CLI and any future MCP tool call
     invoke (invariants 4 and 5): it takes everything it needs as
-    arguments — no settings read, no wiring, no UI imports.  The palace
-    name is the ``settings.sync.palaces`` dict key, passed explicitly
-    as ``palace_name`` (never conflated with ``local_project``); the
+    arguments — no settings read, no wiring, no UI imports.  The cluster
+    name is the ``settings.sync.clusters`` dict key, passed explicitly
+    as ``cluster_name`` (never conflated with ``local_project``); the
     checkout location is the caller's convention (3.11 owns it,
     invariant 6 — platformdirs).
 
@@ -274,12 +274,12 @@ async def run_cycle(
             the push plan's memory source).
         outbox: The sync outbox — pull acknowledges imported rows,
             push acknowledges pushed rows.
-        transport: The palace git transport for this palace's remote.
-        files: The palace checkout's file layer (:class:`PalaceFiles`).
-        palace: The palace configuration (branch, projects, scopes).
-        palace_name: The palace's dict key in ``settings.sync.palaces``;
-            namespaces pulled topic ids as ``<palace_name>:<topic_id>``.
-        checkout: The palace checkout directory; the sync state file
+        transport: The cluster git transport for this cluster's remote.
+        files: The cluster checkout's file layer (:class:`ClusterFiles`).
+        cluster: The cluster configuration (branch, projects, scopes).
+        cluster_name: The cluster's dict key in ``settings.sync.clusters``;
+            namespaces pulled topic ids as ``<cluster_name>:<topic_id>``.
+        checkout: The cluster checkout directory; the sync state file
             lives beside it (``<checkout>.sync.json``).
         provider: The local embedding provider — pull's one embed call.
         vector_index: The vector index pull's ``index_memory`` targets
@@ -301,8 +301,8 @@ async def run_cycle(
 
     Raises:
         Exception: Whatever the transport or the callees raise (typed
-            git errors, :class:`~mem_core.sync.errors.PalaceError`) —
-            the caller isolates per palace (the loop backs off; the CLI
+            git errors, :class:`~mem_core.sync.errors.ClusterError`) —
+            the caller isolates per cluster (the loop backs off; the CLI
             surfaces the error).  A diverged checkout is recovered here
             (remote-tree reset + one pull retry); only a second failure
             propagates.  The judge is the one step whose failures are
@@ -310,10 +310,10 @@ async def run_cycle(
     """
     if dry_run and not (checkout / ".git").exists():
         # Review fix: a dry-run never CLONES.  ``transport.open()``
-        # materialises an absent checkout (a full palace copy on
+        # materialises an absent checkout (a full cluster copy on
         # disk), which is exactly what §3.6's "nothing is written"
         # forbids — an absent checkout is a precondition error.
-        raise PalaceError(
+        raise ClusterError(
             f"dry-run requires an existing checkout at {checkout} — "
             "run a real sync first (it clones the remote)"
         )
@@ -331,7 +331,7 @@ async def run_cycle(
             store,
             outbox,
             files,
-            palace,
+            cluster,
             source_paths=source_paths,
             allow_holdbacks=allow_holdbacks,
             checkout=checkout,
@@ -354,8 +354,8 @@ async def run_cycle(
             store,
             outbox,
             transport,
-            palace,
-            palace_name=palace_name,
+            cluster,
+            cluster_name=cluster_name,
             checkout=checkout,
             provider=provider,
             vector_index=vector_index,
@@ -376,13 +376,13 @@ async def run_cycle(
         # and retry the pull once; a second failure propagates and the
         # loop backs off.
         _LOG.warning(
-            "cycle: palace %s — checkout diverged from origin/%s; "
+            "cycle: cluster %s — checkout diverged from origin/%s; "
             "resetting onto the remote tree and retrying the pull",
-            palace_name,
-            palace.branch,
+            cluster_name,
+            cluster.branch,
         )
         engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
-        await _take_remote_tree(engine_git, palace.branch)
+        await _take_remote_tree(engine_git, cluster.branch)
         pull_report = await _pull()
     judge_status = await _run_judge(judge)
     push_report = await run_push(
@@ -390,7 +390,7 @@ async def run_cycle(
         outbox,
         files,
         transport,
-        palace,
+        cluster,
         checkout=checkout,
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
@@ -399,9 +399,9 @@ async def run_cycle(
         timeout=timeout,
     )
     _LOG.debug(
-        "cycle: palace %s — pull read %d imported %d; push noop=%s pushed=%s "
+        "cycle: cluster %s — pull read %d imported %d; push noop=%s pushed=%s "
         "acked=%d; judge %s",
-        palace_name,
+        cluster_name,
         pull_report.read,
         pull_report.imported,
         push_report.noop,

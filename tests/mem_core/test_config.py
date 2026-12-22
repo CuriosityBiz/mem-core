@@ -3,7 +3,7 @@
 Verifies: YAML default load, environment variable override (DYNACONF_
 prefix), preset table shape, per-preset query prefix matching eval
 reference table, validation failure on bad input, the segment 3.5 sync
-block (defaults, palaces-only user file, local_project palace-name
+block (defaults, clusters-only user file, local_project cluster-name
 default), the user-level settings file merged over the package
 defaults (hermetic explicit loads, env overrides last), dynaconf
 ``@format`` template resolution from the environment, and the
@@ -26,9 +26,9 @@ from dynaconf import DynaconfFormatError
 from pydantic import ValidationError
 
 from mem_core.config import (
+    ClusterConfig,
     EmbeddingPreset,
     JudgePreset,
-    PalaceConfig,
     Settings,
     SyncConfig,
     load_settings,
@@ -297,11 +297,11 @@ def test_sentence_transformers_preset_no_warning() -> None:
 
 
 def test_sync_defaults_offline_unchanged(user_config_dir_redirect: Path) -> None:
-    """Default load keeps the offline default: no palace configured.
+    """Default load keeps the offline default: no cluster configured.
 
     The redirected user dir holds no settings file, so dynaconf skips
     it silently and the package defaults stand: ``sync`` fully
-    defaulted (off, no palaces) — nothing on the write path or in the
+    defaulted (off, no clusters) — nothing on the write path or in the
     CLI reads the block yet.
 
     Deliberate 3.20 update (stage gate J, 2026-12-19): this test used
@@ -320,7 +320,7 @@ def test_sync_defaults_offline_unchanged(user_config_dir_redirect: Path) -> None
     assert settings.sync.observer == ""
     assert settings.sync.judge.enabled is False
     assert settings.sync.judge.active_preset == "gemma4-31b"
-    assert settings.sync.palaces == {}
+    assert settings.sync.clusters == {}
     preset = settings.judge_presets["gemma4-31b"]
     assert preset.model_id == "gemma4:31b"
     assert preset.engine == "openai"
@@ -343,7 +343,7 @@ def test_user_settings_file_merged_over_package_defaults(
         dedent(f"""\
             batch_size: 64
             sync:
-              palaces:
+              clusters:
                 team-otter:
                   remote: "{remote}"
                   projects: ["memcore"]
@@ -354,25 +354,25 @@ def test_user_settings_file_merged_over_package_defaults(
 
     assert settings.batch_size == 64  # user key wins
     assert "mxbai" in settings.presets  # package key survives
-    assert settings.sync.palaces["team-otter"].remote == remote
+    assert settings.sync.clusters["team-otter"].remote == remote
 
 
-def test_user_file_with_only_sync_palaces_validates(
+def test_user_file_with_only_sync_clusters_validates(
     user_config_dir_redirect: Path,
 ) -> None:
-    """A user file containing only ``sync.palaces`` validates.
+    """A user file containing only ``sync.clusters`` validates.
 
     Every ``SyncConfig`` field carries a default, so the user's
     ``sync:`` block — which replaces the package's wholesale under the
     shallow top-level merge — validates with the omitted keys refilled
     by the pydantic defaults.  An empty ``local_project`` defaults to
-    the palace's dict key, with the key's case preserved.
+    the cluster's dict key, with the key's case preserved.
     """
     user_config_dir_redirect.mkdir(parents=True)
     (user_config_dir_redirect / "settings.yaml").write_text(
         dedent("""\
             sync:
-              palaces:
+              clusters:
                 team-otter:
                   remote: "git@github.com:acme/team-otter-memory.git"
                   projects: ["memcore"]
@@ -384,12 +384,12 @@ def test_user_file_with_only_sync_palaces_validates(
 
     settings = load_settings()
 
-    team = settings.sync.palaces["team-otter"]
+    team = settings.sync.clusters["team-otter"]
     assert team.remote == "git@github.com:acme/team-otter-memory.git"
     assert team.branch == "main"  # default (omitted by the user file)
     assert team.projects == ["memcore"]
-    assert team.local_project == "team-otter"  # defaults to palace name
-    personal = settings.sync.palaces["Personal"]
+    assert team.local_project == "team-otter"  # defaults to cluster name
+    personal = settings.sync.clusters["Personal"]
     assert personal.local_project == "Personal"  # dict-key case preserved
     assert settings.sync.outbox_threshold == 200  # pydantic default refills
     assert settings.sync.judge.enabled is False
@@ -487,7 +487,7 @@ def test_judge_preset_template_unset_env_raises(tmp_path: Path) -> None:
 
 
 def test_sync_and_judge_model_defaults() -> None:
-    """``SyncConfig`` carries a default for every field; ``PalaceConfig``
+    """``SyncConfig`` carries a default for every field; ``ClusterConfig``
     requires ``remote`` and forbids unknown keys (typo guard for user
     files); ``JudgePreset`` defaults mirror ``EmbeddingPreset``'s
     optional fields.
@@ -498,16 +498,16 @@ def test_sync_and_judge_model_defaults() -> None:
     assert sync.observer == ""
     assert sync.judge.enabled is False
     assert sync.judge.active_preset == ""
-    assert sync.palaces == {}
+    assert sync.clusters == {}
 
-    sync = SyncConfig(palaces={"team": {"remote": "git@example.com:a/b.git"}})
-    assert sync.palaces["team"].branch == "main"
-    assert sync.palaces["team"].local_project == "team"
+    sync = SyncConfig(clusters={"team": {"remote": "git@example.com:a/b.git"}})
+    assert sync.clusters["team"].branch == "main"
+    assert sync.clusters["team"].local_project == "team"
 
     with pytest.raises(ValidationError, match="remote"):
-        PalaceConfig()
+        ClusterConfig()
     with pytest.raises(ValidationError):
-        PalaceConfig(remote="r", bogus=1)
+        ClusterConfig(remote="r", bogus=1)
 
     preset = JudgePreset(model_id="m")
     assert preset.engine == "openai"

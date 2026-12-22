@@ -1,7 +1,7 @@
-"""Pull — importing palace changes into the local store (segment 3.9).
+"""Pull — importing cluster changes into the local store (segment 3.9).
 
 The pull step of one sync cycle (plan §3.4:3, §3.9) is the mirror of
-the push step: it reads the palace checkout the transport has
+the push step: it reads the cluster checkout the transport has
 fast-forwarded and imports what moved into the local store, so a
 pulled memory is searchable on every leg without a re-embed run.
 
@@ -36,16 +36,16 @@ The cycle (:func:`run_pull`), shaped after :func:`mem_core.sync.push.run_push`:
   never by name: a README or notes file is left alone and never
   counted.  A recognised memory file that fails to decode
   (:func:`mem_core.sync.codec.decode_memory_file`, any
-  :class:`~mem_core.sync.errors.PalaceError`) is skipped, counted and
+  :class:`~mem_core.sync.errors.ClusterError`) is skipped, counted and
   logged (path and error only, never content) — one bad file never
   aborts the batch, "the rest still import" (mirroring
-  :meth:`mem_core.sync.palace.PalaceFiles.scan`).
+  :meth:`mem_core.sync.cluster.ClusterFiles.scan`).
 * **Rewrite + import** — each decoded file becomes an exchange record
   (:func:`mem_core.sync.codec.memory_record_from_decoded`) with its
-  ``project`` rewritten to ``palace.local_project`` (§3.5: one palace is
+  ``project`` rewritten to ``cluster.local_project`` (§3.5: one cluster is
   one local scope on pull — otherwise rows carry the exporter's wing
   project, which is in the push set) and its ``topic`` rewritten to the
-  namespaced ``<palace>:<topic_id>`` (§3.5:305).  The palace stores no
+  namespaced ``<cluster>:<topic_id>`` (§3.5:305).  The cluster stores no
   topic records, so pull synthesizes one topic record per unique
   namespaced topic — ``name`` is the namespaced id (the taxonomy
   precedent: ``taxonomy.ensure_topic`` stores the topic id as the name)
@@ -92,11 +92,11 @@ The cycle (:func:`run_pull`), shaped after :func:`mem_core.sync.push.run_push`:
 
 Pull is **read-only on the checkout**: it writes no worktree file,
 commits nothing and never pushes.  It assumes the caller opened the
-checkout (:meth:`~mem_core.ports.PalaceTransport.open`) — the same
-precondition ``run_push`` states — and never clones itself.  The palace
-name is NOT part of :class:`~mem_core.config.PalaceConfig`; the engine
-(3.10) iterates ``settings.sync.palaces`` and passes the dict key
-explicitly as ``palace_name`` (it defaults to ``local_project`` but can
+checkout (:meth:`~mem_core.ports.ClusterTransport.open`) — the same
+precondition ``run_push`` states — and never clones itself.  The cluster
+name is NOT part of :class:`~mem_core.config.ClusterConfig`; the engine
+(3.10) iterates ``settings.sync.clusters`` and passes the dict key
+explicitly as ``cluster_name`` (it defaults to ``local_project`` but can
 differ — never conflate the two).
 
 Logging carries ids, paths and counts only, never memory content
@@ -117,12 +117,12 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from mem_core import config as _config
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.exchange import ExchangeStore, build_topic_record, import_
-from mem_core.ports import EmbeddingProvider, Outbox, PalaceTransport, VectorIndex
+from mem_core.ports import ClusterTransport, EmbeddingProvider, Outbox, VectorIndex
 from mem_core.sync import codec
-from mem_core.sync.errors import PalaceError, PalaceFormatError
-from mem_core.sync.git_palace import _stderr_tail
+from mem_core.sync.errors import ClusterError, ClusterFormatError
+from mem_core.sync.git_cluster import _stderr_tail
 from mem_core.sync.push import (
     _GIT_TIMEOUT,
     TOMBSTONES_ROOT,
@@ -177,7 +177,7 @@ class PullStore(ExchangeStore, Protocol):
         ...
 
     async def forget(self, memory_id: str) -> None:
-        """Delete a memory the palace tombstoned (segment 3.16).
+        """Delete a memory the cluster tombstoned (segment 3.16).
 
         Unknown ids are a silent no-op — absence is the goal state.
         The store's own convention applies (outbox delete row first,
@@ -321,7 +321,7 @@ def _tombstone_id(path: str) -> str | None:
     try:
         if tombstone_path(candidate) != path:
             return None
-    except PalaceFormatError:
+    except ClusterFormatError:
         return None
     return candidate
 
@@ -329,10 +329,10 @@ def _tombstone_id(path: str) -> str | None:
 async def run_pull(
     store: PullStore,
     outbox: Outbox,
-    transport: PalaceTransport,
-    palace: PalaceConfig,
+    transport: ClusterTransport,
+    cluster: ClusterConfig,
     *,
-    palace_name: str,
+    cluster_name: str,
     checkout: Path,
     provider: EmbeddingProvider,
     vector_index: VectorIndex,
@@ -349,7 +349,7 @@ async def run_pull(
     imported in the same batch), read and decode the memory files
     (invalid ones skipped and counted, the rest still import), rewrite
     each record into the local scope (project →
-    ``palace.local_project``, topic → ``<palace_name>:<topic_id>``),
+    ``cluster.local_project``, topic → ``<cluster_name>:<topic_id>``),
     synthesize a topic record per namespaced topic, import through
     :func:`mem_core.exchange.import_` (offloaded with
     :func:`asyncio.to_thread` — it is sync), embed every valid text in
@@ -360,7 +360,7 @@ async def run_pull(
 
     Pull writes nothing to the worktree, commits nothing and never
     pushes.  The caller must have opened the checkout
-    (:meth:`~mem_core.ports.PalaceTransport.open`) — the cycle assumes
+    (:meth:`~mem_core.ports.ClusterTransport.open`) — the cycle assumes
     ``.git`` is present and never clones itself, the same precondition
     ``run_push`` states.
 
@@ -369,14 +369,14 @@ async def run_pull(
             tombstone remover).
         outbox: The sync outbox — acknowledge the rows the import and
             embed steps recorded.
-        transport: The palace git transport (fetch + changed paths).
-        palace: The palace configuration; ``local_project`` is the
-            scope pulled memories land in.  The palace NAME is not a
-            config field — it comes from ``palace_name``.
-        palace_name: The palace's dict key in ``settings.sync.palaces``
+        transport: The cluster git transport (fetch + changed paths).
+        cluster: The cluster configuration; ``local_project`` is the
+            scope pulled memories land in.  The cluster NAME is not a
+            config field — it comes from ``cluster_name``.
+        cluster_name: The cluster's dict key in ``settings.sync.clusters``
             (the engine iterates the mapping); it namespaces the
-            imported topic ids as ``<palace_name>:<topic_id>``.
-        checkout: The palace checkout directory; the sync state file
+            imported topic ids as ``<cluster_name>:<topic_id>``.
+        checkout: The cluster checkout directory; the sync state file
             lives beside it (``<checkout>.sync.json``).
         provider: The local embedding provider — one ``embed`` call
             covers every valid text in the run.
@@ -399,10 +399,10 @@ async def run_pull(
     engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
     head = await _read_head(engine_git)
 
-    local_project = palace.local_project
+    local_project = cluster.local_project
     memory_records: list[dict[str, Any]] = []
     topic_ids: set[str] = set()
-    # memory_id -> text, deduplicated keeping the latter (the palace
+    # memory_id -> text, deduplicated keeping the latter (the cluster
     # scan's duplicate rule); the embed batch and the ack cover each
     # unique id exactly once.
     by_id: dict[str, str] = {}
@@ -440,7 +440,7 @@ async def run_pull(
                 continue
             try:
                 tomb = codec.decode_tombstone(data)
-            except PalaceError as exc:
+            except ClusterError as exc:
                 # Undecodable tombstone: skip, count, log path only.
                 _LOG.warning("pull: skipping malformed tombstone %s: %s", path, exc)
                 tombstones_skipped += 1
@@ -477,7 +477,7 @@ async def run_pull(
             continue
         try:
             decoded = codec.decode_memory_file(data)
-        except PalaceError as exc:
+        except ClusterError as exc:
             # One bad file must not abort the batch: skip, count, log
             # path + error only, never content.
             _LOG.warning("pull: skipping malformed memory file %s: %s", path, exc)
@@ -493,10 +493,10 @@ async def run_pull(
             )
             continue
         read += 1
-        namespaced_topic = f"{palace_name}:{decoded.topic}"
+        namespaced_topic = f"{cluster_name}:{decoded.topic}"
         record = codec.memory_record_from_decoded(decoded)
-        # §3.5: one palace is one local scope on pull, and topics are
-        # namespaced per palace — rewrite BOTH fields so the topic row
+        # §3.5: one cluster is one local scope on pull, and topics are
+        # namespaced per cluster — rewrite BOTH fields so the topic row
         # and the memory reference agree under the foreign key.
         record["project"] = local_project
         record["topic"] = namespaced_topic
@@ -517,7 +517,7 @@ async def run_pull(
         # sorted; import_ processes topics before memories regardless.
         memory_records.sort(key=lambda rec: str(rec["key"]))
         topic_records = [
-            # The palace stores no topic records: pull creates one per
+            # The cluster stores no topic records: pull creates one per
             # imported memory's topic id, under the namespaced id, in
             # local_project.  ``name`` is the topic id — the taxonomy
             # precedent (ensure_topic stores the topic id as the name).

@@ -20,7 +20,7 @@ Segment 3.9 verify clauses carried here:
 * rows that the import itself records are acknowledged at once, so
   pulled memories are not pushed onward — every fed id is acked after
   the work is durable.
-* the palace stores no topic record, so the engine creates a topic for
+* the cluster stores no topic record, so the engine creates a topic for
   each imported memory from its topic id, under a namespaced id in
   ``local_project``.
 * the checkout's head is recorded as synced — including the unborn
@@ -34,7 +34,7 @@ a tombstoned id is never imported or embedded in the same batch; a
 D-status tombstone is skipped (a resurrection removed it); and a first
 sync (since=None) applies tombstones like any other tracked file.
 
-Fixtures follow the 3.8 precedent: small deterministic palace files
+Fixtures follow the 3.8 precedent: small deterministic cluster files
 built with ``codec.encode_memory_file``, ``FakeEmbedder`` (no model
 download), real in-memory/temp stores, and a real-git two-checkout
 shape for the transport-level clauses.
@@ -55,13 +55,13 @@ from typing import Any
 import pytest
 
 from mem_core import config as _config
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync import codec
 from mem_core.sync import pull as pull_module
-from mem_core.sync.git_palace import GitPalaceTransport
+from mem_core.sync.git_cluster import GitClusterTransport
 from mem_core.sync.pull import PullReport, run_pull
 from mem_core.sync.state import SyncState, load, save
 from mem_core.types import Memory
@@ -88,7 +88,7 @@ def _hash(content: str) -> str:
 def _exchange_record(
     content: str, *, topic: str = "t1", project: str = "wing-a"
 ) -> dict[str, Any]:
-    """One exchange memory record for the palace file fixture."""
+    """One exchange memory record for the cluster file fixture."""
     return {
         "type": "memory",
         "key": _hash(content),
@@ -104,7 +104,7 @@ def _exchange_record(
 
 
 def _memory_bytes(content: str, *, topic: str = "t1", project: str = "wing-a") -> bytes:
-    """Valid palace memory-file bytes for one content string."""
+    """Valid cluster memory-file bytes for one content string."""
     return codec.encode_memory_file(
         _exchange_record(content, topic=topic, project=project)
     )
@@ -119,7 +119,7 @@ def _write_memory(checkout: Path, rel: str, content: str, **kw: Any) -> str:
 
 
 class _FakeTransport:
-    """Scripted PalaceTransport for pull — records what was asked.
+    """Scripted ClusterTransport for pull — records what was asked.
 
     ``changes`` is the scripted ``changed_paths`` result and
     ``since_calls`` records the argument of every call.  ``push`` is an
@@ -203,8 +203,8 @@ def _git_checkout(tmp_path: Path, name: str = "checkout") -> Path:
     return checkout
 
 
-def _palace(local_project: str = "local") -> PalaceConfig:
-    return PalaceConfig(
+def _cluster(local_project: str = "local") -> ClusterConfig:
+    return ClusterConfig(
         remote="x", branch="main", projects=["wing-a"], local_project=local_project
     )
 
@@ -215,8 +215,8 @@ def _run(
     transport: _FakeTransport,
     checkout: Path,
     *,
-    palace: PalaceConfig | None = None,
-    palace_name: str = "palace",
+    cluster: ClusterConfig | None = None,
+    cluster_name: str = "cluster",
     provider: FakeEmbedder | None = None,
     vector_index: Any | None = None,
 ) -> PullReport:
@@ -226,8 +226,8 @@ def _run(
             store,
             outbox,
             transport,
-            palace if palace is not None else _palace(),
-            palace_name=palace_name,
+            cluster if cluster is not None else _cluster(),
+            cluster_name=cluster_name,
             checkout=checkout,
             provider=provider if provider is not None else FakeEmbedder(dim=8),
             vector_index=vector_index
@@ -275,7 +275,7 @@ def test_first_sync_reads_every_tracked_file(tmp_path: Path) -> None:
     # The imported row carries the local scope and the namespaced topic.
     row = _memory(store, memory_id)
     assert row.project == "local"
-    assert row.topic_id == "palace:t1"
+    assert row.topic_id == "cluster:t1"
 
 
 def test_incremental_pull_asks_since_the_recorded_head(tmp_path: Path) -> None:
@@ -356,7 +356,7 @@ def test_tombstone_forgets_the_memory_it_names(tmp_path: Path) -> None:
     (checkout / rel_tomb).write_bytes(codec.encode_tombstone(mid, _NOW))
 
     # A previously pulled copy: imported by the first run, forgotten
-    # by the second when the palace tombstones it.
+    # by the second when the cluster tombstones it.
     store = RelationalStore(":memory:")
     outbox = SQLiteOutbox(tmp_path / "o.db")
     _write_memory(checkout, rel, content)
@@ -633,7 +633,7 @@ def test_import_header_is_built_from_the_local_preset(
     records = [json.loads(line) for line in lines[1:] if line]
     memory_records = [r for r in records if r["type"] == "memory"]
     assert memory_records[0]["project"] == "local"
-    assert memory_records[0]["topic"] == "palace:t1"
+    assert memory_records[0]["topic"] == "cluster:t1"
     # The exporter's wing project never survives the rewrite.
     assert all(r.get("project") != "wing-a" for r in records)
 
@@ -641,7 +641,7 @@ def test_import_header_is_built_from_the_local_preset(
 def test_topic_records_are_created_namespaced_under_local_project(
     tmp_path: Path,
 ) -> None:
-    """The palace stores no topics: pull creates one per imported memory,
+    """The cluster stores no topics: pull creates one per imported memory,
     namespaced id in local_project, and the memory rows reference it."""
     checkout = _git_checkout(tmp_path)
     rel1 = "wing-a/general/unsorted/t1/aaa.md"
@@ -656,14 +656,14 @@ def test_topic_records_are_created_namespaced_under_local_project(
     assert report.imported == 2
     topics = _topics(store)
     # One unique namespaced topic, name = the namespaced id (taxonomy precedent).
-    assert topics == [("palace:t1", "palace:t1", "local", None, None)]
+    assert topics == [("cluster:t1", "cluster:t1", "local", None, None)]
     row = _memory(store, _hash("topic probe one"))
     assert row.project == "local"
-    assert row.topic_id == "palace:t1"
+    assert row.topic_id == "cluster:t1"
 
 
-def test_palace_name_is_the_namespace_not_the_local_project(tmp_path: Path) -> None:
-    """The topic namespace comes from the palace NAME; project from local_project."""
+def test_cluster_name_is_the_namespace_not_the_local_project(tmp_path: Path) -> None:
+    """The topic namespace comes from the cluster NAME; project from local_project."""
     checkout = _git_checkout(tmp_path)
     rel = "wing-a/general/unsorted/t1/aaa.md"
     _write_memory(checkout, rel, "namespace probe")
@@ -675,15 +675,15 @@ def test_palace_name_is_the_namespace_not_the_local_project(tmp_path: Path) -> N
         SQLiteOutbox(tmp_path / "o.db"),
         transport,
         checkout,
-        palace_name="other-palace",
-        palace=_palace("my-local"),
+        cluster_name="other-cluster",
+        cluster=_cluster("my-local"),
     )
 
     assert report.imported == 1
     assert _topics(store) == [
-        ("other-palace:t1", "other-palace:t1", "my-local", None, None)
+        ("other-cluster:t1", "other-cluster:t1", "my-local", None, None)
     ]
-    assert _memory(store, _hash("namespace probe")).topic_id == "other-palace:t1"
+    assert _memory(store, _hash("namespace probe")).topic_id == "other-cluster:t1"
 
 
 # ---------------------------------------------------------------------------
@@ -929,7 +929,7 @@ def test_unborn_branch_records_no_synced_commit_and_does_not_crash(
 
 
 # ---------------------------------------------------------------------------
-# Real git — two checkouts: seed pushes palace files, pull imports them
+# Real git — two checkouts: seed pushes cluster files, pull imports them
 # ---------------------------------------------------------------------------
 
 
@@ -949,7 +949,7 @@ def _clone_checkout(tmp_path: Path, remote: Path, name: str) -> Path:
 
 
 def _commit_memory_file(seed: Path, remote: Path, rel: str, content: str) -> str:
-    """Commit one palace memory file on the seed and push; return the commit id."""
+    """Commit one cluster memory file on the seed and push; return the commit id."""
     path = seed / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(_memory_bytes(content))
@@ -975,18 +975,18 @@ def test_real_git_pull_imports_pushed_files_and_records_head(tmp_path: Path) -> 
     head_before = _git("-C", str(pull_checkout), "rev-parse", "HEAD")
     store = RelationalStore(":memory:")
     outbox = SQLiteOutbox(tmp_path / "o.db")
-    palace = PalaceConfig(
+    cluster = ClusterConfig(
         remote=str(remote), branch="main", projects=["wing-a"], local_project="local"
     )
-    transport = GitPalaceTransport(palace, pull_checkout)
+    transport = GitClusterTransport(cluster, pull_checkout)
 
     report = asyncio.run(
         run_pull(
             store,
             outbox,
             transport,
-            palace,
-            palace_name="palace",
+            cluster,
+            cluster_name="cluster",
             checkout=pull_checkout,
             provider=FakeEmbedder(dim=8),
             vector_index=_RecordingIndex(),
@@ -1002,7 +1002,7 @@ def test_real_git_pull_imports_pushed_files_and_records_head(tmp_path: Path) -> 
     assert state.exported_projects == ("legacy",)
     row = _memory(store, _hash(content))
     assert row.project == "local"
-    assert row.topic_id == "palace:t1"
+    assert row.topic_id == "cluster:t1"
     # Pull is read-only on the worktree: clean tree, no new commit.
     assert _git("-C", str(pull_checkout), "status", "--porcelain") == ""
     assert _git("-C", str(pull_checkout), "rev-parse", "HEAD") == head_before
@@ -1022,10 +1022,10 @@ def test_real_git_second_pull_is_incremental(tmp_path: Path) -> None:
     pull_checkout = _clone_checkout(tmp_path, remote, "pull-checkout")
     store = RelationalStore(":memory:")
     outbox = SQLiteOutbox(tmp_path / "o.db")
-    palace = PalaceConfig(
+    cluster = ClusterConfig(
         remote=str(remote), branch="main", projects=["wing-a"], local_project="local"
     )
-    transport = GitPalaceTransport(palace, pull_checkout)
+    transport = GitClusterTransport(cluster, pull_checkout)
 
     def run() -> PullReport:
         return asyncio.run(
@@ -1033,8 +1033,8 @@ def test_real_git_second_pull_is_incremental(tmp_path: Path) -> None:
                 store,
                 outbox,
                 transport,
-                palace,
-                palace_name="palace",
+                cluster,
+                cluster_name="cluster",
                 checkout=pull_checkout,
                 provider=FakeEmbedder(dim=8),
                 vector_index=_RecordingIndex(),
@@ -1073,18 +1073,18 @@ def test_real_git_first_sync_applies_tombstones(tmp_path: Path) -> None:
     pull_checkout = _clone_checkout(tmp_path, remote, "pull-checkout")
     store = RelationalStore(":memory:")
     outbox = SQLiteOutbox(tmp_path / "o.db")
-    palace = PalaceConfig(
+    cluster = ClusterConfig(
         remote=str(remote), branch="main", projects=["wing-a"], local_project="local"
     )
-    transport = GitPalaceTransport(palace, pull_checkout)
+    transport = GitClusterTransport(cluster, pull_checkout)
 
     report = asyncio.run(
         run_pull(
             store,
             outbox,
             transport,
-            palace,
-            palace_name="palace",
+            cluster,
+            cluster_name="cluster",
             checkout=pull_checkout,
             provider=FakeEmbedder(dim=8),
             vector_index=_RecordingIndex(),
@@ -1128,18 +1128,18 @@ def test_real_git_pull_leaves_judgment_files_in_the_checkout(
     pull_checkout = _clone_checkout(tmp_path, remote, "pull-checkout")
     store = RelationalStore(":memory:")
     outbox = SQLiteOutbox(tmp_path / "o.db")
-    palace = PalaceConfig(
+    cluster = ClusterConfig(
         remote=str(remote), branch="main", projects=["wing-a"], local_project="local"
     )
-    transport = GitPalaceTransport(palace, pull_checkout)
+    transport = GitClusterTransport(cluster, pull_checkout)
 
     report = asyncio.run(
         run_pull(
             store,
             outbox,
             transport,
-            palace,
-            palace_name="palace",
+            cluster,
+            cluster_name="cluster",
             checkout=pull_checkout,
             provider=FakeEmbedder(dim=8),
             vector_index=_RecordingIndex(),

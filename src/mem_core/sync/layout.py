@@ -1,6 +1,6 @@
-"""Palace storage layout — pure path functions for memory files.
+"""Cluster storage layout — pure path functions for memory files.
 
-Computes where a memory lives in the palace repo:
+Computes where a memory lives in the cluster repo:
 ``<wing>/<hall>/<room>/<drawer>/<file>.md`` (plan §3.2, ACTIVE.md).  Every
 function here is pure: the result depends only on its inputs, there is no
 filesystem access and no network access, and paths are always joined with
@@ -188,7 +188,7 @@ def memory_path(
     text: str,
     memory_id: str,
 ) -> str:
-    """Return the palace-relative path of one memory file.
+    """Return the cluster-relative path of one memory file.
 
     The path is ``<wing>/<hall>/<room>/<drawer>/<file>.md`` (plan §3.2):
     the wing is the slug of the project name, the hall the slug of the

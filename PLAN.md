@@ -115,7 +115,7 @@ The port happens only when a real constraint forces it, in this order: (1) hook 
 
 - Claude Code integration: periodic save, pre-compaction save, session-end update, all calling the `mem-core` CLI (no shell scripts). Measure hook latency in practice; if per-invocation interpreter startup is noticeable, the fallback is a small local daemon (long-lived MCP process holding warm embeddings), not a rewrite.
 
-- Tiered loading: a tiny palace map and entry points at startup, deeper recall on demand.
+- Tiered loading: a tiny cluster map and entry points at startup, deeper recall on demand.
 
 ## Phase 3: Tauri app
 
@@ -196,7 +196,7 @@ All tables live in one SQLite file. Memories carry `project` and `topic_id` so o
 - Eval harness QA-pair schema: **decided (2026-10-10)** — `{question, gold_answer, source_chunk_ids, ability_tag, answer_model_family}` (LongMemEval five abilities). Research memo: [docs/archive/open-questions.md](docs/archive/open-questions.md) §6.
 - v1 room/routing decisions (creation policy, Router port): **superseded (2026-10-19)** — the spatial branch was Phase-0-measured and cut. History: [docs/archive/open-questions.md](docs/archive/open-questions.md) §2, [docs/archive/routing.md](docs/archive/routing.md).
 
-- Cross-machine sync: **landed (2026-12-18, Stage G)** — palaces: shared git repos of one Markdown file per memory; `mem-core sync <palace>` runs pull → judge (off by default) → push with counts-only reports, so two users can share memories in both directions with no LLM anywhere. Design: docs/design.md §13; executable plan: docs/plan/ACTIVE.md §3. The earlier `Exchange` export design (docs/design.md §12) remains for one-shot export/import: export/import based (never a live DB file), merge-safe by content-derived keys, re-embed on model mismatch; file/git/S3 adapters. Optional COGX interop and the memorywire watch-list remain as the original scan recorded ([docs/archive/research-scan.md](docs/archive/research-scan.md) §8).
+- Cross-machine sync: **landed (2026-12-18, Stage G)** — clusters: shared git repos of one Markdown file per memory; `mem-core sync <cluster>` runs pull → judge (off by default) → push with counts-only reports, so two users can share memories in both directions with no LLM anywhere. Design: docs/design.md §13; executable plan: docs/plan/ACTIVE.md §3. The earlier `Exchange` export design (docs/design.md §12) remains for one-shot export/import: export/import based (never a live DB file), merge-safe by content-derived keys, re-embed on model mismatch; file/git/S3 adapters. Optional COGX interop and the memorywire watch-list remain as the original scan recorded ([docs/archive/research-scan.md](docs/archive/research-scan.md) §8).
 
 - Licence: **decided** — Apache-2.0 (the LICENSE file is the reference); README updated to match.
 

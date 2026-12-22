@@ -3,7 +3,7 @@
 Owns everything that happens to a verdict after the judge produced it
 (plan §3.7):
 
-* **Judged once** — a memory's verdicts live in the palace as
+* **Judged once** — a memory's verdicts live in the cluster as
   ``judgments/<memory_id>.json``, encoded by
   :func:`~mem_core.sync.codec.encode_judgment`.  The file's existence
   is the judged-once marker: when it is present the memory is not
@@ -11,7 +11,7 @@ Owns everything that happens to a verdict after the judge produced it
   ONE pair (a single ``candidate_id``), so one record is written per
   memory; when the judge returned several verdicts the ``same`` one is
   recorded when there is one, otherwise the first verdict.  The
-  records are palace-shared (outcome-audit gap 2): the push engine
+  records are cluster-shared (outcome-audit gap 2): the push engine
   stages and commits ``judgments/`` whenever the checkout holds files
   (``push._staging_roots``), a pull checks out whatever the remote
   gained — the files are not memory files, so pull leaves them in the
@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.ports import (
     DuplicateJudge,
     EmbeddingProvider,
@@ -55,22 +55,22 @@ from mem_core.ports import (
     VectorIndex,
 )
 from mem_core.sync.codec import decode_judgment, encode_judgment
-from mem_core.sync.errors import PalaceFormatError
+from mem_core.sync.errors import ClusterFormatError
 from mem_core.sync.judge.candidates import CandidateSource, build_candidates
 
 _LOG = logging.getLogger(__name__)
 
 JUDGMENTS_ROOT = "judgments"
-"""The palace namespace root for judgment files (segment 3.19).
+"""The cluster namespace root for judgment files (segment 3.19).
 
-The tombstone precedent (``push.TOMBSTONES_ROOT``): a palace namespace
+The tombstone precedent (``push.TOMBSTONES_ROOT``): a cluster namespace
 outside the file layer's write jail, written directly.  The push engine
 stages this root whenever the checkout holds judgment files
 (``push._staging_roots`` imports this constant — the two sides can
 never drift on the layout), and a pull leaves the files in the checkout
 (they are not memory files, so ``run_pull`` leaves them alone and the
 fast-forward has already checked them out) — a member's judgments reach
-the palace and every member's :func:`read_judgment` reuse sees them
+the cluster and every member's :func:`read_judgment` reuse sees them
 (outcome-audit gap 2; the commit-message count excludes them —
 judgments are not plan changes).
 """
@@ -101,11 +101,11 @@ stopped.  The cap bounds one pass's worst case, not the backlog's
 fate.
 """
 
-_TEMP_FILE_PREFIX = ".palace-tmp-"
+_TEMP_FILE_PREFIX = ".cluster-tmp-"
 
 
 def judgment_path(memory_id: str) -> str:
-    """The palace-relative path of one memory's judgment file.
+    """The cluster-relative path of one memory's judgment file.
 
     ``judgments/<memory_id>.json`` — a plain two-segment path the file
     layer's namespace jail deliberately does **not** accept (it only
@@ -116,10 +116,10 @@ def judgment_path(memory_id: str) -> str:
         memory_id: The memory the judgment is filed under.
 
     Returns:
-        The palace-relative POSIX path.
+        The cluster-relative POSIX path.
 
     Raises:
-        PalaceFormatError: When the id is not a plain path segment —
+        ClusterFormatError: When the id is not a plain path segment —
             the path is built without the file layer's jail, so the
             segment check happens here (invariant 7).
     """
@@ -130,17 +130,19 @@ def judgment_path(memory_id: str) -> str:
         or "\\" in memory_id
         or ":" in memory_id
     ):
-        raise PalaceFormatError(f"memory id is not a plain path segment: {memory_id!r}")
+        raise ClusterFormatError(
+            f"memory id is not a plain path segment: {memory_id!r}"
+        )
     return f"{JUDGMENTS_ROOT}/{memory_id}.json"
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
-    """Replace ``path`` with ``data`` atomically (palace.py pattern).
+    """Replace ``path`` with ``data`` atomically (cluster.py pattern).
 
     Tmp file in the target's own directory, flush, fsync, ``os.replace``
     — atomic within a filesystem and Windows-safe (invariant 6).  A
     crash between the tmp write and the replace can leave a
-    ``.palace-tmp-`` file behind; nothing indexes such a leftover and
+    ``.cluster-tmp-`` file behind; nothing indexes such a leftover and
     the next judgment write for the same id replaces the real file.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +173,7 @@ def read_judgment(checkout: Path, memory_id: str) -> dict[str, Any] | None:
     never the content.
 
     Args:
-        checkout: The palace checkout directory.
+        checkout: The cluster checkout directory.
         memory_id: The memory to look up.
 
     Returns:
@@ -186,7 +188,7 @@ def read_judgment(checkout: Path, memory_id: str) -> dict[str, Any] | None:
         return None
     try:
         return decode_judgment(data)
-    except PalaceFormatError:
+    except ClusterFormatError:
         _LOG.warning(
             "judge: judgment file for %s is corrupt — re-judging and replacing it",
             memory_id,
@@ -208,7 +210,7 @@ def write_judgment(
     are no-ops.
 
     Args:
-        checkout: The palace checkout directory.
+        checkout: The cluster checkout directory.
         memory_id: The memory the record is filed under.
         candidate_id: The candidate the record is about.
         verdict: ``same``, ``related`` or ``distinct``.
@@ -218,7 +220,7 @@ def write_judgment(
         Whether the file was written.
 
     Raises:
-        PalaceFormatError: For an invalid id, verdict or confidence —
+        ClusterFormatError: For an invalid id, verdict or confidence —
             the codec validates before anything touches the disk.
     """
     data = encode_judgment(memory_id, candidate_id, verdict, confidence)
@@ -313,7 +315,7 @@ class DuplicateJudgePass:
     that raises at construction raises to the caller, never silently
     off.
 
-    Per pass, for each pending ``upsert`` outbox row in the palace's
+    Per pass, for each pending ``upsert`` outbox row in the cluster's
     projects (up to :data:`MAX_JUDGE_ROWS_PER_PASS` — the rest defer
     to the next pass, review fix):
 
@@ -343,7 +345,7 @@ class DuplicateJudgePass:
         store: JudgeStore,
         outbox: Outbox,
         vector_index: VectorIndex,
-        palace: PalaceConfig,
+        cluster: ClusterConfig,
         checkout: Path,
         provider: EmbeddingProvider,
     ) -> None:
@@ -355,9 +357,9 @@ class DuplicateJudgePass:
             store: Reads memories, adds the opt-in ``near`` strands.
             outbox: The pending rows to judge — ``upsert`` rows only.
             vector_index: The local vector index for candidates.
-            palace: The palace config; ``projects`` is the candidate
+            cluster: The cluster config; ``projects`` is the candidate
                 scope (coordinator ruling, segment 3.19).
-            checkout: The palace checkout directory; judgment files
+            checkout: The cluster checkout directory; judgment files
                 live under ``checkout/judgments/``.
             provider: The embedding provider — single-copy embeddings
                 (plan 2026-12-19 §10): the store carries no vectors, so
@@ -369,7 +371,7 @@ class DuplicateJudgePass:
         self._store = store
         self._outbox = outbox
         self._vector_index = vector_index
-        self._palace = palace
+        self._cluster = cluster
         self._checkout = checkout
         self._provider = provider
 
@@ -382,7 +384,7 @@ class DuplicateJudgePass:
             raising); any judge error propagates to the cycle's
             containment, which reports the judge as skipped.
         """
-        rows = await self._outbox.pending(list(self._palace.projects))
+        rows = await self._outbox.pending(list(self._cluster.projects))
         # Review fix: cap the pass.  One judge call per row (each
         # individually time-bounded) — an uncapped backlog is an
         # unbounded sequential tail.  Rows past the cap defer to the
@@ -412,7 +414,7 @@ class DuplicateJudgePass:
             candidates = await build_candidates(
                 row.memory_id,
                 embedding,
-                self._palace.projects,
+                self._cluster.projects,
                 self._vector_index,
                 self._store,
             )

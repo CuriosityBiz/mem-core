@@ -268,7 +268,7 @@ class RelationalStore:
         finally:
             self._in_tx = False
 
-    # -- Outbox call sites (palaces plan §3.1.1) ----------------------------
+    # -- Outbox call sites (clusters plan §3.1.1) ----------------------------
 
     async def _record_outbox(self, memory_id: str, project: str, op: OutboxOp) -> None:
         """Record a pending sync event; upsert failures never block.
@@ -282,7 +282,7 @@ class RelationalStore:
 
         The exception is ``op="delete"`` (review fix): the delete row IS
         the forget intent.  Swallowing its failure leaves the memory
-        gone locally while its palace file stays forever — no tombstone,
+        gone locally while its cluster file stays forever — no tombstone,
         no propagation, other members keep the content.  Delete-record
         failures therefore PROPAGATE, before any store mutation: the
         memory survives to be forgotten again once the outbox is
@@ -1007,7 +1007,7 @@ class RelationalStore:
         1. The outbox ``"delete"`` row is recorded **before anything is
            removed** — and the delete row IS the forget intent (review
            fix): a failing record PROPAGATES before any removal, so the
-           memory is never gone locally while its palace file stays
+           memory is never gone locally while its cluster file stays
            forever.  Recording coalesces with a pending ``"upsert"`` row
            for the same id (one row per id, op refreshed in place).
         2. The injected vector adapter's

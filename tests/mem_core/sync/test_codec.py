@@ -1,4 +1,4 @@
-"""Tests for mem_core.sync.codec — the palace codec pure encode/decode functions.
+"""Tests for mem_core.sync.codec — the cluster codec pure encode/decode functions.
 
 Segment 3.4 verify gate: the file shape (header between ``---`` fences,
 blank line, verbatim text, exactly one final newline), byte determinism
@@ -40,19 +40,19 @@ from mem_core.sync.codec import (
     occurrence_shard_name,
 )
 from mem_core.sync.errors import (
-    PalaceBOMError,
-    PalaceDecodeError,
-    PalaceError,
-    PalaceFormatError,
-    PalaceIdMismatchError,
-    PalaceLayoutVersionError,
-    PalaceOversizeError,
+    ClusterBOMError,
+    ClusterDecodeError,
+    ClusterError,
+    ClusterFormatError,
+    ClusterIdMismatchError,
+    ClusterLayoutVersionError,
+    ClusterOversizeError,
 )
 
 # Independent pins — deliberately re-declared here, never imported from
 # the implementation, so a drift in a codec constant fails a test.
 _LAYOUT_PIN = "1"
-_FORMAT_PIN = "mem-core-palace/1"
+_FORMAT_PIN = "mem-core-cluster/1"
 _MAX_TEXT_BYTES_PIN = 65_536
 _VERDICTS_PIN = frozenset({"same", "related", "distinct"})
 _HEADER_ORDER_PIN = (
@@ -328,7 +328,7 @@ class TestMemoryRoundTrip:
         construction (the writers of 3.7 only ever see complete bytes)."""
         bad = _valid_record()
         bad["key"] = "0" * 64  # wrong id
-        with pytest.raises(PalaceError):
+        with pytest.raises(ClusterError):
             encode_memory_file(bad)
         # The module keeps no state: a valid encode still works after.
         assert isinstance(encode_memory_file(_valid_record()), bytes)
@@ -370,25 +370,25 @@ class TestHeaderStyle:
 
     def test_unquoted_value_rejected(self) -> None:
         data = _valid_file_bytes().replace(b'importance: "1.0"', b"importance: 1.0")
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_non_string_scalar_rejected(self) -> None:
         data = _valid_file_bytes().replace(b'key: "', b"key: ", 1)
         # key value is now an unquoted hex string — still rejected.
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_sequence_value_rejected(self) -> None:
         data = _valid_file_bytes().replace(
             b'topic: "claude"', b"topic: [claude, other]"
         )
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_mapping_value_rejected(self) -> None:
         data = _valid_file_bytes().replace(b'topic: "claude"', b"topic: {a: b}")
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
 
@@ -400,24 +400,24 @@ class TestTypedFailures:
         data = _valid_file_bytes()
         hand_edited = data.replace(b"a note", b"a NOTE", 1)
         assert hand_edited != data
-        with pytest.raises(PalaceIdMismatchError):
+        with pytest.raises(ClusterIdMismatchError):
             decode_memory_file(hand_edited)
 
     def test_wrong_key_on_encode_is_refused(self) -> None:
         record = _valid_record()
         record["key"] = "0" * 64
-        with pytest.raises(PalaceIdMismatchError):
+        with pytest.raises(ClusterIdMismatchError):
             encode_memory_file(record)
 
     def test_oversize_text_rejected_on_write(self) -> None:
         record = _valid_record("x" * (_MAX_TEXT_BYTES_PIN + 1))
-        with pytest.raises(PalaceOversizeError):
+        with pytest.raises(ClusterOversizeError):
             encode_memory_file(record)
 
     def test_oversize_cap_counts_bytes_not_characters(self) -> None:
         # Two-byte characters: under the cap by count, over it by bytes.
         record = _valid_record("\u00e9" * (_MAX_TEXT_BYTES_PIN // 2 + 1))
-        with pytest.raises(PalaceOversizeError):
+        with pytest.raises(ClusterOversizeError):
             encode_memory_file(record)
 
     def test_oversize_boundary_is_exact(self) -> None:
@@ -431,18 +431,18 @@ class TestTypedFailures:
             'project: "p"\ntopic: "t"\nimportance: "1.0"\n---\n\n'
         )
         data = header.encode("utf-8") + b"x" * (_MAX_TEXT_BYTES_PIN + 1) + b"\n"
-        with pytest.raises(PalaceOversizeError):
+        with pytest.raises(ClusterOversizeError):
             decode_memory_file(data)
 
     def test_non_utf8_typed_not_bare(self) -> None:
         data = _valid_file_bytes()[:16] + b"\xff\xfe\xfa"
-        with pytest.raises(PalaceDecodeError) as excinfo:
+        with pytest.raises(ClusterDecodeError) as excinfo:
             decode_memory_file(data)
         assert not isinstance(excinfo.value, UnicodeDecodeError)
 
     def test_bom_rejected(self) -> None:
         data = b"\xef\xbb\xbf" + _valid_file_bytes()
-        with pytest.raises(PalaceBOMError):
+        with pytest.raises(ClusterBOMError):
             decode_memory_file(data)
 
     def test_bom_recognised_as_not_a_memory_file(self) -> None:
@@ -450,18 +450,18 @@ class TestTypedFailures:
 
     def test_unknown_layout_version(self) -> None:
         data = _valid_file_bytes().replace(b'layout: "1"', b'layout: "2"')
-        with pytest.raises(PalaceLayoutVersionError):
+        with pytest.raises(ClusterLayoutVersionError):
             decode_memory_file(data)
 
     def test_missing_layout_version(self) -> None:
         data = _valid_file_bytes().replace(b'layout: "1"\n', b"")
-        with pytest.raises(PalaceLayoutVersionError):
+        with pytest.raises(ClusterLayoutVersionError):
             decode_memory_file(data)
 
     def test_embedding_in_record_rejected(self) -> None:
         record = _valid_record()
         record["embedding"] = [0.1, 0.2, 0.3]
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             encode_memory_file(record)
 
     def test_null_embedding_field_is_absent(self) -> None:
@@ -476,47 +476,47 @@ class TestTypedFailures:
         data = _valid_file_bytes().replace(
             b'topic: "claude"', b'topic: "claude"\nembedding: "[0.1]"'
         )
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_unknown_header_field_rejected(self) -> None:
         data = _valid_file_bytes().replace(
             b'topic: "claude"', b'topic: "claude"\nbogus: "x"'
         )
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_missing_required_header_field_rejected(self) -> None:
         data = _valid_file_bytes().replace(b'topic: "claude"\n', b"")
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_non_numeric_importance_rejected(self) -> None:
         data = _valid_file_bytes().replace(b'importance: "1.0"', b'importance: "x"')
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_crlf_rejected(self) -> None:
         data = _valid_file_bytes().replace(b"\n", b"\r\n")
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
     def test_no_fences_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(b"# just a readme\n")
 
     def test_no_blank_line_after_header_rejected(self) -> None:
         data = _valid_file_bytes().replace(b"\n---\n\n", b"\n---\n")
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_memory_file(data)
 
-    def test_every_error_is_a_palace_error_with_no_content(self) -> None:
+    def test_every_error_is_a_cluster_error_with_no_content(self) -> None:
         # Error strings carry ids/names/numbers, never memory text.
         content = "secret note body"
         record = _valid_record(content)
         bad = dict(record)
         bad["key"] = "0" * 64
-        with pytest.raises(PalaceIdMismatchError) as excinfo:
+        with pytest.raises(ClusterIdMismatchError) as excinfo:
             encode_memory_file(bad)
         assert content not in str(excinfo.value)
 
@@ -550,7 +550,7 @@ class TestRecognition:
 
 
 class TestManifest:
-    """palace.json: format marker and layout version only."""
+    """cluster.json: format marker and layout version only."""
 
     def test_round_trip(self) -> None:
         data = encode_manifest()
@@ -562,33 +562,33 @@ class TestManifest:
     def test_embedding_model_never_accepted(self) -> None:
         payload = {"format": _FORMAT_PIN, "layout_version": 1}
         payload["embedding"] = {"model_id": "m"}
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_manifest(json.dumps(payload).encode("utf-8"))
 
     def test_unknown_layout_version(self) -> None:
         payload = {"format": _FORMAT_PIN, "layout_version": 2}
-        with pytest.raises(PalaceLayoutVersionError):
+        with pytest.raises(ClusterLayoutVersionError):
             decode_manifest(json.dumps(payload).encode("utf-8"))
 
     def test_foreign_format_rejected(self) -> None:
         payload = {"format": "mem-core-export/1", "layout_version": 1}
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_manifest(json.dumps(payload).encode("utf-8"))
 
     def test_missing_field_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_manifest(json.dumps({"format": _FORMAT_PIN}).encode("utf-8"))
 
     def test_non_object_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_manifest(b"[]")
 
     def test_bom_rejected(self) -> None:
-        with pytest.raises(PalaceBOMError):
+        with pytest.raises(ClusterBOMError):
             decode_manifest(b"\xef\xbb\xbf" + encode_manifest())
 
     def test_non_utf8_rejected(self) -> None:
-        with pytest.raises(PalaceDecodeError):
+        with pytest.raises(ClusterDecodeError):
             decode_manifest(b"\xff\xfe\xfa")
 
 
@@ -647,9 +647,9 @@ class TestOccurrenceLines:
         assert occurrence_shard_name("ff") == "ff.jsonl"
 
     def test_empty_memory_id_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             occurrence_shard_name("")
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             encode_occurrence_line("", "memcore", None, None)
 
     def test_unknown_field_rejected(self) -> None:
@@ -662,20 +662,20 @@ class TestOccurrenceLines:
                 "embedding": [0.1],
             }
         )
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_occurrence_line(line)
 
     def test_missing_field_rejected(self) -> None:
         line = json.dumps({"memory_id": "3f9a", "project": "memcore"})
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_occurrence_line(line)
 
     def test_bad_json_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_occurrence_line("{not json")
 
     def test_non_object_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_occurrence_line("[]")
 
 
@@ -698,7 +698,7 @@ class TestJudgmentRecords:
             assert decode_judgment(data)["verdict"] == verdict
 
     def test_bad_verdict_rejected_on_both_sides(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             encode_judgment("3f9a1c2b", "ab12", "maybe", 0.5)
         payload = {
             "memory_id": "3f9a1c2b",
@@ -706,7 +706,7 @@ class TestJudgmentRecords:
             "verdict": "maybe",
             "confidence": 0.5,
         }
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_judgment(json.dumps(payload).encode("utf-8"))
 
     def test_content_field_rejected(self) -> None:
@@ -717,11 +717,11 @@ class TestJudgmentRecords:
             "confidence": 0.5,
             "content": "leaked text",
         }
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_judgment(json.dumps(payload).encode("utf-8"))
 
     def test_non_finite_confidence_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             encode_judgment("3f9a1c2b", "ab12", "same", float("nan"))
         payload = {
             "memory_id": "3f9a1c2b",
@@ -729,7 +729,7 @@ class TestJudgmentRecords:
             "verdict": "same",
             "confidence": float("inf"),
         }
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_judgment(json.dumps(payload, allow_nan=True).encode("utf-8"))
 
     def test_integer_confidence_decodes_to_float(self) -> None:
@@ -744,9 +744,9 @@ class TestJudgmentRecords:
         assert isinstance(decoded["confidence"], float)
 
     def test_empty_ids_rejected(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             encode_judgment("", "ab12", "same", 0.5)
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             encode_judgment("3f9a", "", "same", 0.5)
 
 
@@ -766,24 +766,24 @@ class TestTombstones:
             "deleted_at": "2026-12-18T00:00:00+00:00",
             "content": "leaked text",
         }
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_tombstone(json.dumps(payload).encode("utf-8"))
 
     def test_missing_time_rejected(self) -> None:
         payload = {"memory_id": "3f9a1c2b"}
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             decode_tombstone(json.dumps(payload).encode("utf-8"))
 
     def test_empty_time_rejected_on_encode(self) -> None:
-        with pytest.raises(PalaceFormatError):
+        with pytest.raises(ClusterFormatError):
             encode_tombstone("3f9a1c2b", "")
 
     def test_bom_rejected(self) -> None:
-        with pytest.raises(PalaceBOMError):
+        with pytest.raises(ClusterBOMError):
             decode_tombstone(b"\xef\xbb\xbf" + encode_tombstone("3f", "t"))
 
     def test_non_utf8_rejected(self) -> None:
-        with pytest.raises(PalaceDecodeError):
+        with pytest.raises(ClusterDecodeError):
             decode_tombstone(b"\xff\xfe\xfa")
 
 
@@ -807,10 +807,10 @@ class TestRecordConversion:
         assert rebuilt["event_from"] == record["event_from"]
         assert rebuilt["event_to"] == record["event_to"]
         assert rebuilt["expired_at"] == record["expired_at"]
-        # The palace adds these; the exchange record deliberately lacks them.
+        # The cluster adds these; the exchange record deliberately lacks them.
         assert "category" not in rebuilt
         assert "subcategory" not in rebuilt
-        # The palace stores no vectors.
+        # The cluster stores no vectors.
         assert "embedding" not in rebuilt
         # The rebuilt record satisfies the exchange id rule.
         assert rebuilt["key"] == _sha256_hex(rebuilt["content"])

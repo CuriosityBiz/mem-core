@@ -21,7 +21,7 @@ import platformdirs
 import typer
 
 from mem_core import __version__ as __version__
-from mem_core.config import PalaceConfig, get_settings
+from mem_core.config import ClusterConfig, get_settings
 from mem_core.embedding.factory import build_embedding_provider
 from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.fusion.rrf_fusion import RRFFusionPolicy
@@ -33,10 +33,10 @@ from mem_core.source.source_pi import PiSessionSource
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.storer import Storer
+from mem_core.sync.cluster import ClusterFiles
 from mem_core.sync.engine import CycleReport, build_judge_pass, run_cycle
-from mem_core.sync.git_palace import GitPalaceTransport
+from mem_core.sync.git_cluster import GitClusterTransport
 from mem_core.sync.loop import parse_interval, run_loop
-from mem_core.sync.palace import PalaceFiles
 from mem_core.sync.state import load as load_sync_state
 from mem_core.types import Scope
 from mem_core.vector.factory import build_vector_index
@@ -280,9 +280,9 @@ def forget(
     Wires the store through the same ``build_store`` path the sync
     commands use and calls the core forget method: outbox delete row
     first (so the deletion propagates through push), then the vector
-    entry, then the store row — the same path a palace tombstone runs
+    entry, then the store row — the same path a cluster tombstone runs
     on pull.  An unknown id is a silent no-op with exit 0: absence is
-    the goal state.  No palace is involved.  Echoes the id only —
+    the goal state.  No cluster is involved.  Echoes the id only —
     never content.
     """
     if provider not in ("config", "fake"):
@@ -302,50 +302,50 @@ def forget(
 
 
 # ---------------------------------------------------------------------------
-# Palace sync helpers (3.11 — checkout convention and report echoing)
+# Cluster sync helpers (3.11 — checkout convention and report echoing)
 # ---------------------------------------------------------------------------
 
 
-def _palace_config(palace_name: str) -> PalaceConfig:
-    """Look up one palace in ``settings.sync.palaces``.
+def _cluster_config(cluster_name: str) -> ClusterConfig:
+    """Look up one cluster in ``settings.sync.clusters``.
 
     Args:
-        palace_name: The palace name — the ``settings.sync.palaces``
+        cluster_name: The cluster name — the ``settings.sync.clusters``
             dict key, exactly as typed on the command line.
 
     Returns:
-        The palace's configuration.
+        The cluster's configuration.
 
     Raises:
-        ValueError: No palace carries that name — the error style the
+        ValueError: No cluster carries that name — the error style the
             CLI translates to ``error: ...`` and exit 1 (never a bare
             ``KeyError``).
     """
-    palaces = get_settings().sync.palaces
-    palace = palaces.get(palace_name)
-    if palace is None:
-        known = ", ".join(sorted(palaces)) or "none"
-        raise ValueError(f"unknown palace: '{palace_name}' (configured: {known})")
-    return palace
+    clusters = get_settings().sync.clusters
+    cluster = clusters.get(cluster_name)
+    if cluster is None:
+        known = ", ".join(sorted(clusters)) or "none"
+        raise ValueError(f"unknown cluster: '{cluster_name}' (configured: {known})")
+    return cluster
 
 
-def _palace_checkout(palace_name: str) -> Path:
-    """Resolve the local checkout directory for a palace.
+def _cluster_checkout(cluster_name: str) -> Path:
+    """Resolve the local checkout directory for a cluster.
 
     The 3.11 convention: ``<platformdirs user_data_dir>/mem-core/
-    palaces/<palace_name>`` — platformdirs keeps it off Unix-only paths
+    clusters/<cluster_name>`` — platformdirs keeps it off Unix-only paths
     (invariant 6).  The sync state file lands beside it as
     ``<checkout>.sync.json`` (segment 3.8), so it is never committed.
 
     Args:
-        palace_name: The palace name — the ``settings.sync.palaces``
+        cluster_name: The cluster name — the ``settings.sync.clusters``
             dict key.
 
     Returns:
         The checkout path (its parent directory is created by the
         caller before the transport clones).
     """
-    return Path(platformdirs.user_data_dir("mem-core")) / "palaces" / palace_name
+    return Path(platformdirs.user_data_dir("mem-core")) / "clusters" / cluster_name
 
 
 def _echo_cycle_report(report: CycleReport) -> None:
@@ -386,7 +386,7 @@ def _echo_cycle_report(report: CycleReport) -> None:
 @app.command()
 @_cli_exception_handler
 def sync(
-    palace: str = typer.Argument(..., help="Palace name from settings sync.palaces"),
+    cluster: str = typer.Argument(..., help="Cluster name from settings sync.clusters"),
     db: Path = typer.Option(
         Path("mem-core.db"),
         "--db",
@@ -425,7 +425,7 @@ def sync(
         "(default: settings sync.outbox_threshold)",
     ),
 ) -> None:
-    """Sync a palace: one cycle of pull, judge and push.
+    """Sync a cluster: one cycle of pull, judge and push.
 
     With ``--dry-run`` the cycle builds the push plan read-only, prints
     its counts and stops.  With ``--loop`` the trigger loop runs instead
@@ -434,7 +434,7 @@ def sync(
     only — never memory content.
     """
     # Review fix: make failure visibility explicit — ``run_loop`` logs
-    # failed palace rounds at WARNING; this guarantees they reach the
+    # failed cluster rounds at WARNING; this guarantees they reach the
     # operator's stderr at the default level (``logging.basicConfig``
     # is a no-op when a handler already exists).
     logging.basicConfig(level=logging.WARNING)
@@ -442,7 +442,7 @@ def sync(
         raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
     if dry_run and loop:
         raise ValueError("--dry-run cannot be combined with --loop")
-    palace_config = _palace_config(palace)
+    cluster_config = _cluster_config(cluster)
     settings = get_settings()
 
     embedder = _build_provider(provider)
@@ -452,12 +452,12 @@ def sync(
     # handle is private to the store; the CLI builds its own beside it).
     outbox = SQLiteOutbox(f"{db}.outbox.db")
     try:
-        checkout = _palace_checkout(palace)
+        checkout = _cluster_checkout(cluster)
         # ``git clone`` creates only the final directory — the parent
         # must exist before the transport opens (plan §3.8).
         checkout.mkdir(parents=True, exist_ok=True)
-        transport = GitPalaceTransport(palace_config, checkout)
-        files = PalaceFiles(checkout)
+        transport = GitClusterTransport(cluster_config, checkout)
+        files = ClusterFiles(checkout)
 
         # Stage J wiring (outcome audit gap 1): the judge is opt-in via
         # ``settings.sync.judge``.  While disabled no judge object is
@@ -492,7 +492,7 @@ def sync(
                     store=store,
                     outbox=outbox,
                     vector_index=vec_idx,
-                    palace=palace_config,
+                    cluster=cluster_config,
                     checkout=checkout,
                     provider=embedder,
                 )
@@ -505,14 +505,14 @@ def sync(
                 threshold if threshold is not None else settings.sync.outbox_threshold
             )
 
-            async def _run_palace_cycle() -> None:
+            async def _run_cluster_cycle() -> None:
                 report = await run_cycle(
                     store,
                     outbox,
                     transport,
                     files,
-                    palace_config,
-                    palace_name=palace,
+                    cluster_config,
+                    cluster_name=cluster,
                     checkout=checkout,
                     provider=embedder,
                     vector_index=vec_idx,
@@ -523,12 +523,12 @@ def sync(
                 _echo_cycle_report(report)
 
             typer.echo(
-                f"sync: looping palace '{palace}' "
+                f"sync: looping cluster '{cluster}' "
                 f"(interval={interval_seconds:g}s threshold={loop_threshold})"
             )
             asyncio.run(
                 run_loop(
-                    {palace: _run_palace_cycle},
+                    {cluster: _run_cluster_cycle},
                     outbox,
                     threshold=loop_threshold,
                     interval=interval_seconds,
@@ -541,8 +541,8 @@ def sync(
                     outbox,
                     transport,
                     files,
-                    palace_config,
-                    palace_name=palace,
+                    cluster_config,
+                    cluster_name=cluster,
                     checkout=checkout,
                     provider=embedder,
                     vector_index=vec_idx,
@@ -557,7 +557,7 @@ def sync(
             # sync — exit 2 when the push was rejected after replays
             # (the plan carried content and the remote refused it:
             # ``retries > 0`` is exactly that shape), when the judge
-            # pass failed, or when palace files were quarantined as
+            # pass failed, or when cluster files were quarantined as
             # invalid.  A converged cycle (empty plan, ``noop=True``)
             # and a stray-only drop are successes.  ``SystemExit``
             # rather than ``typer.Exit``: the exception handler above
@@ -583,19 +583,19 @@ def sync(
 @app.command("sync-status")
 @_cli_exception_handler
 def sync_status(
-    palace: str = typer.Argument(..., help="Palace name from settings sync.palaces"),
+    cluster: str = typer.Argument(..., help="Cluster name from settings sync.clusters"),
 ) -> None:
-    """Show the sync state of a palace checkout.
+    """Show the sync state of a cluster checkout.
 
     Reads the state file beside the checkout (``<checkout>.sync.json``)
     through the core state loader — a missing file is a first run.  The
     loader lives in ``mem_core`` (invariant 4); this command translates
     only.  Prints ids and timestamps only — never memory content.
     """
-    _palace_config(palace)
-    checkout = _palace_checkout(palace)
+    _cluster_config(cluster)
+    checkout = _cluster_checkout(cluster)
     state = load_sync_state(checkout)
-    typer.echo(f"palace: {palace}")
+    typer.echo(f"cluster: {cluster}")
     typer.echo(f"checkout: {checkout}")
     typer.echo(f"last_synced_commit: {state.last_synced_commit or '-'}")
     typer.echo(f"last_run: {state.last_run or '-'}")

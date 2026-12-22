@@ -1,4 +1,4 @@
-"""Tests for mem_core.sync.git_palace — the palace git transport.
+"""Tests for mem_core.sync.git_cluster — the cluster git transport.
 
 Segment 3.6 verify gate: every git call runs through
 ``asyncio.create_subprocess_exec`` with an argument list and never a
@@ -24,20 +24,20 @@ from pathlib import Path
 
 import pytest
 
-from mem_core.config import PalaceConfig
-from mem_core.ports import PalaceTransport
-from mem_core.sync import git_palace
-from mem_core.sync.git_palace import (
+from mem_core.config import ClusterConfig
+from mem_core.ports import ClusterTransport
+from mem_core.sync import git_cluster
+from mem_core.sync.git_cluster import (
     _STDERR_TAIL_CHARS,
     DivergedError,
+    GitClusterTransport,
     GitCommandError,
     GitMissingError,
-    GitPalaceTransport,
     GitTimeoutError,
     _stderr_tail,
 )
 
-_REMOTE = "https://example.invalid/palace.git"
+_REMOTE = "https://example.invalid/cluster.git"
 
 # ---------------------------------------------------------------------------
 # The fake git executable (unit tests only)
@@ -136,10 +136,10 @@ def _subcommands(invocations: list[list[str]]) -> list[str]:
 
 def _transport(
     tmp_path: Path, fake_git: Path, *, timeout: float = 30.0
-) -> GitPalaceTransport:
+) -> GitClusterTransport:
     """Build a transport on the fake git with the dummy remote."""
-    return GitPalaceTransport(
-        PalaceConfig(remote=_REMOTE, branch="main"),
+    return GitClusterTransport(
+        ClusterConfig(remote=_REMOTE, branch="main"),
         tmp_path / "checkout",
         git=str(fake_git),
         timeout=timeout,
@@ -155,7 +155,7 @@ def test_every_git_call_uses_subprocess_exec_with_an_argument_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The source launches git only via create_subprocess_exec — never a shell."""
-    source = inspect.getsource(git_palace)
+    source = inspect.getsource(git_cluster)
     assert "asyncio.create_subprocess_exec(" in source
     for forbidden in (
         "shell=True",
@@ -188,16 +188,18 @@ def test_every_git_call_uses_subprocess_exec_with_an_argument_list(
 
 def test_transport_carries_no_credential_handling() -> None:
     """Credentials are left entirely to git: no env, no askpass, no os import."""
-    source = inspect.getsource(git_palace)
+    source = inspect.getsource(git_cluster)
     assert "import os" not in source
     assert "import subprocess" not in source
-    assert "env=" not in inspect.getsource(GitPalaceTransport._spawn)
+    assert "env=" not in inspect.getsource(GitClusterTransport._spawn)
 
 
-def test_adapter_satisfies_the_palace_transport_protocol(tmp_path: Path) -> None:
-    """GitPalaceTransport is a PalaceTransport at runtime."""
-    transport = GitPalaceTransport(PalaceConfig(remote=_REMOTE), tmp_path / "checkout")
-    assert isinstance(transport, PalaceTransport)
+def test_adapter_satisfies_the_cluster_transport_protocol(tmp_path: Path) -> None:
+    """GitClusterTransport is a ClusterTransport at runtime."""
+    transport = GitClusterTransport(
+        ClusterConfig(remote=_REMOTE), tmp_path / "checkout"
+    )
+    assert isinstance(transport, ClusterTransport)
 
 
 # ---------------------------------------------------------------------------
@@ -207,8 +209,8 @@ def test_adapter_satisfies_the_palace_transport_protocol(tmp_path: Path) -> None
 
 def test_missing_git_raises_typed_error(tmp_path: Path) -> None:
     """A git executable that cannot launch raises GitMissingError."""
-    transport = GitPalaceTransport(
-        PalaceConfig(remote=_REMOTE),
+    transport = GitClusterTransport(
+        ClusterConfig(remote=_REMOTE),
         tmp_path / "checkout",
         git=str(tmp_path / "no-such-git-binary"),
     )
@@ -239,16 +241,16 @@ def test_failing_command_raises_typed_error_with_stderr_tail_only(
 def test_stderr_tail_redacts_url_userinfo() -> None:
     """Review fix: git failure messages echo the remote URL; a
     token-bearing remote must not leak into the logs (the loop logs
-    every palace failure's message)."""
+    every cluster failure's message)."""
     stderr = (
         "fatal: unable to access "
-        "'https://alice:sekret-token@host.example/palace.git/': "
+        "'https://alice:sekret-token@host.example/cluster.git/': "
         "The requested URL returned error: 403"
     )
     tail = _stderr_tail(stderr)
     assert "sekret-token" not in tail
     assert "alice" not in tail
-    assert "https://[redacted]@host.example/palace.git/" in tail
+    assert "https://[redacted]@host.example/cluster.git/" in tail
     assert "returned error: 403" in tail  # the useful part survives
 
 
@@ -350,11 +352,11 @@ def test_fetch_fast_forward_fetches_then_ff_merges(
 def test_fetch_fast_forward_honours_a_non_default_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A palace configured with a non-default branch fetches and merges that branch."""
+    """A cluster configured with a non-default branch fetches and merges that branch."""
     fake = _write_fake_git(tmp_path)
     log = _arm(tmp_path, monkeypatch, {"default": {"rc": 0}})
-    transport = GitPalaceTransport(
-        PalaceConfig(remote=_REMOTE, branch="dev"),
+    transport = GitClusterTransport(
+        ClusterConfig(remote=_REMOTE, branch="dev"),
         tmp_path / "checkout",
         git=str(fake),
     )
@@ -502,7 +504,7 @@ def test_changed_paths_since_empty_diff(
 def test_push_acceptance_returns_true(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An accepted push returns True and pushes HEAD onto the palace branch."""
+    """An accepted push returns True and pushes HEAD onto the cluster branch."""
     fake = _write_fake_git(tmp_path)
     log = _arm(
         tmp_path,
@@ -597,7 +599,7 @@ def _git(*args: str, cwd: Path | None = None) -> str:
 
 
 def _init_bare_remote(tmp_path: Path) -> Path:
-    """Create a bare remote whose HEAD names the palace branch."""
+    """Create a bare remote whose HEAD names the cluster branch."""
     remote = tmp_path / "remote.git"
     _git("init", "--bare", "-b", "main", str(remote))
     return remote
@@ -625,11 +627,11 @@ def _commit_and_push(seed: Path, file_name: str) -> str:
 def test_real_git_clone_fetch_changed_paths_and_push(tmp_path: Path) -> None:
     """Full cycle against real git: empty clone, push, clone, fetch, ff, diffs."""
     remote = _init_bare_remote(tmp_path)
-    palace = PalaceConfig(remote=str(remote), branch="main")
+    cluster = ClusterConfig(remote=str(remote), branch="main")
 
     # First transport: clones the empty remote, commits, pushes.
     checkout1 = tmp_path / "checkout1"
-    t1 = GitPalaceTransport(palace, checkout1)
+    t1 = GitClusterTransport(cluster, checkout1)
     asyncio.run(t1.open())
     assert (checkout1 / ".git").exists()
     _git("-C", str(checkout1), "config", "user.email", "t@example.invalid")
@@ -642,7 +644,7 @@ def test_real_git_clone_fetch_changed_paths_and_push(tmp_path: Path) -> None:
 
     # Second transport: clones the populated remote; fetch is current.
     checkout2 = tmp_path / "checkout2"
-    t2 = GitPalaceTransport(palace, checkout2)
+    t2 = GitClusterTransport(cluster, checkout2)
     asyncio.run(t2.open())
     assert (checkout2 / ".git").exists()
     asyncio.run(t2.fetch_fast_forward())
@@ -661,7 +663,7 @@ def test_real_git_clone_fetch_changed_paths_and_push(tmp_path: Path) -> None:
 def test_real_git_push_rejection_returns_false(tmp_path: Path) -> None:
     """A real non-fast-forward rejection is a false return, not an exception."""
     remote = _init_bare_remote(tmp_path)
-    palace = PalaceConfig(remote=str(remote), branch="main")
+    cluster = ClusterConfig(remote=str(remote), branch="main")
 
     # Seed the remote with one commit.
     seed = _clone_seed(tmp_path, remote, "seed")
@@ -669,7 +671,7 @@ def test_real_git_push_rejection_returns_false(tmp_path: Path) -> None:
 
     # t2 clones at sha1; the remote then moves ahead.
     checkout2 = tmp_path / "checkout2"
-    t2 = GitPalaceTransport(palace, checkout2)
+    t2 = GitClusterTransport(cluster, checkout2)
     asyncio.run(t2.open())
     _commit_and_push(seed, "b.md")
 

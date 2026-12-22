@@ -12,7 +12,7 @@ Segment 3.10 verify clauses carried here:
   interval elapses, stops on interrupt, and backs off after an error —
   the loop fakes (sleep/clock/outbox/runner) drive each trigger;
 * two stores sharing one remote through a fake transport end with the
-  same memory in both — the shared-remote fake moves real palace files
+  same memory in both — the shared-remote fake moves real cluster files
   between two checkouts (the engine's own git plumbing still needs a
   real local repo in each checkout, as in production);
 * no call to the embedding provider happens on a pull with nothing
@@ -35,15 +35,15 @@ from typing import Any
 
 import pytest
 
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
+from mem_core.sync.cluster import ClusterFiles
 from mem_core.sync.engine import CycleReport, run_cycle
-from mem_core.sync.errors import PalaceError
-from mem_core.sync.git_palace import GitCommandError, GitPalaceTransport
+from mem_core.sync.errors import ClusterError
+from mem_core.sync.git_cluster import GitClusterTransport, GitCommandError
 from mem_core.sync.loop import parse_interval, run_loop
-from mem_core.sync.palace import PalaceFiles
 from mem_core.sync.state import state_path
 from mem_core.types import Memory
 
@@ -125,7 +125,7 @@ class _JudgeSpy:
 
 
 class _FakeTransport:
-    """Scripted PalaceTransport appending every call name to a shared
+    """Scripted ClusterTransport appending every call name to a shared
     log.
 
     ``push_results`` is popped per ``push()`` call; an empty list makes
@@ -172,7 +172,7 @@ class _SharedRemote:
 
 
 class _SharedRemoteTransport:
-    """PalaceTransport fake over one shared in-memory remote.
+    """ClusterTransport fake over one shared in-memory remote.
 
     ``open`` is a no-op (the checkout exists); ``fetch_fast_forward``
     copies the remote tree into the checkout working directory;
@@ -245,15 +245,15 @@ def _git_checkout(tmp_path: Path, name: str) -> Path:
     return checkout
 
 
-def _palace(projects: list[str], local: str = "local") -> PalaceConfig:
-    return PalaceConfig(
+def _cluster(projects: list[str], local: str = "local") -> ClusterConfig:
+    return ClusterConfig(
         remote="shared", branch="main", projects=projects, local_project=local
     )
 
 
 def _git_fixture(*args: str, cwd: Path | None = None) -> str:
     """Run a real git command synchronously for fixture setup (the
-    test_git_palace precedent — test-only code may drive git directly)."""
+    test_git_cluster precedent — test-only code may drive git directly)."""
     result = subprocess.run(
         ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
     )
@@ -261,7 +261,7 @@ def _git_fixture(*args: str, cwd: Path | None = None) -> str:
 
 
 def _init_bare_remote(tmp_path: Path) -> Path:
-    """A bare remote whose HEAD names the palace branch."""
+    """A bare remote whose HEAD names the cluster branch."""
     remote = tmp_path / "remote.git"
     _git_fixture("init", "--bare", "-b", "main", str(remote))
     return remote
@@ -291,7 +291,7 @@ class _PushFailureTransport:
     commit behind.
     """
 
-    def __init__(self, inner: GitPalaceTransport) -> None:
+    def __init__(self, inner: GitClusterTransport) -> None:
         self._inner = inner
         self.failing = False
 
@@ -315,9 +315,9 @@ def _cycle(
     outbox: SQLiteOutbox,
     transport: Any,
     checkout: Path,
-    palace: PalaceConfig,
+    cluster: ClusterConfig,
     *,
-    palace_name: str = "pal",
+    cluster_name: str = "pal",
     provider: FakeEmbedder | None = None,
     dry_run: bool = False,
     allow_holdbacks: bool = False,
@@ -329,9 +329,9 @@ def _cycle(
             store,
             outbox,
             transport,
-            PalaceFiles(checkout),
-            palace,
-            palace_name=palace_name,
+            ClusterFiles(checkout),
+            cluster,
+            cluster_name=cluster_name,
             checkout=checkout,
             provider=provider if provider is not None else FakeEmbedder(dim=8),
             vector_index=_RecordingIndex(),
@@ -363,7 +363,7 @@ def test_cycle_runs_pull_judge_push_in_order(tmp_path: Path) -> None:
     transport = _FakeTransport(calls, push_results=[True])
     judge = _JudgeSpy(calls)
 
-    report = _cycle(store, outbox, transport, checkout, _palace(["p1"]), judge=judge)
+    report = _cycle(store, outbox, transport, checkout, _cluster(["p1"]), judge=judge)
 
     assert calls == ["open", "fetch", "changed", "judge", "push"]
     assert judge.judge_calls == 1
@@ -393,7 +393,7 @@ def test_judge_is_a_noop_while_stage_j_is_off(tmp_path: Path) -> None:
         SQLiteOutbox(tmp_path / "outbox.db"),
         transport,
         checkout,
-        _palace(["p1"]),
+        _cluster(["p1"]),
     )
     assert calls == ["open", "fetch", "changed"]
     assert report.judge_status == "off"
@@ -415,7 +415,7 @@ def test_judge_failure_does_not_fail_the_cycle(tmp_path: Path) -> None:
         SQLiteOutbox(tmp_path / "outbox.db"),
         transport,
         checkout,
-        _palace(["p1"]),
+        _cluster(["p1"]),
         judge=judge,
     )
     assert judge.judge_calls == 1
@@ -442,7 +442,7 @@ def test_cycle_override_pushes_a_guard_held_memory(tmp_path: Path) -> None:
         outbox,
         transport,
         checkout,
-        _palace(["p1"]),
+        _cluster(["p1"]),
         allow_holdbacks=True,
     )
 
@@ -478,7 +478,7 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
         outbox,
         transport,
         checkout,
-        _palace(["p1"]),
+        _cluster(["p1"]),
         provider=provider,
         dry_run=True,
     )
@@ -515,7 +515,7 @@ def test_dry_run_honours_the_allow_holdbacks_override(tmp_path: Path) -> None:
     asyncio.run(outbox.record(secret.memory_id, "p1", "upsert"))
     transport = _FakeTransport([])
 
-    held = _cycle(store, outbox, transport, checkout, _palace(["p1"]), dry_run=True)
+    held = _cycle(store, outbox, transport, checkout, _cluster(["p1"]), dry_run=True)
     assert held.dry_run is True
     assert held.planned_changes == 0
     assert held.planned_ack_rows == 0
@@ -525,7 +525,7 @@ def test_dry_run_honours_the_allow_holdbacks_override(tmp_path: Path) -> None:
         outbox,
         transport,
         checkout,
-        _palace(["p1"]),
+        _cluster(["p1"]),
         dry_run=True,
         allow_holdbacks=True,
     )
@@ -550,8 +550,8 @@ def test_dry_run_with_an_absent_checkout_errors_instead_of_cloning(
     calls: list[str] = []
     transport = _FakeTransport(calls)
 
-    with pytest.raises(PalaceError, match="existing checkout"):
-        _cycle(store, outbox, transport, checkout, _palace(["p1"]), dry_run=True)
+    with pytest.raises(ClusterError, match="existing checkout"):
+        _cycle(store, outbox, transport, checkout, _cluster(["p1"]), dry_run=True)
 
     # Nothing was materialised and the transport never ran.
     assert not (checkout / ".git").exists()
@@ -571,7 +571,7 @@ def test_no_embed_call_on_a_pull_with_nothing_new(tmp_path: Path) -> None:
         SQLiteOutbox(tmp_path / "outbox.db"),
         _FakeTransport(),
         checkout,
-        _palace(["p1"]),
+        _cluster(["p1"]),
         provider=provider,
     )
     assert provider._embed_calls == 0
@@ -595,7 +595,7 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
     remote = _SharedRemote()
     checkout_a = _git_checkout(tmp_path, "checkout-a")
     checkout_b = _git_checkout(tmp_path, "checkout-b")
-    palace = _palace(["wing-a", "wing-b"])
+    cluster = _cluster(["wing-a", "wing-b"])
 
     m1 = _memory("memory one", "wing-a", topic_id="t-a")
     m2 = _memory("memory two", "wing-b", topic_id="t-b")
@@ -612,7 +612,7 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
         outbox_a,
         _SharedRemoteTransport(remote, checkout_a),
         checkout_a,
-        palace,
+        cluster,
     )
     assert report_a1.push is not None
     assert report_a1.push.pushed is True
@@ -624,7 +624,7 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
         outbox_b,
         _SharedRemoteTransport(remote, checkout_b),
         checkout_b,
-        palace,
+        cluster,
     )
     assert report_b.pull is not None
     assert report_b.pull.imported == 1
@@ -638,7 +638,7 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
         outbox_a,
         _SharedRemoteTransport(remote, checkout_a),
         checkout_a,
-        palace,
+        cluster,
     )
     assert report_a2.pull is not None
     assert report_a2.pull.imported == 1
@@ -658,7 +658,7 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
     assert {rel.split("/", 1)[0] for rel in remote.tree} == {
         "wing-a",
         "wing-b",
-        "palace.json",
+        "cluster.json",
         ".gitattributes",
     }
 
@@ -673,18 +673,18 @@ def test_diverged_checkout_recovers_instead_of_wedging(tmp_path: Path) -> None:
     sync wedging permanently.
 
     Real git throughout: a bare remote, a seed clone advancing the
-    remote, and one checkout cycling (the test_git_palace precedent).
+    remote, and one checkout cycling (the test_git_cluster precedent).
     """
     remote = _init_bare_remote(tmp_path)
     seed = _clone_with_identity(tmp_path, remote, "seed")
     _commit_file(seed, "b.md", "b\n")
     _git_fixture("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
 
-    palace_cfg = PalaceConfig(
+    cluster_cfg = ClusterConfig(
         remote=str(remote), branch="main", projects=["p1"], local_project="local"
     )
     checkout = _clone_with_identity(tmp_path, remote, "checkout")
-    transport = _PushFailureTransport(GitPalaceTransport(palace_cfg, checkout))
+    transport = _PushFailureTransport(GitClusterTransport(cluster_cfg, checkout))
     store = _store_with([_memory("wedge content", "p1", topic_id="t-p1")])
     outbox = SQLiteOutbox(tmp_path / "outbox.db")
 
@@ -692,7 +692,7 @@ def test_diverged_checkout_recovers_instead_of_wedging(tmp_path: Path) -> None:
     # committed locally but never landed; the error propagates.
     transport.failing = True
     with pytest.raises(GitCommandError):
-        _cycle(store, outbox, transport, checkout, palace_cfg)
+        _cycle(store, outbox, transport, checkout, cluster_cfg)
     assert _git_fixture("-C", str(checkout), "rev-list", "--count", "HEAD") == "2"
     assert _git_fixture("-C", str(remote), "rev-list", "--count", "HEAD") == "1"
 
@@ -703,7 +703,7 @@ def test_diverged_checkout_recovers_instead_of_wedging(tmp_path: Path) -> None:
     # Cycle 2: the fetch refuses the merge (diverged) — the engine takes
     # the remote tree and the replayed push lands.
     transport.failing = False
-    report = _cycle(store, outbox, transport, checkout, palace_cfg)
+    report = _cycle(store, outbox, transport, checkout, cluster_cfg)
     assert report.push is not None
     assert report.push.pushed is True
     remote_files = _git_fixture(
@@ -713,7 +713,7 @@ def test_diverged_checkout_recovers_instead_of_wedging(tmp_path: Path) -> None:
     assert any(rel.startswith("p1/") for rel in remote_files)
 
     # Cycle 3: converged — an empty plan makes no commit and no push.
-    report3 = _cycle(store, outbox, transport, checkout, palace_cfg)
+    report3 = _cycle(store, outbox, transport, checkout, cluster_cfg)
     assert report3.push is not None
     assert report3.push.noop is True
     assert report3.push.pushed is False
@@ -790,7 +790,7 @@ class _RaisingOutbox:
 
 
 class _Runner:
-    """Recording PalaceRunner."""
+    """Recording ClusterRunner."""
 
     def __init__(self) -> None:
         self.calls = 0
@@ -800,15 +800,15 @@ class _Runner:
 
 
 class _BoomRunner(_Runner):
-    """PalaceRunner that always raises."""
+    """ClusterRunner that always raises."""
 
     async def __call__(self) -> None:
         self.calls += 1
-        raise RuntimeError("palace boom")
+        raise RuntimeError("cluster boom")
 
 
 class _FlakyRunner(_Runner):
-    """PalaceRunner that fails its first call, succeeds after."""
+    """ClusterRunner that fails its first call, succeeds after."""
 
     async def __call__(self) -> None:
         self.calls += 1
@@ -995,8 +995,8 @@ def test_loop_backoff_is_capped_and_grows() -> None:
     assert sleep.durations == [10.0, 20.0, 25.0, 25.0]
 
 
-def test_loop_isolates_palace_errors() -> None:
-    """One palace raising does not stop the others' run in the same
+def test_loop_isolates_cluster_errors() -> None:
+    """One cluster raising does not stop the others' run in the same
     round — the good runner is still called."""
     clock = _Clock()
     sleep = _FakeSleep(clock, raises_after=1)
@@ -1016,7 +1016,7 @@ def test_loop_isolates_palace_errors() -> None:
 
 
 def test_loop_survives_a_failing_outbox() -> None:
-    """The tick itself failing (the outbox) backs off like a palace
+    """The tick itself failing (the outbox) backs off like a cluster
     error instead of killing the loop."""
     clock = _Clock()
     sleep = _FakeSleep(clock, raises_after=1)

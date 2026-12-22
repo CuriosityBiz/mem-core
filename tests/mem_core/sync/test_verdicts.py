@@ -31,14 +31,15 @@ from typing import Any
 
 import pytest
 
-from mem_core.config import PalaceConfig
+from mem_core.config import ClusterConfig
 from mem_core.embedding.fake_provider import FakeEmbedder
 from mem_core.ports import JudgeVerdict
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
 from mem_core.storage.relational_store import RelationalStore
+from mem_core.sync.cluster import ClusterFiles
 from mem_core.sync.codec import decode_judgment
 from mem_core.sync.engine import build_judge_pass, run_cycle
-from mem_core.sync.git_palace import GitPalaceTransport
+from mem_core.sync.git_cluster import GitClusterTransport
 from mem_core.sync.judge import verdicts as verdicts_module
 from mem_core.sync.judge.fake import FakeJudge
 from mem_core.sync.judge.verdicts import (
@@ -48,7 +49,6 @@ from mem_core.sync.judge.verdicts import (
     read_judgment,
     write_judgment,
 )
-from mem_core.sync.palace import PalaceFiles
 from mem_core.sync.pull import run_pull
 from mem_core.sync.push import run_push
 from mem_core.types import Hit, Memory, Scope
@@ -143,7 +143,7 @@ def _pass(
         store=store,
         outbox=outbox,
         vector_index=index,
-        palace=PalaceConfig(
+        cluster=ClusterConfig(
             remote="shared",
             branch="main",
             projects=projects if projects is not None else ["p1"],
@@ -481,7 +481,7 @@ def test_construction_touches_neither_judge_nor_store(tmp_path: Path) -> None:
         store=RelationalStore(":memory:"),
         outbox=SQLiteOutbox(tmp_path / "outbox.db"),
         vector_index=_ScriptedIndex([]),
-        palace=PalaceConfig(remote="shared", projects=["p1"]),
+        cluster=ClusterConfig(remote="shared", projects=["p1"]),
         checkout=checkout,
         provider=FakeEmbedder(),
     )
@@ -601,7 +601,7 @@ def _git_checkout(tmp_path: Path, name: str) -> Path:
 
 
 class _QuietTransport:
-    """PalaceTransport stand-in: nothing changed on the remote, every
+    """ClusterTransport stand-in: nothing changed on the remote, every
     push accepted (the test_engine ``_FakeTransport`` shape)."""
 
     def __init__(self) -> None:
@@ -638,7 +638,7 @@ def test_cycle_completes_when_the_judge_fails(tmp_path: Path) -> None:
         store=store,
         outbox=outbox,
         vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
-        palace=PalaceConfig(remote="shared", branch="main", projects=["p1"]),
+        cluster=ClusterConfig(remote="shared", branch="main", projects=["p1"]),
         checkout=checkout,
         provider=FakeEmbedder(),
     )
@@ -648,9 +648,9 @@ def test_cycle_completes_when_the_judge_fails(tmp_path: Path) -> None:
             store,
             outbox,
             transport,
-            PalaceFiles(checkout),
-            PalaceConfig(remote="shared", branch="main", projects=["p1"]),
-            palace_name="pal",
+            ClusterFiles(checkout),
+            ClusterConfig(remote="shared", branch="main", projects=["p1"]),
+            cluster_name="pal",
             checkout=checkout,
             provider=FakeEmbedder(dim=8),
             vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
@@ -733,7 +733,7 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
 ) -> None:
     """Outcome-audit gap 2 — cross-member judged-once, real git
     two-checkouts (plan §3.7): member A judges a memory and pushes; the
-    judgment file rides the palace commit (the commit-message count is
+    judgment file rides the cluster commit (the commit-message count is
     memories only — judgments are not plan changes) even though the
     memory itself is guard-held and never reaches the remote.  Member B,
     holding the same memory with its own pending row, pulls: the
@@ -763,10 +763,10 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
     )
     a_index = _ScriptedIndex([Hit(candidate.memory_id, 0.99, 1)])
     a_pass = _pass(a_judge, a_store, a_outbox, a_index, a_checkout)
-    palace = PalaceConfig(
+    cluster = ClusterConfig(
         remote=str(remote), branch="main", projects=["p1"], local_project="local"
     )
-    transport_a = GitPalaceTransport(palace, a_checkout)
+    transport_a = GitClusterTransport(cluster, a_checkout)
 
     with caplog.at_level(logging.DEBUG):
         result_a = asyncio.run(a_pass.judge())
@@ -774,9 +774,9 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
             run_push(
                 a_store,
                 a_outbox,
-                PalaceFiles(a_checkout),
+                ClusterFiles(a_checkout),
                 transport_a,
-                palace,
+                cluster,
                 checkout=a_checkout,
                 source_paths=False,
                 now=_NOW,
@@ -793,7 +793,7 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
     ).splitlines()
     # The judgment is on the remote; the secret memory is not — the two
     # clean memories (the clean row + the candidate backfill), the
-    # judgment, and the bootstrap root files (palace.json +
+    # judgment, and the bootstrap root files (cluster.json +
     # .gitattributes, committed by the outcome-audit bootstrap wiring)
     # are all the remote holds.
     assert judgment_rel in remote_files
@@ -801,11 +801,11 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
     # The count-only message form — 2 memories; the judgment is NOT
     # counted (judgments are not plan changes).
     assert _git("-C", str(a_checkout), "log", "-1", "--format=%s") == (
-        "palace: push 2 memories"
+        "cluster: push 2 memories"
     )
 
     # -- Member B: the same memory locally, its own pending row; clone
-    # the palace (the pull's fast-forward leg), run the pull, then the
+    # the cluster (the pull's fast-forward leg), run the pull, then the
     # judge pass.
     b_checkout = _clone_checkout(tmp_path, remote, "b-checkout")
     b_store = _store_with([secret, candidate])
@@ -814,7 +814,7 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
     b_judge = _ScriptedJudge(
         {secret.memory_id: [JudgeVerdict(candidate.memory_id, "distinct", 0.4)]}
     )
-    transport_b = GitPalaceTransport(palace, b_checkout)
+    transport_b = GitClusterTransport(cluster, b_checkout)
 
     with caplog.at_level(logging.DEBUG):
         pull_report = asyncio.run(
@@ -822,8 +822,8 @@ def test_judgment_propagates_across_members_and_is_not_rejudged(
                 b_store,
                 b_outbox,
                 transport_b,
-                palace,
-                palace_name="pal",
+                cluster,
+                cluster_name="pal",
                 checkout=b_checkout,
                 provider=FakeEmbedder(dim=8),
                 vector_index=_PullIndex(),
@@ -890,7 +890,7 @@ def test_cycle_runs_the_judge_pass_built_with_the_fake(tmp_path: Path) -> None:
         store=store,
         outbox=outbox,
         vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
-        palace=PalaceConfig(remote="shared", branch="main", projects=["p1"]),
+        cluster=ClusterConfig(remote="shared", branch="main", projects=["p1"]),
         checkout=checkout,
         provider=FakeEmbedder(),
     )
@@ -900,9 +900,9 @@ def test_cycle_runs_the_judge_pass_built_with_the_fake(tmp_path: Path) -> None:
             store,
             outbox,
             transport,
-            PalaceFiles(checkout),
-            PalaceConfig(remote="shared", branch="main", projects=["p1"]),
-            palace_name="pal",
+            ClusterFiles(checkout),
+            ClusterConfig(remote="shared", branch="main", projects=["p1"]),
+            cluster_name="pal",
             checkout=checkout,
             provider=FakeEmbedder(dim=8),
             vector_index=_ScriptedIndex([Hit(m2.memory_id, 0.99, 1)]),
