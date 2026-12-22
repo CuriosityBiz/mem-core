@@ -125,10 +125,8 @@ from mem_core.sync.errors import ClusterError, ClusterFormatError
 from mem_core.sync.git_cluster import _stderr_tail
 from mem_core.sync.push import (
     _GIT_TIMEOUT,
-    TOMBSTONES_ROOT,
     _CheckoutGit,
     _utc_now,
-    tombstone_path,
 )
 from mem_core.sync.state import SyncState, load, save
 
@@ -302,15 +300,55 @@ async def _read_head(git: _CheckoutGit) -> str | None:
     return stdout.strip()
 
 
+TOMBSTONES_ROOT = "tombstones"
+"""The cluster namespace root for tombstone files (segment 3.16).
+
+Relocated from the push side by segment 5a (plan v3 removes
+tombstones); the pull-side tombstone pass that still reads it goes
+with segment 7.
+"""
+
+
+def tombstone_path(memory_id: str) -> str:
+    """The cluster-relative path of one memory's tombstone file.
+
+    ``tombstones/<memory_id>.json`` — relocated from the push side by
+    segment 5a; the pull-side tombstone pass that still reads it goes
+    with segment 7.
+
+    Args:
+        memory_id: The memory the tombstone records.
+
+    Returns:
+        The cluster-relative POSIX path.
+
+    Raises:
+        ClusterFormatError: When the id is not a plain path segment —
+            the tombstone path is built without the file layer's jail,
+            so the segment check happens here (AGENT.md invariant 7:
+            the jail applies before any write).
+    """
+    if (
+        not memory_id
+        or memory_id in (".", "..")
+        or "/" in memory_id
+        or "\\" in memory_id
+        or ":" in memory_id
+    ):
+        raise ClusterFormatError(
+            f"memory id is not a plain path segment: {memory_id!r}"
+        )
+    return f"{TOMBSTONES_ROOT}/{memory_id}.json"
+
+
 def _tombstone_id(path: str) -> str | None:
     """The memory id a changed path tombstones, or ``None``.
 
     A tombstone path is exactly ``tombstones/<id>.json`` — the layout
-    owned by the push side, so the id is validated through
-    :func:`~mem_core.sync.push.tombstone_path` (same package,
-    imported rather than re-derived, so the two sides can never drift
-    on the layout) and a path that does not round-trip is not a
-    tombstone at all.  Anything else — a README, a stray file under
+    the push side used to own; the definitions live here since plan
+    v3 removed them from push (segment 5a) and this pass goes with
+    segment 7.  A path that does not round-trip is not a tombstone at
+    all.  Anything else — a README, a stray file under
     ``tombstones/``, a traversal shape — is ``None`` and takes the
     memory-file path instead.
     """
