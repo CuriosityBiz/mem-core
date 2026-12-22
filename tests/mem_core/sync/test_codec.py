@@ -6,8 +6,9 @@ across runs, exact round-trip including trailing whitespace and
 non-printables, the forced-quoting header rule and its escaping, header-
 based recognition (never by name), every typed failure kind (non-string
 value, wrong id, oversize text, non-UTF-8, BOM, unknown layout version),
-the manifest/occurrence/judgment/tombstone round-trips with their exact
-field sets, and the no-I/O source guarantee.
+the manifest/occurrence/judgment/strand round-trips with their exact
+field sets, the layout-version gate (a layout-1 manifest or header is
+refused), and the no-I/O source guarantee.
 """
 
 import hashlib
@@ -29,12 +30,12 @@ from mem_core.sync.codec import (
     decode_manifest,
     decode_memory_file,
     decode_occurrence_line,
-    decode_tombstone,
+    decode_strand_record,
     encode_judgment,
     encode_manifest,
     encode_memory_file,
     encode_occurrence_line,
-    encode_tombstone,
+    encode_strand_record,
     is_memory_file,
     memory_record_from_decoded,
     occurrence_shard_name,
@@ -51,10 +52,12 @@ from mem_core.sync.errors import (
 
 # Independent pins — deliberately re-declared here, never imported from
 # the implementation, so a drift in a codec constant fails a test.
-_LAYOUT_PIN = "1"
+_LAYOUT_PIN = "2"
+_LAYOUT_VERSION_PIN = 2
 _FORMAT_PIN = "mem-core-cluster/1"
 _MAX_TEXT_BYTES_PIN = 65_536
 _VERDICTS_PIN = frozenset({"same", "related", "distinct"})
+_LINK_TYPES_PIN = frozenset({"near", "caused", "supersedes"})
 _HEADER_ORDER_PIN = (
     "layout",
     "key",
@@ -162,9 +165,11 @@ class TestIndependentPins:
 
     def test_pins_are_the_documented_format(self) -> None:
         assert _LAYOUT_PIN == str(LAYOUT_VERSION)
+        assert _LAYOUT_VERSION_PIN == LAYOUT_VERSION
         assert _FORMAT_PIN == FORMAT_MARKER
         assert _MAX_TEXT_BYTES_PIN == MAX_TEXT_BYTES
         assert _VERDICTS_PIN == frozenset({"same", "related", "distinct"})
+        assert _LINK_TYPES_PIN == frozenset({"near", "caused", "supersedes"})
 
 
 class TestGoldenExamples:
@@ -448,13 +453,19 @@ class TestTypedFailures:
     def test_bom_recognised_as_not_a_memory_file(self) -> None:
         assert is_memory_file(b"\xef\xbb\xbf" + _valid_file_bytes()) is False
 
+    def test_layout_1_header_rejected(self) -> None:
+        # Layout 1 is the pre-v2 flat tree; this build writes layout 2.
+        data = _valid_file_bytes().replace(b'layout: "2"', b'layout: "1"')
+        with pytest.raises(ClusterLayoutVersionError):
+            decode_memory_file(data)
+
     def test_unknown_layout_version(self) -> None:
-        data = _valid_file_bytes().replace(b'layout: "1"', b'layout: "2"')
+        data = _valid_file_bytes().replace(b'layout: "2"', b'layout: "3"')
         with pytest.raises(ClusterLayoutVersionError):
             decode_memory_file(data)
 
     def test_missing_layout_version(self) -> None:
-        data = _valid_file_bytes().replace(b'layout: "1"\n', b"")
+        data = _valid_file_bytes().replace(b'layout: "2"\n', b"")
         with pytest.raises(ClusterLayoutVersionError):
             decode_memory_file(data)
 
@@ -554,24 +565,36 @@ class TestManifest:
 
     def test_round_trip(self) -> None:
         data = encode_manifest()
-        assert decode_manifest(data) == {"format": _FORMAT_PIN, "layout_version": 1}
+        assert decode_manifest(data) == {
+            "format": _FORMAT_PIN,
+            "layout_version": _LAYOUT_VERSION_PIN,
+        }
 
     def test_deterministic(self) -> None:
         assert encode_manifest() == encode_manifest()
 
     def test_embedding_model_never_accepted(self) -> None:
-        payload = {"format": _FORMAT_PIN, "layout_version": 1}
+        payload = {"format": _FORMAT_PIN, "layout_version": _LAYOUT_VERSION_PIN}
         payload["embedding"] = {"model_id": "m"}
         with pytest.raises(ClusterFormatError):
             decode_manifest(json.dumps(payload).encode("utf-8"))
 
+    def test_layout_1_rejected(self) -> None:
+        # Layout 1 is the pre-v2 flat tree; this build writes layout 2.
+        payload = {"format": _FORMAT_PIN, "layout_version": 1}
+        with pytest.raises(ClusterLayoutVersionError):
+            decode_manifest(json.dumps(payload).encode("utf-8"))
+
     def test_unknown_layout_version(self) -> None:
-        payload = {"format": _FORMAT_PIN, "layout_version": 2}
+        payload = {"format": _FORMAT_PIN, "layout_version": _LAYOUT_VERSION_PIN + 1}
         with pytest.raises(ClusterLayoutVersionError):
             decode_manifest(json.dumps(payload).encode("utf-8"))
 
     def test_foreign_format_rejected(self) -> None:
-        payload = {"format": "mem-core-export/1", "layout_version": 1}
+        payload = {
+            "format": "mem-core-export/1",
+            "layout_version": _LAYOUT_VERSION_PIN,
+        }
         with pytest.raises(ClusterFormatError):
             decode_manifest(json.dumps(payload).encode("utf-8"))
 
@@ -750,46 +773,167 @@ class TestJudgmentRecords:
             encode_judgment("3f9a", "", "same", 0.5)
 
 
-class TestTombstones:
-    """tombstones/<memory_id>.json — id and time, NEVER content."""
+class TestStrandRecords:
+    """strands/<strand_id>.json — the strand row plus the cluster
+    format marker, minimal, byte-deterministic and round-trippable."""
 
     def test_round_trip(self) -> None:
-        data = encode_tombstone("3f9a1c2b", "2026-12-18T00:00:00+00:00")
-        assert decode_tombstone(data) == {
-            "memory_id": "3f9a1c2b",
-            "deleted_at": "2026-12-18T00:00:00+00:00",
+        data = encode_strand_record("ab12cd34", "3f9a1c2b", "ab12cd34", "near", 0.75)
+        assert decode_strand_record(data) == {
+            "strand_id": "ab12cd34",
+            "source_id": "3f9a1c2b",
+            "target_id": "ab12cd34",
+            "link_type": "near",
+            "weight": 0.75,
         }
 
-    def test_content_field_impossible(self) -> None:
+    def test_format_marker_is_the_cluster_marker(self) -> None:
+        data = encode_strand_record("ab12", "3f9a", "ab12", "caused", 1.0)
+        assert json.loads(data)["format"] == _FORMAT_PIN
+        # The marker is a gate, not part of the returned row.
+        assert "format" not in decode_strand_record(data)
+
+    def test_bytes_are_pinned(self) -> None:
+        data = encode_strand_record(
+            "ab12cd34", "3f9a1c2b", "ab12cd34", "supersedes", 1.0
+        )
+        expected = (
+            '{"format":"mem-core-cluster/1","strand_id":"ab12cd34",'
+            '"source_id":"3f9a1c2b","target_id":"ab12cd34",'
+            '"link_type":"supersedes","weight":1.0}\n'
+        )
+        assert data == expected.encode("utf-8")
+
+    def test_byte_determinism(self) -> None:
+        args = ("ab12cd34", "3f9a1c2b", "ab12cd34", "near", 0.75)
+        assert encode_strand_record(*args) == encode_strand_record(*args)
+
+    @given(
+        strand_id=_text.filter(bool),
+        source_id=_text.filter(bool),
+        target_id=_text.filter(bool),
+        link_type=st.sampled_from(sorted(_LINK_TYPES_PIN)),
+        weight=st.floats(allow_nan=False, allow_infinity=False),
+    )
+    @settings(max_examples=100)
+    def test_round_trip_property_and_determinism(
+        self,
+        strand_id: str,
+        source_id: str,
+        target_id: str,
+        link_type: str,
+        weight: float,
+    ) -> None:
+        data = encode_strand_record(strand_id, source_id, target_id, link_type, weight)
+        assert decode_strand_record(data) == {
+            "strand_id": strand_id,
+            "source_id": source_id,
+            "target_id": target_id,
+            "link_type": link_type,
+            "weight": float(weight),
+        }
+        again = encode_strand_record(strand_id, source_id, target_id, link_type, weight)
+        assert again == data
+        assert data.endswith(b"\n")
+        assert not data.startswith(b"\xef\xbb\xbf")  # no BOM
+
+    def test_all_link_types_accepted(self) -> None:
+        for link_type in sorted(_LINK_TYPES_PIN):
+            data = encode_strand_record("ab12", "3f9a", "ab12", link_type, 1.0)
+            assert decode_strand_record(data)["link_type"] == link_type
+
+    def test_bad_link_type_rejected_on_both_sides(self) -> None:
+        with pytest.raises(ClusterFormatError):
+            encode_strand_record("ab12", "3f9a", "ab12", "linked", 1.0)
         payload = {
-            "memory_id": "3f9a1c2b",
-            "deleted_at": "2026-12-18T00:00:00+00:00",
+            "format": _FORMAT_PIN,
+            "strand_id": "ab12",
+            "source_id": "3f9a",
+            "target_id": "ab12",
+            "link_type": "linked",
+            "weight": 1.0,
+        }
+        with pytest.raises(ClusterFormatError):
+            decode_strand_record(json.dumps(payload).encode("utf-8"))
+
+    def test_content_field_rejected(self) -> None:
+        payload = {
+            "format": _FORMAT_PIN,
+            "strand_id": "ab12",
+            "source_id": "3f9a",
+            "target_id": "ab12",
+            "link_type": "near",
+            "weight": 1.0,
             "content": "leaked text",
         }
         with pytest.raises(ClusterFormatError):
-            decode_tombstone(json.dumps(payload).encode("utf-8"))
+            decode_strand_record(json.dumps(payload).encode("utf-8"))
 
-    def test_missing_time_rejected(self) -> None:
-        payload = {"memory_id": "3f9a1c2b"}
+    def test_missing_field_rejected(self) -> None:
+        payload = {"format": _FORMAT_PIN, "strand_id": "ab12"}
         with pytest.raises(ClusterFormatError):
-            decode_tombstone(json.dumps(payload).encode("utf-8"))
+            decode_strand_record(json.dumps(payload).encode("utf-8"))
 
-    def test_empty_time_rejected_on_encode(self) -> None:
+    def test_foreign_format_rejected(self) -> None:
+        payload = {
+            "format": "mem-core-cluster/2",
+            "strand_id": "ab12",
+            "source_id": "3f9a",
+            "target_id": "ab12",
+            "link_type": "near",
+            "weight": 1.0,
+        }
         with pytest.raises(ClusterFormatError):
-            encode_tombstone("3f9a1c2b", "")
+            decode_strand_record(json.dumps(payload).encode("utf-8"))
+
+    def test_empty_ids_rejected(self) -> None:
+        with pytest.raises(ClusterFormatError):
+            encode_strand_record("", "3f9a", "ab12", "near", 1.0)
+        with pytest.raises(ClusterFormatError):
+            encode_strand_record("ab12", "", "ab12", "near", 1.0)
+        with pytest.raises(ClusterFormatError):
+            encode_strand_record("ab12", "3f9a", "", "near", 1.0)
+
+    def test_non_finite_weight_rejected(self) -> None:
+        with pytest.raises(ClusterFormatError):
+            encode_strand_record("ab12", "3f9a", "ab12", "near", float("nan"))
+        payload = {
+            "format": _FORMAT_PIN,
+            "strand_id": "ab12",
+            "source_id": "3f9a",
+            "target_id": "ab12",
+            "link_type": "near",
+            "weight": float("inf"),
+        }
+        with pytest.raises(ClusterFormatError):
+            decode_strand_record(json.dumps(payload, allow_nan=True).encode("utf-8"))
+
+    def test_integer_weight_decodes_to_float(self) -> None:
+        payload = {
+            "format": _FORMAT_PIN,
+            "strand_id": "ab12",
+            "source_id": "3f9a",
+            "target_id": "ab12",
+            "link_type": "caused",
+            "weight": 2,
+        }
+        decoded = decode_strand_record(json.dumps(payload).encode("utf-8"))
+        assert decoded["weight"] == 2.0
+        assert isinstance(decoded["weight"], float)
 
     def test_bom_rejected(self) -> None:
+        data = encode_strand_record("ab12", "3f9a", "ab12", "near", 1.0)
         with pytest.raises(ClusterBOMError):
-            decode_tombstone(b"\xef\xbb\xbf" + encode_tombstone("3f", "t"))
+            decode_strand_record(b"\xef\xbb\xbf" + data)
 
     def test_non_utf8_rejected(self) -> None:
         with pytest.raises(ClusterDecodeError):
-            decode_tombstone(b"\xff\xfe\xfa")
+            decode_strand_record(b"\xff\xfe\xfa")
 
 
 class TestRecordConversion:
     """The decoded file converts back to the exchange record shape —
-    category/subcategory stay out (the format gate), no embedding."""
+    category/subcategory pass through verbatim, no embedding."""
 
     def test_decoded_to_exchange_record(self) -> None:
         record = _valid_record("a note")
@@ -807,13 +951,48 @@ class TestRecordConversion:
         assert rebuilt["event_from"] == record["event_from"]
         assert rebuilt["event_to"] == record["event_to"]
         assert rebuilt["expired_at"] == record["expired_at"]
-        # The cluster adds these; the exchange record deliberately lacks them.
-        assert "category" not in rebuilt
-        assert "subcategory" not in rebuilt
+        # The cluster fields pass through verbatim (layout v2).
+        assert rebuilt["category"] == "work"
+        assert rebuilt["subcategory"] == "coding"
         # The cluster stores no vectors.
         assert "embedding" not in rebuilt
         # The rebuilt record satisfies the exchange id rule.
         assert rebuilt["key"] == _sha256_hex(rebuilt["content"])
+
+    def test_category_and_subcategory_pass_through_verbatim(self) -> None:
+        """The codec never normalises: spacing, case and punctuation
+        survive the file and the conversion exactly as written."""
+        record = _valid_record("a note")
+        decoded = decode_memory_file(
+            encode_memory_file(record, category="  Work Stuff  ", subcategory="C++")
+        )
+        rebuilt = memory_record_from_decoded(decoded)
+        assert rebuilt["category"] == "  Work Stuff  "
+        assert rebuilt["subcategory"] == "C++"
+
+    def test_unset_category_stays_none(self) -> None:
+        record = _valid_record("a note")
+        rebuilt = memory_record_from_decoded(
+            decode_memory_file(encode_memory_file(record))
+        )
+        assert rebuilt["category"] is None
+        assert rebuilt["subcategory"] is None
+
+    def test_empty_category_is_omitted_never_substituted(self) -> None:
+        """An empty string is "no value": omitted from the header, ``None``
+        back, so it can never reach the layout as a stand-in level
+        (segment-1 review note).  The codec keeps every other value
+        verbatim; normalisation belongs to the later segments."""
+        record = _valid_record("a note")
+        data = encode_memory_file(record, category="", subcategory="")
+        assert b"category" not in data
+        assert b"subcategory" not in data
+        decoded = decode_memory_file(data)
+        assert decoded.category is None
+        assert decoded.subcategory is None
+        rebuilt = memory_record_from_decoded(decoded)
+        assert rebuilt["category"] is None
+        assert rebuilt["subcategory"] is None
 
 
 class TestNoIoAndNoModel:

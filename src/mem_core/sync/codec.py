@@ -62,8 +62,9 @@ The manifest (``cluster.json``: format marker and layout version only —
 never an embedding model), occurrence lines (one JSON object per line,
 the exchange ``OccurrenceData`` shape, sharded by ``memory_id[:2]``),
 judgment records (minimal and round-trippable; segment 3.19 consumes
-them) and tombstones (id and time, NEVER content — applying deletes is
-segment 3.16; this module only encodes the shape) encode and round-trip
+them) and strand records (``strands/<strand_id>.json``: the strand row
+— id, endpoints, link type and weight — plus the cluster format marker;
+the strict field set makes content impossible) encode and round-trip
 here.  The record shapes themselves are the exchange format's — this
 module imports them from :mod:`mem_core.exchange` and never edits it.
 """
@@ -92,10 +93,11 @@ from mem_core.sync.errors import (
 #: Format marker for cluster files (the manifest's ``format`` field).
 FORMAT_MARKER = "mem-core-cluster/1"
 
-#: Layout version this build writes.  A manifest or header declaring any
-#: other version is rejected with
+#: Layout version this build writes — layout 2, the topic/category/
+#: sub-category folder tree (plan v3 §2).  A manifest or header declaring
+#: any other version — layout 1 included — is rejected with
 #: :class:`~mem_core.sync.errors.ClusterLayoutVersionError`.
-LAYOUT_VERSION = 1
+LAYOUT_VERSION = 2
 
 #: Size cap for one memory's text, in UTF-8 bytes (see the module
 #: docstring).  64 KiB — far larger than any short verbatim note, small
@@ -138,7 +140,11 @@ _JUDGMENT_FIELDS = frozenset({"memory_id", "candidate_id", "verdict", "confidenc
 
 _JUDGMENT_VERDICTS = frozenset({"same", "related", "distinct"})
 
-_TOMBSTONE_FIELDS = frozenset({"memory_id", "deleted_at"})
+_STRAND_RECORD_FIELDS = frozenset(
+    {"format", "strand_id", "source_id", "target_id", "link_type", "weight"}
+)
+
+_STRAND_LINK_TYPES = frozenset({"near", "caused", "supersedes"})
 
 _MANIFEST_FIELDS = frozenset({"format", "layout_version"})
 
@@ -152,10 +158,11 @@ class DecodedMemory:
     """A validated memory file: header fields plus the verbatim text.
 
     ``category`` and ``subcategory`` are the creator-supplied cluster
-    fields; they are deliberately NOT part of the exchange record (the
-    format gate keeps them out of it), so use
-    :func:`memory_record_from_decoded` to rebuild the exchange record
-    for the import step.
+    fields; :func:`memory_record_from_decoded` passes them through
+    verbatim into the rebuilt exchange record for the import step.  An
+    empty header value decodes to ``None`` (an omitted field is the only
+    "no value" the layout sees), so downstream code receives ``None`` or
+    the value exactly as written.
 
     Attributes:
         memory_id: The ``key`` — sha256 hex digest of ``text``.
@@ -329,7 +336,7 @@ def _decode_json_payload(
     """Decode a structured cluster file: no BOM, UTF-8, exact JSON object.
 
     The field set must be exactly ``known`` — extra fields (an embedding
-    model in a manifest, content in a tombstone) are rejected, as are
+    model in a manifest, content in a strand record) are rejected, as are
     missing or mis-typed ones.
     """
     text = _decode_bytes(data)
@@ -572,10 +579,13 @@ def memory_record_from_decoded(decoded: DecodedMemory) -> dict[str, Any]:
     ``category``/``subcategory`` and drops ``content`` and ``embedding``
     relative to the exchange record, so the import step (segment 3.9)
     uses this to hand :func:`mem_core.exchange.import_` the record shape
-    it already validates.  ``category`` and ``subcategory`` are
-    deliberately absent from the result — the exchange format gate keeps
-    them out of the record.  The result carries no embedding: the cluster
-    stores no vectors and importing memories are embedded locally.
+    it already validates.  ``category`` and ``subcategory`` pass through
+    verbatim — the codec layer never normalises them.  An omitted or
+    empty header value has already decoded to ``None``, so an empty
+    string can never reach the layout as a stand-in level; whatever
+    normalisation the hierarchy needs belongs to the later segments.
+    The result carries no embedding: the cluster stores no vectors and
+    importing memories are embedded locally.
     """
     record: dict[str, Any] = {
         "type": "memory",
@@ -590,6 +600,8 @@ def memory_record_from_decoded(decoded: DecodedMemory) -> dict[str, Any]:
         "event_to": decoded.event_to,
         "expired_at": decoded.expired_at,
         "topic": decoded.topic,
+        "category": decoded.category,
+        "subcategory": decoded.subcategory,
         "importance": decoded.importance,
         "project": decoded.project,
     }
@@ -776,33 +788,85 @@ def decode_judgment(data: bytes) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Tombstones (tombstones/<memory_id>.json)
+# Strand records (strands/<strand_id>.json)
 # ---------------------------------------------------------------------------
 
 
-def encode_tombstone(memory_id: str, deleted_at: str) -> bytes:
-    """Encode one tombstone as a complete JSON file: id and time, never content.
+def encode_strand_record(
+    strand_id: str,
+    source_id: str,
+    target_id: str,
+    link_type: str,
+    weight: float,
+) -> bytes:
+    """Encode one strand record as a complete JSON file.
 
-    The content is never written to a tombstone — only the id
-    (ACTIVE.md §3.8) — and the strict field set
-    (``memory_id``, ``deleted_at``) makes content impossible.  ``deleted_at``
-    is ISO-8601 and comes from the caller's record; the codec never
-    generates it.  Applying deletes is segment 3.16; this module only
-    encodes the shape.
+    The record is the strand row's shape — ``strand_id`` (the file name
+    under ``strands/``), the two endpoint memory ids, the ``link_type``
+    (``near``, ``caused`` or ``supersedes`` — the fixed schema of the
+    store's strands table) and ``weight`` — plus the cluster ``format``
+    marker, so a strand file from any other format is refused.  The
+    strict field set makes content impossible, and no timestamp is
+    generated here — every value comes from the caller's row, never the
+    clock.  The strand passes of segments 5b and 7b consume these.  Same
+    byte discipline as the judgment record: fixed key order, compact
+    JSON, LF, one final newline.
     """
-    _require_nonempty_str("tombstone memory_id", memory_id)
-    _require_nonempty_str("tombstone deleted_at", deleted_at)
-    payload = {"memory_id": memory_id, "deleted_at": deleted_at}
+    _require_nonempty_str("strand strand_id", strand_id)
+    _require_nonempty_str("strand source_id", source_id)
+    _require_nonempty_str("strand target_id", target_id)
+    if not isinstance(link_type, str) or link_type not in _STRAND_LINK_TYPES:
+        raise ClusterFormatError(
+            f"strand link_type {link_type!r} is not one of {sorted(_STRAND_LINK_TYPES)}"
+        )
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise ClusterFormatError("strand weight must be a number")
+    if not math.isfinite(weight):
+        raise ClusterFormatError("strand weight must be finite")
+    payload = {
+        "format": FORMAT_MARKER,
+        "strand_id": strand_id,
+        "source_id": source_id,
+        "target_id": target_id,
+        "link_type": link_type,
+        "weight": float(weight),
+    }
     return _encode_json_payload(payload)
 
 
-def decode_tombstone(data: bytes) -> dict[str, str]:
-    """Decode and validate one tombstone: ``{"memory_id", "deleted_at"}``.
+def decode_strand_record(data: bytes) -> dict[str, Any]:
+    """Decode and validate one strand record.
 
-    A tombstone carrying anything else — content above all — raises
+    Returns the row — ``strand_id``, ``source_id``, ``target_id``,
+    ``link_type`` and ``weight`` (as a float); the ``format`` marker is
+    a gate, not part of the returned row.  An unknown field (content
+    above all), a missing or mis-typed one, a foreign format marker or a
+    link type outside the fixed schema raises
     :class:`~mem_core.sync.errors.ClusterFormatError`.
     """
-    raw = _decode_json_payload(data, known=_TOMBSTONE_FIELDS, what="tombstone")
-    memory_id = _require_nonempty_str("tombstone memory_id", raw["memory_id"])
-    deleted_at = _require_nonempty_str("tombstone deleted_at", raw["deleted_at"])
-    return {"memory_id": memory_id, "deleted_at": deleted_at}
+    raw = _decode_json_payload(data, known=_STRAND_RECORD_FIELDS, what="strand record")
+    fmt = raw["format"]
+    if not isinstance(fmt, str) or fmt != FORMAT_MARKER:
+        raise ClusterFormatError(
+            f"strand record format {fmt!r} is not {FORMAT_MARKER!r}"
+        )
+    strand_id = _require_nonempty_str("strand strand_id", raw["strand_id"])
+    source_id = _require_nonempty_str("strand source_id", raw["source_id"])
+    target_id = _require_nonempty_str("strand target_id", raw["target_id"])
+    link_type = raw["link_type"]
+    if not isinstance(link_type, str) or link_type not in _STRAND_LINK_TYPES:
+        raise ClusterFormatError(
+            f"strand link_type {link_type!r} is not one of {sorted(_STRAND_LINK_TYPES)}"
+        )
+    weight = raw["weight"]
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise ClusterFormatError("strand weight must be a number")
+    if not math.isfinite(weight):
+        raise ClusterFormatError("strand weight must be finite")
+    return {
+        "strand_id": strand_id,
+        "source_id": source_id,
+        "target_id": target_id,
+        "link_type": link_type,
+        "weight": float(weight),
+    }
