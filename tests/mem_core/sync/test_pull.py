@@ -26,16 +26,24 @@ Segment 3.9 verify clauses carried here:
 * the checkout's head is recorded as synced — including the unborn
   branch (no commits), which records ``None`` instead of crashing.
 
-Segment 3.16 (tombstones) adds: a tombstone path runs ``store.forget``
-for its id (the payload id must match the path name; undecodable or
-mismatched tombstones are skipped, counted and logged path-only);
-tombstone ids are collected from the batch FIRST, so a memory file for
-a tombstoned id is never imported or embedded in the same batch; a
-D-status tombstone is skipped (a resurrection removed it); and a first
-sync (since=None) applies tombstones like any other tracked file.
+Segment 7 (the deletion rule, plan v3 §3) replaces tombstones: a
+``D`` path named ``<64 hex>.md`` names its memory — the ids of every
+added and modified memory file are collected from the batch first, so
+a move (``D`` of the old path plus ``A`` of the new path for one id)
+never deletes, and every other ``D`` runs ``store.forget`` (a no-op
+for an unknown id), counted in ``PullReport.forgotten``; any other
+``D`` — a judgment, a strand file, a foreign-named file — is ignored.
+
+Segment 7b adds the strand pass: changed paths under ``strands/``
+shaped ``strands/<64 hex>.json`` import after the memories; a strand
+whose endpoint memory is missing is skipped, counted and logged by
+path, and a malformed strand file is handled like a malformed memory
+file.  The two-stores clause runs both rules end to end: a deletion
+reaches the second store and a move does not delete.
 
 Fixtures follow the 3.8 precedent: small deterministic cluster files
-built with ``codec.encode_memory_file``, ``FakeEmbedder`` (no model
+built with ``codec.encode_memory_file`` and
+``codec.encode_strand_record``, ``FakeEmbedder`` (no model
 download), real in-memory/temp stores, and a real-git two-checkout
 shape for the transport-level clauses.
 """
@@ -116,6 +124,27 @@ def _write_memory(checkout: Path, rel: str, content: str, **kw: Any) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(_memory_bytes(content, **kw))
     return _hash(content)
+
+
+def _sid(source: str, target: str, link_type: str) -> str:
+    """The strand file id — the exchange derivation (sha256 of source,
+    target and link type), spelled out here so the tests check the
+    derivation, not just echo it (the test_push precedent)."""
+    return hashlib.sha256(f"{source}:{target}:{link_type}".encode()).hexdigest()
+
+
+def _write_strand(
+    checkout: Path, source: str, target: str, link_type: str, weight: float
+) -> str:
+    """Write one valid strand record into the checkout; return its path."""
+    strand_id = _sid(source, target, link_type)
+    rel = f"strands/{strand_id}.json"
+    path = checkout / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        codec.encode_strand_record(strand_id, source, target, link_type, weight)
+    )
+    return rel
 
 
 class _FakeTransport:
@@ -299,11 +328,19 @@ def test_incremental_pull_asks_since_the_recorded_head(tmp_path: Path) -> None:
     assert state.exported_projects == ("legacy",)  # pull never exports
 
 
-def test_deleted_paths_are_skipped(tmp_path: Path) -> None:
-    """A deleted memory file is not a deletion order — the tombstone
-    carries that; pull skips the D status and imports nothing."""
+def test_deleted_foreign_named_file_is_ignored(tmp_path: Path) -> None:
+    """A ``D`` whose file name is not ``<64 hex>.md`` is never a
+    deletion order — a judgment, a strand file and a legacy-named
+    memory file are all ignored: nothing read, nothing forgotten."""
     checkout = _git_checkout(tmp_path)
-    transport = _FakeTransport([("D", "wing-a/general/unsorted/t1/gone.md")])
+    mid = _hash("gone but legacy named")
+    transport = _FakeTransport(
+        [
+            ("D", "wing-a/general/unsorted/t1/gone.md"),
+            ("D", f"strands/{mid}.json"),
+            ("D", f"judgments/{mid}.json"),
+        ]
+    )
 
     report = _run(
         RelationalStore(":memory:"),
@@ -313,57 +350,36 @@ def test_deleted_paths_are_skipped(tmp_path: Path) -> None:
     )
 
     assert report.read == 0
+    assert report.forgotten == 0
     assert report.skipped_invalid == 0
     assert report.imported == 0
     assert report.acknowledged == 0
 
 
 # ---------------------------------------------------------------------------
-# Tombstones (segment 3.16)
+# Deletion rule (segment 7, plan v3 §3) — a D named <64 hex>.md forgets
 # ---------------------------------------------------------------------------
 
 
-def test_deleted_tombstone_path_is_skipped(tmp_path: Path) -> None:
-    """A D-status tombstone means a resurrection removed it — pull
-    skips it, applies nothing, counts nothing."""
+def test_deleted_memory_file_forgets_the_memory_it_names(tmp_path: Path) -> None:
+    """The deletion rule: a ``D`` path named ``<64 hex>.md`` runs
+    ``store.forget`` for its id — a previously pulled copy disappears,
+    and so does the local leg's own source copy (forget is by id, not
+    by project)."""
     checkout = _git_checkout(tmp_path)
-    mid = _hash("resurrected")
-    transport = _FakeTransport([("D", f"tombstones/{mid}.json")])
-
-    report = _run(
-        RelationalStore(":memory:"),
-        SQLiteOutbox(tmp_path / "o.db"),
-        transport,
-        checkout,
-    )
-
-    assert report.forgotten == 0
-    assert report.tombstones_skipped == 0
-    assert report.read == 0
-    assert report.imported == 0
-
-
-def test_tombstone_forgets_the_memory_it_names(tmp_path: Path) -> None:
-    """A tombstone runs store.forget for its id — the memory disappears
-    whether it was a previously pulled copy or the local leg's own
-    source copy (forget is by id, not by project)."""
-    checkout = _git_checkout(tmp_path)
-    content = "tombstoned memory"
+    content = "deleted memory"
     mid = _hash(content)
-    rel = "wing-a/general/unsorted/t1/aaa.md"
-    rel_tomb = f"tombstones/{mid}.json"
-    (checkout / "tombstones").mkdir()
-    (checkout / rel_tomb).write_bytes(codec.encode_tombstone(mid, _NOW))
+    rel = f"t1/{mid}.md"
+    _write_memory(checkout, rel, content)
 
     # A previously pulled copy: imported by the first run, forgotten
-    # by the second when the cluster tombstones it.
+    # by the second when the cluster deletes the file.
     store = RelationalStore(":memory:")
     outbox = SQLiteOutbox(tmp_path / "o.db")
-    _write_memory(checkout, rel, content)
     _run(store, outbox, _FakeTransport([("A", rel)]), checkout)
     assert _memory(store, mid).project == "local"
 
-    report = _run(store, outbox, _FakeTransport([("A", rel_tomb)]), checkout)
+    report = _run(store, outbox, _FakeTransport([("D", rel)]), checkout)
     assert report.forgotten == 1
     assert report.read == 0
     assert report.imported == 0
@@ -382,90 +398,100 @@ def test_tombstone_forgets_the_memory_it_names(tmp_path: Path) -> None:
         embedding_model_id="fake-model",
     )
     asyncio.run(store.append(own))
-    report = _run(store, outbox, _FakeTransport([("A", rel_tomb)]), checkout)
+    report = _run(store, outbox, _FakeTransport([("D", rel)]), checkout)
     assert report.forgotten == 1
     assert asyncio.run(store.find_memory(mid)) is None
 
 
-def test_undecodable_tombstone_is_skipped_and_counted(tmp_path: Path) -> None:
-    """A tombstone that fails to decode is skipped, counted and logged
-    path-only — and the rest of the batch still runs."""
+def test_deleted_unknown_memory_id_is_a_silent_no_op(tmp_path: Path) -> None:
+    """A ``D`` naming a memory the store never held counts as
+    forgotten and changes nothing — absence is the goal state."""
     checkout = _git_checkout(tmp_path)
-    mid = _hash("malformed tombstone")
-    rel_tomb = f"tombstones/{mid}.json"
-    (checkout / "tombstones").mkdir()
-    (checkout / rel_tomb).write_bytes(b"{not json at all")
-    rel = "wing-a/general/unsorted/t1/aaa.md"
-    _write_memory(checkout, rel, "still imports")
+    ghost = _hash("never stored anywhere")
+    store = RelationalStore(":memory:")
 
     report = _run(
-        RelationalStore(":memory:"),
+        store,
         SQLiteOutbox(tmp_path / "o.db"),
-        _FakeTransport([("A", rel_tomb), ("A", rel)]),
+        _FakeTransport([("D", f"t1/{ghost}.md")]),
         checkout,
-    )
-
-    assert report.tombstones_skipped == 1
-    assert report.forgotten == 0
-    assert report.imported == 1
-
-
-def test_tombstone_payload_id_mismatch_is_skipped_and_counted(
-    tmp_path: Path,
-) -> None:
-    """A tombstone whose payload id does not match the path name is
-    skipped, counted and logged path-only — never applied to the
-    path's id."""
-    checkout = _git_checkout(tmp_path)
-    mid = _hash("mismatch target")
-    other = _hash("other id")
-    rel_tomb = f"tombstones/{mid}.json"
-    (checkout / "tombstones").mkdir()
-    (checkout / rel_tomb).write_bytes(codec.encode_tombstone(other, _NOW))
-
-    report = _run(
-        RelationalStore(":memory:"),
-        SQLiteOutbox(tmp_path / "o.db"),
-        _FakeTransport([("A", rel_tomb)]),
-        checkout,
-    )
-
-    assert report.tombstones_skipped == 1
-    assert report.forgotten == 0
-
-
-def test_memory_file_with_a_tombstone_in_the_same_batch_is_not_imported(
-    tmp_path: Path,
-) -> None:
-    """A pathological batch carrying a memory file AND a tombstone for
-    the same id resolves to the tombstone: the file is never imported
-    or embedded, whatever order the batch lists them in — the
-    tombstone ids are collected first."""
-    checkout = _git_checkout(tmp_path)
-    content = "pathological pair"
-    mid = _hash(content)
-    rel = "wing-a/general/unsorted/t1/aaa.md"
-    rel_tomb = f"tombstones/{mid}.json"
-    _write_memory(checkout, rel, content)
-    (checkout / "tombstones").mkdir()
-    (checkout / rel_tomb).write_bytes(codec.encode_tombstone(mid, _NOW))
-
-    index = _RecordingIndex()
-    # The memory file listed FIRST — the naive inline read would
-    # import it; the collect-first ruling excludes it.
-    report = _run(
-        RelationalStore(":memory:"),
-        SQLiteOutbox(tmp_path / "o.db"),
-        _FakeTransport([("A", rel), ("A", rel_tomb)]),
-        checkout,
-        vector_index=index,
     )
 
     assert report.forgotten == 1
-    assert report.read == 0
-    assert report.imported == 0
-    assert report.embedded == 0
-    assert index.indexed == []
+    assert asyncio.run(store.find_memory(ghost)) is None
+    assert store.counts()["memories"] == 0
+
+
+def test_a_move_is_a_deletion_plus_an_add_and_never_deletes(
+    tmp_path: Path,
+) -> None:
+    """Under ``--no-renames`` a move is a ``D`` of the old path and an
+    ``A`` of the new path for one id: the id is in the batch's kept
+    set, so the ``D`` is skipped — the memory imports, nothing is
+    forgotten, whatever order the batch lists the paths in (the ``D``
+    comes first here; the ids are collected before any forget runs)."""
+    checkout = _git_checkout(tmp_path)
+    content = "moved memory"
+    mid = _hash(content)
+    old_rel = f"t1/{mid}.md"
+    new_rel = f"t2/{mid}.md"
+    _write_memory(checkout, new_rel, content)
+    transport = _FakeTransport([("D", old_rel), ("A", new_rel)])
+
+    report = _run(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "o.db"),
+        transport,
+        checkout,
+    )
+
+    assert report.forgotten == 0
+    assert report.read == 1
+    assert report.imported == 1
+    assert report.acknowledged == 1
+
+
+def test_two_stores_converge_through_a_deletion_and_a_move(
+    tmp_path: Path,
+) -> None:
+    """Segment 7's convergence clause: two stores pulling the same
+    batches end identical — the deletion reaches both stores, the move
+    never deletes, and the moved memory survives everywhere."""
+    checkout = _git_checkout(tmp_path)
+    content_a = "converge alpha"
+    content_b = "converge beta"
+    a = _hash(content_a)
+    b = _hash(content_b)
+    rel_a = f"t1/{a}.md"
+    rel_b = f"t2/{b}.md"
+    rel_b_moved = f"t3/{b}.md"
+    _write_memory(checkout, rel_a, content_a)
+    _write_memory(checkout, rel_b, content_b)
+    _write_memory(checkout, rel_b_moved, content_b)
+    store_one = RelationalStore(":memory:")
+    store_two = RelationalStore(":memory:")
+    outbox_one = SQLiteOutbox(tmp_path / "o1.db")
+    outbox_two = SQLiteOutbox(tmp_path / "o2.db")
+
+    first = _FakeTransport([("A", rel_a), ("A", rel_b)])
+    _run(store_one, outbox_one, first, checkout)
+    _run(store_two, outbox_two, first, checkout)
+
+    # Delete a, move b — the D of b's old path pairs with the A of its
+    # new path in the same batch, so b is never forgotten.
+    second = _FakeTransport([("D", rel_a), ("D", rel_b), ("A", rel_b_moved)])
+    report_one = _run(store_one, outbox_one, second, checkout)
+    report_two = _run(store_two, outbox_two, second, checkout)
+
+    for report in (report_one, report_two):
+        assert report.forgotten == 1  # the deletion — the move never deletes
+        assert report.read == 1  # the moved file re-reads
+        assert report.skipped_dupes == 1  # b is already present
+    for store in (store_one, store_two):
+        assert asyncio.run(store.find_memory(a)) is None
+        moved = asyncio.run(store.find_memory(b))
+        assert moved is not None
+        assert moved.project == "local"
 
 
 def test_rename_reports_destination_and_reads_the_working_tree(tmp_path: Path) -> None:
@@ -877,6 +903,140 @@ def test_a_second_pull_of_the_same_paths_stays_clean(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Strands (segment 7b) — after the memories, endpoints verified
+# ---------------------------------------------------------------------------
+
+
+def test_strand_arrives_with_its_memories(tmp_path: Path) -> None:
+    """A strand file in the batch imports after its memories: the row
+    lands in the store, counted once, and the memories import as usual."""
+    checkout = _git_checkout(tmp_path)
+    content_a = "strand endpoint alpha"
+    content_b = "strand endpoint beta"
+    a = _hash(content_a)
+    b = _hash(content_b)
+    rel_a = f"t1/{a}.md"
+    rel_b = f"t1/{b}.md"
+    _write_memory(checkout, rel_a, content_a)
+    _write_memory(checkout, rel_b, content_b)
+    strand_rel = _write_strand(checkout, a, b, "near", 0.5)
+    store = RelationalStore(":memory:")
+
+    report = _run(
+        store,
+        SQLiteOutbox(tmp_path / "o.db"),
+        _FakeTransport([("A", rel_a), ("A", rel_b), ("A", strand_rel)]),
+        checkout,
+    )
+
+    assert report.imported == 2
+    assert report.strands_imported == 1
+    assert report.strands_skipped == 0
+    assert asyncio.run(store.list_strands()) == [(a, b, "near", 0.5)]
+
+
+def test_strand_with_a_missing_endpoint_is_skipped_and_counted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A strand whose endpoint memory is missing is skipped, counted
+    and logged by path — and the same file imports on a later pull once
+    the endpoint arrives (the skip heals, like a skipped memory file)."""
+    checkout = _git_checkout(tmp_path)
+    content_a = "present endpoint"
+    ghost_content = "ghost endpoint"
+    a = _hash(content_a)
+    ghost = _hash(ghost_content)
+    rel_a = f"t1/{a}.md"
+    _write_memory(checkout, rel_a, content_a)
+    strand_rel = _write_strand(checkout, a, ghost, "caused", 1.0)
+    store = RelationalStore(":memory:")
+    outbox = SQLiteOutbox(tmp_path / "o.db")
+
+    with caplog.at_level("WARNING"):
+        report = _run(
+            store,
+            outbox,
+            _FakeTransport([("A", rel_a), ("A", strand_rel)]),
+            checkout,
+        )
+
+    assert report.strands_imported == 0
+    assert report.strands_skipped == 1
+    assert strand_rel in caplog.text
+    assert asyncio.run(store.list_strands()) == []
+
+    # The endpoint arrives on a later pull — the skipped strand imports.
+    rel_ghost = f"t2/{ghost}.md"
+    _write_memory(checkout, rel_ghost, ghost_content)
+    second = _run(
+        store,
+        outbox,
+        _FakeTransport([("A", rel_ghost), ("A", strand_rel)]),
+        checkout,
+    )
+
+    assert second.strands_imported == 1
+    assert second.strands_skipped == 0
+    assert asyncio.run(store.list_strands()) == [(a, ghost, "caused", 1.0)]
+
+
+def test_malformed_strand_file_is_skipped_and_counted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A strand file that fails to decode is skipped, counted and
+    logged path-only — and the memories in the same batch still import
+    (one bad file never aborts the batch, like a malformed memory file)."""
+    checkout = _git_checkout(tmp_path)
+    content = "imports beside a bad strand"
+    mid = _hash(content)
+    rel = f"t1/{mid}.md"
+    _write_memory(checkout, rel, content)
+    bad_rel = f"strands/{_sid(mid, mid, 'near')}.json"
+    (checkout / "strands").mkdir(exist_ok=True)
+    (checkout / bad_rel).write_bytes(b"{not json at all")
+
+    with caplog.at_level("WARNING"):
+        report = _run(
+            RelationalStore(":memory:"),
+            SQLiteOutbox(tmp_path / "o.db"),
+            _FakeTransport([("A", rel), ("A", bad_rel)]),
+            checkout,
+        )
+
+    assert report.imported == 1
+    assert report.strands_imported == 0
+    assert report.strands_skipped == 1
+    assert bad_rel in caplog.text
+
+
+def test_strand_file_under_a_foreign_name_is_left_alone(tmp_path: Path) -> None:
+    """A file under ``strands/`` that is not ``<64 hex>.json`` is not a
+    strand record (fixed roots are recognised by shape) and not a
+    memory file either — left alone, never counted."""
+    checkout = _git_checkout(tmp_path)
+    content = "beside a stray strand file"
+    mid = _hash(content)
+    rel = f"t1/{mid}.md"
+    _write_memory(checkout, rel, content)
+    stray_rel = "strands/notes.txt"
+    (checkout / "strands").mkdir(exist_ok=True)
+    (checkout / stray_rel).write_text("stray", encoding="utf-8")
+
+    report = _run(
+        RelationalStore(":memory:"),
+        SQLiteOutbox(tmp_path / "o.db"),
+        _FakeTransport([("A", rel), ("A", stray_rel)]),
+        checkout,
+    )
+
+    assert report.read == 1
+    assert report.imported == 1
+    assert report.strands_imported == 0
+    assert report.strands_skipped == 0
+    assert report.unreadable == 0
+
+
+# ---------------------------------------------------------------------------
 # State + head — recorded as synced; unborn branch stays None
 # ---------------------------------------------------------------------------
 
@@ -1051,24 +1211,17 @@ def test_real_git_second_pull_is_incremental(tmp_path: Path) -> None:
 
 
 @_NEEDS_GIT
-def test_real_git_first_sync_applies_tombstones(tmp_path: Path) -> None:
-    """A first sync (since=None) reports every tracked file —
-    tombstones included: a cloned checkout applies the remote's
-    tombstone on its first run, and the memory file for the same id
-    in the same batch is excluded."""
+def test_real_git_deletion_reaches_the_second_store(tmp_path: Path) -> None:
+    """A deletion pushed to the remote reaches a member that pulled
+    before the deletion: the incremental diff reports one ``D``, the
+    second pull forgets the memory, and nothing else in the batch
+    moves."""
     remote = _init_bare_remote(tmp_path)
     seed = _clone_checkout(tmp_path, remote, "seed")
-    content = "first-sync tombstone"
+    content = "real git deleted memory"
     mid = _hash(content)
-    rel = "wing-a/general/unsorted/t1/aaa.md"
-    path = seed / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(_memory_bytes(content))
-    (seed / "tombstones").mkdir()
-    (seed / f"tombstones/{mid}.json").write_bytes(codec.encode_tombstone(mid, _NOW))
-    _git("-C", str(seed), "add", "-A")
-    _git("-C", str(seed), "commit", "-m", "seed memory + tombstone")
-    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+    rel = f"t1/{mid}.md"
+    _commit_memory_file(seed, remote, rel, content)
 
     pull_checkout = _clone_checkout(tmp_path, remote, "pull-checkout")
     store = RelationalStore(":memory:")
@@ -1078,25 +1231,38 @@ def test_real_git_first_sync_applies_tombstones(tmp_path: Path) -> None:
     )
     transport = GitClusterTransport(cluster, pull_checkout)
 
-    report = asyncio.run(
-        run_pull(
-            store,
-            outbox,
-            transport,
-            cluster,
-            cluster_name="cluster",
-            checkout=pull_checkout,
-            provider=FakeEmbedder(dim=8),
-            vector_index=_RecordingIndex(),
-            now=_NOW,
+    def run() -> PullReport:
+        return asyncio.run(
+            run_pull(
+                store,
+                outbox,
+                transport,
+                cluster,
+                cluster_name="cluster",
+                checkout=pull_checkout,
+                provider=FakeEmbedder(dim=8),
+                vector_index=_RecordingIndex(),
+                now=_NOW,
+            )
         )
-    )
 
-    assert report.forgotten == 1
-    assert report.read == 0  # the memory file is excluded by the tombstone
-    assert report.imported == 0
+    first = run()
+    assert first.imported == 1
+    assert first.forgotten == 0
+
+    # Delete the file on the seed and push — the member's next pull
+    # reads the deletion from the incremental diff.
+    _git("-C", str(seed), "rm", rel)
+    _git("-C", str(seed), "commit", "-m", f"delete {rel}")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    second = run()
+
+    assert second.forgotten == 1
+    assert second.read == 0
+    assert second.imported == 0
     assert asyncio.run(store.find_memory(mid)) is None
-    # The run still records the head — tombstone work is durable state.
+    # The run still records the head — deletion work is durable state.
     assert load(pull_checkout).last_synced_commit == _git(
         "-C", str(pull_checkout), "rev-parse", "HEAD"
     )
@@ -1147,8 +1313,9 @@ def test_real_git_pull_leaves_judgment_files_in_the_checkout(
         )
     )
 
-    # The judgment is never treated as a memory file — and never as a
-    # tombstone either (its root is not ``tombstones/``).
+    # The judgment is never treated as a memory file — and a deleted
+    # judgment path is never a deletion order either (its file name is
+    # not ``<64 hex>.md``).
     assert report.read == 0
     assert report.imported == 0
     assert report.forgotten == 0

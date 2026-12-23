@@ -12,25 +12,28 @@ The cycle (:func:`run_pull`), shaped after :func:`mem_core.sync.push.run_push`:
   pull's.
 * **Changed paths** — ``transport.changed_paths(since)`` where *since*
   is the sync state's ``last_synced_commit``: ``None`` on a first sync
-  reports every tracked file (all read — tombstones included),
-  otherwise the incremental ``<since>..HEAD`` diff.  A ``D`` status is
-  skipped: a deleted memory file is not a deletion order (the
-  tombstone carries that), and a deleted tombstone means a
-  resurrection removed it.  A rename/copy reports its destination
-  only; the working tree at that path is the source of truth.
-* **Tombstones** (segment 3.16) — a changed path that is exactly
-  ``tombstones/<id>.json``, validated through the push side's
-  :func:`~mem_core.sync.push.tombstone_path` so the two sides can
-  never drift on the layout, is applied before any memory file: the
-  bytes decode (:func:`mem_core.sync.codec.decode_tombstone`), the
-  payload id must match the path name (mismatch or undecodable →
-  skipped, counted, logged path-only), and ``store.forget(id)`` runs —
-  unknown ids are a silent no-op in the store.  Tombstone ids are
-  collected from the batch FIRST and any memory file carrying one of
-  them is excluded from import/embed in the same batch — a
-  pathological file+tombstone pair for one id resolves to the
-  tombstone.  Tombstone work never touches the worktree: pull stays
-  read-only on the checkout.
+  reports every tracked file, otherwise the incremental
+  ``<since>..HEAD`` diff (run with ``--no-renames`` — segment 6 — so
+  a move is always a ``D`` of the old path and an ``A`` of the new).
+  A rename/copy reports its destination only; the working tree at
+  that path is the source of truth.
+* **Deletions** (segment 7) — a ``D`` path whose file name is
+  ``<64 hex>.md`` names its memory (plan v3 §2: the file name IS the
+  id, so a bare deletion in git is the delete order — tombstones are
+  gone, deletion is final and git history is the record).  The ids
+  of every added and modified memory file in the batch are
+  collected first; a ``D`` whose id is in that set is a move and is
+  skipped, and every other ``D`` calls ``store.forget(id)`` — a no-op
+  for an unknown id, counted in ``PullReport.forgotten``.  Any other
+  ``D`` (a judgment, a strand file, a foreign-named file) is ignored.
+  Deletion work never touches the worktree: pull stays read-only.
+* **Strands** (segment 7b) — changed paths under ``strands/`` shaped
+  ``strands/<64 hex>.json`` are read AFTER the memories import: the
+  record decodes through
+  :func:`mem_core.sync.codec.decode_strand_record`, both endpoint
+  memories must exist in the store (a missing endpoint skips and
+  counts the strand, logged by path), and the row lands through
+  ``store.add_strand`` — idempotent, so a re-pull is a no-op.
 * **Read + decode** — each changed path is read from the checkout and
   recognised by header (:func:`mem_core.sync.codec.is_memory_file`),
   never by name: a README or notes file is left alone and never
@@ -112,6 +115,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -121,7 +125,7 @@ from mem_core.config import ClusterConfig
 from mem_core.exchange import ExchangeStore, build_topic_record, import_
 from mem_core.ports import ClusterTransport, EmbeddingProvider, Outbox, VectorIndex
 from mem_core.sync import codec
-from mem_core.sync.errors import ClusterError, ClusterFormatError
+from mem_core.sync.errors import ClusterError
 from mem_core.sync.git_cluster import _stderr_tail
 from mem_core.sync.push import (
     _GIT_TIMEOUT,
@@ -129,6 +133,7 @@ from mem_core.sync.push import (
     _utc_now,
 )
 from mem_core.sync.state import SyncState, load, save
+from mem_core.types import Memory
 
 _LOG = logging.getLogger(__name__)
 
@@ -144,11 +149,28 @@ class PullStore(ExchangeStore, Protocol):
     beyond import: ``update_embedding_model`` records the embedding
     model id (single-copy embeddings, plan 2026-12-19 §10 — the store
     holds no vectors; the vector write goes to the index), ``tx`` groups
-    those updates in one transaction (the re-embed precedent), and
-    ``forget`` (segment 3.16) removes a
+    those updates in one transaction (the re-embed precedent),
+    ``find_memory`` checks a strand's endpoints before the row lands
+    (segment 7b), and ``forget`` applies the deletion rule (segment 7).
+    A
     :class:`~mem_core.storage.relational_store.RelationalStore`
     satisfies it structurally; nothing imports the concrete store.
     """
+
+    async def find_memory(self, memory_id: str) -> Memory | None:
+        """Look up one memory row by id.
+
+        The strand pass (segment 7b) verifies a strand's two endpoint
+        memories exist before the row lands — the strands table's
+        foreign keys would refuse a dangling strand.
+
+        Args:
+            memory_id: The memory to look up.
+
+        Returns:
+            The memory row, or ``None`` when absent.
+        """
+        ...
 
     async def update_embedding_model(
         self, memory_id: str, embedding_model_id: str
@@ -175,16 +197,16 @@ class PullStore(ExchangeStore, Protocol):
         ...
 
     async def forget(self, memory_id: str) -> None:
-        """Delete a memory the cluster tombstoned (segment 3.16).
+        """Delete a memory the cluster deleted (segment 7, plan v3 §3).
 
         Unknown ids are a silent no-op — absence is the goal state.
         The store's own convention applies (outbox delete row first,
-        then vector, then store row), so a tombstone for an id whose
+        then vector, then store row), so a deletion for an id whose
         project sits in a push set also queues the id for the next
         push cycle to honour downstream.
 
         Args:
-            memory_id: The tombstoned memory to delete.
+            memory_id: The deleted memory to remove.
         """
         ...
 
@@ -200,13 +222,10 @@ class PullReport:
             skipped, counted and logged (path and error only, never
             content); the rest of the batch still imports.
         unreadable: Changed paths that could not be read at all.
-        forgotten: Tombstones applied — ``store.forget`` calls for ids
-            whose tombstone decoded and whose payload id matched the
-            path (segment 3.16).
-        tombstones_skipped: Tombstone paths skipped — undecodable
-            payload or payload id not matching the path name; counted
-            and logged (path only, never content), like
-            ``skipped_invalid``.
+        forgotten: Deleted memory files applied through the deletion
+            rule (segment 7) — ``store.forget`` calls for ``D`` paths
+            named ``<64 hex>.md`` whose id is not among the batch's
+            added/modified ids (a move is skipped and never counted).
         imported: New memories inserted by ``import_`` (the counts diff,
             not ids — pull tracks the ids it fed in).
         skipped_dupes: Memories the import skipped as duplicates
@@ -219,6 +238,12 @@ class PullReport:
         indexed: ``index_memory`` calls after the store commit.
         acknowledged: Outbox rows dropped after the work was durable —
             every fed id, so pulled memories are never pushed onward.
+        strands_imported: Strand records imported through
+            ``store.add_strand`` (segment 7b) — after the memories, both
+            endpoints verified in the store.
+        strands_skipped: Strand files skipped — malformed, or an
+            endpoint memory missing; counted and logged (path only,
+            never content), like ``skipped_invalid``.
         head: The checkout's HEAD after the fetch (``git rev-parse
             HEAD``), or ``None`` on an unborn branch.
         state_saved: The sync state file was written.
@@ -228,12 +253,13 @@ class PullReport:
     skipped_invalid: int = 0
     unreadable: int = 0
     forgotten: int = 0
-    tombstones_skipped: int = 0
     imported: int = 0
     skipped_dupes: int = 0
     embedded: int = 0
     indexed: int = 0
     acknowledged: int = 0
+    strands_imported: int = 0
+    strands_skipped: int = 0
     head: str | None = None
     state_saved: bool = False
 
@@ -300,68 +326,49 @@ async def _read_head(git: _CheckoutGit) -> str | None:
     return stdout.strip()
 
 
-TOMBSTONES_ROOT = "tombstones"
-"""The cluster namespace root for tombstone files (segment 3.16).
+_MEMORY_FILE_NAME = re.compile(r"[0-9a-f]{64}\.md")
+"""The memory-file name rule: ``<64 lowercase hex>.md`` — the file
+name is the memory id (plan v3 §2), so a bare deletion in git names
+its memory without reading the old blob."""
 
-Relocated from the push side by segment 5a (plan v3 removes
-tombstones); the pull-side tombstone pass that still reads it goes
-with segment 7.
-"""
+_STRANDS_ROOT = "strands"
+"""The strand-records root — ``strands/<strand_id>.json`` (plan v3 §2)."""
+
+_STRAND_FILE_NAME = re.compile(r"[0-9a-f]{64}\.json")
+"""The strand-file name rule: ``<64 lowercase hex>.json`` directly
+under the ``strands/`` root — recognised by shape, never by name
+alone (a topic folder may carry the same name as the root)."""
 
 
-def tombstone_path(memory_id: str) -> str:
-    """The cluster-relative path of one memory's tombstone file.
+def _deleted_memory_id(path: str) -> str | None:
+    """The memory id a deleted path names, or ``None``.
 
-    ``tombstones/<memory_id>.json`` — relocated from the push side by
-    segment 5a; the pull-side tombstone pass that still reads it goes
-    with segment 7.
-
-    Args:
-        memory_id: The memory the tombstone records.
-
-    Returns:
-        The cluster-relative POSIX path.
-
-    Raises:
-        ClusterFormatError: When the id is not a plain path segment —
-            the tombstone path is built without the file layer's jail,
-            so the segment check happens here (AGENT.md invariant 7:
-            the jail applies before any write).
+    Plan v3 §3: the file name is the id, so a ``D`` path whose file
+    name is ``<64 hex>.md`` names its memory — the deletion rule
+    (segment 7) applies to that id and nothing else.  Any other deleted
+    path (a judgment, a strand file, a foreign-named file) is ``None``
+    and is never a deletion order.
     """
-    if (
-        not memory_id
-        or memory_id in (".", "..")
-        or "/" in memory_id
-        or "\\" in memory_id
-        or ":" in memory_id
-    ):
-        raise ClusterFormatError(
-            f"memory id is not a plain path segment: {memory_id!r}"
-        )
-    return f"{TOMBSTONES_ROOT}/{memory_id}.json"
+    name = path.rsplit("/", 1)[-1]
+    if _MEMORY_FILE_NAME.fullmatch(name) is None:
+        return None
+    return name.removesuffix(".md")
 
 
-def _tombstone_id(path: str) -> str | None:
-    """The memory id a changed path tombstones, or ``None``.
+def _is_strand_file(path: str) -> bool:
+    """Whether a changed path is a strand record: ``strands/<64 hex>.json``.
 
-    A tombstone path is exactly ``tombstones/<id>.json`` — the layout
-    the push side used to own; the definitions live here since plan
-    v3 removed them from push (segment 5a) and this pass goes with
-    segment 7.  A path that does not round-trip is not a tombstone at
-    all.  Anything else — a README, a stray file under
-    ``tombstones/``, a traversal shape — is ``None`` and takes the
-    memory-file path instead.
+    Fixed roots are recognised by shape, not by name (plan v3 §2): a
+    ``<64 hex>.json`` file directly under the ``strands/`` root is a
+    strand record, and a ``*.md`` file anywhere — including under a
+    topic folder named ``strands`` — is a memory file.  A path under
+    the root with any other name is left to the memory-file pass,
+    which leaves non-memory files alone and never counts them.
     """
-    prefix = f"{TOMBSTONES_ROOT}/"
-    if not path.startswith(prefix) or not path.endswith(".json"):
-        return None
-    candidate = path[len(prefix) : -len(".json")]
-    try:
-        if tombstone_path(candidate) != path:
-            return None
-    except ClusterFormatError:
-        return None
-    return candidate
+    segments = path.split("/")
+    if len(segments) != 2 or segments[0] != _STRANDS_ROOT:
+        return False
+    return _STRAND_FILE_NAME.fullmatch(segments[1]) is not None
 
 
 async def run_pull(
@@ -381,10 +388,11 @@ async def run_pull(
     """Run one pull cycle (plan §3.4:3, §3.9) and return its report.
 
     The cycle: fast-forward the checkout, list the changed paths since
-    the recorded sync state (a first sync reads all — tombstones
-    included), apply the tombstones (their ids collected from the
-    batch first, so a memory file for a tombstoned id is never
-    imported in the same batch), read and decode the memory files
+    the recorded sync state (a first sync reads all), collect the ids
+    of every added and modified memory file and apply the deletion
+    rule (a ``D`` that names an id the batch keeps is a move and is
+    skipped; every other ``D`` names its memory through the file name
+    and forgets it), read and decode the memory files
     (invalid ones skipped and counted, the rest still import), rewrite
     each record into the local scope (project →
     ``cluster.local_project``, topic → ``<cluster_name>:<topic_id>``),
@@ -392,7 +400,9 @@ async def run_pull(
     :func:`mem_core.exchange.import_` (offloaded with
     :func:`asyncio.to_thread` — it is sync), embed every valid text in
     ONE provider call, write the vectors inside ``store.tx()`` and
-    index them after the commit, acknowledge every fed id, and record
+    index them after the commit, acknowledge every fed id, import the
+    strand files after the memories (a strand whose endpoint memory
+    is missing is skipped and counted), and record
     the checkout's HEAD as synced.  See the module docstring for the
     full cycle and its decisions.
 
@@ -404,7 +414,7 @@ async def run_pull(
 
     Args:
         store: The local memory store (import target, embed writer and
-            tombstone remover).
+            deletion-rule applier).
         outbox: The sync outbox — acknowledge the rows the import and
             embed steps recorded.
         transport: The cluster git transport (fetch + changed paths).
@@ -448,59 +458,30 @@ async def run_pull(
     skipped_invalid = 0
     unreadable = 0
     forgotten = 0
-    tombstones_skipped = 0
 
-    # Tombstones first: collect the ids this batch tombstones BEFORE
-    # anything imports, so a memory file carrying one of them is
-    # excluded from the same batch — a pathological file+tombstone
-    # pair for one id resolves to the tombstone.  A D-status tombstone
-    # is a resurrection (the tombstone itself was removed) and excludes
-    # nothing.
-    tombstoned: set[str] = set()
-    for status, path in changes:
-        mid = _tombstone_id(path)
-        if mid is not None and not status.startswith("D"):
-            tombstoned.add(mid)
+    # The deletion rule needs the ids of every added and modified
+    # memory file BEFORE any forget runs, so a move (a ``D`` of the
+    # old path and an ``A`` of the new path for one id, always two
+    # paths under ``--no-renames``) is never mistaken for a delete:
+    # the ``D`` candidates are collected here and applied after the
+    # loop, once ``by_id`` holds every id the batch keeps.
+    deletions: list[tuple[str, str]] = []
+    # Strand files import after the memories (segment 7b) — a
+    # strand's endpoints must be in the store before its row lands.
+    strand_paths: list[str] = []
 
     for status, path in changes:
-        mid = _tombstone_id(path)
-        if mid is not None:
-            if status.startswith("D"):
-                # The tombstone itself was deleted — a resurrection
-                # removed it; nothing to apply.
-                _LOG.debug("pull: skipping deleted tombstone path %s", path)
-                continue
-            try:
-                data = await asyncio.to_thread((checkout / path).read_bytes)
-            except OSError as exc:
-                _LOG.warning("pull: cannot read tombstone %s: %s", path, exc)
-                unreadable += 1
-                continue
-            try:
-                tomb = codec.decode_tombstone(data)
-            except ClusterError as exc:
-                # Undecodable tombstone: skip, count, log path only.
-                _LOG.warning("pull: skipping malformed tombstone %s: %s", path, exc)
-                tombstones_skipped += 1
-                continue
-            if tomb["memory_id"] != mid:
-                # Payload/path mismatch — the file is not the
-                # tombstone its name claims: skip, count, log path
-                # only, never apply it to the path's id.
-                _LOG.warning(
-                    "pull: skipping tombstone %s — payload id does not match the path",
-                    path,
-                )
-                tombstones_skipped += 1
-                continue
-            await store.forget(mid)
-            forgotten += 1
-            _LOG.debug("pull: tombstoned memory %s", mid)
-            continue
         if status.startswith("D"):
-            # Deleted memory file — not a deletion order (the
-            # tombstone carries that); pull never removes on a bare D.
-            _LOG.debug("pull: skipping deleted path %s", path)
+            memory_id = _deleted_memory_id(path)
+            if memory_id is None:
+                # Not a memory-file name — a judgment, a strand file,
+                # a foreign file: never a deletion order.
+                _LOG.debug("pull: ignoring deleted path %s", path)
+                continue
+            deletions.append((memory_id, path))
+            continue
+        if _is_strand_file(path):
+            strand_paths.append(path)
             continue
         try:
             data = await asyncio.to_thread((checkout / path).read_bytes)
@@ -521,15 +502,6 @@ async def run_pull(
             _LOG.warning("pull: skipping malformed memory file %s: %s", path, exc)
             skipped_invalid += 1
             continue
-        if decoded.memory_id in tombstoned:
-            # The same batch tombstones this id — the tombstone wins
-            # (the pathological file+tombstone pair resolves to the
-            # deletion); the file is never imported or embedded.
-            _LOG.debug(
-                "pull: memory %s is tombstoned by the same batch — not imported",
-                decoded.memory_id,
-            )
-            continue
         read += 1
         namespaced_topic = f"{cluster_name}:{decoded.topic}"
         record = codec.memory_record_from_decoded(decoded)
@@ -547,6 +519,19 @@ async def run_pull(
                 decoded.memory_id,
             )
         by_id[decoded.memory_id] = decoded.text
+
+    # Deletion rule (plan v3 §3): a ``D`` whose id is among the
+    # batch's added/modified ids is a move — skipped; every other
+    # ``D`` forgets its memory.  ``store.forget`` is a no-op for an
+    # unknown id — absence is the goal state — and never touches the
+    # worktree.
+    for memory_id, path in deletions:
+        if memory_id in by_id:
+            _LOG.debug("pull: move of %s — %s is not a deletion", memory_id, path)
+            continue
+        await store.forget(memory_id)
+        forgotten += 1
+        _LOG.debug("pull: deleted memory file %s — forgot %s", path, memory_id)
 
     imported = 0
     skipped_dupes = 0
@@ -613,6 +598,45 @@ async def run_pull(
         await outbox.acknowledge(ids)
         acknowledged = len(ids)
 
+    # Strands (segment 7b) — after the memories, so a strand whose
+    # endpoints arrived in this same batch finds them in the store.
+    # A strand whose endpoint memory is missing is skipped, counted
+    # and logged (path only); a malformed file is handled the same
+    # way as a malformed memory file.  ``add_strand`` is idempotent
+    # (INSERT OR IGNORE), so a re-pull is a no-op.
+    strands_imported = 0
+    strands_skipped = 0
+    for path in strand_paths:
+        try:
+            data = await asyncio.to_thread((checkout / path).read_bytes)
+        except OSError as exc:
+            _LOG.warning("pull: cannot read strand file %s: %s", path, exc)
+            unreadable += 1
+            continue
+        try:
+            strand = codec.decode_strand_record(data)
+        except ClusterError as exc:
+            _LOG.warning("pull: skipping malformed strand file %s: %s", path, exc)
+            strands_skipped += 1
+            continue
+        source = await store.find_memory(strand["source_id"])
+        target = await store.find_memory(strand["target_id"])
+        if source is None or target is None:
+            _LOG.warning(
+                "pull: skipping strand %s — an endpoint memory is missing", path
+            )
+            strands_skipped += 1
+            continue
+        await store.add_strand(
+            strand_id=strand["strand_id"],
+            source_id=strand["source_id"],
+            target_id=strand["target_id"],
+            link_type=strand["link_type"],
+            weight=strand["weight"],
+        )
+        strands_imported += 1
+        _LOG.debug("pull: imported strand %s", strand["strand_id"])
+
     stamp = now if now is not None else _utc_now()
     save(
         checkout,
@@ -623,11 +647,14 @@ async def run_pull(
         ),
     )
     _LOG.debug(
-        "pull: synced %s — read %d, imported %d, embedded %d, acked %d",
+        "pull: synced %s — read %d, imported %d, embedded %d, "
+        "forgotten %d, strands %d, acked %d",
         head,
         read,
         imported,
         embedded,
+        forgotten,
+        strands_imported,
         acknowledged,
     )
     return PullReport(
@@ -635,12 +662,13 @@ async def run_pull(
         skipped_invalid=skipped_invalid,
         unreadable=unreadable,
         forgotten=forgotten,
-        tombstones_skipped=tombstones_skipped,
         imported=imported,
         skipped_dupes=skipped_dupes,
         embedded=embedded,
         indexed=indexed,
         acknowledged=acknowledged,
+        strands_imported=strands_imported,
+        strands_skipped=strands_skipped,
         head=head,
         state_saved=True,
     )
