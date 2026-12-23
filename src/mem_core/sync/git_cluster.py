@@ -151,8 +151,10 @@ def _parse_name_status(output: str) -> list[tuple[str, str]]:
     The stream is NUL-separated: a status token followed by one path per
     entry, or two paths for a rename/copy (an ``R``/``C`` status).  A
     rename or copy reports its *destination* path; the source path is
-    omitted and consumers read the checked-out tree as the source of
-    truth.
+    omitted.  The rename branch is kept for robustness only: the sole
+    caller runs the diff with ``--no-renames`` (segment 6), so ``R`` and
+    ``C`` statuses never appear — a move arrives as a ``D`` of the old
+    path plus an ``A`` of the new one, and a deletion is always a ``D``.
     """
     tokens = output.split("\0")
     if tokens and tokens[-1] == "":
@@ -297,13 +299,14 @@ class GitClusterTransport:
         """List ``(status, path)`` for everything changed since *since*.
 
         *since* is a commit id in the checkout — the last synced commit —
-        and the diff runs ``<since>..HEAD``.  ``None`` means a first
-        sync: every tracked file is reported as added (``"A"``).
+        and the diff runs ``<since>..HEAD`` with ``--no-renames``.  ``None``
+        means a first sync: every tracked file is reported as added (``"A"``).
 
         Statuses are git's verbatim ``--name-status`` codes (``A``, ``M``,
-        ``D``, ``R100``, …).  A rename or copy reports its destination
-        path only; the source path is omitted (see
-        :func:`_parse_name_status`).
+        ``D``, …).  With ``--no-renames`` a deletion is always reported as a
+        ``D`` and a move as a ``D`` of the old path plus an ``A`` of the
+        new path (segment 6) — that is what lets pull's deletion rule trust
+        a ``D``.  Rename and copy statuses never appear.
         """
         if since is None:
             output = await self._run(
@@ -312,7 +315,9 @@ class GitClusterTransport:
             return [("A", path) for path in output.split("\0") if path]
         output = await self._run(
             "diff",
-            self._checkout_argv(["diff", "--name-status", "-z", since, "HEAD"]),
+            self._checkout_argv(
+                ["diff", "--no-renames", "--name-status", "-z", since, "HEAD"]
+            ),
         )
         return _parse_name_status(output)
 

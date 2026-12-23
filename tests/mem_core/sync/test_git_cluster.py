@@ -463,21 +463,22 @@ def test_changed_paths_first_sync_reports_every_tracked_file(
 def test_changed_paths_since_returns_status_and_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Incremental diffs give verbatim statuses; renames report the destination."""
+    """Incremental diffs give verbatim statuses; the diff runs --no-renames."""
     fake = _write_fake_git(tmp_path)
     log = _arm(
         tmp_path,
         monkeypatch,
-        {"diff": {"rc": 0, "stdout": "A\0one.md\0M\0two.md\0R100\0old.md\0new.md\0"}},
+        {"diff": {"rc": 0, "stdout": "A\0one.md\0M\0two.md\0D\0three.md\0"}},
     )
     transport = _transport(tmp_path, fake)
     result = asyncio.run(transport.changed_paths("abc123"))
-    assert result == [("A", "one.md"), ("M", "two.md"), ("R100", "new.md")]
+    assert result == [("A", "one.md"), ("M", "two.md"), ("D", "three.md")]
     assert _invocations(log) == [
         [
             "-C",
             str(tmp_path / "checkout"),
             "diff",
+            "--no-renames",
             "--name-status",
             "-z",
             "abc123",
@@ -657,6 +658,36 @@ def test_real_git_clone_fetch_changed_paths_and_push(tmp_path: Path) -> None:
     assert asyncio.run(t2.changed_paths(sha1)) == [("A", "b.md")]
     assert asyncio.run(t2.changed_paths(sha2)) == []
     assert _git("-C", str(remote), "rev-parse", "main") == sha2
+
+
+@_NEEDS_GIT
+def test_real_git_no_renames_reports_move_as_delete_and_add(tmp_path: Path) -> None:
+    """With --no-renames a move reports both paths; a deletion reports one D."""
+    remote = _init_bare_remote(tmp_path)
+    cluster = ClusterConfig(remote=str(remote), branch="main")
+
+    # Seed the remote with two files, then move one and delete the other.
+    seed = _clone_seed(tmp_path, remote, "seed")
+    (seed / "old.md").write_text("moved content\n", encoding="utf-8")
+    (seed / "gone.md").write_text("deleted content\n", encoding="utf-8")
+    _git("-C", str(seed), "add", "old.md", "gone.md")
+    _git("-C", str(seed), "commit", "-m", "seed two files")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+    sha1 = _git("-C", str(seed), "rev-parse", "HEAD")
+
+    _git("-C", str(seed), "mv", "old.md", "new.md")
+    _git("-C", str(seed), "rm", "-q", "gone.md")
+    _git("-C", str(seed), "commit", "-m", "move one, delete one")
+    _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    # The transport's checkout fast-forwards and sees the increment: the
+    # move is D + A (never R100) and the deletion is a single D.
+    checkout = tmp_path / "checkout"
+    transport = GitClusterTransport(cluster, checkout)
+    asyncio.run(transport.open())
+    asyncio.run(transport.fetch_fast_forward())
+    result = asyncio.run(transport.changed_paths(sha1))
+    assert set(result) == {("D", "old.md"), ("A", "new.md"), ("D", "gone.md")}
 
 
 @_NEEDS_GIT
