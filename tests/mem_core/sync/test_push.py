@@ -50,7 +50,12 @@ from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync import codec, layout
 from mem_core.sync import push as push_module
 from mem_core.sync import state as state_module
-from mem_core.sync.cluster import ClusterAction, ClusterFiles, MemoryFileChange
+from mem_core.sync.cluster import (
+    ClusterAction,
+    ClusterFiles,
+    MemoryFileChange,
+    StrandFileChange,
+)
 from mem_core.sync.git_cluster import GitClusterTransport
 from mem_core.sync.judge.verdicts import judgment_path, write_judgment
 from mem_core.sync.pull import run_pull
@@ -356,15 +361,25 @@ def _plan(
     *,
     push: tuple[str, ...] = ("p1", "p2"),
     source_paths: bool = False,
+    strands: list[tuple[str, str, str, float]] | None = None,
 ) -> PushPlan:
     return build_plan(
-        rows, memories, index or {}, push_projects=push, source_paths=source_paths
+        rows,
+        memories,
+        strands or [],
+        index or {},
+        push_projects=push,
+        source_paths=source_paths,
     )
 
 
 def _ids(plan: PushPlan) -> list[str]:
-    """The memory ids of the plan's changes, in plan order."""
-    return [change.record["key"] for change in plan.changes]  # type: ignore[index]
+    """The memory ids of the plan's memory-file changes, in plan order."""
+    return [
+        change.record["key"]
+        for change in plan.changes
+        if isinstance(change, MemoryFileChange) and change.record is not None
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +617,142 @@ def test_row_whether_stray_or_real_is_resolved_exactly_once() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Strands (segment 5c) — one file per covered strand, deletes clean up
+# ---------------------------------------------------------------------------
+
+
+def _sid(source: str, target: str, link_type: str) -> str:
+    """The strand file id — the exchange derivation
+    (sha256 of source, target and link type), spelled out here so the
+    tests check the derivation, not just echo it."""
+    return hashlib.sha256(f"{source}:{target}:{link_type}".encode()).hexdigest()
+
+
+def test_golden_plan_writes_one_strand_file_per_covered_strand() -> None:
+    """The golden strand plan: the row's memory write, the backfill
+    write, then one StrandFileChange per strand whose two endpoints are
+    covered — the derived id naming strands/<id>.json, the record the
+    four row fields, never content."""
+    a = _memory("strand golden a", topic_id="t1")
+    b = _memory("strand golden b", topic_id="t1")
+    plan = _plan(
+        [_row(a.memory_id)],
+        [a, b],
+        strands=[(a.memory_id, b.memory_id, "near", 0.5)],
+    )
+    # Rows first, backfill second, strands last.
+    assert _ids(plan) == [a.memory_id, b.memory_id]
+    assert plan.changes[2] == StrandFileChange(
+        action=ClusterAction.WRITE,
+        strand_id=_sid(a.memory_id, b.memory_id, "near"),
+        source_id=a.memory_id,
+        target_id=b.memory_id,
+        link_type="near",
+        weight=0.5,
+    )
+    assert len(plan.changes) == 3
+    assert plan.ack_ids == (a.memory_id,)
+
+
+def test_strand_backfill_when_both_endpoints_already_exist_in_cluster() -> None:
+    """The strand backfill: no rows, no missing memories — the plan's
+    only change is the strand file for endpoints the cluster already
+    holds."""
+    a = _memory("strand backfill a", topic_id="t1")
+    b = _memory("strand backfill b", topic_id="t1")
+    index = {
+        a.memory_id: f"t1/{a.memory_id}.md",
+        b.memory_id: f"t1/{b.memory_id}.md",
+    }
+    plan = _plan(
+        [],
+        [a, b],
+        index,
+        strands=[(a.memory_id, b.memory_id, "caused", 1.0)],
+    )
+    assert plan.changes == (
+        StrandFileChange(
+            action=ClusterAction.WRITE,
+            strand_id=_sid(a.memory_id, b.memory_id, "caused"),
+            source_id=a.memory_id,
+            target_id=b.memory_id,
+            link_type="caused",
+            weight=1.0,
+        ),
+    )
+    assert plan.ack_ids == ()
+    assert plan.stray_ids == ()
+
+
+def test_strand_with_an_uncovered_endpoint_stays_out_of_the_plan() -> None:
+    """A strand whose endpoint is in neither the index nor the plan is
+    never written — pull imports a strand only after its memories, so
+    the file would dangle (plan v3 row 7b)."""
+    a = _memory("strand uncovered", topic_id="t1")
+    ghost = _hash("strand ghost")
+    plan = _plan(
+        [],
+        [a],
+        strands=[
+            (a.memory_id, ghost, "near", 1.0),
+            (ghost, a.memory_id, "supersedes", 1.0),
+        ],
+    )
+    assert _ids(plan) == [a.memory_id]  # the backfill write only
+    assert len(plan.changes) == 1
+
+
+def test_delete_row_removes_the_strand_files_that_name_the_memory() -> None:
+    """A delete row takes the memory's strand files with it — both
+    directions (the memory as source and as target), planned as
+    removals in derived-id order, and never as writes."""
+    a = _memory("strand delete a", topic_id="t1")
+    b = _memory("strand delete b", topic_id="t1")
+    index = {
+        a.memory_id: f"t1/{a.memory_id}.md",
+        b.memory_id: f"t1/{b.memory_id}.md",
+    }
+    near = _sid(a.memory_id, b.memory_id, "near")
+    supersedes = _sid(b.memory_id, a.memory_id, "supersedes")
+    first, second = sorted((near, supersedes))
+    plan = _plan(
+        [_row(b.memory_id, op="delete")],
+        [a, b],
+        index,
+        strands=[
+            (a.memory_id, b.memory_id, "near", 1.0),
+            (b.memory_id, a.memory_id, "supersedes", 0.25),
+        ],
+    )
+    assert plan.changes == (
+        MemoryFileChange(action=ClusterAction.REMOVE, path=index[b.memory_id]),
+        StrandFileChange(action=ClusterAction.REMOVE, strand_id=first),
+        StrandFileChange(action=ClusterAction.REMOVE, strand_id=second),
+    )
+    assert plan.ack_ids == (b.memory_id,)
+
+
+def test_delete_row_removes_strands_even_without_an_indexed_file() -> None:
+    """A delete row for a memory the cluster never held still removes
+    the strand files that name it — the apply skips a file that is
+    already absent, so the removal is a planned no-op, never a write."""
+    b = _memory("strand never held", topic_id="t1")
+    other = _hash("strand other")
+    plan = _plan(
+        [_row(b.memory_id, op="delete")],
+        [b],
+        strands=[(b.memory_id, other, "near", 1.0)],
+    )
+    assert plan.changes == (
+        StrandFileChange(
+            action=ClusterAction.REMOVE,
+            strand_id=_sid(b.memory_id, other, "near"),
+        ),
+    )
+    assert plan.ack_ids == (b.memory_id,)
+
+
+# ---------------------------------------------------------------------------
 # Push set — projects outside it are never exported
 # ---------------------------------------------------------------------------
 
@@ -759,7 +910,7 @@ def test_plan_invariants_property(
     rows = [
         _row(mid, project=project, op=op) for mid, (project, op) in row_specs.items()
     ]
-    plan = build_plan(rows, memories, index, push_projects=push, source_paths=False)
+    plan = build_plan(rows, memories, [], index, push_projects=push, source_paths=False)
 
     # REMOVE changes carry no record — only writes and replaces name ids.
     ids = [change.record["key"] for change in plan.changes if change.record is not None]  # type: ignore[index]
@@ -895,6 +1046,50 @@ def test_wrapper_stray_row_for_an_unknown_memory(tmp_path: Path) -> None:
     )
     assert plan.changes == ()
     assert plan.stray_ids == (ghost,)
+
+
+def test_wrapper_includes_strand_files(tmp_path: Path) -> None:
+    """The wrapper reads the store's strands (the 4-tuple bulk-reader
+    shape) and the plan re-derives each strand's file id — the same
+    deterministic id the store's own write path used."""
+    checkout = tmp_path / "cluster"
+    checkout.mkdir()
+    a = _memory("wrapper strand a", project="p1", topic_id="t-p1")
+    b = _memory("wrapper strand b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    strand_id = _sid(a.memory_id, b.memory_id, "near")
+    asyncio.run(
+        store.add_strand(
+            strand_id=strand_id,
+            source_id=a.memory_id,
+            target_id=b.memory_id,
+            link_type="near",
+            weight=0.75,
+        )
+    )
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    plan = asyncio.run(
+        build_push_plan(
+            store,
+            outbox,
+            ClusterFiles(checkout),
+            ClusterConfig(
+                remote="x", branch="main", projects=["p1"], local_project="local"
+            ),
+            source_paths=False,
+        )
+    )
+    assert _ids(plan) == [a.memory_id, b.memory_id]
+    assert plan.changes[2] == StrandFileChange(
+        action=ClusterAction.WRITE,
+        strand_id=strand_id,
+        source_id=a.memory_id,
+        target_id=b.memory_id,
+        link_type="near",
+        weight=0.75,
+    )
+    store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1526,6 +1721,69 @@ def test_replay_stops_after_two_retries_and_reports(tmp_path: Path) -> None:
     assert not state_path(checkout).exists()
 
 
+@_NEEDS_GIT
+def test_replay_rebuild_replans_the_strand_files(tmp_path: Path) -> None:
+    """The rebuild after a reset (§3.4:4) re-plans the strand files with
+    the memories: the first attempt applies them, the rejection resets
+    the checkout onto the remote tree, and the rebuilt plan — pure over
+    rows, memories, strands and the fresh index — writes them again."""
+    remote = _init_bare_remote(tmp_path)
+    seed = _clone_checkout(tmp_path, remote, "seed")
+    _commit_and_push(seed, "a.md")
+    checkout = _clone_checkout(tmp_path, remote, "checkout")  # at a.md
+    _commit_and_push(seed, "b.md")  # the remote moves ahead
+    remote_tip = _git("-C", str(remote), "rev-parse", "main")
+
+    a = _memory("replay strand a", project="p1", topic_id="t-p1")
+    b = _memory("replay strand b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    strand_id = _sid(a.memory_id, b.memory_id, "near")
+    asyncio.run(
+        store.add_strand(
+            strand_id=strand_id,
+            source_id=a.memory_id,
+            target_id=b.memory_id,
+            link_type="near",
+            weight=1.0,
+        )
+    )
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    transport = _FakeTransport([False, True])
+
+    report = _run_cycle(store, outbox, checkout, transport, _cluster_cfg(str(remote)))
+
+    assert report.pushed is True
+    assert report.retries == 1
+    assert _git("-C", str(checkout), "rev-parse", "HEAD~1") == remote_tip
+    tree = set(
+        _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+    )
+    assert tree == {
+        "a.md",
+        "b.md",
+        layout.memory_path(
+            topic=a.topic_id, category=None, subcategory=None, memory_id=a.memory_id
+        ),
+        layout.memory_path(
+            topic=b.topic_id, category=None, subcategory=None, memory_id=b.memory_id
+        ),
+        f"strands/{strand_id}.json",
+    }
+    # The rebuilt strand file decodes back to the row it came from.
+    assert codec.decode_strand_record(
+        (checkout / f"strands/{strand_id}.json").read_bytes()
+    ) == {
+        "strand_id": strand_id,
+        "source_id": a.memory_id,
+        "target_id": b.memory_id,
+        "link_type": "near",
+        "weight": 1.0,
+    }
+    assert asyncio.run(outbox.pending_count()) == 0
+    store.close()
+
+
 # ---------------------------------------------------------------------------
 # The cycle — delete rows (plan v3 §2: removal only, no tombstones)
 # ---------------------------------------------------------------------------
@@ -1569,6 +1827,66 @@ def test_delete_cycle_removes_the_file_and_acks(
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
     assert memory_path not in remote_files.splitlines()
     # The removal is the one change the commit counts.
+    assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
+        "cluster: push 1 memories"
+    )
+    assert asyncio.run(outbox.pending_count()) == 0
+    store.close()
+
+
+@_NEEDS_GIT
+def test_delete_cycle_removes_the_strand_files_too(tmp_path: Path) -> None:
+    """End to end against real git: the strand file lands on the remote
+    with the memories, and a delete row takes it off again — the
+    removal commit counts the one memory-file change, the strand file
+    rides the same plan and the same commit."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    a = _memory("strand cycle a", project="p1", topic_id="t-p1")
+    b = _memory("strand cycle b", project="p1", topic_id="t-p1")
+    store = _store_with([a, b])
+    strand_id = _sid(a.memory_id, b.memory_id, "near")
+    asyncio.run(
+        store.add_strand(
+            strand_id=strand_id,
+            source_id=a.memory_id,
+            target_id=b.memory_id,
+            link_type="near",
+            weight=1.0,
+        )
+    )
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
+
+    first = _run_cycle(store, outbox, checkout, transport, cluster)
+    assert first.pushed is True
+    remote_files = set(
+        _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    )
+    assert f"strands/{strand_id}.json" in remote_files
+
+    # The delete row: the memory file and the strand file that names it
+    # both leave the cluster (deletion is final; git history records it).
+    asyncio.run(outbox.record(b.memory_id, "p1", "delete"))
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
+
+    assert second.pushed is True
+    assert second.committed is True
+    assert second.removed == 2  # the memory file and the strand file
+    remote_files = set(
+        _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    )
+    assert f"strands/{strand_id}.json" not in remote_files
+    assert (
+        layout.memory_path(
+            topic=b.topic_id, category=None, subcategory=None, memory_id=b.memory_id
+        )
+        not in remote_files
+    )
+    # The count stays the memory-file form: one removal, one strand file
+    # riding along uncounted.
     assert _git("-C", str(checkout), "log", "-1", "--format=%s") == (
         "cluster: push 1 memories"
     )
@@ -1915,6 +2233,7 @@ def test_override_plans_the_held_memory() -> None:
     plan = build_plan(
         [row],
         [secret],
+        [],
         {},
         push_projects=["p1"],
         source_paths=False,
@@ -1934,6 +2253,7 @@ def test_clean_store_syncs_unchanged_with_the_guard_on() -> None:
     overridden = build_plan(
         rows,
         memories,
+        [],
         {},
         push_projects=["p1", "p2"],
         source_paths=False,

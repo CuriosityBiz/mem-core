@@ -17,6 +17,12 @@ sources and nothing else:
 * the **backfill** — any memory of a push-set project that is missing
   from the cluster (which is all of them on a first sync, and all of
   them for a project added to a cluster afterwards).
+* the **strands** (segment 5c) — one strand file per store strand whose
+  two endpoint memories are covered: already in the cluster index or
+  written by this plan.  A ``delete`` row also removes the strand
+  files that name the deleted memory (either endpoint).  A strand file
+  carries only the four row fields under its derived id — never
+  content.
 
 The push set is ``cluster.projects`` minus ``cluster.local_project``
 (§3.5:291 — local_project is excluded, pulls never propagate onward);
@@ -104,15 +110,17 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from mem_core.config import ClusterConfig
-from mem_core.exchange import build_memory_record
+from mem_core.exchange import StrandData, build_memory_record
 from mem_core.ports import ClusterTransport, Outbox
-from mem_core.sync import guard, layout
+from mem_core.sync import codec, guard, layout
 from mem_core.sync.cluster import (
     GITATTRIBUTES_NAME,
     MANIFEST_NAME,
     ClusterAction,
     ClusterFiles,
     MemoryFileChange,
+    PlanChange,
+    StrandFileChange,
 )
 from mem_core.sync.git_cluster import (
     GitCommandError,
@@ -141,6 +149,8 @@ class PushStore(Protocol):
 
     Required methods:
         list_memories: Return all memories.
+        list_strands: Return all strands as
+            ``(source_id, target_id, link_type, weight)`` tuples.
     """
 
     async def list_memories(self) -> list[Memory]:
@@ -148,6 +158,20 @@ class PushStore(Protocol):
 
         Returns:
             List of :class:`~mem_core.types.Memory` records.
+        """
+        ...
+
+    async def list_strands(self) -> list[tuple[str, str, str, float]]:
+        """Return all strands in the store.
+
+        Each strand is a ``(source_id, target_id, link_type, weight)``
+        tuple — the bulk-reader shape the store already exposes (the
+        exchange export's), carrying no strand id: the id is derived
+        from the three identity fields (:func:`_strand_id`), exactly as
+        every store write path derives it.
+
+        Returns:
+            List of strand tuples.
         """
         ...
 
@@ -167,10 +191,11 @@ class PushPlan:
     sync state.  Ids and counts — never memory content.
 
     Attributes:
-        changes: The memory-file changes to apply, in plan order: the
-            outbox rows first (in their ``enqueued_at`` order), then
-            the backfill changes sorted by memory id.  At most one
-            change per memory id.  Only ``MemoryFileChange`` —
+        changes: The file changes to apply, in plan order: the outbox
+            rows first (in their ``enqueued_at`` order), then the
+            backfill changes sorted by memory id, then the strand
+            changes sorted by strand id.  At most one change per memory
+            id.  ``MemoryFileChange`` and ``StrandFileChange`` —
             occurrence shards are out of this segment's scope.
         ack_ids: Outbox row ids this plan carries real work for, to
             acknowledge **after** a successful push (at-least-once: a
@@ -191,7 +216,7 @@ class PushPlan:
             record in the sync state after a successful push.
     """
 
-    changes: tuple[MemoryFileChange, ...] = ()
+    changes: tuple[PlanChange, ...] = ()
     ack_ids: tuple[str, ...] = ()
     stray_ids: tuple[str, ...] = ()
     held_ids: tuple[str, ...] = ()
@@ -299,6 +324,27 @@ def _memory_file_path(mem: Memory) -> str:
     )
 
 
+_STRANDS_ROOT = "strands"
+"""The strand-records root — ``strands/<strand_id>.json`` (plan v3 §2).
+
+The same root :class:`~mem_core.sync.cluster.StrandFileChange` derives
+its path from; restated here so the staging list can name the exact
+path without importing the file layer's private constant."""
+
+
+def _strand_id(source_id: str, target_id: str, link_type: str) -> str:
+    """The strand's file id — the deterministic exchange derivation.
+
+    ``sha256(f"{source}:{target}:{link_type}")`` — exactly what
+    :attr:`mem_core.exchange.StrandData.strand_id` derives and what
+    every store write path already uses, so the file the plan names is
+    the file the row names.  The store's ``list_strands`` carries no
+    id (the exchange record never stored one), so the push re-derives
+    it from the three identity fields.
+    """
+    return StrandData(from_=source_id, to=target_id, strand_type=link_type).strand_id
+
+
 def _change_for(
     mem: Memory, cluster_index: Mapping[str, str], *, source_paths: bool
 ) -> MemoryFileChange:
@@ -383,6 +429,23 @@ def _judgment_files_exist(checkout: Path) -> bool:
     return root.is_dir() and any(root.iterdir())
 
 
+def _change_path(change: PlanChange) -> str:
+    """The cluster-relative path one plan change writes or removes.
+
+    Memory changes carry their path; strand and occurrence changes
+    derive it the same way the file layer does
+    (:meth:`ClusterFiles.apply_plan`'s ``_prepare``): the fixed root
+    plus the record's id-named file.
+    """
+    if isinstance(change, MemoryFileChange):
+        return change.path
+    if isinstance(change, StrandFileChange):
+        return f"{_STRANDS_ROOT}/{change.strand_id}.json"
+    return (
+        f"occurrences/{change.observer}/{codec.occurrence_shard_name(change.memory_id)}"
+    )
+
+
 def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
     """The exact staging paths of *plan* — every path its changes write
     or remove, plus the judgments root when the checkout holds judgment
@@ -392,6 +455,8 @@ def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
     Staging is by exact path (plan v3 §2): the plan's own paths only,
     never their directories, so a foreign folder that happens to carry
     a topic's name is never staged — only the file the plan names is.
+    Strand changes name their file through the same derivation the
+    file layer applies (:func:`_change_path`).
 
     ``cluster.json`` and ``.gitattributes`` live at the checkout root,
     outside every topic folder (:func:`run_push` bootstraps them
@@ -413,7 +478,7 @@ def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
     commit-message count stays the memory-only form (see
     :func:`_commit_if_dirty`).
     """
-    paths = sorted({change.path for change in plan.changes})
+    paths = sorted({_change_path(change) for change in plan.changes})
     if _judgment_files_exist(checkout):
         paths.append(JUDGMENTS_ROOT)
     for name in (MANIFEST_NAME, GITATTRIBUTES_NAME):
@@ -440,6 +505,7 @@ def _pathspec_bytes(paths: Sequence[str]) -> bytes:
 def build_plan(
     rows: Sequence[OutboxRow],
     memories: Sequence[Memory],
+    strands: Sequence[tuple[str, str, str, float]],
     cluster_index: Mapping[str, str],
     *,
     push_projects: Sequence[str],
@@ -453,6 +519,9 @@ def build_plan(
             ``enqueued_at`` order :meth:`~mem_core.ports.Outbox.pending`
             returns them.
         memories: Every memory of the store (filtered here by project).
+        strands: Every strand of the store, as
+            ``(source_id, target_id, link_type, weight)`` tuples — the
+            shape :meth:`PushStore.list_strands` returns.
         cluster_index: The id → path index of the current checkout
             (:attr:`~mem_core.sync.cluster.ClusterIndex.by_id`).
         push_projects: The push set — ``cluster.projects`` minus
@@ -479,17 +548,27 @@ def build_plan(
         against the row changes, so a memory id appears in at most one
         change.  A duplicate row for one memory (which the coalescing
         outbox never produces) is resolved by its first occurrence.  A
-        memory whose text matches a common credential pattern is
-        **held** (segment 3.21): no change or acknowledge is planned
-        for it, its outbox row stays pending, and its id lands in
+        held memory is **held** (segment 3.21): no change or acknowledge is
+        planned for it, its outbox row stays pending, and its id lands in
         :attr:`PushPlan.held_ids` — unless ``allow_holdbacks`` is set,
         the deliberate override.
+
+        Strands (segment 5c, plan v3 §2) close the plan: one strand file
+        per strand whose two endpoints are covered — in the index or
+        written by this plan — plus a delete row's removals for the
+        strand files that name the deleted memory (either endpoint).
+        A strand whose endpoint is missing on both sides stays out:
+        pull imports a strand only after its memories, so writing it
+        now would leave a dangling file.  A strand naming a deleted
+        memory is removed, never written, even when the deletion's
+        file change is absent (the apply skips a missing file).
     """
     push_set = set(push_projects)
     mem_by_id = {mem.memory_id: mem for mem in memories}
 
-    changes: list[MemoryFileChange] = []
+    changes: list[PlanChange] = []
     planned: set[str] = set()
+    deleted_ids: set[str] = set()
     ack_ids: list[str] = []
     stray_ids: list[str] = []
     resolved_rows: set[str] = set()
@@ -539,6 +618,7 @@ def build_plan(
                     MemoryFileChange(action=ClusterAction.REMOVE, path=indexed)
                 )
             planned.add(row.memory_id)
+            deleted_ids.add(row.memory_id)
             ack_ids.append(row.memory_id)
         else:
             # Stray: dropped, acknowledged without any cluster write.
@@ -568,6 +648,35 @@ def build_plan(
             continue
         changes.append(_change_for(mem, cluster_index, source_paths=source_paths))
         planned.add(mem.memory_id)
+
+    # Strands (segment 5c): one file per store strand whose two
+    # endpoints are covered — already in the cluster index or written
+    # by this plan — plus a delete row's removals for the strand files
+    # that name the deleted memory (either endpoint).  Sorted by the
+    # derived strand id, so the plan is deterministic.  A strand
+    # naming a deleted memory is removed, never written: the deletion
+    # takes the memory file out, and the strand file would dangle.
+    strand_covered = set(cluster_index) | (planned - deleted_ids)
+    for source_id, target_id, link_type, weight in sorted(
+        strands, key=lambda strand: _strand_id(strand[0], strand[1], strand[2])
+    ):
+        strand_id = _strand_id(source_id, target_id, link_type)
+        if source_id in deleted_ids or target_id in deleted_ids:
+            changes.append(
+                StrandFileChange(action=ClusterAction.REMOVE, strand_id=strand_id)
+            )
+            continue
+        if source_id in strand_covered and target_id in strand_covered:
+            changes.append(
+                StrandFileChange(
+                    action=ClusterAction.WRITE,
+                    strand_id=strand_id,
+                    source_id=source_id,
+                    target_id=target_id,
+                    link_type=link_type,
+                    weight=weight,
+                )
+            )
 
     ids_by_project: dict[str, list[str]] = {}
     for mem in memories:
@@ -608,7 +717,8 @@ async def build_push_plan(
     """Fetch the plan inputs and build the push plan (plan §3.4:3).
 
     Reads the pending rows for the push set from the outbox, every
-    memory from the store, and the cluster index from the checkout (the
+    memory and every strand from the store, and the cluster index from
+    the checkout (the
     sync-class :class:`~mem_core.sync.cluster.ClusterFiles` call runs via
     :func:`asyncio.to_thread`, cluster.py:320), then delegates to
     :func:`build_plan`.  Read-only:
@@ -633,10 +743,12 @@ async def build_push_plan(
     push_projects = _push_set(cluster)
     rows = await outbox.pending(push_projects)
     memories = await store.list_memories()
+    strands = await store.list_strands()
     index = await asyncio.to_thread(files.scan)
     plan = build_plan(
         rows,
         memories,
+        strands,
         index.by_id,
         push_projects=push_projects,
         source_paths=source_paths,
@@ -671,6 +783,17 @@ for good.
 _GIT_TIMEOUT = 120.0
 """Per-command timeout in seconds for the engine's own git calls;
 mirrors ``git_cluster``'s default."""
+
+
+def _memory_change_count(plan: PushPlan) -> int:
+    """The memory-file changes a plan carries — the commit-message
+    count.
+
+    Strand files ride the same plan and the same commit, but the fixed
+    message counts memories only (the count-only ruling: never
+    content, never even an id).
+    """
+    return sum(isinstance(change, MemoryFileChange) for change in plan.changes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -985,14 +1108,14 @@ async def run_push(
         return PushReport(acknowledged=acknowledged, held_ids=plan.held_ids)
 
     applied = await asyncio.to_thread(files.apply_plan, plan.changes)
-    # Stage exactly what the plan writes or removes — its own paths, and
-    # the judgments root when the checkout holds
-    # judgment files (the judge pass's output — staged so a member's
-    # judgments reach the cluster and every member reuses them; they are
-    # not plan changes, so the commit-message count below excludes
-    # them).
+    # Stage exactly what the plan writes or removes — its own paths
+    # (memory and strand files alike), and the judgments root when the
+    # checkout holds judgment files (the judge pass's output — staged
+    # so a member's judgments reach the cluster and every member
+    # reuses them; they are not plan changes, so the commit-message
+    # count below excludes them).
     paths = _staging_paths(plan, checkout)
-    count = len(plan.changes)
+    count = _memory_change_count(plan)
     committed = await _commit_if_dirty(engine_git, paths, count)
 
     retries = 0
@@ -1020,7 +1143,7 @@ async def run_push(
         )
         applied = await asyncio.to_thread(files.apply_plan, plan.changes)
         paths = _staging_paths(plan, checkout)
-        count = len(plan.changes)
+        count = _memory_change_count(plan)
         committed = await _commit_if_dirty(engine_git, paths, count) or committed
         pushed = await transport.push()
 
