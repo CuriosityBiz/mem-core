@@ -1196,6 +1196,162 @@ class TestCreatorCategory:
 
 
 # ---------------------------------------------------------------------------
+# Test: explicit topic at save time (taxonomy plumbing)
+# ---------------------------------------------------------------------------
+
+
+class TestExplicitTopic:
+    """An explicit Storer ``topic`` argument wins over provenance derivation.
+
+    The loci wrapper passes the saving agent's topic through; the
+    provenance-derived ``assign_topic`` stays the fallback when the
+    caller omits it.  Ids stay content-derived, so a re-save with a
+    different topic is a replay: same id, first topic preserved, no
+    fork (file-placed-once).
+    """
+
+    @staticmethod
+    def _provenance() -> Provenance:
+        """Provenance whose source maps to claude-session when derived."""
+        return Provenance(
+            source_uri="file:///home/user/claude.txt",
+            span="0-0",
+            observed_at="2025-01-01T00:00:00+00:00",
+        )
+
+    def test_explicit_topic_wins_over_provenance(
+        self,
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """A set topic reaches the row even though provenance maps elsewhere."""
+        records_ = [
+            VerbatimRecord(
+                id="top:0",
+                content="User message filed under an explicit topic",
+                provenance=self._provenance(),
+                role="user",
+            ),
+        ]
+        storer = Storer(
+            records_,
+            store,
+            fake_embedder,
+            project=_PROJECT,
+            topic="kitchen-sink",
+        )
+
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 1
+
+        found = asyncio.run(store.find_memory(ids[0]))
+        assert found is not None
+        assert found.topic_id == "kitchen-sink"
+
+    def test_without_explicit_topic_provenance_derives(
+        self,
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Omitting the topic keeps the provenance-derived assignment."""
+        records_ = [
+            VerbatimRecord(
+                id="top:1",
+                content="User message filed without an explicit topic",
+                provenance=self._provenance(),
+                role="user",
+            ),
+        ]
+        storer = Storer(records_, store, fake_embedder, project=_PROJECT)
+
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 1
+
+        found = asyncio.run(store.find_memory(ids[0]))
+        assert found is not None
+        assert found.topic_id == "claude-session"
+
+    def test_replay_same_text_different_topic_same_id(
+        self,
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Re-saving identical text under a different topic is a replay.
+
+        The id hashes text alone; the second pass raises no fork, runs
+        no embed, and the first-save topic is preserved.
+        """
+        first = [
+            VerbatimRecord(
+                id="top:r0",
+                content="User message that gets re-filed",
+                provenance=self._provenance(),
+                role="user",
+            ),
+        ]
+        second = [
+            VerbatimRecord(
+                id="top:r1",
+                content="User message that gets re-filed",
+                provenance=self._provenance(),
+                role="user",
+            ),
+        ]
+
+        ids_first = asyncio.run(
+            Storer(
+                first, store, fake_embedder, project=_PROJECT, topic="alpha"
+            ).ingest()
+        )
+        ids_second = asyncio.run(
+            Storer(
+                second, store, fake_embedder, project=_PROJECT, topic="beta"
+            ).ingest()
+        )
+
+        assert ids_first == ids_second
+        assert fake_embedder._embed_calls == 1
+        found = asyncio.run(store.find_memory(ids_first[0]))
+        assert found is not None
+        assert found.topic_id == "alpha"
+
+    def test_empty_or_whitespace_topic_falls_back_to_derivation(
+        self,
+        store: RelationalStore,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """An empty or whitespace-only topic never reaches the row.
+
+        Both values are stripped to nothing, so the storer falls back to
+        provenance derivation instead of storing a blank-looking topic
+        (the codec would reject the empty one at cluster push).
+        """
+        for blank in ("", "   "):
+            records_ = [
+                VerbatimRecord(
+                    id=f"top:blank:{len(blank)}",
+                    content=f"User message with blank topic {len(blank)}",
+                    provenance=self._provenance(),
+                    role="user",
+                ),
+            ]
+            storer = Storer(
+                records_,
+                store,
+                fake_embedder,
+                project=_PROJECT,
+                topic=blank,
+            )
+
+            ids = asyncio.run(storer.ingest())
+            assert len(ids) == 1
+
+            found = asyncio.run(store.find_memory(ids[0]))
+            assert found is not None
+            assert found.topic_id == "claude-session"
+
+
+# ---------------------------------------------------------------------------
 # Test: Forget (segment 3.15)
 # ---------------------------------------------------------------------------
 
