@@ -50,7 +50,7 @@ from mem_core.storage.relational_store import RelationalStore
 from mem_core.sync import codec, layout
 from mem_core.sync import push as push_module
 from mem_core.sync import state as state_module
-from mem_core.sync.cluster import ClusterAction, ClusterFiles
+from mem_core.sync.cluster import ClusterAction, ClusterFiles, MemoryFileChange
 from mem_core.sync.git_cluster import GitClusterTransport
 from mem_core.sync.judge.verdicts import judgment_path, write_judgment
 from mem_core.sync.pull import run_pull
@@ -383,11 +383,9 @@ def test_first_sync_exports_every_memory_of_the_mapped_projects() -> None:
         change = by_key[mem.memory_id]
         assert change.action is ClusterAction.WRITE
         assert change.path == layout.memory_path(
-            project=mem.project,
+            topic=mem.topic_id,
             category=mem.category,
             subcategory=mem.subcategory,
-            topic=mem.topic_id,
-            text=mem.content,
             memory_id=mem.memory_id,
         )
         assert change.category == mem.category
@@ -405,11 +403,9 @@ def test_upsert_row_of_a_memory_missing_from_cluster_is_a_write() -> None:
     change = plan.changes[0]
     assert change.action is ClusterAction.WRITE
     assert change.path == layout.memory_path(
-        project=mem.project,
+        topic=mem.topic_id,
         category=None,
         subcategory=None,
-        topic=mem.topic_id,
-        text=mem.content,
         memory_id=mem.memory_id,
     )
     assert plan.ack_ids == (mem.memory_id,)
@@ -420,7 +416,7 @@ def test_upsert_row_of_a_memory_in_cluster_updates_where_it_lies() -> None:
     """An indexed memory is REPLACED at its indexed path — never a second
     copy (§3.2:158)."""
     mem = _memory("row replace")
-    lying = "p1/general/unsorted/t1/moved-by-an-editor.md"
+    lying = "t1-moved/" + mem.memory_id + ".md"
     plan = _plan([_row(mem.memory_id)], [mem], {mem.memory_id: lying})
     assert len(plan.changes) == 1
     change = plan.changes[0]
@@ -444,6 +440,68 @@ def test_row_and_backfill_dedupe_to_one_change_per_memory() -> None:
     plan = _plan([_row(mem.memory_id)], [mem])
     assert _ids(plan) == [mem.memory_id]
     assert len(plan.changes) == 1
+
+
+def test_golden_plan_for_a_memory_at_each_depth() -> None:
+    """The golden plans for layout v2: a memory sits at the topic
+    level, the category level or the full depth — decided by whether it
+    carries a category and a sub-category, an unset level removed
+    instead of taking a stand-in folder, and the file is always
+    ``<memory_id>.md``.  Empty-string values from the store normalise
+    to an unset level (push owns the store-side normalisation; the
+    codec pins the ``None`` boundary), and the header still carries the
+    verbatim store values."""
+    topic_only = _memory("depth topic", topic_id="SQL Notes")
+    category_only = _memory("depth category", topic_id="SQL Notes", category="Index")
+    full_depth = _memory(
+        "depth full",
+        topic_id="SQL Notes",
+        category="Index",
+        subcategory="sqlite-vec",
+    )
+    blank_levels = _memory(
+        "depth blank", topic_id="SQL Notes", category="", subcategory=""
+    )
+    plan = _plan([], [topic_only, category_only, full_depth, blank_levels])
+    by_id = {change.record["key"]: change for change in plan.changes}  # type: ignore[index]
+    assert by_id[topic_only.memory_id].path == f"sql-notes/{topic_only.memory_id}.md"
+    assert (
+        by_id[category_only.memory_id].path
+        == f"sql-notes/index/{category_only.memory_id}.md"
+    )
+    assert (
+        by_id[full_depth.memory_id].path
+        == f"sql-notes/index/sqlite-vec/{full_depth.memory_id}.md"
+    )
+    # Empty-string levels from the store are unset levels — no
+    # stand-in ``memory/`` folder appears.
+    assert (
+        by_id[blank_levels.memory_id].path == f"sql-notes/{blank_levels.memory_id}.md"
+    )
+    # The header carries the store's values verbatim (the codec omits
+    # an empty one — the same "no value").
+    assert by_id[blank_levels.memory_id].category == ""
+    assert by_id[blank_levels.memory_id].subcategory == ""
+    encoded = codec.encode_memory_file(
+        dict(by_id[blank_levels.memory_id].record),  # type: ignore[arg-type]
+        category="",
+        subcategory="",
+    ).decode("utf-8")
+    assert "category:" not in encoded
+    assert "subcategory:" not in encoded
+
+
+def test_golden_plan_for_a_delete() -> None:
+    """The golden delete plan: a delete row for an indexed memory is
+    exactly one REMOVE at the path the scan indexed — never rebuilt —
+    plus the acknowledge; nothing else is written (deletion is final)."""
+    gone = _hash("golden delete")
+    lying = "t1-moved/" + gone + ".md"
+    plan = _plan([_row(gone, op="delete")], [], {gone: lying})
+    assert plan.changes == (MemoryFileChange(action=ClusterAction.REMOVE, path=lying),)
+    assert plan.ack_ids == (gone,)
+    assert plan.stray_ids == ()
+    assert plan.held_ids == ()
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +529,7 @@ def test_delete_row_with_indexed_memory_removes_the_file() -> None:
     backfill never re-exports the memory; the row is real work,
     acknowledged after the push."""
     mem = replace(_memory("delete present"), created_at="2026-12-17T00:00:00+00:00")
-    lying = "p1/general/unsorted/t1/moved-by-an-editor.md"
+    lying = "t1-moved/" + mem.memory_id + ".md"
     plan = _plan([_row(mem.memory_id, op="delete")], [mem], {mem.memory_id: lying})
     assert plan.stray_ids == ()
     assert plan.ack_ids == (mem.memory_id,)
@@ -509,7 +567,7 @@ def test_forgotten_memory_with_an_indexed_file_removes_it() -> None:
     plans the REMOVE regardless (there is no ``mem is not None``
     guard), acknowledged."""
     gone = _hash("forgotten but indexed")
-    kept = "p1/general/unsorted/t1/kept-by-an-editor.md"
+    kept = "t1/" + gone + ".md"
     plan = _plan([_row(gone, op="delete")], [], {gone: kept})
     assert plan.stray_ids == ()
     assert plan.ack_ids == (gone,)
@@ -569,7 +627,7 @@ def test_project_added_later_is_backfilled_once() -> None:
     memories — the full export of p2 happens once."""
     a = _memory("already there", project="p1")
     b = _memory("new project", project="p2")
-    index = {a.memory_id: "p1/general/unsorted/t1/some-file.md"}
+    index = {a.memory_id: "t1/" + a.memory_id + ".md"}
     plan = _plan([], [a, b], index, push=("p1", "p2"))
     assert _ids(plan) == [b.memory_id]
     assert plan.changes[0].action is ClusterAction.WRITE
@@ -654,7 +712,7 @@ def test_plan_order_is_rows_then_backfill_sorted_by_id() -> None:
 
 _MEMORIES = st.lists(
     st.tuples(
-        st.text(alphabet="abcdef0123456789", min_size=8, max_size=8),
+        st.text(alphabet="abcdef0123456789", min_size=64, max_size=64),
         st.sampled_from(["p1", "p2", "local"]),
         st.text(min_size=1, max_size=24),
     ),
@@ -687,10 +745,7 @@ def test_plan_invariants_property(
     if len(unique) != len(memories):  # dedupe keeps ids unique for the plan
         memories = list(unique.values())
     push = ("p1", "p2")
-    index = {
-        mem.memory_id: "p1/general/unsorted/t1/f-" + mem.memory_id[:6] + ".md"
-        for mem in memories[:1]
-    }
+    index = {mem.memory_id: "t1/" + mem.memory_id + ".md" for mem in memories[:1]}
     # The outbox coalesces by memory id — model that by resolving each
     # id once, with the op decided by the index.
     row_specs: dict[str, tuple[str | None, str]] = {}
@@ -728,11 +783,9 @@ def test_plan_invariants_property(
         else:
             assert change.action is ClusterAction.WRITE
             assert change.path == layout.memory_path(
-                project=mem.project,
+                topic=mem.topic_id,
                 category=mem.category,
                 subcategory=mem.subcategory,
-                topic=mem.topic_id,
-                text=mem.content,
                 memory_id=mem.memory_id,
             )
     assert set(plan.fully_exported_projects) <= set(push)
@@ -988,11 +1041,9 @@ def test_first_sync_commits_pushes_acks_and_saves_state(tmp_path: Path) -> None:
     remote_paths = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
     assert set(remote_paths.splitlines()) == {
         layout.memory_path(
-            project=m.project,
+            topic=m.topic_id,
             category=None,
             subcategory=None,
-            topic=m.topic_id,
-            text=m.content,
             memory_id=m.memory_id,
         )
         for m in (a, b)
@@ -1141,11 +1192,9 @@ def test_pull_tolerates_a_manifest_less_cluster(tmp_path: Path) -> None:
         "project": "p1",
     }
     rel = layout.memory_path(
-        project="p1",
+        topic="t-p1",
         category=None,
         subcategory=None,
-        topic="t-p1",
-        text=content,
         memory_id=_hash(content),
     )
     (seed / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -1202,11 +1251,9 @@ def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> 
     # did not.
     assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
     memory_path = layout.memory_path(
-        project=a.project,
+        topic=a.topic_id,
         category=None,
         subcategory=None,
-        topic=a.topic_id,
-        text=a.content,
         memory_id=a.memory_id,
     )
     head_files = _git("-C", str(checkout), "ls-tree", "-r", "--name-only", "HEAD")
@@ -1224,6 +1271,43 @@ def test_foreign_untracked_file_is_never_committed_or_pushed(tmp_path: Path) -> 
     assert second.pushed is True
     assert second.committed is False
     assert _git("-C", str(checkout), "status", "--porcelain") == "?? team-notes.txt"
+
+
+@_NEEDS_GIT
+def test_foreign_same_named_folder_is_never_staged(tmp_path: Path) -> None:
+    """Staging is by exact path (plan v3 §2): a foreign folder that
+    happens to carry a topic's name is never staged — the memory file
+    the plan names lands on the remote, the foreign file inside the
+    same folder stays untracked and off it."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    # The foreign folder carries the topic's name — its slug folder is
+    # exactly where the plan will write the memory file.
+    (checkout / "t-p1").mkdir()
+    (checkout / "t-p1" / "team-notes.md").write_text(
+        "foreign notes, never a memory file\n", encoding="utf-8"
+    )
+    a = _memory("same-name a", project="p1", topic_id="t-p1")
+    store = _store_with([a])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(a.memory_id, "p1", "upsert"))
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
+
+    report = _run_cycle(store, outbox, checkout, transport, cluster)
+
+    assert report.pushed is True
+    assert report.committed is True
+    memory_path = f"t-p1/{a.memory_id}.md"
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path in remote_files.splitlines()
+    assert "t-p1/team-notes.md" not in remote_files.splitlines()
+    # The foreign file is still untracked in the checkout.
+    assert _git("-C", str(checkout), "status", "--porcelain") == "?? t-p1/team-notes.md"
+    # And the scan never mistook it for a memory file.
+    index = ClusterFiles(checkout).scan()
+    assert set(index.by_id) == {a.memory_id}
+    assert index.skipped == ()
 
 
 @_NEEDS_GIT
@@ -1271,9 +1355,9 @@ def test_judgment_files_are_staged_committed_and_pushed(tmp_path: Path) -> None:
 
 
 @_NEEDS_GIT
-def test_empty_judgments_dir_never_joins_the_staging_roots(tmp_path: Path) -> None:
+def test_empty_judgments_dir_never_joins_the_staging_paths(tmp_path: Path) -> None:
     """An existing but EMPTY ``judgments/`` directory does not join the
-    staging roots — the root joins only when files exist — and the push
+    staging paths — the root joins only when files exist — and the push
     proceeds normally (``git add`` must never see a pathspec that
     matches nothing)."""
     remote = _init_bare_remote(tmp_path)
@@ -1291,11 +1375,9 @@ def test_empty_judgments_dir_never_joins_the_staging_roots(tmp_path: Path) -> No
     assert report.pushed is True
     assert report.committed is True
     memory_path = layout.memory_path(
-        project=a.project,
+        topic=a.topic_id,
         category=None,
         subcategory=None,
-        topic=a.topic_id,
-        text=a.content,
         memory_id=a.memory_id,
     )
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
@@ -1375,11 +1457,9 @@ def test_replay_after_rejection_succeeds_fake_transport(tmp_path: Path) -> None:
         "a.md",
         "b.md",
         layout.memory_path(
-            project=a.project,
+            topic=a.topic_id,
             category=None,
             subcategory=None,
-            topic=a.topic_id,
-            text=a.content,
             memory_id=a.memory_id,
         ),
     }
@@ -1411,11 +1491,9 @@ def test_real_rejection_replays_same_plan_and_succeeds(tmp_path: Path) -> None:
     assert report.retries == 1
     remote_paths = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
     memory_path = layout.memory_path(
-        project=a.project,
+        topic=a.topic_id,
         category=None,
         subcategory=None,
-        topic=a.topic_id,
-        text=a.content,
         memory_id=a.memory_id,
     )
     assert set(remote_paths.splitlines()) == {"a.md", "b.md", memory_path}
@@ -1483,11 +1561,9 @@ def test_delete_cycle_removes_the_file_and_acks(
     assert second.committed is True
     assert second.removed == 1
     memory_path = layout.memory_path(
-        project=a.project,
+        topic=a.topic_id,
         category=None,
         subcategory=None,
-        topic=a.topic_id,
-        text=a.content,
         memory_id=a.memory_id,
     )
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
@@ -1526,6 +1602,53 @@ def test_never_synced_delete_row_is_acked_without_a_write(tmp_path: Path) -> Non
 
 
 @_NEEDS_GIT
+def test_delete_of_an_untracked_memory_file_commits_cleanly(
+    tmp_path: Path,
+) -> None:
+    """A REMOVE of a file git never tracked (a hand-created memory file
+    the scan indexed from the working tree) stages nothing for that
+    path — ``git add -A`` aborts on a pathspec entry that matches
+    nothing, so the staging list keeps only paths on disk or in the
+    index — and the cycle still lands: the file is gone, the remote
+    never held it, and the bootstrap files commit."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    content = "hand-created, never committed"
+    mid = _hash(content)
+    record = {
+        "type": "memory",
+        "key": mid,
+        "content": content,
+        "provenance": {"source_uri": None, "span": None, "observed_at": None},
+        "event_from": None,
+        "event_to": None,
+        "expired_at": None,
+        "topic": "t1",
+        "importance": 1.0,
+        "project": "p1",
+    }
+    rel = f"t1/{mid}.md"
+    (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
+    (checkout / rel).write_bytes(codec.encode_memory_file(record))
+    assert ClusterFiles(checkout).scan().by_id == {mid: rel}  # indexed, untracked
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(mid, "p1", "delete"))
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
+
+    report = _run_cycle(
+        RelationalStore(":memory:"), outbox, checkout, transport, cluster
+    )
+
+    assert report.pushed is True
+    assert report.removed == 1
+    assert not (checkout / rel).exists()
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert set(remote_files.splitlines()) == {"cluster.json", ".gitattributes"}
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
 def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None:
     """The wedge the stale-index replay used to leave (review fix):
     the remote relocates the memory file between our pull and our
@@ -1546,21 +1669,20 @@ def test_replay_rebuilds_the_plan_against_the_reset_tree(tmp_path: Path) -> None
     first = _run_cycle(store, outbox, checkout, transport, cluster)
     assert first.pushed is True
     stale_path = layout.memory_path(
-        project=a.project,
+        topic=a.topic_id,
         category=None,
         subcategory=None,
-        topic=a.topic_id,
-        text=a.content,
         memory_id=a.memory_id,
     )
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
     assert stale_path in remote_files.splitlines()
 
     # The remote relocates the file while our checkout sits at the
-    # old tip — a rename inside the same wing (the cluster namespace
-    # jail fixes the path shape, so the move stays in-directory).
+    # old tip — a move to a sibling topic folder (the file name is the
+    # id, so a relocation changes the folder, never the name).
     _git("-C", str(seed), "pull", "-q", "origin", "main")
-    new_path = stale_path.rsplit("/", 1)[0] + "/relocated.md"
+    new_path = "t-p1-moved/" + stale_path.rsplit("/", 1)[1]
+    (seed / new_path).parent.mkdir(parents=True, exist_ok=True)
     _git("-C", str(seed), "mv", stale_path, new_path)
     _git("-C", str(seed), "commit", "-m", "relocate the memory file")
     _git("-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main")
@@ -1640,11 +1762,9 @@ def test_forget_then_push_removes_the_file_despite_the_store_losing_it(
     assert second.pushed is True
     assert second.removed == 1
     memory_path = layout.memory_path(
-        project=mem.project,
+        topic=mem.topic_id,
         category=None,
         subcategory=None,
-        topic=mem.topic_id,
-        text=mem.content,
         memory_id=mem.memory_id,
     )
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
@@ -1695,11 +1815,9 @@ def test_forget_then_resave_then_push_repropagates_the_file(
     assert third.pushed is True
     assert third.written == 1
     memory_path = layout.memory_path(
-        project=mem.project,
+        topic=mem.topic_id,
         category=None,
         subcategory=None,
-        topic=mem.topic_id,
-        text=mem.content,
         memory_id=mem.memory_id,
     )
     remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
@@ -1926,11 +2044,9 @@ def test_held_memory_never_reaches_the_remote_and_is_reported_by_id(
     )
     assert remote_paths == {
         layout.memory_path(
-            project=clean.project,
+            topic=clean.topic_id,
             category=None,
             subcategory=None,
-            topic=clean.topic_id,
-            text=clean.content,
             memory_id=clean.memory_id,
         ),
         "cluster.json",
@@ -1981,11 +2097,9 @@ def test_override_cycle_pushes_the_held_memory(tmp_path: Path) -> None:
     )
     assert remote_paths == {
         layout.memory_path(
-            project=secret.project,
+            topic=secret.topic_id,
             category=None,
             subcategory=None,
-            topic=secret.topic_id,
-            text=secret.content,
             memory_id=secret.memory_id,
         ),
         "cluster.json",

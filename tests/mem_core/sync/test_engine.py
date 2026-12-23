@@ -651,13 +651,13 @@ def test_two_stores_sharing_one_remote_converge(tmp_path: Path) -> None:
             found = asyncio.run(store.find_memory(mem.memory_id))
             assert found is not None
             assert found.content == mem.content
-    # Both outboxes drained; the remote holds both wings — plus the
-    # bootstrap root files each first push committed (audit gap 3).
+    # Both outboxes drained; the remote holds both topic folders — plus
+    # the bootstrap root files each first push committed (audit gap 3).
     assert asyncio.run(outbox_a.pending_count()) == 0
     assert asyncio.run(outbox_b.pending_count()) == 0
     assert {rel.split("/", 1)[0] for rel in remote.tree} == {
-        "wing-a",
-        "wing-b",
+        "t-a",
+        "t-b",
         "cluster.json",
         ".gitattributes",
     }
@@ -710,7 +710,7 @@ def test_diverged_checkout_recovers_instead_of_wedging(tmp_path: Path) -> None:
         "-C", str(remote), "ls-tree", "-r", "--name-only", "main"
     ).splitlines()
     assert "b2.md" in remote_files
-    assert any(rel.startswith("p1/") for rel in remote_files)
+    assert any(rel.startswith("t-p1/") for rel in remote_files)
 
     # Cycle 3: converged — an empty plan makes no commit and no push.
     report3 = _cycle(store, outbox, transport, checkout, cluster_cfg)

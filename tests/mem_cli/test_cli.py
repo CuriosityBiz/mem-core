@@ -1229,9 +1229,18 @@ def test_sync_push_e2e(
     assert "committed=True" in result.stdout
     assert "pushed=True" in result.stdout
 
-    # The remote advanced and the cluster's wing holds the memories.
+    # The remote advanced and the topic folder holds the memories.
     assert _git("-C", str(remote), "rev-parse", "main").strip() != seed_sha
-    assert list((checkout / "default").rglob("*.md")), "no memory files in cluster"
+    memory_files = [
+        path.relative_to(checkout).as_posix() for path in checkout.rglob("*.md")
+    ]
+    assert memory_files, "no memory files in cluster"
+    # Every memory file sits in the layout v2 tree — two to four
+    # segments, the file name ``<64 hex>.md``.
+    for rel in memory_files:
+        parts = rel.split("/")
+        assert 2 <= len(parts) <= 4, rel
+        assert re.fullmatch(r"[0-9a-f]{64}\.md", parts[-1]), rel
 
     # Counts and ids only — never memory content (plan §3.4).
     assert "authenticate" not in result.stdout

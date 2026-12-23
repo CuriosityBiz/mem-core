@@ -50,11 +50,13 @@ Cycle decisions, recorded for the review:
   non-empty ``git status --porcelain`` means something to commit (the
   apply's writes and removals, plus any untracked leftover a crashed
   run left behind); a clean tree makes no commit (§3.4: "a sync that
-  changes nothing makes no commit and no push").  Staging is scoped to
-  the plan's wing roots — ``git add -A -- <roots>`` — so a foreign
-  untracked file in the checkout is never swept into the cluster commit;
-  a scoped re-check then skips the commit when the cluster namespace
-  itself is unchanged (the tree is dirty only from foreign files).
+  changes nothing makes no commit and no push").  Staging is by
+  **exact path** — ``git add -A --pathspec-from-file`` over the
+  plan's own paths, plus the bootstrap root files and the
+  ``judgments/`` root — so a foreign folder that happens to carry a
+  topic's name is never swept into the cluster commit; a scoped
+  re-check then skips the commit when the staged namespace itself is
+  unchanged (the tree is dirty only from foreign files).
 * **Replay** — on a rejection the engine fetches and resets onto the
   remote tree with **its own** git plumbing, then rebuilds the plan
   against the post-reset tree and re-applies it: every local write is
@@ -266,18 +268,51 @@ def _minimise_source(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+def _level(value: str | None) -> str | None:
+    """Store-side normalisation of one hierarchy level for the path.
+
+    The codec pins the boundary at ``None``: an empty-string category or
+    sub-category decodes to ``None`` and means "the level is absent", so
+    the same value arriving from the store must be normalised before it
+    reaches :func:`~mem_core.sync.layout.memory_path` — otherwise the
+    layout's empty-slug fallback would plant a stand-in ``memory/``
+    level for what is really an unset one.  Only the derived path sees
+    the normalised value; the header keeps the store's value verbatim
+    (and the codec omits an empty one — the same "no value").
+    """
+    return value or None
+
+
+def _memory_file_path(mem: Memory) -> str:
+    """The layout v2 path of a new memory file for *mem* (four-arg form).
+
+    Derived from the header fields alone — the topic's slug, then the
+    category level only when set, then the sub-category level only when
+    set, then ``<memory_id>.md`` (plan v3 §2).  An existing memory is
+    never re-derived: it is replaced where the scan indexed it.
+    """
+    return layout.memory_path(
+        topic=mem.topic_id,
+        category=_level(mem.category),
+        subcategory=_level(mem.subcategory),
+        memory_id=mem.memory_id,
+    )
+
+
 def _change_for(
     mem: Memory, cluster_index: Mapping[str, str], *, source_paths: bool
 ) -> MemoryFileChange:
     """Build the one file change for one memory.
 
     A memory the cluster already holds is updated **where it lies**: the
-    indexed path is reused with a ``REPLACE`` action, so a second copy
-    is never written (§3.2:158).  A missing memory gets a ``WRITE`` at
-    the path :func:`~mem_core.sync.layout.memory_path` computes.  The
-    record comes from :func:`~mem_core.exchange.build_memory_record`
-    with vectors off — the cluster stores no vectors, and the codec
-    refuses a record that carries one (double guard).
+    indexed path is reused with a ``REPLACE`` action, never rebuilt, so a
+    second copy is never written (§3.2:158).  A missing memory gets a
+    ``WRITE`` at the layout v2 path :func:`_memory_file_path` derives
+    from its header fields (topic, category, sub-category, memory id).
+    The record comes from
+    :func:`~mem_core.exchange.build_memory_record` with vectors off — the
+    cluster stores no vectors, and the codec refuses a record that
+    carries one (double guard).
     """
     existing = cluster_index.get(mem.memory_id)
     if existing is not None:
@@ -285,14 +320,7 @@ def _change_for(
         path = existing
     else:
         action = ClusterAction.WRITE
-        path = layout.memory_path(
-            project=mem.project,
-            category=mem.category,
-            subcategory=mem.subcategory,
-            topic=mem.topic_id,
-            text=mem.content,
-            memory_id=mem.memory_id,
-        )
+        path = _memory_file_path(mem)
     record = build_memory_record(mem)  # with_vectors defaults to False
     if not source_paths:
         record = _minimise_source(record)
@@ -312,8 +340,9 @@ def _holds_secret(mem: Memory, *, source_paths: bool) -> bool:
     the serialized :func:`~mem_core.exchange.build_memory_record`
     output, minimised exactly the way the file layer will write it —
     plus the derived file path: the record's fields beyond content
-    (topic, category, provenance observer) and the file name (a slug
-    of the opening words) reach the cluster unscanned otherwise, and a
+    (topic, category, provenance observer) and the path's folder and
+    file-name segments (a slug of the topic, category and sub-category
+    plus the id) reach the cluster unscanned otherwise, and a
     ``scheme://user:password@`` ``source_uri`` would leak unscanned
     when provenance is shared verbatim (``source_paths=True``); when
     it is minimised to its basename the URI never leaves, so the
@@ -329,18 +358,7 @@ def _holds_secret(mem: Memory, *, source_paths: bool) -> bool:
         record = _minimise_source(record)
     if guard.scan(json.dumps(record, ensure_ascii=False)):
         return True
-    return bool(
-        guard.scan(
-            layout.memory_path(
-                project=mem.project,
-                category=mem.category,
-                subcategory=mem.subcategory,
-                topic=mem.topic_id,
-                text=mem.content,
-                memory_id=mem.memory_id,
-            )
-        )
-    )
+    return bool(guard.scan(_memory_file_path(mem)))
 
 
 def _hold(held_ids: list[str], held_set: set[str], memory_id: str) -> None:
@@ -365,38 +383,53 @@ def _judgment_files_exist(checkout: Path) -> bool:
     return root.is_dir() and any(root.iterdir())
 
 
-def _staging_roots(plan: PushPlan, checkout: Path) -> list[str]:
-    """The staging roots of *plan* — the wings it writes, plus the
-    judgments root when the checkout holds judgment files, and the
-    bootstrap root-level files when the checkout holds them.
+def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
+    """The exact staging paths of *plan* — every path its changes write
+    or remove, plus the judgments root when the checkout holds judgment
+    files, and the bootstrap root-level files when the checkout holds
+    them.
+
+    Staging is by exact path (plan v3 §2): the plan's own paths only,
+    never their directories, so a foreign folder that happens to carry
+    a topic's name is never staged — only the file the plan names is.
 
     ``cluster.json`` and ``.gitattributes`` live at the checkout root,
-    outside every wing (:func:`run_push` bootstraps them before the
-    plan build, so the first push commits them).  They join the list
-    on existence, not on "written this run": a noop push can leave a
-    bootstrap leftover untracked, and the existence check sweeps it
-    into the next commit.  ``git add -A`` on a tracked, unchanged
-    file is a no-op, so there is no churn.
+    outside every topic folder (:func:`run_push` bootstraps them
+    before the plan build, so the first push commits them).  They join
+    the list on existence, not on "written this run": a noop push can
+    leave a bootstrap leftover untracked, and the existence check
+    sweeps it into the next commit.  ``git add -A`` on a tracked,
+    unchanged file is a no-op, so there is no churn.
 
     The judgments root (``judgments/<id>.json`` — the layout owned by
     :data:`~mem_core.sync.judge.verdicts.JUDGMENTS_ROOT`, imported so
     the two sides can never drift) joins the same way whenever the
     directory holds files: the judge pass writes judgment files outside
     the file layer's write jail, so they need the same scoped staging
-    the memory wings get.  Carrying them is what makes one member's
-    judgment reach the cluster and every member reuse it instead of
-    re-judging (plan §3.7 judged-once, cross-member — outcome-audit gap
-    2).  Judgments are NOT plan changes: the commit-message count
-    stays the memory-only form (see :func:`_commit_if_dirty`).
+    the plan's exact paths get.  Carrying them is what makes one
+    member's judgment reach the cluster and every member reuse it
+    instead of re-judging (plan §3.7 judged-once, cross-member —
+    outcome-audit gap 2).  Judgments are NOT plan changes: the
+    commit-message count stays the memory-only form (see
+    :func:`_commit_if_dirty`).
     """
-    roots = sorted(
-        {change.path.split("/", 1)[0] for change in plan.changes}
-        | ({JUDGMENTS_ROOT} if _judgment_files_exist(checkout) else set())
-    )
+    paths = sorted({change.path for change in plan.changes})
+    if _judgment_files_exist(checkout):
+        paths.append(JUDGMENTS_ROOT)
     for name in (MANIFEST_NAME, GITATTRIBUTES_NAME):
         if (checkout / name).is_file():
-            roots.append(name)
-    return roots
+            paths.append(name)
+    return paths
+
+
+def _pathspec_bytes(paths: Sequence[str]) -> bytes:
+    """Encode exact paths as a git pathspec file: one path per line, LF.
+
+    The paths are the plan's own validated POSIX paths plus fixed root
+    names, so no escaping is needed; the fixed shape keeps the encoding
+    trivially deterministic.
+    """
+    return "".join(f"{path}\n" for path in paths).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -705,29 +738,39 @@ class _CheckoutGit:
     def __init__(
         self, checkout: Path, *, git: str = "git", timeout: float = _GIT_TIMEOUT
     ) -> None:
+        self._root = Path(checkout)
         self._argv_prefix = ["-C", str(checkout)]
         self._git = git
         self._timeout = timeout
 
-    async def raw(self, name: str, args: Sequence[str]) -> tuple[int, str, str]:
+    @property
+    def root(self) -> Path:
+        """The checkout directory this plumbing runs against."""
+        return self._root
+
+    async def raw(
+        self, name: str, args: Sequence[str], *, stdin: bytes | None = None
+    ) -> tuple[int, str, str]:
         """Run git with *args*; return ``(returncode, stdout, stderr)``.
 
-        A missing git executable raises :class:`GitMissingError`; a
-        command that runs past the timeout is killed and raises
-        :class:`GitTimeoutError`.
+        *stdin* (optional) is piped to the command — the pathspec file
+        for ``git add --pathspec-from-file=-``.  A missing git
+        executable raises :class:`GitMissingError`; a command that runs
+        past the timeout is killed and raises :class:`GitTimeoutError`.
         """
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._git,
                 *self._argv_prefix,
                 *args,
+                stdin=asyncio.subprocess.PIPE if stdin is not None else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
         except FileNotFoundError as exc:
             raise GitMissingError(f"git executable not found: {self._git!r}") from exc
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), self._timeout)
+            out, err = await asyncio.wait_for(proc.communicate(stdin), self._timeout)
         except TimeoutError:
             proc.kill()
             await proc.communicate()
@@ -741,14 +784,16 @@ class _CheckoutGit:
             err.decode("utf-8", "replace"),
         )
 
-    async def run(self, name: str, args: Sequence[str]) -> str:
+    async def run(
+        self, name: str, args: Sequence[str], *, stdin: bytes | None = None
+    ) -> str:
         """Run git with *args*, raising a typed error on any failure.
 
         Returns stdout (decoded, replacement characters for invalid
         bytes); a non-zero exit raises :class:`GitCommandError` carrying
-        the stderr tail only.
+        the stderr tail only.  *stdin* is piped through when given.
         """
-        returncode, stdout, stderr = await self.raw(name, args)
+        returncode, stdout, stderr = await self.raw(name, args, stdin=stdin)
         if returncode != 0:
             raise GitCommandError(
                 f"git {name} failed (exit {returncode}): {_stderr_tail(stderr)}"
@@ -756,24 +801,28 @@ class _CheckoutGit:
         return stdout
 
 
-async def _commit_if_dirty(git: _CheckoutGit, roots: Sequence[str], count: int) -> bool:
-    """Stage the cluster namespace and commit when it differs from HEAD.
+async def _commit_if_dirty(git: _CheckoutGit, paths: Sequence[str], count: int) -> bool:
+    """Stage the plan's exact paths and commit when they differ from HEAD.
 
     The commit condition is the worktree state, not the plan's shape: a
     non-empty ``git status --porcelain`` means the cluster may have
     something to commit — the apply's writes and removals, plus any
-    untracked leftover a crashed run left behind.  Staging is scoped to
-    *roots* (the plan's wing roots and the conditional judgments root
-    from :func:`_staging_roots`), so a
-    foreign untracked file in the checkout is never swept into the
-    cluster commit: ``git add -A -- <roots>`` stages every change under
-    those directories only, and the scoped re-check skips the commit
-    when the namespace itself is unchanged — the tree is dirty only
-    from foreign files.  Judgment files may ride along in such a commit
-    (the judge pass's output, staged by the root), but *count* never
-    includes them — judgments are not plan changes, and the message is
-    the fixed count-only form over memory-file changes —
-    never content, never a judgment.
+    untracked leftover a crashed run left behind.  Staging is by exact
+    path (plan v3 §2): ``git add -A --pathspec-from-file=-`` over
+    *paths* — every path the plan writes or removes, plus the
+    bootstrap root files and the conditional judgments root from
+    :func:`_staging_paths` — so a foreign folder that happens to carry
+    a topic's name is never swept into the cluster commit: only the
+    file the plan names is staged, never its directory.  A path that
+    matches nothing — on neither the disk nor the index, the shape a
+    REMOVE of an untracked file leaves behind — is dropped from the
+    list, because ``git add -A`` aborts on such an entry.  The scoped
+    re-check skips the commit when the staged paths themselves are
+    unchanged — the tree is dirty only from foreign files.  Judgment
+    files may ride along in such a commit (the judge pass's output,
+    staged by the root), but *count* never includes them — judgments
+    are not plan changes, and the message is the fixed count-only form
+    over memory-file changes — never content, never a judgment.
 
     Returns:
         True when a commit was created, False otherwise.
@@ -781,11 +830,23 @@ async def _commit_if_dirty(git: _CheckoutGit, roots: Sequence[str], count: int) 
     status = await git.run("status", ["status", "--porcelain"])
     if not status.strip():
         return False
-    if not roots:
-        # No cluster namespace in the plan — whatever is dirty is foreign.
+    if not paths:
+        # No cluster path in the plan — whatever is dirty is foreign.
         return False
-    await git.run("add", ["add", "-A", "--", *roots])
-    scoped = await git.run("status", ["status", "--porcelain", "--", *roots])
+    # ``git add -A`` refuses a pathspec entry that matches nothing
+    # (exit 128): a REMOVE of a file git never tracked (a hand-created
+    # memory file the scan indexed) leaves a path on neither the disk
+    # nor the index, and staging it would abort the whole commit.  The
+    # staging list keeps only paths that exist or that git knows.
+    tracked = set((await git.run("ls-files", ["ls-files", "--", *paths])).splitlines())
+    stageable = [
+        path for path in paths if (git.root / path).exists() or path in tracked
+    ]
+    if not stageable:
+        return False
+    pathspec = _pathspec_bytes(stageable)
+    await git.run("add", ["add", "-A", "--pathspec-from-file=-"], stdin=pathspec)
+    scoped = await git.run("status", ["status", "--porcelain", "--", *stageable])
     if not scoped.strip():
         return False
     await git.run("commit", ["commit", "-m", _COMMIT_MESSAGE.format(count=count)])
@@ -924,15 +985,15 @@ async def run_push(
         return PushReport(acknowledged=acknowledged, held_ids=plan.held_ids)
 
     applied = await asyncio.to_thread(files.apply_plan, plan.changes)
-    # Stage only the cluster namespace — the wings the plan writes, and
+    # Stage exactly what the plan writes or removes — its own paths, and
     # the judgments root when the checkout holds
     # judgment files (the judge pass's output — staged so a member's
     # judgments reach the cluster and every member reuses them; they are
     # not plan changes, so the commit-message count below excludes
     # them).
-    roots = _staging_roots(plan, checkout)
+    paths = _staging_paths(plan, checkout)
     count = len(plan.changes)
-    committed = await _commit_if_dirty(engine_git, roots, count)
+    committed = await _commit_if_dirty(engine_git, paths, count)
 
     retries = 0
     pushed = await transport.push()
@@ -958,9 +1019,9 @@ async def run_push(
             checkout=checkout,
         )
         applied = await asyncio.to_thread(files.apply_plan, plan.changes)
-        roots = _staging_roots(plan, checkout)
+        paths = _staging_paths(plan, checkout)
         count = len(plan.changes)
-        committed = await _commit_if_dirty(engine_git, roots, count) or committed
+        committed = await _commit_if_dirty(engine_git, paths, count) or committed
         pushed = await transport.push()
 
     if not pushed:
