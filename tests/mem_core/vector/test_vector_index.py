@@ -591,3 +591,8 @@ class TestIndexedCount:
             assert count == 5
         finally:
             idx.close()
+
+
+# ---------------------------------------------------------------------------
+# Test: Stage D remove (exact-scan deletes the canonical row)
+# ---------------------------------------------------------------------------

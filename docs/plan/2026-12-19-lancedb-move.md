@@ -15,7 +15,7 @@ Owner's ask: "move this stuff to LanceDB — I believe LanceDB supports this stu
 | Verbatim memory text, `memories`, `topics`, `strands`, `occurrences`, migrations | SQLite (`design.md:0.2`, `relational_store.py`) | **SQLite, unchanged.** Canonical. |
 | Stored embeddings (`memories.embedding` blobs) | SQLite | **SQLite, unchanged.** Lance holds a derived copy; re-embed and dim changes keep going through `update_embedding` / `recreate_for_dim` (`test_backend_parity.py:412`). |
 | `sync_outbox` | SQLite file of its own (`<db>.outbox.db`, `wiring.py:57`) | **Unchanged.** |
-| Palace/sync state (`<checkout>.sync.json`, design.md §15) | JSON file | **Unchanged.** |
+| Cluster/sync state (`<checkout>.sync.json`, design.md §15) | JSON file | **Unchanged.** |
 | Vector leg (ANN/KNN) | sqlite-vec `vec0` default; LanceDB opt-in, exact L2 only (`lancedb_index.py:326-329`) | **LanceDB.** Default search stays exact (flat); an ANN index is opt-in (§3.3). |
 | Lexical leg (BM25) | SQLite FTS5 `memories_fts` + triggers (`fts5_index.py:95-135`) | **LanceDB native FTS** on a `content` column of the same Lance table, configured to match FTS5's tokenizer defaults as closely as it can (§3.2). |
 | Fusion (RRF, k=61) | `fusion/rrf_fusion.py` | **Unchanged — ours** (§3.1). |
@@ -25,9 +25,9 @@ The `memory_id` stays `sha256(content)` and is the join key in the Lance table (
 
 ### 1.2 Non-goals
 
-- Moving canonical storage to Lance. The palaces plan's risk row already assumes the canonical store stays SQLite (`2026-12-13-palaces.md:474`); issue #15's "full integration" is **not** this plan.
+- Moving canonical storage to Lance. The clusters plan's risk row already assumes the canonical store stays SQLite (`2026-12-13-clusters.md:474`); issue #15's "full integration" is **not** this plan.
 - Changing ranking semantics: RRF constant, per-leg k = 2×top-k (`search.py:121`), tie-breaks.
-- Reranking, dedup collapsing, or any recall change (each needs its own evaluation run, `2026-12-13-palaces.md:456`).
+- Reranking, dedup collapsing, or any recall change (each needs its own evaluation run, `2026-12-13-clusters.md:456`).
 - Removing sqlite-vec or FTS5 code — ever. They are the **permanent default engines** (owner decision 2026-12-20; §11 reverted L5's default flip), and Lance is the opt-in retrieval option over the same single-copy Lance table (§10.3, §11).
 - Upgrading the lancedb pin. The plan is verified against **0.42.1**, the pinned version (`pyproject.toml:21`).
 
@@ -107,13 +107,13 @@ Decision: start with 1 in L2 (correct, small), and make 2 a measured follow-up o
 | `LexicalIndex` port | `ports.py:186-214`; `tests/mem_core/lexical/test_fts5_index.py:135-144` | new Lance lexical adapter implements the same face |
 | vec0 ≡ exact-scan battery | `tests/mem_core/vector/test_vec0_equivalence.py:95`, design.md §15 (`design.md:971`) | untouched; Lance path adds its own flat ≡ exact battery row (L1) |
 | Embedding-preset independence / dim changes | `test_backend_parity.py:412,458`, `recreate_for_dim` (`lancedb_index.py:464`) | `recreate_for_dim` must also drop/re-create the FTS and ANN indices (the table is re-created; L1 gate) |
-| `memory_id` identity | `sha256(content)`, `2026-12-13-palaces.md:26`; Lance key `lancedb_index.py:209` | unchanged; Lance `memory_id` column remains the join key |
+| `memory_id` identity | `sha256(content)`, `2026-12-13-clusters.md:26`; Lance key `lancedb_index.py:209` | unchanged; Lance `memory_id` column remains the join key |
 | `ExplanationRecord` shape | `types.py:106-135`, `rrf_fusion.py:15-27` | unchanged, because fusion is ours (§3.1) |
 | Search API signature | `search.py:241-249` | unchanged |
 | RRF k=61, per-leg 2×top-k, tie-break | `settings.yaml:82-83`, `config.py:98-105`, `test_rrf_fusion.py:31,208`, `search.py:121` | unchanged |
 | fts5_escape behaviour | `fts5_index.py:54-88`, tests `test_fts5_index.py:157-178` | helper unchanged and reused as the query normalizer for the Lance leg |
 
-**Palace / sync path — verified, it does touch the vector layer.** Three call sites:
+**Cluster / sync path — verified, it does touch the vector layer.** Three call sites:
 
 - pull calls `vector_index.index_memory(memory_id, embedding)` after the store commit (`sync/pull.py:552-557`), duck-typed.
 - the judge reads candidates through `vector_index.search` (`sync/judge/candidates.py:85-118`).
@@ -136,7 +136,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 
 **Common gate (every segment):** full `pytest` with coverage ≥ 80, `ruff check . && ruff format --check .`, mypy on `mem_core`, no LLM call and no network call in tests, no memory content in logs. With Lance now on the retrieval path, the suite must pass both with and without the `lancedb` extra, as CI does today (`.github/workflows/pr-tests.yml:46`, `stack.md:118-130`).
 
-**Sizing:** each segment names at most two substantive source files plus their tests, per the palaces plan's worker sizing (`2026-12-13-palaces.md:334`). `lancedb_index.py` is already 475 lines; L2 must not grow it past ~700 — the FTS upkeep belongs in the new lexical module.
+**Sizing:** each segment names at most two substantive source files plus their tests, per the clusters plan's worker sizing (`2026-12-13-clusters.md:334`). `lancedb_index.py` is already 475 lines; L2 must not grow it past ~700 — the FTS upkeep belongs in the new lexical module.
 
 **L1 Lance ANN config and flat-equivalence** *(no behaviour change by default)*
 **Files:** `src/mem_core/vector/lancedb_index.py`, `src/mem_core/config.py` + the matching `settings.yaml` keys (`vector_index.lancedb.ann: "none"` default; `nprobes`).
@@ -176,7 +176,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 | Tokenizer/BM25 differences change recall: native defaults stem, drop stop words and fold ASCII (`table.py:2434-2446`) | §3.2 config; L2 overlap report; L4 is a hard hold before any default flip |
 | Overwrite drops indices, so a reconcile silently ends with no FTS → FTS query raises (probe) | L2 recreates by construction and has a test for "search right after a slow-path reconcile"; L1 adds an index-present check at open |
 | The repo `.venv` currently has no lancedb installed, so the default suite silently skips the Lance tests | every segment gate runs the suite once with `--extra lancedb` and `MEM_CORE_REQUIRE_LANCEDB=1` |
-| A second derived store beside SQLite: extra directory `<db>.lancedb` (`lancedb_index.py:80`), more files to back up/exclude; no shared transaction with SQLite | unchanged from today's opt-in (`stack.md:77-80`): rebuildable from canonical SQLite, never synced, never in a palace |
+| A second derived store beside SQLite: extra directory `<db>.lancedb` (`lancedb_index.py:80`), more files to back up/exclude; no shared transaction with SQLite | unchanged from today's opt-in (`stack.md:77-80`): rebuildable from canonical SQLite, never synced, never in a cluster |
 | Native RRF would change the pinned ranking (tie order, per-leg k) | not used (§3.1); benchmark only in L4 |
 | ANN silently lowers recall (0.33/0.23 on the worst-case probe, `RESULTS.md:419-421`) | off by default; quality-gated opt-in (§3.3) |
 | Wheel weight and a native dependency on every install (~83 MB wheel + pyarrow, `RESULTS.md:427`) | becomes the default cost only at L5; owner decision (Q3) |
@@ -204,7 +204,7 @@ L4 adds a backend switch where the production `build_store` (`wiring.py:34-83`) 
 ## 9. Activation (on approval)
 
 - `docs/plan/ACTIVE.md` → this file; `/seg L1` is the first runnable segment.
-- Base branch: whatever branch the owner designates; nothing here depends on the palaces branch beyond the call sites listed in §4.
+- Base branch: whatever branch the owner designates; nothing here depends on the clusters branch beyond the call sites listed in §4.
 - Out-of-scope discoveries go to `docs/PARKED.md`.
 
 ---
@@ -340,7 +340,7 @@ Grepped with `grep -rn "embedding" src/mem_core`, `.embedding` and `memories_vec
 - `exchange.py:606-613` — import "with their vectors". **Touched** (writes into Lance via `index_memory`).
 - `src/mem_core/storage/exchange_file.py:56-73` — passes `with_vectors` through. **Not touched.**
 
-**Sync path.** §4 cites `sync/pull.py:552-557` and `sync/judge/candidates.py:85-118`; **neither file exists on `lancedb-move`** (`find src -name pull.py -name candidates.py` returns nothing), so no sync site is listed here. When the palaces branch merges, its `index_memory` call passes a vector and is not touched by this amendment.
+**Sync path.** §4 cites `sync/pull.py:552-557` and `sync/judge/candidates.py:85-118`; **neither file exists on `lancedb-move`** (`find src -name pull.py -name candidates.py` returns nothing), so no sync site is listed here. When the clusters branch merges, its `index_memory` call passes a vector and is not touched by this amendment.
 
 **Eval**
 

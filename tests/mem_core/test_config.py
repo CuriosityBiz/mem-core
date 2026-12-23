@@ -2,7 +2,12 @@
 
 Verifies: YAML default load, environment variable override (DYNACONF_
 prefix), preset table shape, per-preset query prefix matching eval
-reference table, and validation failure on bad input.
+reference table, validation failure on bad input, the segment 3.5 sync
+block (defaults, clusters-only user file, local_project cluster-name
+default), the user-level settings file merged over the package
+defaults (hermetic explicit loads, env overrides last), dynaconf
+``@format`` template resolution from the environment, and the
+platformdirs-resolved user settings location.
 
 No real models are loaded — all tests use fake/embedded YAML fixtures.
 """
@@ -15,13 +20,19 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
+import platformdirs
 import pytest
+from dynaconf import DynaconfFormatError
 from pydantic import ValidationError
 
 from mem_core.config import (
+    ClusterConfig,
     EmbeddingPreset,
+    JudgePreset,
     Settings,
+    SyncConfig,
     load_settings,
+    user_settings_file,
 )
 
 # Import reference prefix table from eval so test asserts the
@@ -73,6 +84,19 @@ def yaml_default(tmp_path: Path) -> Path:
     p = tmp_path / "settings.yaml"
     p.write_text(_YAML_DEFAULT)
     return p
+
+
+@pytest.fixture()
+def user_config_dir_redirect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect the platformdirs user-config location at a temporary dir.
+
+    Keeps default-path loads hermetic: a real user settings file (if
+    any) is never read, and expectations are computed from the
+    redirected location instead of hard-coded paths (invariant 6).
+    """
+    cfg = tmp_path / "user-config"
+    monkeypatch.setattr(platformdirs, "user_config_dir", lambda appname=None, **kw: cfg)
+    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -265,3 +289,237 @@ def test_sentence_transformers_preset_no_warning() -> None:
         )
     # No warnings at all
     assert len(captured) == 0
+
+
+# ---------------------------------------------------------------------------
+# Tests — segment 3.5: sync config, user-level merge, judge presets
+# ---------------------------------------------------------------------------
+
+
+def test_sync_defaults_offline_unchanged(user_config_dir_redirect: Path) -> None:
+    """Default load keeps the offline default: no cluster configured.
+
+    The redirected user dir holds no settings file, so dynaconf skips
+    it silently and the package defaults stand: ``sync`` fully
+    defaulted (off, no clusters) — nothing on the write path or in the
+    CLI reads the block yet.
+
+    Deliberate 3.20 update (stage gate J, 2026-12-19): this test used
+    to assert ``judge_presets == {}``.  Gate J calibrated the
+    candidates against the labelled fixture and pinned the cheapest
+    PASSING cloud candidate — ``gemma4-31b`` (``gemma4:31b`` via
+    ollama-cloud) — as ``sync.judge.active_preset``, with the gate
+    result recorded beside it in ``settings.yaml``.  The judge stays
+    opt-in: ``enabled`` is still ``False`` and no runtime path reads
+    the block while the judge is off.
+    """
+    settings = load_settings()  # default path: package + (absent) user file
+
+    assert settings.sync.outbox_threshold == 200
+    assert settings.sync.source_paths is False
+    assert settings.sync.observer == ""
+    assert settings.sync.judge.enabled is False
+    assert settings.sync.judge.active_preset == "gemma4-31b"
+    assert settings.sync.clusters == {}
+    preset = settings.judge_presets["gemma4-31b"]
+    assert preset.model_id == "gemma4:31b"
+    assert preset.engine == "openai"
+    assert preset.base_url == "https://ollama.com/v1"
+    assert preset.api_key_env == "OLLAMA_API_KEY"
+    assert preset.timeout == 60.0
+
+
+def test_user_settings_file_merged_over_package_defaults(
+    user_config_dir_redirect: Path,
+) -> None:
+    """A user-level file merges over the package defaults (default load).
+
+    Non-colliding top-level keys coexist; the user's colliding top-level
+    key wins — dynaconf merges shallowly at top level.
+    """
+    remote = "git@github.com:acme/team-otter-memory.git"
+    user_config_dir_redirect.mkdir(parents=True)
+    (user_config_dir_redirect / "settings.yaml").write_text(
+        dedent(f"""\
+            batch_size: 64
+            sync:
+              clusters:
+                team-otter:
+                  remote: "{remote}"
+                  projects: ["memcore"]
+        """)
+    )
+
+    settings = load_settings()
+
+    assert settings.batch_size == 64  # user key wins
+    assert "mxbai" in settings.presets  # package key survives
+    assert settings.sync.clusters["team-otter"].remote == remote
+
+
+def test_user_file_with_only_sync_clusters_validates(
+    user_config_dir_redirect: Path,
+) -> None:
+    """A user file containing only ``sync.clusters`` validates.
+
+    Every ``SyncConfig`` field carries a default, so the user's
+    ``sync:`` block — which replaces the package's wholesale under the
+    shallow top-level merge — validates with the omitted keys refilled
+    by the pydantic defaults.  An empty ``local_project`` defaults to
+    the cluster's dict key, with the key's case preserved.
+    """
+    user_config_dir_redirect.mkdir(parents=True)
+    (user_config_dir_redirect / "settings.yaml").write_text(
+        dedent("""\
+            sync:
+              clusters:
+                team-otter:
+                  remote: "git@github.com:acme/team-otter-memory.git"
+                  projects: ["memcore"]
+                Personal:
+                  remote: "git@github.com:me/personal-memory.git"
+                  projects: ["searches", "questions", "notes"]
+        """)
+    )
+
+    settings = load_settings()
+
+    team = settings.sync.clusters["team-otter"]
+    assert team.remote == "git@github.com:acme/team-otter-memory.git"
+    assert team.branch == "main"  # default (omitted by the user file)
+    assert team.projects == ["memcore"]
+    assert team.local_project == "team-otter"  # defaults to cluster name
+    personal = settings.sync.clusters["Personal"]
+    assert personal.local_project == "Personal"  # dict-key case preserved
+    assert settings.sync.outbox_threshold == 200  # pydantic default refills
+    assert settings.sync.judge.enabled is False
+    assert settings.batch_size == 32  # package default stands
+
+
+def test_explicit_path_load_is_hermetic(
+    yaml_default: Path, user_config_dir_redirect: Path
+) -> None:
+    """An explicit ``settings_path`` loads that file only — no user merge.
+
+    Keeps tests and deployments independent of the host's user
+    configuration even when a real user settings file exists.
+    """
+    user_config_dir_redirect.mkdir(parents=True)
+    (user_config_dir_redirect / "settings.yaml").write_text("batch_size: 99\n")
+
+    settings = load_settings(yaml_default)
+
+    assert settings.batch_size == 32
+
+
+def test_dynaconf_env_override_applies_over_merged_files(
+    user_config_dir_redirect: Path,
+) -> None:
+    """``DYNACONF_`` env overrides still apply on a merged default load.
+
+    Environment overrides stay last: they win over both the package
+    defaults and the user-level file.
+    """
+    user_config_dir_redirect.mkdir(parents=True)
+    (user_config_dir_redirect / "settings.yaml").write_text("batch_size: 64\n")
+
+    os.environ["DYNACONF_BATCH_SIZE"] = "128"
+    try:
+        settings = load_settings()
+        assert settings.batch_size == 128
+    finally:
+        os.environ.pop("DYNACONF_BATCH_SIZE", None)
+
+
+_JUDGE_PRESET_YAML = _YAML_DEFAULT + dedent("""\
+    sync:
+      judge:
+        enabled: true
+        active_preset: "ollama-cloud"
+    judge_presets:
+      ollama-cloud:
+        model_id: "glm-5.3-flash"
+        engine: "openai"
+        base_url: "@format {env[MEM_CORE_JUDGE_BASE_URL]}"
+        api_key_env: "OLLAMA_CLOUD_API_KEY"
+        timeout: 30.0
+""")
+
+
+def test_judge_preset_template_resolves_from_env(tmp_path: Path) -> None:
+    """A ``@format`` template in ``judge_presets`` resolves from the
+    environment before validation (dynaconf resolves at ``as_dict()``).
+
+    ``sync.judge.active_preset`` selects the preset by name from the
+    top-level ``judge_presets`` table.
+    """
+    p = tmp_path / "judge_settings.yaml"
+    p.write_text(_JUDGE_PRESET_YAML)
+
+    os.environ["MEM_CORE_JUDGE_BASE_URL"] = "https://judge.example/v1"
+    try:
+        settings = load_settings(p)
+    finally:
+        os.environ.pop("MEM_CORE_JUDGE_BASE_URL", None)
+
+    preset = settings.judge_presets["ollama-cloud"]
+    assert preset.base_url == "https://judge.example/v1"
+    assert preset.model_id == "glm-5.3-flash"
+    assert preset.engine == "openai"
+    assert preset.api_key_env == "OLLAMA_CLOUD_API_KEY"
+    assert preset.timeout == 30.0
+    assert settings.sync.judge.enabled is True
+    assert settings.sync.judge.active_preset == "ollama-cloud"
+
+
+def test_judge_preset_template_unset_env_raises(tmp_path: Path) -> None:
+    """A ``@format`` template with an UNSET env var raises
+    ``DynaconfFormatError`` at load — this is why the package
+    ``settings.yaml`` ships ``judge_presets`` empty and no live
+    templates (they would crash every load on a fresh machine).
+    """
+    p = tmp_path / "judge_settings.yaml"
+    p.write_text(_JUDGE_PRESET_YAML)
+    os.environ.pop("MEM_CORE_JUDGE_BASE_URL", None)
+
+    with pytest.raises(DynaconfFormatError):
+        load_settings(p)
+
+
+def test_sync_and_judge_model_defaults() -> None:
+    """``SyncConfig`` carries a default for every field; ``ClusterConfig``
+    requires ``remote`` and forbids unknown keys (typo guard for user
+    files); ``JudgePreset`` defaults mirror ``EmbeddingPreset``'s
+    optional fields.
+    """
+    sync = SyncConfig()
+    assert sync.outbox_threshold == 200
+    assert sync.source_paths is False
+    assert sync.observer == ""
+    assert sync.judge.enabled is False
+    assert sync.judge.active_preset == ""
+    assert sync.clusters == {}
+
+    sync = SyncConfig(clusters={"team": {"remote": "git@example.com:a/b.git"}})
+    assert sync.clusters["team"].branch == "main"
+    assert sync.clusters["team"].local_project == "team"
+
+    with pytest.raises(ValidationError, match="remote"):
+        ClusterConfig()
+    with pytest.raises(ValidationError):
+        ClusterConfig(remote="r", bogus=1)
+
+    preset = JudgePreset(model_id="m")
+    assert preset.engine == "openai"
+    assert preset.base_url == ""
+    assert preset.api_key_env == ""
+    assert preset.timeout == 60.0
+
+
+def test_user_settings_location_uses_platformdirs() -> None:
+    """The user settings location resolves via platformdirs itself
+    (invariant 6).  The expectation is computed through platformdirs —
+    never a hard-coded path — so the test holds on all three platforms.
+    """
+    expected = Path(platformdirs.user_config_dir("mem-core")) / "settings.yaml"
+    assert user_settings_file() == expected

@@ -190,3 +190,59 @@ source_topics:
   wiki: "wiki"
 
 default_topic: "uncategorized"
+
+# ---------------------------------------------------------------------------
+# Cluster sync (plan ACTIVE.md §3.5 — cluster ↔ project routing, Stage G)
+# ---------------------------------------------------------------------------
+# The values below equal the SyncConfig pydantic defaults in config.py:
+# dynaconf merges a user-level settings file shallowly at top level, so a
+# user `sync:` block replaces this one wholesale — a user file adding only
+# `sync.clusters` resets the keys it omits back to the pydantic defaults,
+# which must therefore match these values.  Repeat any key you want to keep
+# in a user file that redefines `sync:`.
+# With no cluster configured the offline default is unchanged — nothing on
+# the write path or in the CLI reads this block yet.
+
+sync:
+  outbox_threshold: 200   # the sync loop runs early at this many pending rows
+  source_paths: false     # share provenance.source_uri verbatim (false = basename only)
+  observer: ""            # empty = the checkout's git user.name
+  judge:                  # Stage J; off by default. The preset is a recommendation, not a rule (§7.6)
+    enabled: false
+    active_preset: "gemma4-31b"  # 3.20 gate J pin (2026-12-19): cheapest PASSING cloud candidate — precision(same)=1.0000, min category 0.8333, $0.0019 per 48-pair run at ollama.com list prices; local entry excluded from the pin per owner. Judge stays opt-in (enabled false).
+
+  clusters: {}
+  #   team-otter:
+  #     remote: "git@github.com:acme/team-otter-memory.git"   # any git remote: SSH, HTTPS or a local path
+  #     branch: "main"               # default; the personal cluster example omits it
+  #     projects: ["memcore"]        # local projects pushed to this cluster; each is a wing
+  #     local_project: "team-otter"  # pulled memories land here (default: cluster name)
+  #   personal:
+  #     remote: "git@github.com:me/personal-memory.git"
+  #     projects: ["searches", "questions", "notes"]
+
+# ---------------------------------------------------------------------------
+# Judge presets (named table, like the embedding presets)
+# ---------------------------------------------------------------------------
+# Each entry: model_id, engine, base_url, api_key_env, timeout.  A value may
+# be a dynaconf template so a deployment supplies its own endpoint or key
+# through the environment; the loader resolves templates before validating.
+# NOTE: a template for an UNSET environment variable raises at load time, so
+# the package file ships this table empty — put templates in a user-level
+# settings file, never here.
+#
+# judge_presets:
+#   ollama-cloud:            # a hosted OpenAI-compatible endpoint
+#     model_id: "glm-5.3-flash"
+#     engine: "openai"
+#     base_url: "@format {env[MEM_CORE_JUDGE_BASE_URL]}"   # read at load
+#     api_key_env: "OLLAMA_CLOUD_API_KEY"
+#     timeout: 30.0
+
+judge_presets:
+  gemma4-31b:               # 3.20 gate J pin (2026-12-19) — gate result beside active_preset above
+    model_id: "gemma4:31b"
+    engine: "openai"
+    base_url: "https://ollama.com/v1"  # public endpoint; a deployment overrides this (or templates it) in a user-level settings file
+    api_key_env: "OLLAMA_API_KEY"      # key read from the environment at request time; never stored here
+    timeout: 60.0

@@ -262,6 +262,45 @@ def test_upsert_is_idempotent_and_replaces_old_vector(
     asyncio.run(check())
 
 
+def test_remove_deletes_entry_and_absent_id_is_noop(
+    pair: tuple[RelationalStore, Any],
+) -> None:
+    """Stage D: removing an indexed id drops it from search on this backend.
+
+    The index is reconciled (searched once) before removal so both
+    adapters' sync caches reflect the canonical rows; no canonical write
+    follows the removal, so the derived delete holds.  Durable removal
+    across canonical writes is segment 3.15's forget(); see the adapter
+    docstrings for the provisional window.
+    """
+    store, index = pair
+
+    async def check() -> None:
+        await _append(store, "doomed", [1.0, 0.0, 0.0])
+        await _append(store, "keeper", [0.0, 1.0, 0.0])
+        await index.index_memory("doomed", [1.0, 0.0, 0.0])
+        await index.index_memory("keeper", [0.0, 1.0, 0.0])
+        assert await index.indexed() == 2
+        assert [hit.memory_id for hit in await index.search([1.0, 0.0, 0.0], k=10)] == [
+            "doomed",
+            "keeper",
+        ]
+        await index.remove("doomed")
+        assert await index.indexed() == 1
+        assert [hit.memory_id for hit in await index.search([1.0, 0.0, 0.0], k=10)] == [
+            "keeper"
+        ]
+        # Removing an absent id is a no-op; counts stay consistent.
+        await index.remove("doomed")
+        await index.remove("never-indexed")
+        assert await index.indexed() == 1
+        assert [hit.memory_id for hit in await index.search([1.0, 0.0, 0.0], k=10)] == [
+            "keeper"
+        ]
+
+    asyncio.run(check())
+
+
 def test_query_dimension_mismatch_is_not_silently_accepted(
     pair: tuple[RelationalStore, Any],
 ) -> None:

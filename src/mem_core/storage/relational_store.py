@@ -30,10 +30,10 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 
 from mem_core.storage.migrations import apply_migrations
-from mem_core.types import Hit, Memory, Scope
+from mem_core.types import Hit, Memory, OutboxOp, Scope
 
 if typing.TYPE_CHECKING:
-    from mem_core.ports import LexicalIndex, VectorIndex
+    from mem_core.ports import LexicalIndex, Outbox, VectorIndex
 
 _LOG = logging.getLogger(__name__)
 
@@ -182,6 +182,7 @@ class RelationalStore:
     _conn: sqlite3.Connection
     _vector_index: VectorIndex | None
     _lexical_index: LexicalIndex | None
+    _outbox: Outbox | None
     _in_tx: bool
 
     def __init__(
@@ -190,12 +191,14 @@ class RelationalStore:
         *,
         vector_index: VectorIndex | None = None,
         lexical_index: LexicalIndex | None = None,
+        outbox: Outbox | None = None,
     ) -> None:
         path_str: str | None = str(db_path) if db_path is not None else None
         self._conn = _open_store_connection(path_str)
         apply_migrations(self._conn)
         self._vector_index = vector_index
         self._lexical_index = lexical_index
+        self._outbox = outbox
         self._in_tx = False
 
     def close(self) -> None:
@@ -265,6 +268,47 @@ class RelationalStore:
         finally:
             self._in_tx = False
 
+    # -- Outbox call sites (clusters plan §3.1.1) ----------------------------
+
+    async def _record_outbox(self, memory_id: str, project: str, op: OutboxOp) -> None:
+        """Record a pending sync event; upsert failures never block.
+
+        The outbox is optional: with no outbox injected this is a no-op
+        and store behavior is unchanged.  A failing :meth:`Outbox.record`
+        is logged with the memory id only — never memory content — and
+        the caller proceeds with the memory write regardless.  A stray
+        or missing outbox row is allowed by plan §3.1; an unrecorded
+        memory write never is.
+
+        The exception is ``op="delete"`` (review fix): the delete row IS
+        the forget intent.  Swallowing its failure leaves the memory
+        gone locally while its cluster file stays forever — no tombstone,
+        no propagation, other members keep the content.  Delete-record
+        failures therefore PROPAGATE, before any store mutation: the
+        memory survives to be forgotten again once the outbox is
+        healthy.
+
+        Args:
+            memory_id: The memory whose state changed.
+            project: Project scope of the memory.
+            op: ``"upsert"`` (memory written) or ``"delete"`` (forgotten).
+        """
+        if self._outbox is None:
+            return
+        try:
+            await self._outbox.record(memory_id, project, op)
+        except Exception:
+            if op == "delete":
+                # The delete row is the forget intent — fail closed
+                # (review fix); the store is untouched at this point
+                # (the record runs before any removal).
+                raise
+            _LOG.warning(
+                "outbox record failed for memory_id=%s; memory write continues",
+                memory_id,
+                exc_info=True,
+            )
+
     # -- Port: append -----------------------------------------------------
 
     async def append(self, memory: Memory) -> str:
@@ -286,6 +330,10 @@ class RelationalStore:
         Returns:
             The ``memory_id`` (generated or existing).
         """
+        # Record before the write — covers both the new-row branch and the
+        # replay/conflict branch of :meth:`_append` (stray-row-allowed per
+        # plan §3.1; a memory write with no record is what must never happen).
+        await self._record_outbox(memory.memory_id, memory.project, "upsert")
         return await asyncio.to_thread(self._append, memory)
 
     def _append(self, memory: Memory) -> str:
@@ -722,6 +770,7 @@ class RelationalStore:
             source_uri: Source of this observation.
             observed_at: When first observed.
         """
+        await self._record_outbox(memory_id, project, "upsert")
         await asyncio.to_thread(
             self._add_occurrence, memory_id, project, source_uri, observed_at
         )
@@ -909,9 +958,23 @@ class RelationalStore:
         Raises:
             ValueError: If no row matches *memory_id*.
         """
+        # The outbox record needs the memory's project, which this method
+        # does not take as a parameter — look it up before the write.  A
+        # missing row records nothing; the UPDATE below raises ValueError
+        # exactly as before.
+        project = await asyncio.to_thread(self._project_of, memory_id)
+        if project is not None:
+            await self._record_outbox(memory_id, project, "upsert")
         await asyncio.to_thread(
             self._update_embedding_model, memory_id, embedding_model_id
         )
+
+    def _project_of(self, memory_id: str) -> str | None:
+        """Return the project of a memory row, or ``None`` if absent."""
+        row = self._conn.execute(
+            "SELECT project FROM memories WHERE memory_id = ?", (memory_id,)
+        ).fetchone()
+        return str(row[0]) if row is not None else None
 
     def _update_embedding_model(
         self,
@@ -933,3 +996,87 @@ class RelationalStore:
             raise ValueError(
                 f"update_embedding_model: memory_id '{memory_id}' not found in store"
             )
+
+    # -- Extra: forget (plan §3.8 / segment 3.15) --------------------------
+
+    async def forget(self, memory_id: str) -> None:
+        """Permanently delete a memory and everything derived from it.
+
+        Ordering (plan §3.8 and §3.1.1):
+
+        1. The outbox ``"delete"`` row is recorded **before anything is
+           removed** — and the delete row IS the forget intent (review
+           fix): a failing record PROPAGATES before any removal, so the
+           memory is never gone locally while its cluster file stays
+           forever.  Recording coalesces with a pending ``"upsert"`` row
+           for the same id (one row per id, op refreshed in place).
+        2. The injected vector adapter's
+           :meth:`~mem_core.ports.VectorIndex.remove` runs next —
+           removal precedes the store delete.  For vec0/Lance the
+           derived entry is provisional until the canonical row goes in
+           step 3 (a reconcile would otherwise re-derive it); for
+           exact-scan the adapter's remove IS the canonical delete on
+           its own connection, making step 3 a no-op for that id.
+           With no vector adapter injected there is no vector entry to
+           remove — the step is skipped silently (a bare store has no
+           derived vector state).
+        3. One store transaction deletes dependent strand rows first
+           (``strands`` reference ``memories`` without ``ON DELETE``),
+           then the ``memories`` row; ``occurrences`` cascade by FK
+           (``ON DELETE CASCADE``).  The FTS5 ``memories_fts_ad``
+           trigger cleans the full-text entry automatically on the row
+           delete — no explicit FTS code (and nothing to clean when the
+           FTS schema was never created).
+
+        An unknown ``memory_id`` is a **silent no-op**: there is no
+        project to record, nothing to remove, and absence is the goal
+        state — no error, no outbox row, no vector work.
+
+        A forget that fails after step 1 (e.g. the vector adapter
+        raises) propagates its exception **before** any store mutation;
+        the store is left unchanged.  The outbox lives in a separate
+        database file and cannot join the store transaction, so a
+        failed forget may leave a ``"delete"`` row beside a memory
+        the store still holds — an interrupted forget.  The next push
+        treats that row as the delete intent (it removes the cluster
+        file when the cluster index holds one) and completes the
+        forget then — its cycle calls :meth:`forget` again on the
+        still-stored copy before anything is applied
+        (:func:`mem_core.sync.push._complete_forgets`), so the
+        backfill of a later push never exports the deleted memory
+        again.
+
+        Args:
+            memory_id: The memory to delete.  Unknown ids are ignored.
+        """
+        # The outbox record needs the memory's project — look it up
+        # before removing anything (same pattern as update_embedding).
+        project = await asyncio.to_thread(self._project_of, memory_id)
+        if project is None:
+            return  # unknown id: silent no-op (absence is the goal state)
+        await self._record_outbox(memory_id, project, "delete")
+        if self._vector_index is not None:
+            # remove() is on the VectorIndex port (segment 3.14); a
+            # failing remove propagates before any store mutation.
+            await self._vector_index.remove(memory_id)
+        await asyncio.to_thread(self._forget, memory_id)
+
+    def _forget(self, memory_id: str) -> None:
+        """Sync forget implementation: strands first, then the memory row.
+
+        Runs inside :meth:`tx` — one transaction, commit on exit,
+        rollback on raise.  Raw statements need no per-statement
+        commits (the ``_in_tx`` guard applies to the sanctioned
+        methods only).
+
+        Args:
+            memory_id: The memory to delete.
+        """
+        with self.tx():
+            self._conn.execute(
+                "DELETE FROM strands WHERE source_id = ? OR target_id = ?",
+                (memory_id, memory_id),
+            )
+            self._conn.execute("DELETE FROM memories WHERE memory_id = ?", (memory_id,))
+        # occurrences cascade via the FK (ON DELETE CASCADE, migration 003);
+        # the FTS5 delete trigger fires on the memories-row delete.

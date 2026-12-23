@@ -44,3 +44,4 @@ hypothesis/
 
 # Project-local pi config (lean on global agent-dir templates/skills/agents)
 .pi/
+tantu-31/

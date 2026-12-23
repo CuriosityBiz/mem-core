@@ -1,6 +1,6 @@
 # Work status
 
-Maintained by `/seg` step 7 — the live segment tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-11-08-reasoning-memory.md](docs/plan/2026-11-08-reasoning-memory.md) (Phase 2 — reasoning/time/context-aware memory, segments 2.0–2.13; adopted 2026-11-08 via PR #4). Phase 1 plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (historical record; open 1.28 carried into the ACTIVE plan as segment 2.0).
+Maintained by `/seg` step 7 — the live segment tracker; git history is the audit trail. `← NEXT` marks where to resume. ACTIVE plan: [docs/plan/2026-12-13-clusters.md](docs/plan/2026-12-13-clusters.md) (Phase 3 — clusters: sharing memories across users over git, segments 3.1–3.21; adopted 2026-12-13 via PR #19). Phase 2 plan: [docs/plan/2026-11-08-reasoning-memory.md](docs/plan/2026-11-08-reasoning-memory.md) (landed; see PR #5 below). Phase 1 plan: [docs/plan/2026-10-20-phase1.md](docs/plan/2026-10-20-phase1.md) (historical record; open 1.28 carried into Phase 2 as segment 2.0).
 
 - [x] 0.1 — project scaffold (pyproject + package inits) — done 2026-10-10 (uv/ruff/mypy/pytest gates green)
 - [x] 0.2 — dataset contract (transcript export + QA-pair schema) — done 2026-10-10 (26 tests, cov 99.5%)
@@ -71,5 +71,62 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [x] R — rename tantu → mem-core, MCP extraction to loci — merged to `main` 2026-12-13
   ([PR #16](https://github.com/CuriosityBiz/mem-core/pull/16), squash `0e84b87`; MCP server lives in
   [CuriosityBiz/loci](https://github.com/CuriosityBiz/loci) over `mem_core.wiring`).
+
+## Phase 3 — clusters: sharing over git ([docs/plan/2026-12-13-clusters.md](docs/plan/2026-12-13-clusters.md))
+
+Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the whole plan is implemented). Segments branch off it and merge back `--no-ff`; the phase lands on `main` when PR #19 is merged.
+
+### Stage O — Outbox, layout, codec (no git, no LLM)
+
+- [x] 3.1 — outbox interface (port) + SQLite implementation — done 2026-12-18 (25 outbox tests, adapter cov 97%, 547 tests cov 81.77%, ruff/mypy clean, reviewer PASS round 1; OutboxOp/OutboxRow in types.py, additive)
+- [x] 3.1.1 — outbox call sites in the store — done 2026-12-18 (14 call-site tests, 1166 tests cov 87.81%, ruff/mypy clean, reviewer PASS round 1; 3 minor non-blocking notes parked in the review)
+- [x] 3.1.2 — category and sub-category from the creator — done 2026-12-18 (3 tests, 1169 tests cov 87.82%, ruff/mypy clean, reviewer PASS round 1; NULL adjudicated as "two empty values")
+- [x] 3.2 — cluster layout (pure path functions) — done 2026-12-18 (76 layout tests cov 100%, 1245 tests cov 87.98%, ruff/mypy clean, reviewer PASS round 1; plan golden example corrected to the 30-char rule)
+- [x] 3.3 — exchange record builders — done 2026-12-18 (4 public builders, exports byte-identical verified independently by the reviewer, exchange.py 999 lines, 1252 tests cov 88.00%, ruff/mypy clean, reviewer PASS round 1; note for 3.4: do not add to exchange.py)
+- [x] 3.4 — cluster codec and errors *contract-wide (≤4 files)* — done 2026-12-18: codec.py + errors.py pure encode/decode (memory files, manifest, occurrence lines, judgments, tombstones; no I/O, no clock, byte-deterministic LF/UTF-8, forced double-quoted header, sha256 id rule, 64 KiB MAX_TEXT_BYTES cap); PyYAML 6.0.3 promoted to direct dep + uv.lock regenerated; 84 codec tests, CI-scope suite 731 passed 28 skipped cov 88.69% ≥ 80, ruff + mypy clean, reviewer PASS round 1 (3 non-blocking nits parked: non-finite importance round-trip, duplicate header keys last-wins, error message echoes header names only)
+
+### Stage G — Git transport, sync, CLI (no LLM)
+
+- [x] 3.5 — configuration *contract-wide (≤4 files)* — done 2026-12-18 (SyncConfig/ClusterConfig/JudgePreset + top-level judge_presets, platformdirs user-file merge, 9 new tests, 1345 tests cov 88.40%, ruff/mypy clean, reviewer PASS round 1; uv.lock byproduct accepted)
+- [x] 3.6 — cluster transport and the git adapter — done 2026-12-18 (ClusterTransport port + subprocess git adapter, 23 tests, 1368 tests cov 89.22%, ruff/mypy clean, reviewer PASS round 1 on glm-5.3 (owner-approved deviation, glm-5.4 pin rejected by Orca launch env))
+- [x] 3.7 — cluster files — done 2026-12-18 (cluster.py + 44 tests, cluster.py cov 100%, 1412 tests cov 88.93%, ruff/mypy clean, reviewer PASS round 1; *.jsonl -text accepted, record at 3.12; 3 hygiene nits follow up separately: observer/memory-id validation, tmp-file sweep)
+- [x] 3.8 — push — done 2026-12-18 (push engine: state + plan builder + cycle w/ bounded replay; 47 push tests, 1477 tests cov 89.28%, ruff/mypy clean; reviewer FAIL round 1 -> FIX round 1 (staging scoped to wing roots, git add -A -- paths; foreign files never committed) -> PASS round 2; edge note: project slug colliding with a foreign repo dir swept too — parked)
+- [x] 3.9 — pull — done 2026-12-18 (pull.py: fetch ff, incremental paths, decode skip+count, project/topic rewrite, namespaced topics, one-batch embed+index, ack-after-durable, state head; 19 tests, CI cov 90.78%, ruff/mypy clean, reviewer PASS round 1; 3 non-blocking notes parked: crash-before-ack row window when local_project in push set, dup-memory re-embed, _read_head None-on-any-git-failure)
+- [x] 3.10 — sync cycle and trigger loop — done 2026-12-18 (engine.py run_cycle + loop.py run_loop; 27 tests, 1523 tests cov 89.66%, ruff/mypy clean, reviewer PASS round 1; parked: bootstrap no production caller, global pending_count threshold, interval/backoff constants pending settings field)
+- [x] 3.11 — CLI — done 2026-12-18 (mem-core sync/sync-status wired to core entries; 6 e2e real-git commands verified by reviewer; 1534 tests cov 89.84%, ruff/mypy clean, reviewer PASS round 1; --dry-run+--loop rejected exit 1 by worker decision, judged acceptable)
+- [x] 3.12 — Stage G documentation — done 2026-12-18 (design.md §13 with all 12 parked lines + stack/README/AGENT/PLAN updates; documented commands verified to run by the reviewer; 1534 tests, ruff/mypy clean; reviewer PASS round 1; base-side failures confirmed env; docs-cleanup parked: design §6 port rows, README save/topics)
+
+### Stage D — Delete (a tombstone deletes everywhere, decided §7.4)
+
+- [x] 3.14 — vector removal on the index adapters *contract-wide (≤4 files)* — done 2026-12-18 (remove() on port + 3 adapters, FK-safe exact-scan rows delete per coordinator ruling; Lance verified with real extra; 1567 tests cov 92.02%, ruff/mypy clean, reviewer PASS round 1; note for 3.15: cover the unreachable VectorIndexError path in exact_scan forget)
+- [x] 3.15 — forget — done 2026-12-18 (RelationalStore.forget + thin Storer delegate; delete-row-before-removal, strands-first tx, vector entry via port remove, unknown-id no-op, None-adapter tolerated; 10 tests, 1577 tests cov 92.07%, ruff/mypy clean, reviewer PASS round 1; 2 low notes parked: vector-removed-before-store-tx window, exact-scan error test via conn proxy)
+- [x] 3.16 — tombstones — done 2026-12-18 (3 micro-turn commits: push tombstone engine 9e00ed1, pull application 96151f5, CLI forget 5a924ab; delete-to-everywhere verified with real stores A/B/fresh-C by the reviewer; FAIL round 1 -> FIX round 1 (mem-presence guard dropped, upsert plans tombstone removal, conditional staging root) -> PASS round 2; 1597 tests cov 92.07%, ruff/mypy clean)
+- [x] 3.17 — judge port and fake — done 2026-12-18 (DuplicateJudge port + verdict surface in ports.py, MD5-seeded FakeJudge, invariant-7 contract verbatim; 12 tests, 1610 tests cov 92.12%, ruff/mypy clean, reviewer PASS round 1; nothing wired into run_cycle)
+- [x] 3.18 — judge adapter for an OpenAI-compatible endpoint — done 2026-12-18 (OpenAIJudge via httpx, one request per memory, discard-on-failure no-retry, injection fixture, JudgeCounts surface, 2000-char cap; 19 tests, 1628 tests cov 92.23% (branch), ruff/mypy clean, reviewer PASS round 1; error-body-in-exception note parked (endpoint text, not stored content))
+- [x] 3.19 — candidates and verdicts — done 2026-12-18 (per-wing Scope candidates COSINE_FLOOR=0.80/MAX_CANDIDATES=5 const, judgments byte-deterministic + per-memory reuse, DuplicateJudgePass adapter, build_judge_pass hook no-settings-read, near strand off by default; 24 new tests, 1654 tests cov 92.29%, ruff/mypy clean, reviewer PASS round 1; cross-member judgment propagation parked; low notes: k-cap costs self-hit slot, engine warning logs raw exception)
+- [x] 3.20 — stage gate J — calibration and the recommended default — done 2026-12-19 (live calibration owner-approved: 48-pair fixture; results glm-5.3-flash P1.00/R0.96 PASS, gpt-oss:20b sfdd 0.67 FAIL, gemma4:31b P1.00/R0.92 PASS, local Loom P1.00/R1.00 EXCLUDED per owner steer; reference glm-5.3; PINNED gemma4-31b cheapest passing cloud at live generated prices, enabled=false; $0.088 total; zero failures 1671 tests cov 91.78%; reviewer PASS round 1, 3 minor notes parked)
+- [x] 3.21 — export guard (approved 2026-12-13, §7.5) — done 2026-12-19 (guard.py: 11 vendor-anchored credential patterns, placeholder-aware; hold-back at plan build reported by id only, held rows stay pending; --allow-holdbacks override through CLI/cycle; clean-store independence; 50 new tests, 1721 tests cov 91.83%, ruff/mypy clean, reviewer PASS round 1; low notes parked: dry-run does not surface held count, placeholder-lookalike false positives recoverable via override)
+
+**Phase 3 COMPLETE** — all 21 segments landed on `plan/palaces-git-sync` (PR #19). The phase reaches `main` when PR #19 is merged.
+
 - [x] L6 — docs deep pass (plan 2026-12-19 §5) — done 2026-12-20 (design/stack/rust-stack/README describe the landed state: Lance default both legs, single-copy vectors in Lance only, FTS5 + sqlite-vec as deriving rollback adapters, exact-scan retired, tantivy row removed per plan §8 Q5; LanceDB-move summary block added to design.md §3; numbers cited from the RESULTS.md L4 rows and the plan §3.2 measurement only) — *engine-default point superseded by L7 / plan §11 (2026-12-20): sqlite-vec + FTS5 are the permanent default engines, Lance is the opt-in, and neither ever retires*
 - [x] sqlite-engine permanence pass — doc-only, owner ruling 2026-12-20 (plan §11): sqlite-vec + FTS5 NEVER retire; retirement-intent and temporary-"rollback" framings removed from the lancedb-move plan (§1.2, §8 Q3 answered CLOSED, §10.3 status note), stack.md, README, adapter/migration docstrings and test docstrings — no code changes; engine-role truth unified: sqlite-vec/FTS5 = permanent default engines derived from the shared Lance table, Lance = opt-in
+
+### Cluster layout v2 revision — plan v3 addendum (2026-12-22), segments 0–10
+
+Owner rulings 2026-12-22 (plan v3, posted on PR #19): the feature is named cluster; the tree is hierarchical layout v2 with mixed-depth memories (`<topic>[/<category>[/<sub-category>]]/<memory_id>.md`, the file name is the id); tombstones are removed (deletion is final, absence from a pull is the delete order, git history is the record); the per-topic JSON file is removed (a topic is its id). Base `176e45f` (current `main` merged into the branch); all commits on `plan/palaces-git-sync`.
+
+- [x] CL0 — rename palace → cluster — done 2026-12-22 (`754b856`)
+- [x] CL1 — layout v2 `memory_path` (topic / optional category / optional sub-category / `<id>.md`, id rule, fallback segment) — done 2026-12-22 (`6c0286d`)
+- [x] CL2 — codec v2: `layout_version` 2, tombstone codec deleted, strand record codec added — done 2026-12-22 (`5260013`)
+- [x] CL3 — exchange memory records carry `category` + `subcategory` — done 2026-12-22 (`bc853c5`)
+- [x] CL4 — scan shape rule (2–4 segments, `<64 hex>.md`) + misplaced detection, v2 bootstrap — done 2026-12-22 (`f2affb8`)
+- [x] CL5a — tombstone machinery removed from push — done 2026-12-22 (`1a73f95`)
+- [x] CL5b — push writes cluster-layout paths, staging by exact path (`--pathspec-from-file`; foreign same-named folders never staged) — done 2026-12-22 (`c11e71e`; project-folder lookup in test_cli already replaced here)
+- [x] CL5c — push writes strand files; delete removes the strand files that name the memory — done 2026-12-22 (`066c279`)
+- [x] CL6 — transport diff with `--no-renames` (a move is `D` + `A`, a deletion always a bare `D`) — done 2026-12-22 (`f4248d6`)
+- [x] CL7+7b — pull deletion rule (`D` of `<64 hex>.md` → `store.forget`), strand import with endpoint checks, tombstone pass out — done 2026-12-22 (`0134076`)
+- [x] CL8 — engine passes the store's strands to the push plan (via `PushStore.list_strands` in `build_push_plan`); reports drop tombstone counts — done 2026-12-22 (`38ef896`)
+- [x] CL9+10 — docs + plan addendum: design.md §13 (layout v2, staging by path, deletion without tombstones, topics and strands), README cluster wording, stale comment rewording (sync/errors.py, ports.py `changed_paths`, judge/verdicts.py), plan §9 addendum with the rulings and the segment ledger, these tracker rows — done 2026-12-22 (this commit)
+
+Suite at head `38ef896`: 1929 passed / 19 environmental; `ruff check` + `ruff format --check` + `mypy src` clean. PR #19 stays open/unmerged; no cluster data to migrate while it is (a layout-1 checkout is refused by the layout-version check).

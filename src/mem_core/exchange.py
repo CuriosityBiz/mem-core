@@ -24,8 +24,16 @@ Memory line:
                     "observed_at": "..."},
      "event_from": "...", "event_to": "..."|null,
      "expired_at": "..."|null,  # deprecated: will be removed in a future format version
-     "topic": "topic_id_string", "importance": 1.0,
+     "topic": "topic_id_string", "category": "..."|omitted,
+     "subcategory": "..."|omitted, "importance": 1.0,
      "project": "project_name"}
+    ``category`` and ``subcategory`` are OPTIONAL creator-supplied fields
+    (plan v3 row 3): emitted only when set, omitted entirely when unset —
+    exports of category-free stores stay byte-identical.  Importers
+    default both to ``None``, so files without them import exactly as
+    before and older readers ignore the unknown keys (the same
+    non-breaking pattern as the strand ``weight`` field — mem-core-
+    export/1 stays at version /1).
     Legacy files may carry "embedding": [float, ...] on memory lines —
     it is IGNORED and never written anywhere (single-copy embeddings,
     plan §10 L5b: the store keeps no vectors).  New exports never emit
@@ -330,6 +338,13 @@ class MemoryData:
         event_to: Optional end of event (None = open-ended).
         expired_at: Optional expiration timestamp (None = not expired).
         topic: Topic id this memory belongs to.
+        category: Optional creator-supplied category (``None`` when
+            unset).  Optional format field (plan v3 row 3): emitted only
+            when set — ``build_memory_record`` omits unset ones so
+            category-free exports stay byte-identical; ``import_``
+            defaults it to ``None``.
+        subcategory: Optional creator-supplied sub-category (``None``
+            when unset) — same optional-field rules as ``category``.
         importance: Numeric importance score (default 1.0).
         project: Project scope for the memory.
         embedding: LEGACY optional embedding vector (older files).  Read
@@ -347,6 +362,8 @@ class MemoryData:
     importance: float
     project: str
     embedding: list[float] | None = None
+    category: str | None = None
+    subcategory: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,6 +412,138 @@ def _sort_key(record: dict[str, Any]) -> tuple[str, ...]:
     if record_type == "occurrence":
         return (record_type, record.get("memory_id", ""), record.get("project", ""))
     return (record_type, "")
+
+
+# ---------------------------------------------------------------------------
+# Record builders (shared by snapshot export and the cluster codec)
+# ---------------------------------------------------------------------------
+
+
+def build_topic_record(
+    topic_id: str,
+    name: str,
+    project: str,
+    category: str | None,
+    subcategory: str | None,
+) -> dict[str, Any]:
+    """Build one ``topic`` NDJSON record dict from a store topic row.
+
+    Args:
+        topic_id: Unique topic identifier.
+        name: Display name of the topic.
+        project: Project this topic belongs to.
+        category: Optional topic category.
+        subcategory: Optional topic sub-category.
+
+    Returns:
+        Record dict with ``"type": "topic"`` plus the TopicData fields.
+    """
+    topic_data = TopicData(
+        topic_id=topic_id,
+        name=name,
+        project=project,
+        category=category,
+        subcategory=subcategory,
+    )
+    d = dataclasses.asdict(topic_data)
+    d["type"] = "topic"
+    return d
+
+
+def build_memory_record(mem: Memory, *, with_vectors: bool = False) -> dict[str, Any]:
+    """Build one ``memory`` NDJSON record dict from a store Memory row.
+
+    ``embedding`` is present only when ``with_vectors``.  ``category``
+    and ``subcategory`` are emitted only when set (non-``None``): unset
+    values are omitted entirely, so a category-free memory produces the
+    legacy record shape and exports of category-free stores stay
+    byte-identical (plan v3 row 3).
+
+    Args:
+        mem: Store memory row to build the record from.
+        with_vectors: If True, include the embedding vector.
+
+    Returns:
+        Record dict with ``"type": "memory"`` plus the MemoryData fields.
+    """
+    provenance: dict[str, str | None] = {
+        "source_uri": mem.source_uri,
+        "span": mem.span,
+        "observed_at": mem.observed_at,
+    }
+    mem_data = MemoryData(
+        key=mem.memory_id,
+        content=mem.content,
+        provenance=provenance,
+        event_from=mem.event_from,
+        event_to=mem.event_to,
+        expired_at=mem.expired_at,
+        topic=mem.topic_id,
+        importance=mem.importance,
+        project=mem.project,
+        embedding=mem.embedding if with_vectors else None,
+        category=mem.category,
+        subcategory=mem.subcategory,
+    )
+    d = dataclasses.asdict(mem_data)
+    d["type"] = "memory"
+    if not with_vectors:
+        d.pop("embedding", None)
+    # Byte-compat (plan v3 row 3): unset category/subcategory are omitted,
+    # not emitted as null — a category-free memory exports the legacy bytes.
+    if d["category"] is None:
+        del d["category"]
+    if d["subcategory"] is None:
+        del d["subcategory"]
+    return d
+
+
+def build_strand_record(
+    source_id: str, target_id: str, link_type: str, weight: float
+) -> dict[str, Any]:
+    """Build one ``strand`` NDJSON record dict from a store strand row.
+
+    Uses ``StrandData.to_dict()`` semantics (``from``/``to`` keys, ``weight``
+    always emitted).
+
+    Args:
+        source_id: Source memory_id.
+        target_id: Target memory_id.
+        link_type: Link type (``"near"``, ``"caused"``, ``"supersedes"``).
+        weight: Link weight.
+
+    Returns:
+        Record dict with ``"type": "strand"``.
+    """
+    strand = StrandData(
+        from_=source_id, to=target_id, strand_type=link_type, weight=weight
+    )
+    return strand.to_dict()
+
+
+def build_occurrence_record(
+    memory_id: str, project: str, source_uri: str | None, observed_at: str | None
+) -> dict[str, Any]:
+    """Build one ``occurrence`` NDJSON record dict from a store row.
+
+    Args:
+        memory_id: Content-derived sha256 hex digest.
+        project: Project scope of this observation.
+        source_uri: Source of this observation (nullable).
+        observed_at: When first observed (nullable, ISO-8601).
+
+    Returns:
+        Record dict (``"type": "occurrence"`` + OccurrenceData fields).
+    """
+    occ_data = OccurrenceData(
+        memory_id=memory_id,
+        project=project,
+        source_uri=source_uri,
+        observed_at=observed_at,
+    )
+    d = dataclasses.asdict(occ_data)
+    d["type"] = "occurrence"
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -529,63 +678,23 @@ def export(
 
     # Topics — include project field (design.md §12 extension).
     for topic_id, name, project, category, subcategory in topics:
-        topic_data = TopicData(
-            topic_id=topic_id,
-            name=name,
-            project=project,
-            category=category,
-            subcategory=subcategory,
+        records.append(
+            build_topic_record(topic_id, name, project, category, subcategory)
         )
-        d = dataclasses.asdict(topic_data)
-        d["type"] = "topic"
-        records.append(d)
 
     # Memories.
     for mem in memories:
-        provenance: dict[str, str | None] = {
-            "source_uri": mem.source_uri,
-            "span": mem.span,
-            "observed_at": mem.observed_at,
-        }
-        mem_data = MemoryData(
-            key=mem.memory_id,
-            content=mem.content,
-            provenance=provenance,
-            event_from=mem.event_from,
-            event_to=mem.event_to,
-            expired_at=mem.expired_at,
-            topic=mem.topic_id,
-            importance=mem.importance,
-            project=mem.project,
-            embedding=None,  # single-copy embeddings: vectors live in Lance
-        )
-        d = dataclasses.asdict(mem_data)
-        d["type"] = "memory"
-        # with_vectors=True refuses above (typed refusal), so vectors are
-        # never carried here; the pop keeps the exported shape explicit
-        # even though single-copy export always sets embedding=None.
-        d.pop("embedding", None)
-        records.append(d)
+        records.append(build_memory_record(mem, with_vectors=with_vectors))
 
     # Strands — weight now round-trips (format-optional field).
     for source_id, target_id, link_type, weight in strands:
-        strand = StrandData(
-            from_=source_id, to=target_id, strand_type=link_type, weight=weight
-        )
-        d = strand.to_dict()
-        records.append(d)
+        records.append(build_strand_record(source_id, target_id, link_type, weight))
 
     # Occurrences — (memory_id, project, source_uri, observed_at).
     for memory_id, project, source_uri, observed_at in occurrences:
-        occ_data = OccurrenceData(
-            memory_id=memory_id,
-            project=project,
-            source_uri=source_uri,
-            observed_at=observed_at,
+        records.append(
+            build_occurrence_record(memory_id, project, source_uri, observed_at)
         )
-        d = dataclasses.asdict(occ_data)
-        d["type"] = "occurrence"
-        records.append(d)
 
     # Sort records by (type, sort_key).
     records.sort(key=_sort_key)
@@ -622,6 +731,11 @@ def import_(
     content-derived-id invariant or plant duplicate-looking identities.
     Validation runs before any store mutation, so a rejected file
     leaves the store untouched.
+
+    Memory category/sub-category: optional record fields (plan v3 row 3)
+    pass through verbatim into the appended :class:`~mem_core.types.Memory`;
+    records without them import with ``None`` (exactly the pre-field
+    behaviour).
 
     Vector leg: exchange never wires a VectorIndex, and under
     single-copy embeddings (plan §10, L5b) the store carries no vectors
@@ -790,6 +904,10 @@ def import_(
             provenance.get("source_uri") if isinstance(provenance, dict) else None
         )
         span = provenance.get("span") if isinstance(provenance, dict) else None
+        # Optional creator-supplied fields (plan v3 row 3): absent in
+        # pre-field files → None, exactly the pre-field behaviour.
+        category = rec.get("category")
+        subcategory = rec.get("subcategory")
 
         # Single-copy embeddings (plan §10, L5b): the store carries no
         # vectors — any ``embedding`` field in the file is metadata only
@@ -811,6 +929,8 @@ def import_(
             source_uri=source_uri,
             span=span,
             observed_at=observed_at,
+            category=category,
+            subcategory=subcategory,
         )
 
         asyncio_run(store.append(memory))

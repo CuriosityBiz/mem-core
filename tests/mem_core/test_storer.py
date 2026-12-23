@@ -1043,3 +1043,216 @@ class TestChunkCapClamp:
             "effective cap must clamp to the active preset's window_tokens "
             "(10), splitting the oversized exchange"
         )
+
+
+# ---------------------------------------------------------------------------
+# Test: creator-supplied category and sub-category (3.1.2)
+# ---------------------------------------------------------------------------
+
+
+class TestCreatorCategory:
+    """Category and sub-category pass through from the creator, verbatim.
+
+    The storer copies both off the first record of each chunk into the
+    memory it builds; the existing nullable ``category``/``sub_category``
+    columns carry them and ``find_memory`` returns them. Nothing infers a
+    category and nothing reads one from config. The write path still makes
+    zero LLM calls — asserted by the ``TestNoLLM`` source-grep gate above.
+    """
+
+    @staticmethod
+    def _provenance(span: str) -> Provenance:
+        """Standard test provenance for *span* (topic maps to claude-session)."""
+        return Provenance(
+            source_uri="file:///home/user/claude.txt",
+            span=span,
+            observed_at="2025-01-01T00:00:00+00:00",
+        )
+
+    def test_category_roundtrip_first_record_of_chunk_wins(
+        self,
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Category/sub-category reach the row and come back from find_memory.
+
+        Both records of the exchange chunk carry values; the first record
+        of the chunk is the one copied into the memory.
+        """
+        records_ = [
+            VerbatimRecord(
+                id="cat:0",
+                content="User message about pasta",
+                provenance=self._provenance("0-0"),
+                role="user",
+                category="recipes",
+                subcategory="pasta",
+            ),
+            VerbatimRecord(
+                id="cat:1",
+                content="Assistant reply about recipes",
+                provenance=self._provenance("0-1"),
+                role="assistant",
+                category="other",
+                subcategory=None,
+            ),
+        ]
+        storer = Storer(
+            records_, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 1
+
+        found = asyncio.run(store.find_memory(ids[0]))
+        assert found is not None
+        assert found.category == "recipes"
+        assert found.subcategory == "pasta"
+
+    def test_record_with_neither_stores_empty_values(
+        self,
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """A record carrying neither stores empty values (None, no conversion).
+
+        The ``category``/``sub_category`` columns are nullable with no
+        default; ``None`` passes through and ``find_memory`` returns None.
+        """
+        records_ = [
+            VerbatimRecord(
+                id="cat:none",
+                content="User message with no category",
+                provenance=self._provenance("0-0"),
+                role="user",
+            ),
+        ]
+        storer = Storer(
+            records_, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 1
+
+        found = asyncio.run(store.find_memory(ids[0]))
+        assert found is not None
+        assert found.category is None
+        assert found.subcategory is None
+
+    def test_replay_of_same_text_with_category_stays_noop(
+        self,
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """Replaying identical text is a no-op; the id hashes text alone.
+
+        The second pass carries a different category on the same content —
+        same memory id (content-only hash), embed not re-run, and the
+        first-write category is preserved.
+        """
+        first = [
+            VerbatimRecord(
+                id="cat:r0",
+                content="User message that gets replayed",
+                provenance=self._provenance("0-0"),
+                role="user",
+                category="recipes",
+                subcategory="pasta",
+            ),
+        ]
+        replay = [
+            VerbatimRecord(
+                id="cat:r1",
+                content="User message that gets replayed",
+                provenance=self._provenance("0-0"),
+                role="user",
+                category="other",
+                subcategory="salad",
+            ),
+        ]
+
+        ids_first = asyncio.run(
+            Storer(
+                first, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+            ).ingest()
+        )
+        ids_second = asyncio.run(
+            Storer(
+                replay, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+            ).ingest()
+        )
+
+        # Id is the hash of the text alone — category never enters it.
+        assert ids_first == ids_second
+        # No re-embedding and no second row; first-write values preserved.
+        assert fake_embedder._embed_calls == 1
+        found = asyncio.run(store.find_memory(ids_first[0]))
+        assert found is not None
+        assert found.category == "recipes"
+        assert found.subcategory == "pasta"
+
+
+# ---------------------------------------------------------------------------
+# Test: Forget (segment 3.15)
+# ---------------------------------------------------------------------------
+
+
+class TestStorerForget:
+    """Storer.forget delegates to the store; the store owns the vector step."""
+
+    def test_forget_removes_ingested_memory(
+        self,
+        records: list[VerbatimRecord],
+        store: RelationalStore,
+        vec_index: SqliteVecIndex,
+        fake_embedder: FakeEmbedder,
+    ) -> None:
+        """After forget, the id is gone from the store and the vector leg;
+        other ingested memories are untouched."""
+        storer = Storer(
+            records, store, fake_embedder, project=_PROJECT, vector_index=vec_index
+        )
+        # Production wiring (build_store) attaches the vector adapter to
+        # the store — forget's vector step runs there, not on the Storer.
+        store._vector_index = vec_index
+        ids = asyncio.run(storer.ingest())
+        assert len(ids) == 2
+        target, keeper = ids
+
+        mem = asyncio.run(store.find_memory(target))
+        assert mem is not None
+        # Single-copy embeddings (plan 2026-12-19 §10): the store read
+        # carries no vector — re-derive the query the way the write
+        # path did, from the verbatim content.
+        query = asyncio.run(fake_embedder.embed([mem.content]))[0]
+        hits = asyncio.run(vec_index.search(query, k=10))
+        assert any(h.memory_id == target for h in hits)
+
+        asyncio.run(storer.forget(target))
+
+        assert asyncio.run(store.find_memory(target)) is None
+        hits = asyncio.run(vec_index.search(query, k=10))
+        assert all(h.memory_id != target for h in hits)
+        assert asyncio.run(store.find_memory(keeper)) is not None
+
+    def test_forget_unknown_id_is_noop(
+        self, store: RelationalStore, fake_embedder: FakeEmbedder
+    ) -> None:
+        """Unknown ids delegate the store's silent no-op — no error."""
+        storer = Storer([], store, fake_embedder, project=_PROJECT)
+        asyncio.run(storer.forget("never-ingested"))  # must not raise
+        assert store.counts()["memories"] == 0
+
+    def test_forget_store_without_forget_skips(
+        self, fake_embedder: FakeEmbedder
+    ) -> None:
+        """Alternate MemoryStore adapters without ``forget`` skip the call."""
+
+        class _BareStore:
+            """Minimal alternate store — no ``forget`` method."""
+
+        storer = Storer([], _BareStore(), fake_embedder, project=_PROJECT)  # type: ignore[arg-type]
+        asyncio.run(storer.forget("anything"))  # must not raise
