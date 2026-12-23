@@ -110,7 +110,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from mem_core.config import ClusterConfig
-from mem_core.exchange import StrandData, build_memory_record
+from mem_core.exchange import build_memory_record
 from mem_core.ports import ClusterTransport, Outbox
 from mem_core.sync import codec, guard, layout
 from mem_core.sync.cluster import (
@@ -338,11 +338,13 @@ def _strand_id(source_id: str, target_id: str, link_type: str) -> str:
     ``sha256(f"{source}:{target}:{link_type}")`` — exactly what
     :attr:`mem_core.exchange.StrandData.strand_id` derives and what
     every store write path already uses, so the file the plan names is
-    the file the row names.  The store's ``list_strands`` carries no
-    id (the exchange record never stored one), so the push re-derives
-    it from the three identity fields.
+    the file the row names.  The rule is spelled once in
+    :func:`~mem_core.sync.codec.strand_id_for`, which the pull applies
+    again when it reads the file back.  The store's ``list_strands``
+    carries no id (the exchange record never stored one), so the push
+    re-derives it from the three identity fields.
     """
-    return StrandData(from_=source_id, to=target_id, strand_type=link_type).strand_id
+    return codec.strand_id_for(source_id, target_id, link_type)
 
 
 def _change_for(

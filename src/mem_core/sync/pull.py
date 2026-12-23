@@ -30,10 +30,14 @@ The cycle (:func:`run_pull`), shaped after :func:`mem_core.sync.push.run_push`:
 * **Strands** (segment 7b) — changed paths under ``strands/`` shaped
   ``strands/<64 hex>.json`` are read AFTER the memories import: the
   record decodes through
-  :func:`mem_core.sync.codec.decode_strand_record`, both endpoint
-  memories must exist in the store (a missing endpoint skips and
-  counts the strand, logged by path), and the row lands through
-  ``store.add_strand`` — idempotent, so a re-pull is a no-op.
+  :func:`mem_core.sync.codec.decode_strand_record`, its ``strand_id``
+  must be the id :func:`~mem_core.sync.codec.strand_id_for` derives
+  from its two endpoints and link type — the same rule the push names
+  the file by — and must equal the file name's id; a mismatch is a
+  malformed record.  Both endpoint memories must exist in the store
+  (a missing endpoint skips and counts the strand, logged by path), and
+  the row lands through ``store.add_strand`` — idempotent, so a
+  re-pull is a no-op.
 * **Read + decode** — each changed path is read from the checkout and
   recognised by header (:func:`mem_core.sync.codec.is_memory_file`),
   never by name: a README or notes file is left alone and never
@@ -241,7 +245,9 @@ class PullReport:
         strands_imported: Strand records imported through
             ``store.add_strand`` (segment 7b) — after the memories, both
             endpoints verified in the store.
-        strands_skipped: Strand files skipped — malformed, or an
+        strands_skipped: Strand files skipped — malformed (including a
+            ``strand_id`` that is not the one its endpoints and link
+            type derive, or that differs from the file name), or an
             endpoint memory missing; counted and logged (path only,
             never content), like ``skipped_invalid``.
         head: The checkout's HEAD after the fetch (``git rev-parse
@@ -371,6 +377,16 @@ def _is_strand_file(path: str) -> bool:
     return _STRAND_FILE_NAME.fullmatch(segments[1]) is not None
 
 
+def _strand_file_id(path: str) -> str:
+    """The strand id a strand-record path names.
+
+    ``strands/<strand_id>.json`` — the file name is the strand id, the
+    rule the push writes by; only a strand path (see
+    :func:`_is_strand_file`) reaches here.
+    """
+    return path.split("/", 1)[1].removesuffix(".json")
+
+
 async def run_pull(
     store: PullStore,
     outbox: Outbox,
@@ -401,8 +417,9 @@ async def run_pull(
     :func:`asyncio.to_thread` — it is sync), embed every valid text in
     ONE provider call, write the vectors inside ``store.tx()`` and
     index them after the commit, acknowledge every fed id, import the
-    strand files after the memories (a strand whose endpoint memory
-    is missing is skipped and counted), and record
+    strand files after the memories (a malformed record — including an
+    id that is not the one its endpoints derive — or a strand whose
+    endpoint memory is missing is skipped and counted), and record
     the checkout's HEAD as synced.  See the module docstring for the
     full cycle and its decisions.
 
@@ -602,8 +619,13 @@ async def run_pull(
     # endpoints arrived in this same batch finds them in the store.
     # A strand whose endpoint memory is missing is skipped, counted
     # and logged (path only); a malformed file is handled the same
-    # way as a malformed memory file.  ``add_strand`` is idempotent
-    # (INSERT OR IGNORE), so a re-pull is a no-op.
+    # way as a malformed memory file.  The record's ``strand_id`` must
+    # be the id its endpoints and link type derive — the rule the push
+    # names the file by (``codec.strand_id_for``, one definition for
+    # both sides) — and must equal its file name's id: a record whose
+    # id disagrees with either is malformed and is skipped, so the
+    # row that lands is the row the file names.  ``add_strand`` is
+    # idempotent (INSERT OR IGNORE), so a re-pull is a no-op.
     strands_imported = 0
     strands_skipped = 0
     for path in strand_paths:
@@ -617,6 +639,17 @@ async def run_pull(
             strand = codec.decode_strand_record(data)
         except ClusterError as exc:
             _LOG.warning("pull: skipping malformed strand file %s: %s", path, exc)
+            strands_skipped += 1
+            continue
+        derived = codec.strand_id_for(
+            strand["source_id"], strand["target_id"], strand["link_type"]
+        )
+        if strand["strand_id"] != derived or _strand_file_id(path) != derived:
+            _LOG.warning(
+                "pull: skipping strand file %s — its id does not match its "
+                "endpoints and link type",
+                path,
+            )
             strands_skipped += 1
             continue
         source = await store.find_memory(strand["source_id"])

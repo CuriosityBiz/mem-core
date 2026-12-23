@@ -939,8 +939,10 @@ def test_strand_with_a_missing_endpoint_is_skipped_and_counted(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A strand whose endpoint memory is missing is skipped, counted
-    and logged by path — and the same file imports on a later pull once
-    the endpoint arrives (the skip heals, like a skipped memory file)."""
+    and logged by path — and imports on a later pull that reports the
+    file again (the fake transport replays it here; real git reports
+    an unchanged strand file once, so on a real cluster the skip stands
+    until the file changes or the sync state is reset)."""
     checkout = _git_checkout(tmp_path)
     content_a = "present endpoint"
     ghost_content = "ghost endpoint"
@@ -1034,6 +1036,62 @@ def test_strand_file_under_a_foreign_name_is_left_alone(tmp_path: Path) -> None:
     assert report.strands_imported == 0
     assert report.strands_skipped == 0
     assert report.unreadable == 0
+
+
+def test_strand_file_whose_id_disagrees_with_its_endpoints_is_skipped(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One id rule on both sides: a strand record whose ``strand_id``
+    is not the one its endpoints and link type derive
+    (``codec.strand_id_for`` — the rule the push names the file by),
+    or whose id differs from its file name, is malformed — skipped and
+    counted, never landed under an id the push would never write."""
+    checkout = _git_checkout(tmp_path)
+    content_a = "id rule endpoint alpha"
+    content_b = "id rule endpoint beta"
+    a = _hash(content_a)
+    b = _hash(content_b)
+    rel_a = f"t1/{a}.md"
+    rel_b = f"t1/{b}.md"
+    _write_memory(checkout, rel_a, content_a)
+    _write_memory(checkout, rel_b, content_b)
+    true_id = _sid(a, b, "near")
+    forged_id = _sid(a, b, "caused")  # valid hex, wrong derivation
+    # A record whose payload id disagrees with its endpoints (the file
+    # itself is named by the derived id) ...
+    misnamed_payload = f"strands/{true_id}.json"
+    (checkout / "strands").mkdir(exist_ok=True)
+    (checkout / misnamed_payload).write_bytes(
+        codec.encode_strand_record(forged_id, a, b, "near", 1.0)
+    )
+    # ... and a valid record parked under another strand's file name.
+    misnamed_file = f"strands/{forged_id}.json"
+    (checkout / misnamed_file).write_bytes(
+        codec.encode_strand_record(true_id, a, b, "near", 1.0)
+    )
+    store = RelationalStore(":memory:")
+
+    with caplog.at_level("WARNING"):
+        report = _run(
+            store,
+            SQLiteOutbox(tmp_path / "o.db"),
+            _FakeTransport(
+                [
+                    ("A", rel_a),
+                    ("A", rel_b),
+                    ("A", misnamed_payload),
+                    ("A", misnamed_file),
+                ]
+            ),
+            checkout,
+        )
+
+    assert report.imported == 2
+    assert report.strands_imported == 0
+    assert report.strands_skipped == 2
+    assert misnamed_payload in caplog.text
+    assert misnamed_file in caplog.text
+    assert asyncio.run(store.list_strands()) == []
 
 
 # ---------------------------------------------------------------------------

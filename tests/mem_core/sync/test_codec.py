@@ -20,7 +20,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from mem_core.exchange import OccurrenceData
+from mem_core.exchange import OccurrenceData, StrandData
 from mem_core.sync import codec
 from mem_core.sync.codec import (
     FORMAT_MARKER,
@@ -39,6 +39,7 @@ from mem_core.sync.codec import (
     is_memory_file,
     memory_record_from_decoded,
     occurrence_shard_name,
+    strand_id_for,
 )
 from mem_core.sync.errors import (
     ClusterBOMError,
@@ -807,6 +808,21 @@ class TestStrandRecords:
     def test_byte_determinism(self) -> None:
         args = ("ab12cd34", "3f9a1c2b", "ab12cd34", "near", 0.75)
         assert encode_strand_record(*args) == encode_strand_record(*args)
+
+    def test_strand_id_for_is_the_exchange_derivation(self) -> None:
+        """``strand_id_for`` is the one rule both sides apply — the
+        exchange ``StrandData`` derivation, spelled out here — so the
+        file the push names and the id the pull checks can never drift."""
+        source, target = "3f9a" * 16, "ab12" * 16
+        expected = hashlib.sha256(f"{source}:{target}:near".encode()).hexdigest()
+        assert strand_id_for(source, target, "near") == expected
+        assert (
+            strand_id_for(source, target, "near")
+            == StrandData(from_=source, to=target, strand_type="near").strand_id
+        )
+        # Endpoint order and link type are both part of the id.
+        assert strand_id_for(target, source, "near") != expected
+        assert strand_id_for(source, target, "caused") != expected
 
     @given(
         strand_id=_text.filter(bool),

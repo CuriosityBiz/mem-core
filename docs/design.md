@@ -958,8 +958,12 @@ git history is the record of what was deleted and when.
   git history is the only undo. A member that loses its sync state (or
   re-clones while keeping its store) reads a first pull as all-added and
   learns nothing about deletions, so local copies of memories deleted
-  before the reset survive on that machine — they sit in `local_project`,
-  outside the push set, so they can never leave it. A transcript that
+  before the reset survive on that machine: a pulled copy sits in
+  `local_project`, outside the push set, so it never leaves the machine,
+  while a copy the member authored under a push-set project is exported
+  again by the backfill at its next push, and the deleted memory then
+  returns to the cluster for every member. Git history is the undo in
+  both cases. A transcript that
   still holds the text resurrects the memory on re-ingest — true under
   tombstones too.
 
@@ -1026,9 +1030,12 @@ outbox row (the push pass does).
   and link type, encoded through the judgment record's codec pattern —
   plus a backfill; a `delete` row also removes the strand files that name
   the deleted memory (§13.7). Pull reads changed `strands/` paths after
-  the memories import: a strand whose endpoint memory is missing is
-  skipped and counted (logged by path), a malformed record is skipped,
-  and the row lands through `store.add_strand` — idempotent, so a re-pull
+  the memories import: a record whose `strand_id` is not the one its
+  endpoints and link type derive (`codec.strand_id_for`, the same rule
+  the push names the file by) or that differs from its file name is
+  skipped as malformed, a strand whose endpoint memory is missing is
+  skipped and counted (logged by path), and the row lands through
+  `store.add_strand` — idempotent, so a re-pull
   is a no-op.
 - **Fixed roots are recognised by shape** (§13.1): a topic may be called
   `strands`; its memory files and the strand records share the folder

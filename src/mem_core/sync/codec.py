@@ -80,7 +80,7 @@ from typing import Any
 
 import yaml
 
-from mem_core.exchange import OccurrenceData
+from mem_core.exchange import OccurrenceData, StrandData
 from mem_core.sync.errors import (
     ClusterBOMError,
     ClusterDecodeError,
@@ -790,6 +790,18 @@ def decode_judgment(data: bytes) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Strand records (strands/<strand_id>.json)
 # ---------------------------------------------------------------------------
+
+
+def strand_id_for(source_id: str, target_id: str, link_type: str) -> str:
+    """The strand id rule: ``sha256(f"{source}:{target}:{link_type}")``.
+
+    The exchange :class:`~mem_core.exchange.StrandData` derivation — the
+    one every store write path uses — exposed here so the push (which
+    names the file ``strands/<strand_id>.json``) and the pull (which reads
+    the record back and checks it against its file name) apply one rule
+    and can never drift.  Pure function: same inputs, same id.
+    """
+    return StrandData(from_=source_id, to=target_id, strand_type=link_type).strand_id
 
 
 def encode_strand_record(

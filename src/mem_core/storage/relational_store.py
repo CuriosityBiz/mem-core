@@ -1036,9 +1036,12 @@ class RelationalStore:
         raises) propagates its exception **before** any store mutation;
         the store is left unchanged.  The outbox lives in a separate
         database file and cannot join the store transaction, so a
-        failed forget may leave a stray ``"delete"`` row — allowed by
-        plan §3.1 and dropped as a stray by push (tombstone application
-        is segment 3.16).
+        failed forget may leave a ``"delete"`` row beside a memory
+        the store still holds.  The push treats that row as the delete
+        intent (it removes the cluster file when the cluster index
+        holds one), but the backfill of a later push exports the
+        still-stored memory again — so re-issue the forget to complete
+        it (plan §3.1).
 
         Args:
             memory_id: The memory to delete.  Unknown ids are ignored.

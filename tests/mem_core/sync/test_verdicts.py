@@ -376,8 +376,8 @@ def test_empty_candidates_make_zero_judge_calls(tmp_path: Path) -> None:
 
 
 def test_delete_rows_are_never_judged(tmp_path: Path) -> None:
-    """A pending ``delete`` travels as a tombstone, never through the
-    judge."""
+    """A pending ``delete`` is never judged — it removes the memory's
+    cluster file at push, never through the judge."""
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     m1 = _memory("one")
