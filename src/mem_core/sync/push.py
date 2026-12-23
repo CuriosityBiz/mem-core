@@ -712,17 +712,15 @@ async def build_push_plan(
     *,
     source_paths: bool,
     allow_holdbacks: bool = False,
-    checkout: Path | None = None,
 ) -> PushPlan:
     """Fetch the plan inputs and build the push plan (plan §3.4:3).
 
     Reads the pending rows for the push set from the outbox, every
-    memory and every strand from the store, and the cluster index from
-    the checkout (the
-    sync-class :class:`~mem_core.sync.cluster.ClusterFiles` call runs via
-    :func:`asyncio.to_thread`, cluster.py:320), then delegates to
-    :func:`build_plan`.  Read-only:
-    nothing is applied, committed, pushed or acknowledged
+    memory and every strand from the store, and the cluster index
+    through the checkout's file layer (the sync-class
+    :class:`~mem_core.sync.cluster.ClusterFiles` scan runs via
+    :func:`asyncio.to_thread`), then delegates to :func:`build_plan`.
+    Read-only: nothing is applied, committed, pushed or acknowledged
     here — that is the cycle's job.
 
     Args:
@@ -732,10 +730,6 @@ async def build_push_plan(
         cluster: The cluster configuration (projects and scopes).
         source_paths: Share provenance URIs verbatim or minimised.
         allow_holdbacks: Override — skip the export guard (3.21).
-        checkout: The cluster checkout directory — accepted to keep
-            the cycle's call shape and currently unread: the plan is
-            built from the store, the outbox and the scanned index
-            alone.
 
     Returns:
         The :class:`PushPlan` for one push run.
@@ -1076,7 +1070,6 @@ async def run_push(
         cluster,
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
-        checkout=checkout,
     )
     if plan.held_ids:
         # Ids only — never content (design.md §13.6, AGENT.md).
@@ -1139,7 +1132,6 @@ async def run_push(
             cluster,
             source_paths=source_paths,
             allow_holdbacks=allow_holdbacks,
-            checkout=checkout,
         )
         applied = await asyncio.to_thread(files.apply_plan, plan.changes)
         paths = _staging_paths(plan, checkout)

@@ -25,6 +25,14 @@ Cycle decisions, recorded for the review:
   concern inside ``run_push``.
 * **State** — ``run_pull`` and ``run_push`` each write the checkout's
   sync state themselves; the engine adds no third state write.
+* **Strands** — the push plan reads the store's strands
+  (:meth:`~mem_core.sync.push.PushStore.list_strands`) and writes one
+  strand file per covered strand (segment 5b); pull reads changed
+  ``strands/`` files back after the memories and counts them in its
+  report (``strands_imported`` / ``strands_skipped``, segment 7b).
+  The reports count no tombstones — deletion is final (plan v3 §2):
+  a memory file that leaves the cluster is a delete order the pull
+  applies through ``store.forget``.
 * **Judge seam** — the judge is injected; ``judge=None`` (the default)
   is Stage J off: the seam is a no-op and the report says so.  Segment
   3.19 plugs the duplicate judge in here — :func:`build_judge_pass`
@@ -99,9 +107,10 @@ class CycleStore(PullStore, PushStore, Protocol):
     """Structural union of the pull and push store protocols.
 
     The cycle writes through the pull side (import, embed, ``tx``) and
-    reads through the push side (``list_memories``); one store satisfies
-    both.  :class:`~mem_core.storage.relational_store.RelationalStore`
-    does so structurally — nothing here imports the concrete store.
+    reads through the push side (``list_memories``, ``list_strands``);
+    one store satisfies both —
+    :class:`~mem_core.storage.relational_store.RelationalStore` does
+    so structurally, and nothing here imports the concrete store.
     """
 
 
@@ -271,7 +280,7 @@ async def run_cycle(
 
     Args:
         store: The local memory store (import target, embed writer and
-            the push plan's memory source).
+            the push plan's memory and strand source).
         outbox: The sync outbox — pull acknowledges imported rows,
             push acknowledges pushed rows.
         transport: The cluster git transport for this cluster's remote.
@@ -324,8 +333,8 @@ async def run_cycle(
         # §3.6: print the plan and stop.  The remote refresh is a
         # read-side update of the checkout so the plan reflects it;
         # build_push_plan is read-only (no apply, no ack, no state) —
-        # the tombstone-superseded drops it reports are counted, never
-        # executed (forgetting is the push cycle's job).
+        # the delete rows it plans (file removals) are counted here,
+        # never executed (removal is the push cycle's job).
         await transport.fetch_fast_forward()
         plan = await build_push_plan(
             store,
@@ -334,7 +343,6 @@ async def run_cycle(
             cluster,
             source_paths=source_paths,
             allow_holdbacks=allow_holdbacks,
-            checkout=checkout,
         )
         _LOG.debug(
             "cycle dry-run: %d changes, %d ack rows, %d stray rows planned",

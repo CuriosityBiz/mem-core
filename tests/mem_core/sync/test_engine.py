@@ -15,6 +15,9 @@ Segment 3.10 verify clauses carried here:
   same memory in both — the shared-remote fake moves real cluster files
   between two checkouts (the engine's own git plumbing still needs a
   real local repo in each checkout, as in production);
+* the cycle's push plan reads the store's strands (a spy store records
+  the bulk read, and one strand file lands in the checkout), and no
+  report counts tombstones (segment 8, plan v3 §2);
 * no call to the embedding provider happens on a pull with nothing
   new — the empty-cycle test asserts ``_embed_calls == 0``.
 
@@ -27,6 +30,7 @@ step commits through real git.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import shutil
 import subprocess
@@ -44,6 +48,8 @@ from mem_core.sync.engine import CycleReport, run_cycle
 from mem_core.sync.errors import ClusterError
 from mem_core.sync.git_cluster import GitClusterTransport, GitCommandError
 from mem_core.sync.loop import parse_interval, run_loop
+from mem_core.sync.pull import PullReport
+from mem_core.sync.push import PushReport
 from mem_core.sync.state import state_path
 from mem_core.types import Memory
 
@@ -88,6 +94,20 @@ def _store_with(memories: list[Memory]) -> RelationalStore:
     for mem in memories:
         asyncio.run(store.append(mem))
     return store
+
+
+class _StrandSpyStore(RelationalStore):
+    """A :class:`RelationalStore` recording ``list_strands`` calls —
+    the segment 8 spy store proving the cycle's push plan reads the
+    store's strands (``build_push_plan`` fetches them itself)."""
+
+    def __init__(self) -> None:
+        super().__init__(":memory:")
+        self.strand_reads = 0
+
+    async def list_strands(self) -> list[tuple[str, str, str, float]]:
+        self.strand_reads += 1
+        return await super().list_strands()
 
 
 class _RecordingIndex:
@@ -451,6 +471,63 @@ def test_cycle_override_pushes_a_guard_held_memory(tmp_path: Path) -> None:
     assert report.push.held_ids == ()
     assert report.push.written == 1
     assert asyncio.run(outbox.pending_count()) == 0
+
+
+@_NEEDS_GIT
+def test_cycle_push_plan_reads_strands_from_the_store(tmp_path: Path) -> None:
+    """Segment 8: the cycle's push plan reads the store's strands —
+    the spy store records the bulk read, and one strand file lands in
+    the checkout for a strand whose two endpoints the plan covers
+    (the row's memory plus the backfill)."""
+    checkout = _git_checkout(tmp_path, "checkout")
+    m1 = _memory("strand cycle one", "p1", topic_id="t-p1")
+    m2 = _memory("strand cycle two", "p1", topic_id="t-p1")
+    store = _StrandSpyStore()
+    asyncio.run(store.upsert_topic("t-p1", "p1", "t-p1"))
+    asyncio.run(store.append(m1))
+    asyncio.run(store.append(m2))
+    # The strand file id — the exchange derivation (sha256 of source,
+    # target and link type), spelled out so the test checks the
+    # derivation, not just echo it.
+    strand_id = hashlib.sha256(
+        f"{m1.memory_id}:{m2.memory_id}:near".encode()
+    ).hexdigest()
+    asyncio.run(
+        store.add_strand(
+            strand_id=strand_id,
+            source_id=m1.memory_id,
+            target_id=m2.memory_id,
+            link_type="near",
+            weight=0.75,
+        )
+    )
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    asyncio.run(outbox.record(m1.memory_id, "p1", "upsert"))
+    transport = _FakeTransport([], push_results=[True])
+
+    report = _cycle(store, outbox, transport, checkout, _cluster(["p1"]))
+
+    # The push plan read the store's strands through the cycle.
+    assert store.strand_reads >= 1
+    # Both endpoints are covered (the row's memory plus the
+    # backfill), so the strand file is written next to them.
+    assert (checkout / "strands" / f"{strand_id}.json").is_file()
+    assert report.push is not None
+    assert report.push.pushed is True
+    assert report.push.written == 3  # two memory files + one strand file
+    assert asyncio.run(outbox.pending_count()) == 0
+
+
+def test_no_report_counts_tombstones() -> None:
+    """Plan v3 §2: deletion is final and the reports count no
+    tombstones (segment 8 dropped the counts entirely) — the guard:
+    no field of the cycle, pull or push report names one."""
+    for report_class in (CycleReport, PullReport, PushReport):
+        names = [field.name for field in dataclasses.fields(report_class)]
+        assert names, f"{report_class.__name__} has no fields"
+        assert not any("tombstone" in name for name in names), (
+            f"{report_class.__name__} counts tombstones again"
+        )
 
 
 # ---------------------------------------------------------------------------

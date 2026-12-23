@@ -7,6 +7,7 @@ and the version command.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import os
@@ -24,6 +25,7 @@ from mem_cli import cli as cli_module
 from mem_cli.cli import _build_provider
 from mem_core.config import ClusterConfig, JudgePreset
 from mem_core.storage.relational_store import RelationalStore
+from mem_core.sync import layout
 from mem_core.sync.engine import CycleReport
 from mem_core.sync.judge.verdicts import DuplicateJudgePass
 from mem_core.sync.pull import PullReport
@@ -1229,18 +1231,38 @@ def test_sync_push_e2e(
     assert "committed=True" in result.stdout
     assert "pushed=True" in result.stdout
 
-    # The remote advanced and the topic folder holds the memories.
+    # The remote advanced and the memories sit under their TOPIC
+    # folders — layout v2 browses by topic, never by project
+    # (plan v3 §2).
     assert _git("-C", str(remote), "rev-parse", "main").strip() != seed_sha
     memory_files = [
         path.relative_to(checkout).as_posix() for path in checkout.rglob("*.md")
     ]
     assert memory_files, "no memory files in cluster"
-    # Every memory file sits in the layout v2 tree — two to four
+    store = RelationalStore(str(db_path))
+    try:
+        memories = asyncio.run(store.list_memories())
+    finally:
+        store.close()
+    assert memories
+    topic_slugs = {layout.slugify(mem.topic_id) or "memory" for mem in memories}
+    # Every memory file sits under a topic folder — two to four
     # segments, the file name ``<64 hex>.md``.
     for rel in memory_files:
         parts = rel.split("/")
         assert 2 <= len(parts) <= 4, rel
+        assert parts[0] in topic_slugs, rel
         assert re.fullmatch(r"[0-9a-f]{64}\.md", parts[-1]), rel
+    # Each memory lies at the exact topic-folder path the layout
+    # derives from its topic, category and sub-category.
+    for mem in memories:
+        rel = layout.memory_path(
+            topic=mem.topic_id,
+            category=mem.category,
+            subcategory=mem.subcategory,
+            memory_id=mem.memory_id,
+        )
+        assert (checkout / rel).is_file(), rel
 
     # Counts and ids only — never memory content (plan §3.4).
     assert "authenticate" not in result.stdout
@@ -1251,6 +1273,104 @@ def test_sync_push_e2e(
     )
     assert again.exit_code == 0, again.stdout + again.stderr
     assert "noop=True" in again.stdout
+
+
+@_NEEDS_GIT
+def test_sync_e2e_delete_reaches_a_second_store(
+    work_settings: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transcript_file: Path,
+) -> None:
+    """The real-git end-to-end of plan v3 §3: a delete on one member
+    reaches a second member at its next cycle — the file leaves the
+    remote through the delete row's push, and the second store's pull
+    forgets the memory through the deletion rule.  No tombstone is
+    written anywhere; git history is the record."""
+    remote = _init_bare_remote(work_settings)
+    _seed_empty_commit(remote, tmp_path)
+
+    # Member A: ingest, then sync the memories into the cluster.
+    checkout_a = tmp_path / "checkout-a"
+    _git("clone", "-q", str(remote), str(checkout_a))
+    _git("-C", str(checkout_a), "config", "user.email", "t@example.invalid")
+    _git("-C", str(checkout_a), "config", "user.name", "t")
+    holder = {"checkout": checkout_a}
+    monkeypatch.setattr(
+        "mem_cli.cli._cluster_checkout", lambda name: holder["checkout"]
+    )
+
+    db_a = tmp_path / "a.db"
+    ingested = runner.invoke(
+        app,
+        ["ingest", str(transcript_file), "--db", str(db_a), "--provider", "fake"],
+    )
+    assert ingested.exit_code == 0, ingested.stdout + ingested.stderr
+    pushed = runner.invoke(
+        app, ["sync", "work", "--db", str(db_a), "--provider", "fake"]
+    )
+    assert pushed.exit_code == 0, pushed.stdout + pushed.stderr
+    assert "pushed=True" in pushed.stdout
+
+    store_a = RelationalStore(str(db_a))
+    try:
+        memories = asyncio.run(store_a.list_memories())
+    finally:
+        store_a.close()
+    assert memories
+
+    # Member B: a second checkout and store, synced once — it pulls
+    # the cluster's memories.
+    checkout_b = tmp_path / "checkout-b"
+    _git("clone", "-q", str(remote), str(checkout_b))
+    _git("-C", str(checkout_b), "config", "user.email", "t@example.invalid")
+    _git("-C", str(checkout_b), "config", "user.name", "t")
+    holder["checkout"] = checkout_b
+    db_b = tmp_path / "b.db"
+    pulled = runner.invoke(
+        app, ["sync", "work", "--db", str(db_b), "--provider", "fake"]
+    )
+    assert pulled.exit_code == 0, pulled.stdout + pulled.stderr
+    store_b = RelationalStore(str(db_b))
+    try:
+        pulled_ids = {m.memory_id for m in asyncio.run(store_b.list_memories())}
+    finally:
+        store_b.close()
+    assert pulled_ids == {m.memory_id for m in memories}
+
+    # Member A forgets one memory (the delete row records first) and
+    # syncs: the push removes the file from the cluster.
+    holder["checkout"] = checkout_a
+    deleted_id = memories[0].memory_id
+    forgot = runner.invoke(
+        app, ["forget", deleted_id, "--db", str(db_a), "--provider", "fake"]
+    )
+    assert forgot.exit_code == 0, forgot.stdout + forgot.stderr
+    deleted = runner.invoke(
+        app, ["sync", "work", "--db", str(db_a), "--provider", "fake"]
+    )
+    assert deleted.exit_code == 0, deleted.stdout + deleted.stderr
+    assert "removed=1" in deleted.stdout
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert deleted_id not in remote_files
+
+    # Member B's next cycle pulls the deletion: the deletion rule
+    # forgets the memory — no tombstone involved, git is the record.
+    holder["checkout"] = checkout_b
+    again = runner.invoke(
+        app, ["sync", "work", "--db", str(db_b), "--provider", "fake"]
+    )
+    assert again.exit_code == 0, again.stdout + again.stderr
+    assert "noop=True" in again.stdout
+    store_b = RelationalStore(str(db_b))
+    try:
+        remaining = {m.memory_id for m in asyncio.run(store_b.list_memories())}
+    finally:
+        store_b.close()
+    # The deleted memory is gone from B's store; the untouched
+    # memories survived — the deletion took exactly one file.
+    assert deleted_id not in remaining
+    assert remaining == pulled_ids - {deleted_id}
 
 
 @pytest.mark.parametrize(

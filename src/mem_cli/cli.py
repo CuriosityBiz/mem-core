@@ -280,8 +280,9 @@ def forget(
     Wires the store through the same ``build_store`` path the sync
     commands use and calls the core forget method: outbox delete row
     first (so the deletion propagates through push), then the vector
-    entry, then the store row — the same path a cluster tombstone runs
-    on pull.  An unknown id is a silent no-op with exit 0: absence is
+    entry, then the store row — the same store call the cluster
+    pull's deletion rule runs when a memory file leaves the cluster.
+    An unknown id is a silent no-op with exit 0: absence is
     the goal state.  No cluster is involved.  Echoes the id only —
     never content.
     """
