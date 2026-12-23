@@ -768,10 +768,11 @@ class ClusterTransport(Protocol):
 
         Returns:
             ``(status, path)`` pairs with git's verbatim ``--name-status``
-            codes (``"A"``, ``"M"``, ``"D"``, ``"R100"``, …).  A rename
-            or copy reports its destination path only; the source path is
-            omitted and consumers read the checked-out tree as the source
-            of truth.
+            codes (``"A"``, ``"M"``, ``"D"``, …).  The git adapter runs
+            the diff with ``--no-renames``, so a move is a ``D`` of the
+            old path plus an ``A`` of the new one and a deletion is
+            always a bare ``D`` — consumers read the checked-out tree as
+            the source of truth.
         """
         ...
 

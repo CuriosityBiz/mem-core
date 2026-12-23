@@ -27,7 +27,8 @@ Owns everything that happens to a verdict after the judge produced it
   (the adapters discard anything else) and is used to record a link
   and nothing more.
 
-The write path mirrors the tombstone precedent (segment 3.16): the
+The write path mirrors the tombstone precedent set in segment 3.16
+(that namespace is gone; the pattern stays): the
 file layer's plan jail accepts only memory-file and occurrence shapes
 and rejects judgments paths, so judgment files are written directly
 into the checkout, atomically (tmp + fsync + ``os.replace``), and
@@ -63,10 +64,11 @@ _LOG = logging.getLogger(__name__)
 JUDGMENTS_ROOT = "judgments"
 """The cluster namespace root for judgment files (segment 3.19).
 
-The tombstone precedent (``push.TOMBSTONES_ROOT``): a cluster namespace
-outside the file layer's write jail, written directly.  The push engine
+A cluster namespace
+outside the file layer's write jail, written directly — the precedent
+segment 3.16 set for the since-removed tombstone root.  The push engine
 stages this root whenever the checkout holds judgment files
-(``push._staging_roots`` imports this constant — the two sides can
+(``push._staging_paths`` names this constant — the two sides can
 never drift on the layout), and a pull leaves the files in the checkout
 (they are not memory files, so ``run_pull`` leaves them alone and the
 fast-forward has already checked them out) — a member's judgments reach
@@ -110,7 +112,7 @@ def judgment_path(memory_id: str) -> str:
     ``judgments/<memory_id>.json`` — a plain two-segment path the file
     layer's namespace jail deliberately does **not** accept (it only
     jails memory-file and occurrence shapes), which is why the judge
-    pass writes judgments itself (the tombstone precedent).
+    pass writes judgments itself (the segment-3.16 precedent).
 
     Args:
         memory_id: The memory the judgment is filed under.
@@ -391,7 +393,8 @@ class DuplicateJudgePass:
         # next pass for free: judging never acks the row (the push
         # pass does), so the next cycle resumes exactly here.
         upserts = [row for row in rows if row.op == "upsert"]
-        # (delete rows travel as tombstones, never judged)
+        # (delete rows delete the memory file — the pull-side deletion
+        # rule applies them; they are never judged)
         deferred = max(len(upserts) - MAX_JUDGE_ROWS_PER_PASS, 0)
         rows = upserts[:MAX_JUDGE_ROWS_PER_PASS]
         judged = reused = skipped = records_written = strands_added = 0

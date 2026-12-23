@@ -71,7 +71,6 @@ Phase 2 landed — [PR #5](https://github.com/CuriosityBiz/mem-core/pull/5) merg
 - [x] R — rename tantu → mem-core, MCP extraction to loci — merged to `main` 2026-12-13
   ([PR #16](https://github.com/CuriosityBiz/mem-core/pull/16), squash `0e84b87`; MCP server lives in
   [CuriosityBiz/loci](https://github.com/CuriosityBiz/loci) over `mem_core.wiring`).
-<<<<<<< HEAD
 
 ## Phase 3 — clusters: sharing over git ([docs/plan/2026-12-13-clusters.md](docs/plan/2026-12-13-clusters.md))
 
@@ -112,3 +111,22 @@ Base branch for every 3.x segment: `plan/palaces-git-sync` (PR #19, where the wh
 
 - [x] L6 — docs deep pass (plan 2026-12-19 §5) — done 2026-12-20 (design/stack/rust-stack/README describe the landed state: Lance default both legs, single-copy vectors in Lance only, FTS5 + sqlite-vec as deriving rollback adapters, exact-scan retired, tantivy row removed per plan §8 Q5; LanceDB-move summary block added to design.md §3; numbers cited from the RESULTS.md L4 rows and the plan §3.2 measurement only) — *engine-default point superseded by L7 / plan §11 (2026-12-20): sqlite-vec + FTS5 are the permanent default engines, Lance is the opt-in, and neither ever retires*
 - [x] sqlite-engine permanence pass — doc-only, owner ruling 2026-12-20 (plan §11): sqlite-vec + FTS5 NEVER retire; retirement-intent and temporary-"rollback" framings removed from the lancedb-move plan (§1.2, §8 Q3 answered CLOSED, §10.3 status note), stack.md, README, adapter/migration docstrings and test docstrings — no code changes; engine-role truth unified: sqlite-vec/FTS5 = permanent default engines derived from the shared Lance table, Lance = opt-in
+
+### Cluster layout v2 revision — plan v3 addendum (2026-12-22), segments 0–10
+
+Owner rulings 2026-12-22 (plan v3, posted on PR #19): the feature is named cluster; the tree is hierarchical layout v2 with mixed-depth memories (`<topic>[/<category>[/<sub-category>]]/<memory_id>.md`, the file name is the id); tombstones are removed (deletion is final, absence from a pull is the delete order, git history is the record); the per-topic JSON file is removed (a topic is its id). Base `176e45f` (current `main` merged into the branch); all commits on `plan/palaces-git-sync`.
+
+- [x] CL0 — rename palace → cluster — done 2026-12-22 (`754b856`)
+- [x] CL1 — layout v2 `memory_path` (topic / optional category / optional sub-category / `<id>.md`, id rule, fallback segment) — done 2026-12-22 (`6c0286d`)
+- [x] CL2 — codec v2: `layout_version` 2, tombstone codec deleted, strand record codec added — done 2026-12-22 (`5260013`)
+- [x] CL3 — exchange memory records carry `category` + `subcategory` — done 2026-12-22 (`bc853c5`)
+- [x] CL4 — scan shape rule (2–4 segments, `<64 hex>.md`) + misplaced detection, v2 bootstrap — done 2026-12-22 (`f2affb8`)
+- [x] CL5a — tombstone machinery removed from push — done 2026-12-22 (`1a73f95`)
+- [x] CL5b — push writes cluster-layout paths, staging by exact path (`--pathspec-from-file`; foreign same-named folders never staged) — done 2026-12-22 (`c11e71e`; project-folder lookup in test_cli already replaced here)
+- [x] CL5c — push writes strand files; delete removes the strand files that name the memory — done 2026-12-22 (`066c279`)
+- [x] CL6 — transport diff with `--no-renames` (a move is `D` + `A`, a deletion always a bare `D`) — done 2026-12-22 (`f4248d6`)
+- [x] CL7+7b — pull deletion rule (`D` of `<64 hex>.md` → `store.forget`), strand import with endpoint checks, tombstone pass out — done 2026-12-22 (`0134076`)
+- [x] CL8 — engine passes the store's strands to the push plan (via `PushStore.list_strands` in `build_push_plan`); reports drop tombstone counts — done 2026-12-22 (`38ef896`)
+- [x] CL9+10 — docs + plan addendum: design.md §13 (layout v2, staging by path, deletion without tombstones, topics and strands), README cluster wording, stale comment rewording (sync/errors.py, ports.py `changed_paths`, judge/verdicts.py), plan §9 addendum with the rulings and the segment ledger, these tracker rows — done 2026-12-22 (this commit)
+
+Suite at head `38ef896`: 1929 passed / 19 environmental; `ruff check` + `ruff format --check` + `mypy src` clean. PR #19 stays open/unmerged; no cluster data to migrate while it is (a layout-1 checkout is refused by the layout-version check).

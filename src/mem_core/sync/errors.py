@@ -16,8 +16,8 @@ class ClusterFormatError(ClusterError):
     Raised when YAML front matter is not valid (no ``---`` fences, a value
     that is not a double-quoted string, an unknown or missing field, a
     header carrying an embedding), when a structured cluster payload
-    (manifest, occurrence line, judgment record, tombstone) is not valid
-    JSON or misses or mis-types a field, and when a record or argument
+    (manifest, occurrence line, judgment record, strand record) is not
+    valid JSON or misses or mis-types a field, and when a record or argument
     passed to an encoder does not match the documented shape.
     """
 

@@ -50,7 +50,7 @@ never modifies it (invariant 2).
 | 0 | Evaluation harness (`eval/`): 78 real sessions, 229-chunk corpus, 68 QA pairs, keep/cut gates for every retrieval idea; the spatial layers measured and **cut**, the hybrid baseline won | Landed 2026-10-19 |
 | 1 | `mem_core` MVP: ports, config, store, FTS5, sqlite-vec, RRF, Storer, LocalSearch, Exchange format, re-embed | Landed (PR #2 chain) |
 | 2 | Temporal semantics (`as_of`/`as_known_at`, event/transaction time), occurrences, supersedes history in fetch, LongMemEval adapter; Stage-T gate cut Stage D | Landed 2026-12-08 (PR #5) |
-| 3 | Clusters: outbox, git sync, tombstones, judge (opt-in), export guard | Landed on `plan/palaces-git-sync` (PR #19) |
+| 3 | Clusters: outbox, git sync, cluster layout v2 (deletion by absence, no tombstones), judge (opt-in), export guard | Landed on `plan/palaces-git-sync` (PR #19) |
 | 4–6 | Decision layer (optional), remote access, packaging | Planned, no code |
 
 The MCP server lives in its own repo ([loci](https://github.com/CuriosityBiz/loci))
@@ -79,7 +79,7 @@ is planned with no code shipped.
 
 | File | Responsibility |
 |---|---|
-| `relational_store.py` | `RelationalStore` — SQLite `MemoryStore` adapter: WAL, busy timeout, short transactions, stdlib `sqlite3` via `to_thread`. Idempotent append, scoped search (delegated to attached index adapters), strand CRUD + `find_supersedes_history` (BFS ≤128, id tie-break), occurrences, `embedding_state`, `update_embedding_model` (metadata only — single-copy embeddings, plan 2026-12-19 §10: vectors live in the Lance table), `forget` (§13.7 tombstones). Outbox call sites fire on `append`/`add_occurrence`/`update_embedding_model` (`upsert`) and `forget` (`delete`): upsert failures never block the write, a **delete**-row failure propagates (fail-closed — the delete row is the forget intent). Embeddings L2-normalized on write so vec0 L2 ≡ cosine ranking. |
+| `relational_store.py` | `RelationalStore` — SQLite `MemoryStore` adapter: WAL, busy timeout, short transactions, stdlib `sqlite3` via `to_thread`. Idempotent append, scoped search (delegated to attached index adapters), strand CRUD + `find_supersedes_history` (BFS ≤128, id tie-break), occurrences, `embedding_state`, `update_embedding_model` (metadata only — single-copy embeddings, plan 2026-12-19 §10: vectors live in the Lance table), `forget` (§13.7 deletion). Outbox call sites fire on `append`/`add_occurrence`/`update_embedding_model` (`upsert`) and `forget` (`delete`): upsert failures never block the write, a **delete**-row failure propagates (fail-closed — the delete row is the forget intent). Embeddings L2-normalized on write so vec0 L2 ≡ cosine ranking. |
 | `migrations/` | Numbered SQL migrations via a flock-serialized runner: `001_init` (topics, memories with `idempotency_key UNIQUE`, strands), `002_temporal`, `003_occurrences`, `004_strand_lookup`. Never edit an applied migration. |
 | `outbox_sqlite.py` | `SQLiteOutbox` — the `Outbox` port over its **own** file (`<store>.outbox.db`): one table, `record` coalesces per memory id (both directions upsert↔delete), commits before returning. |
 | `exchange_file.py` | `ExchangeFile` — the `file` adapter behind `Exchange` (reference NDJSON export/import). |
@@ -94,7 +94,7 @@ is planned with no code shipped.
 | `fusion/rrf_fusion.py` | `FusionPolicy`: RRF `score = Σ 1/(k + rank)`, `k=61`; rank-based, never score-mixed; deterministic tie-breaks. |
 | `rank/` | `Reranker` port + `openai_reranker.py` adapter — **cut in Phase 0**; exists, nothing on the default path uses it. |
 
-**Sync / clusters (`src/mem_core/sync/`) — §13.** `git_cluster.py` (transport: clone, fast-forward — divergence → `DivergedError`, never merges —, changed paths, push; subprocess argument lists, 120 s timeout, URL userinfo redacted in error tails), `codec.py` (pure byte-level encode/decode for every cluster file shape; `key = sha256(text)`, 64 KiB cap, forced double-quoted YAML), `layout.py` (wing/hall/room/drawer/file path functions, cross-platform slug sanitization), `cluster.py` (checkout filesystem layer: bootstrap — called by `run_push` before the plan build, so a first push into an empty cluster commits `cluster.json` + `.gitattributes` —, header-based scan, atomic jailed apply), `state.py` (`<checkout>.sync.json` beside the checkout, never committed), `push.py` (plan from outbox rows + backfill; update-where-it-lies; replay **rebuilds** the plan on the post-reset tree, ≤2 retries; tombstone-at-HEAD supersedes a stale upsert and the cycle forgets the local copy; stages wings, the `tombstones/` root on existence, the `judgments/` root when it holds files, and the bootstrap root files), `pull.py` (tombstones first, header recognition, project/topic rewrite, one-batch embed + index, ack after durable import), `engine.py` (`run_cycle`: pull → judge → push; divergence recovery; counts-only report), `loop.py` (`--loop` triggers: threshold on **new arrivals**, global count; per-cluster isolation, exponential backoff 30 s→600 s), `guard.py` (export guard: vendor-anchored credential scan of content + the serialized record as it leaves + the derived file path; held ids reported by id; `--allow-holdbacks`), `judge/` (§13.8).
+**Sync / clusters (`src/mem_core/sync/`) — §13.** `git_cluster.py` (transport: clone, fast-forward — divergence → `DivergedError`, never merges —, changed paths, push; subprocess argument lists, 120 s timeout, URL userinfo redacted in error tails), `codec.py` (pure byte-level encode/decode for every cluster file shape; `key = sha256(text)`, 64 KiB cap, forced double-quoted YAML), `layout.py` (cluster layout v2 path functions: topic, optional category, optional sub-category, `<memory_id>.md`; cross-platform slug sanitization), `cluster.py` (checkout filesystem layer: bootstrap — called by `run_push` before the plan build, so a first push into an empty cluster commits `cluster.json` + `.gitattributes` —, header-based scan, atomic jailed apply), `state.py` (`<checkout>.sync.json` beside the checkout, never committed), `push.py` (plan from outbox rows + backfill, plus one strand file per strand whose endpoints are covered; update-where-it-lies; a `delete` row removes the memory's file and the strand files that name it; replay **rebuilds** the plan on the post-reset tree, ≤2 retries; stages the plan's exact paths via `--pathspec-from-file`, plus the bootstrap root files and the `judgments/` root when it holds files — no tombstones, a foreign folder that carries a topic's name is never staged), `pull.py` (deletions first — a `D` of `<64 hex>.md` forgets the memory it names, `--no-renames` on the diff so a move is a `D` plus an `A`; strand import after memories with endpoint checks; header recognition, project/topic rewrite, one-batch embed + index, ack after durable import), `engine.py` (`run_cycle`: pull → judge → push; divergence recovery; counts-only report), `loop.py` (`--loop` triggers: threshold on **new arrivals**, global count; per-cluster isolation, exponential backoff 30 s→600 s), `guard.py` (export guard: vendor-anchored credential scan of content + the serialized record as it leaves + the derived file path; held ids reported by id; `--allow-holdbacks`), `judge/` (§13.8).
 
 **CLI (`src/mem_cli/cli.py`)** — thin typer wrapper, no business logic: `ingest`, `recall` (`--k`, `--project`, `--explain`, `--as-of`, `--as-known-at`), `status`, `forget`, `sync` (`--dry-run`, `--allow-holdbacks`, `--loop [--interval] [--threshold]`; exit 2 on rejected push / failed judge / quarantined files; wires `sync.judge` into the cycle — when enabled it builds the judge pass from the preset via `build_judge_pass` and hands it to `run_cycle` on both the one-shot and loop paths; while disabled no judge object is built and the judge package is not even imported; an enabled-but-empty preset warns and runs judge-free, an unknown preset is a CLI error), `sync-status`, `re-embed`; `export`/`import` are exit-2 stubs (wiring parked). Typed core exceptions print `error: {msg}` and exit 1.
 
@@ -135,7 +135,7 @@ Sync cycle (§13.3 details each step):
 flowchart TD
     P["PULL: fetch + fast-forward
 (diverged → remote-tree reset, retry once)
-tombstones first → validate → import
+deletions first → validate → import
 → one-batch embed + index → ack → state"] --> J["JUDGE: opt-in seam
 (no judge → no-op; error → logged,
 cycle continues)"]
@@ -143,16 +143,15 @@ cycle continues)"]
 (content + record + file path;
 held by id; --allow-holdbacks)"]
     G --> U["PUSH: outbox rows + backfill;
-tombstone at HEAD supersedes a stale
-upsert → local copy forgotten;
-stage wing roots → commit → push"]
+delete row → file removed;
+stage exact paths → commit → push"]
     U -- "rejected" --> RP["fetch, remote tree,
 REBUILD plan, re-apply (≤2)"]
     RP --> U
     U -- "clean worktree" --> NC["no commit, no push"]
 ```
 
-Delete / tombstone propagation (§13.7):
+Delete propagation (§13.7):
 
 ```mermaid
 flowchart LR
@@ -161,10 +160,10 @@ flowchart LR
     O --> V["VectorIndex.remove"]
     O --> T["tx: strands → row →
 cascaded occurrences → FTS trigger"]
-    O --> P["push: tombstones/<id>.json
-+ file removed"]
+    O --> P["push: memory file removed
+(+ the strand files that name it)"]
     P --> M["every member's pull:
-forget before imports"]
+D of <64 hex>.md → forget before imports"]
 ```
 
 Judge pass (opt-in, §13.8):
@@ -173,7 +172,7 @@ Judge pass (opt-in, §13.8):
 flowchart LR
     M["pending upsert rows
 (≤20 per pass; rest defer)"] --> C["top-5 neighbours
-above cosine 0.80, per wing"]
+above cosine 0.80, per project"]
     C --> J["OpenAIJudge — one request,
 texts delimited + capped + neutralised,
 HTTP status-only errors"]
@@ -666,38 +665,60 @@ plus the 14-commit review-fix wave at the branch tip. The §12 exchange format
 stays what it was — a snapshot stream for one-shot export/import — while a
 cluster is a live sync target built from the same record fields.
 
-### 13.1 Layout — cluster, wing, hall, room, drawer, file
+### 13.1 Layout — cluster, topic, category, sub-category, file (version 2)
+
+`cluster.json` declares `{"format": "mem-core-cluster/1", "layout_version": 2}`;
+an older layout version is refused at every read (manifest, header —
+`ClusterLayoutVersionError`).
 
 | Level | Source | Rule |
 |---|---|---|
 | cluster | git repo | one remote, one branch |
-| wing | project | slug of the local project name, as listed for the cluster |
-| hall | category | slug of the memory's category, or `general` when none was given |
-| room | sub-category | slug of the memory's sub-category, or `unsorted` when none was given |
-| drawer | topic | slug of the topic; a folder that holds the memory files of that topic |
-| file | the memory | `<words>-<suffix>.md`: the opening words as a slug, cut at a word boundary within 30 characters, a hyphen, then the first 12 characters of the id |
+| topic | topic | slug of the topic id — the browsable unit of the tree |
+| category | category | slug of the memory's category — present only when the memory carries one |
+| sub-category | sub-category | slug of the memory's sub-category — present only when the memory carries one |
+| file | the memory | `<memory_id>.md` — the file name is the id (64 lowercase hex) |
 
-A memory's location is decided once, when it is first written to the cluster;
-a memory already in the cluster is updated where it lies, so two members who
-file the same memory under different categories never produce two copies —
-the first writer's hall and room are kept. A record that carries no category
-or sub-category stands in `general/unsorted`. File names are for people:
-the full id lives in the header, and the sync recognises a memory file by
-that header, not by its name; a slug collision (two topics with the same
-slug) merges a folder and loses nothing, because every file name ends in
-part of its id.
+The path is derived from the header and nothing else
+(`layout.memory_path(topic, category, subcategory, memory_id)`): the slug
+of the topic, then the slug of the category when it is set, then the slug
+of the sub-category when it is set, then `<memory_id>.md`. An unset level
+is removed instead of adding a stand-in folder — the `general`,
+`unsorted` and project (`wing`) levels of layout 1 are gone — and a value
+whose slug comes out empty (punctuation only, or a Windows reserved name)
+takes the fallback segment `memory` for that level only. So a memory may
+sit at the topic level, the category level, the sub-category level or the
+full depth; the depth is decided once, when the file is first written, by
+whether the memory carries a category and a sub-category.
+
+A memory's place is decided once, when it is first written to the cluster;
+a memory already in the cluster is updated where it lies, so two members
+who file the same memory under different categories never produce two
+copies. **The file name is the memory id** — `<64 hex>.md`, the rule the
+judgment and strand files already use; this is what lets a deleted path
+name its memory without reading the old blob (§13.7). The opening-words
+name of layout 1 is gone — the folders carry the readable part — and the
+sync still recognises a memory file by its header, never by its name. A
+slug collision (two values that slug alike, e.g. `C++` and `c`) shares one
+folder and loses nothing, because every header keeps the distinct values.
+
+**Fixed roots are recognised by shape, not by name:** `strands/`,
+`occurrences/` and `judgments/` are told apart from topic folders by file
+shape, so a topic may legitimately be called `strands` and its memory
+files (recognised by header) coexist with the strand records
+(`<64 hex>.json` directly under the root).
 
 ```text
 team-otter/                                  ← remote: git@github.com:acme/team-otter-memory.git
-├── cluster.json                              ← format and layout version; no embedding model
+├── cluster.json                             ← {"format": "mem-core-cluster/1", "layout_version": 2}; no embedding model
 ├── .gitattributes                           ← keeps git from changing line endings in memory files
-├── memcore/general/unsorted/claude/decided-to-keep-sqlite-vec-as-3f9a1c5d90b2.md ← one Markdown file per memory
-├── memcore/work/coding/claude/use-a-single-sqlite-file-per-9b0d4e7f1a2c.md
-├── searches/general/unsorted/…
-├── occurrences/alice/3f.jsonl                ← occurrence lines authored by alice, shard = memory_id[:2]
-├── occurrences/bob/3f.jsonl
+├── sql/9b0d4e7f….md                        ← a memory at the topic level (no category, no sub-category)
+├── sql/index/3f9a1c5d….md                  ← a memory at the category level (category, no sub-category)
+├── sql/index/sqlite-vec/7c21e0ab….md       ← a memory at the full depth (category + sub-category)
+├── sql/migrations/c1d2e3f4….md
+├── strands/<strand_id>.json                 ← one file per strand whose endpoints are in the cluster (§13.9)
+├── occurrences/alice/3f.jsonl               ← occurrence lines authored by alice, shard = memory_id[:2]
 ├── judgments/3f9a1c….json                   ← Stage J
-└── tombstones/9b0d….json                    ← Stage D
 ```
 
 Why one file per memory: a new memory is a new file, so two members adding
@@ -734,7 +755,7 @@ members replacing the same memory file at once, which the conflict rule in
   own store's occurrences into `occurrences/<observer>/`, shard = the first
   2 characters of the memory id; nobody re-exports what they pulled. The
   local `occurrences` table stays a record of what the local user saw.
-  (Writing occurrence shards into the cluster is not wired yet — §13.9.)
+  (Writing occurrence shards into the cluster is not wired yet — §13.10.)
 - **Provenance is minimised:** `source_uri` defaults to its basename
   (`sync.source_paths: false`) — home-directory paths of other people do
   not belong in a shared repo; the observer handle defaults to the
@@ -753,12 +774,19 @@ ids and numbers only, never content:
    text, the file must be within the 64 KiB cap and well-formed — a
    rejected path is skipped and reported, never imported. Valid records go
    through `exchange.import_` (the proven merge), then are embedded locally
-   in one batch with the member's own model and indexed. Tombstones are
-   applied **first**: a changed `tombstones/<id>.json` runs
-   `store.forget(id)` before any memory file is imported, and a memory
-   file carrying a tombstoned id in the same batch is excluded. A diverged
-   checkout no longer wedges the cycle: the engine takes the remote tree
-   (fetch + `reset --hard`) and retries the pull once.
+   in one batch with the member's own model and indexed. Deletions are
+   applied **before** any import: the transport diff runs with
+   `--no-renames`, so a move is a `D` of the old path plus an `A` of the
+   new one, and a `D` path whose file name is `<64 hex>.md` names its
+   memory — the file name is the id (§13.1). Pull first collects the ids of
+   every added and modified memory file in the batch; a `D` whose id is in
+   that set is a move and is skipped, every other `D` runs `store.forget(id)`
+   (a no-op for an unknown id, counted in the pull report), and any other
+   `D` — a judgment, a strand record, a foreign-named file — is ignored.
+   Changed `strands/` files are imported after the memories, with endpoint
+   checks (§13.9). A diverged checkout no longer wedges the cycle: the
+   engine takes the remote tree (fetch + `reset --hard`) and retries the
+   pull once.
 2. **Judge** — an opt-in seam, off by default (Stage J, §13.8). With no
    judge injected the step is a no-op; a judge that raises is logged
    (ids/counts only) and the cycle completes with the judge reported
@@ -768,12 +796,15 @@ ids and numbers only, never content:
    of them on a first sync), pass it through the export guard (§13.6),
    write the files, commit with the fixed message form
    `cluster: push {count} memories`, push, then acknowledge the outbox
-   rows. Staging is scoped to the cluster's wing roots
-   (`git add -A -- <roots>`), so foreign files are never committed. A
-   tombstone at HEAD **supersedes a stale upsert**: an id whose local
-   `created_at` does not postdate the tombstone is dropped from the plan
-   and the push cycle forgets the local copy — deleted content is never
-   resurrected.
+   rows. Staging is by **exact path** (§13.4): `git add -A
+   --pathspec-from-file` over the plan's own paths, plus the bootstrap
+   root files and the `judgments/` root when it holds files — a foreign
+   folder that happens to carry a topic's name is never staged. A
+   `delete` outbox row removes the memory's indexed file and the strand
+   files that name it, or is acknowledged without a write when the
+   cluster never held the memory. The plan also writes one strand file
+   per store strand whose two endpoints are in the index or in the plan
+   (§13.9).
 4. **Conflict rule** — if the push is rejected because someone pushed
    first: fetch, take the remote tree, **rebuild the plan against the
    post-reset tree** and re-apply it. Every local write is an idempotent
@@ -784,7 +815,7 @@ ids and numbers only, never content:
 
 ```mermaid
 flowchart LR
-    A["pull — fetch, fast-forward,<br>validate, import, embed + index"] --> B["judge — opt-in, off by default (Stage J)"]
+    A["pull — fetch, fast-forward,<br>deletions, validate, import, embed + index"] --> B["judge — opt-in, off by default (Stage J)"]
     B --> C["push — write files, commit,<br>push, acknowledge"]
     C -- "rejected: someone pushed first" --> D["fetch, take the remote tree,<br>replay the plan (bounded retries)"]
     D --> C
@@ -806,12 +837,13 @@ Operational facts:
 - **`sync-status`** reads the state file through the core loader; a missing
   file is a first run; it prints ids and timestamps only.
 
-### 13.4 Routing
+### 13.4 Routing and staging
 
 - Clusters live in the one settings object: `sync.clusters.<name>` names the
   `remote` (any git remote — SSH, HTTPS or a local path), the `branch`
-  (default `main`) and the local `projects` pushed to it; each project is a
-  wing in the cluster.
+  (default `main`) and the local `projects` pushed to it. The project is a
+  header field on every memory record, not a folder level — layout v2 has
+  no wing.
 - **One cluster = one local scope:** pulled memories land in
   `local_project` (default: the cluster key), a scope that is not in the
   cluster's project list — so **pulls never propagate** back to the same
@@ -821,6 +853,15 @@ Operational facts:
 - A project added to a cluster's list later is exported in full once: the
   push plan carries every memory of a mapped project that is missing from
   the cluster.
+- **Staging is by exact path.** The push stages the paths its plan writes
+  or removes — `git add -A --pathspec-from-file` — plus `cluster.json` and
+  `.gitattributes` when the checkout holds them and the `judgments/` root
+  when it holds files (the commit-message count excludes judgments). A
+  foreign folder that happens to carry a topic's name is never staged,
+  and a scoped re-check skips the commit when the staged namespace itself
+  is unchanged (a tree dirtied only by foreign files makes no commit).
+  This closes the layout-1 parked gap where a wing-root sweep could stage
+  a foreign same-named directory.
 
 ### 13.5 Triggers
 
@@ -872,7 +913,7 @@ Operational facts:
   by **id only** and held from the push — never deleted — and can be
   pushed deliberately via `mem-core sync --allow-holdbacks`.
 
-### 13.7 Delete — a tombstone deletes everywhere (Stage D)
+### 13.7 Delete — deletion without tombstones (Stage D)
 
 `RelationalStore.forget(memory_id)` owns the whole delete flow (unknown ids
 are a silent no-op):
@@ -887,15 +928,40 @@ are a silent no-op):
 3. One transaction: strands first, then the memory row, cascaded
    occurrences; the FTS5 trigger removes the lexical entry.
 
-Propagation: a `"delete"` outbox row becomes `tombstones/<id>.json` (id and
-delete time, never content) in the cluster and removes the memory file; the
-pull side applies tombstones before any memory import, so a forget deletes
-everywhere. A re-saved memory (local `created_at` newer than the row's
-`updated_at`) takes the upsert path and clears its tombstone residue;
-conversely a tombstone at HEAD supersedes a stale upsert (§13.3). When the
-checkout already holds a decodable tombstone for an id, the plan carries its
-original `deleted_at` so a pull-side forget does not echo the delete to
-every member.
+Propagation carries no tombstone (owner ruling 2026-12-22, plan addendum):
+deletion is final, the cluster holds nothing about a deleted memory, and
+git history is the record of what was deleted and when.
+
+- **Pull treats a deleted memory file as the delete order.** The transport
+  diff runs with `--no-renames`, so a move is a `D` of the old path plus an
+  `A` of the new one and a deletion is always a bare `D`. A `D` path whose
+  file name is `<64 hex>.md` names its memory — the file name is the id
+  (§13.1) — so a bare deletion in git can name the memory without reading
+  the old blob. Pull collects the ids of the batch's added and modified
+  memory files first; a `D` whose id is in that set is a move and is
+  skipped, and every other `D` calls `store.forget(id)`, which removes the
+  memory's strands and occurrences as today (a no-op for an unknown id,
+  counted in the pull report's `forgotten`). Any other `D` — a judgment, a
+  strand record, a foreign-named file — is ignored.
+- **Push turns a `delete` row into a removed file** — plus the strand
+  files that name the memory — when the index holds it; otherwise the row
+  is acknowledged without a write. No tombstone is written, no
+  timestamps are compared, and no upsert is dropped at HEAD.
+- **Every cycle pulls before it pushes**, so a deletion reaches every
+  member at its next pull — including the author's: a hand `git rm` on the
+  remote deletes everywhere at the next pull, which tombstones never
+  covered. A file added back — `git revert` of the deletion commit —
+  imports again on every member.
+- **Residual risk:** whatever is absent from the cluster at the end of a
+  pull is deleted from the member's store — a hand `git rm`, a force-push
+  or a branch rollback removes memories everywhere at the next pull, and
+  git history is the only undo. A member that loses its sync state (or
+  re-clones while keeping its store) reads a first pull as all-added and
+  learns nothing about deletions, so local copies of memories deleted
+  before the reset survive on that machine — they sit in `local_project`,
+  outside the push set, so they can never leave it. A transcript that
+  still holds the text resurrects the memory on re-ingest — true under
+  tombstones too.
 
 ### 13.8 Judge — bounded duplicate detection (Stage J, opt-in)
 
@@ -905,7 +971,7 @@ pending upsert rows, capped at `MAX_JUDGE_ROWS_PER_PASS = 20` — rows past
 the cap defer to the next pass for free, because judging never acks the
 outbox row (the push pass does).
 
-- **Candidates** come from the vector index within the cluster's wing
+- **Candidates** come from the vector index within the cluster's
   projects: top `MAX_CANDIDATES = 5` neighbours above `COSINE_FLOOR = 0.80`,
   searched per project and merged by id, deterministic order.
   `local_project` is excluded (it would cross clusters).
@@ -935,7 +1001,40 @@ outbox row (the push pass does).
   passing cloud candidate), enabled stays false. The pin is a
   recommendation, not a rule.
 
-### 13.9 Parked and not yet
+### 13.9 Topics and strands
+
+- **A topic is its id — no topic record is written to the cluster.** A
+  topic is the `topic` field of every memory file under its folder, and
+  the slug of that id is the folder name (§13.1). No code path ever wrote
+  a topic name that differs from its id (`taxonomy.ensure_topic` stores
+  the id as the name), and nothing reads a topic's category or
+  sub-category outside the snapshot export — so the per-topic JSON file
+  of the earlier design is gone. Pull synthesizes the namespaced topic
+  row (`name` = the namespaced id, satisfying the `memories.topic_id`
+  foreign key) before the memories import, as before.
+- **Category and sub-category belong to each memory, not to the topic:**
+  one topic folder holds memories at several depths, and each level
+  arrives through that memory's header (§13.2), landing in the `memories`
+  columns the store already has.
+- **A topic's display name other than its id is not supported** (as
+  before). Renaming a topic folder by hand on the remote renames no one's
+  topic: the next new memory of that topic is written under the folder
+  its id spells, and the two coexist.
+- **Strands are cluster-shared.** The push plan writes one file per store
+  strand whose two endpoints are in the index or in the plan —
+  `strands/<strand_id>.json`, the strand id derived from the endpoint ids
+  and link type, encoded through the judgment record's codec pattern —
+  plus a backfill; a `delete` row also removes the strand files that name
+  the deleted memory (§13.7). Pull reads changed `strands/` paths after
+  the memories import: a strand whose endpoint memory is missing is
+  skipped and counted (logged by path), a malformed record is skipped,
+  and the row lands through `store.add_strand` — idempotent, so a re-pull
+  is a no-op.
+- **Fixed roots are recognised by shape** (§13.1): a topic may be called
+  `strands`; its memory files and the strand records share the folder
+  and are told apart by file shape.
+
+### 13.10 Parked and not yet
 
 Known gaps and later stages, recorded so nothing is silently assumed:
 
@@ -956,22 +1055,22 @@ Known gaps and later stages, recorded so nothing is silently assumed:
 4. **Git-identity requirement for pushes — commits run without `-c`
    identity flags; git fails without `user.name`/`user.email` configured
    (§13.3 documents this).
-5. **Slug/foreign-dir sweep collision edge:** push staging
-   (`git add -A -- <wing roots>`) stages a foreign directory whose name
-   equals a wing slug. Parked from the 3.8 review.
-6. **State file** `<checkout>.sync.json` beside the checkout, never
+5. **State file** `<checkout>.sync.json` beside the checkout, never
    committed (`sync/state.py`) — documented in §13.3.
-7. **Loop tunables are module constants** (tick 5 s / backoff 30 s /
+6. **Loop tunables are module constants** (tick 5 s / backoff 30 s /
    cap 600 s, `sync/loop.py`) — no settings field yet.
-8. **The loop threshold counts the global pending outbox rows**, not
+7. **The loop threshold counts the global pending outbox rows**, not
    per-cluster — documented as-is. The trigger fires on **new arrivals**
    (the count above the threshold grew since the last wake), so a held
    row that never drains cannot thrash a cycle every tick.
 
-Previously parked here and now **landed** (outcome-audit A/B, §16):
-the judge's CLI wiring (§13.8) and the bootstrap caller on first push
-(`run_push` calls `ClusterFiles.bootstrap()` before the plan build, so a
-first push into an empty cluster commits `cluster.json` + `.gitattributes`).
+Previously parked here and now **landed**: the judge's CLI wiring and the
+bootstrap caller on first push (outcome-audit A/B, §16 — `run_push` calls
+`ClusterFiles.bootstrap()` before the plan build, so a first push into an
+empty cluster commits `cluster.json` + `.gitattributes`), and the
+slug/foreign-dir sweep collision edge (item 5 of the layout-1 list): staging
+is by exact path (§13.4), so a foreign folder that carries a topic's name
+is never staged.
 
 ## 14. Model stack
 
@@ -1031,7 +1130,7 @@ first push into an empty cluster commits `cluster.json` + `.gitattributes`).
 
 ## 16. Parked items (system-wide)
 
-Cluster-level gaps are §13.9; broader parked items (also in
+Cluster-level gaps are §13.10; broader parked items (also in
 `docs/PARKED.md` and `docs/plan/work-status.md`):
 
 1. **CLI export/import are stubs** (exit 2) — core `ExchangeFile` landed,
@@ -1054,7 +1153,7 @@ settings in the CLI (`build_judge_pass` wired into both the one-shot and
 loop `sync` paths; while disabled no judge object is built and the judge
 package is not even imported), a bootstrap caller on first push (`run_push`
 calls `ClusterFiles.bootstrap()`; a first push into an empty cluster commits
-`cluster.json` + `.gitattributes`; `_staging_roots` sweeps the root files on
+`cluster.json` + `.gitattributes`; staging sweeps the root files on
 existence), judgment staging on push with cross-member judged-once reuse
 (§13.8), and the tracker clean-up (outcome-audit A `fb91e61` / B
 `5664836`, merged at the branch tip).
