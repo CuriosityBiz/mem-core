@@ -1037,11 +1037,14 @@ class RelationalStore:
         the store is left unchanged.  The outbox lives in a separate
         database file and cannot join the store transaction, so a
         failed forget may leave a ``"delete"`` row beside a memory
-        the store still holds.  The push treats that row as the delete
-        intent (it removes the cluster file when the cluster index
-        holds one), but the backfill of a later push exports the
-        still-stored memory again — so re-issue the forget to complete
-        it (plan §3.1).
+        the store still holds — an interrupted forget.  The next push
+        treats that row as the delete intent (it removes the cluster
+        file when the cluster index holds one) and completes the
+        forget then — its cycle calls :meth:`forget` again on the
+        still-stored copy before anything is applied
+        (:func:`mem_core.sync.push._complete_forgets`), so the
+        backfill of a later push never exports the deleted memory
+        again.
 
         Args:
             memory_id: The memory to delete.  Unknown ids are ignored.

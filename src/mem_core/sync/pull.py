@@ -27,6 +27,13 @@ The cycle (:func:`run_pull`), shaped after :func:`mem_core.sync.push.run_push`:
   for an unknown id, counted in ``PullReport.forgotten``.  Any other
   ``D`` (a judgment, a strand file, a foreign-named file) is ignored.
   Deletion work never touches the worktree: pull stays read-only.
+  A memory is deleted when it is absent from the **cluster**, not
+  merely from the batch: a ``D`` whose id the checkout still indexes
+  after the fetch (a hand-removed duplicate copy, while the memory's
+  own file is unchanged and so outside the batch) is not a departure
+  and is skipped too — the index is the header-recognising
+  :meth:`~mem_core.sync.cluster.ClusterFiles.scan` the push uses, read
+  once per pull and only when the batch holds a deletion candidate.
 * **Strands** (segment 7b) — changed paths under ``strands/`` shaped
   ``strands/<64 hex>.json`` are read AFTER the memories import: the
   record decodes through
@@ -129,6 +136,7 @@ from mem_core.config import ClusterConfig
 from mem_core.exchange import ExchangeStore, build_topic_record, import_
 from mem_core.ports import ClusterTransport, EmbeddingProvider, Outbox, VectorIndex
 from mem_core.sync import codec
+from mem_core.sync.cluster import ClusterFiles
 from mem_core.sync.errors import ClusterError
 from mem_core.sync.git_cluster import _stderr_tail
 from mem_core.sync.push import (
@@ -228,8 +236,10 @@ class PullReport:
         unreadable: Changed paths that could not be read at all.
         forgotten: Deleted memory files applied through the deletion
             rule (segment 7) — ``store.forget`` calls for ``D`` paths
-            named ``<64 hex>.md`` whose id is not among the batch's
-            added/modified ids (a move is skipped and never counted).
+            named ``<64 hex>.md`` whose id is neither among the batch's
+            added/modified ids nor still indexed by the checkout (a
+            move, or the removal of a duplicate copy, is skipped and
+            never counted).
         imported: New memories inserted by ``import_`` (the counts diff,
             not ids — pull tracks the ids it fed in).
         skipped_dupes: Memories the import skipped as duplicates
@@ -406,7 +416,8 @@ async def run_pull(
     The cycle: fast-forward the checkout, list the changed paths since
     the recorded sync state (a first sync reads all), collect the ids
     of every added and modified memory file and apply the deletion
-    rule (a ``D`` that names an id the batch keeps is a move and is
+    rule (a ``D`` that names an id the batch keeps, or that the
+    checkout still indexes, is a move or a removed copy and is
     skipped; every other ``D`` names its memory through the file name
     and forgets it), read and decode the memory files
     (invalid ones skipped and counted, the rest still import), rewrite
@@ -542,9 +553,32 @@ async def run_pull(
     # ``D`` forgets its memory.  ``store.forget`` is a no-op for an
     # unknown id — absence is the goal state — and never touches the
     # worktree.
+    #
+    # Checkout-index guard (wave review, finding 5): a memory is
+    # deleted when it is absent from the CLUSTER at the end of the
+    # pull, not merely from this batch.  A ``D`` whose id the
+    # checkout still indexes — a hand-removed duplicate copy, while
+    # the memory's own file is unchanged and so not in the batch —
+    # is not a departure: its forget would queue a delete row that
+    # the next push turns into the removal of the memory's real,
+    # still-indexed file.  The index is the header-recognising scan
+    # the push uses (``ClusterFiles.scan``), taken once per pull and
+    # only when the batch holds a deletion candidate.
+    checkout_ids: frozenset[str] = frozenset()
+    if deletions:
+        checkout_ids = frozenset(
+            (await asyncio.to_thread(ClusterFiles(checkout).scan)).by_id
+        )
     for memory_id, path in deletions:
         if memory_id in by_id:
             _LOG.debug("pull: move of %s — %s is not a deletion", memory_id, path)
+            continue
+        if memory_id in checkout_ids:
+            _LOG.debug(
+                "pull: %s is not a deletion — %s is still in the cluster",
+                path,
+                memory_id,
+            )
             continue
         await store.forget(memory_id)
         forgotten += 1

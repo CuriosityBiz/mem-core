@@ -10,7 +10,12 @@ sources and nothing else:
   the memory, because a real forget leaves the store without it —
   and is acknowledged without a write otherwise (plan v3 §2:
   deletion is final; a memory file absent from the cluster is the
-  delete order, and git history records it).  Everything else (an
+  delete order, and git history records it).  A ``delete`` row beside
+  a memory the store STILL holds is an interrupted forget (the row
+  was recorded, then the vector removal raised or a crash struck):
+  the cycle completes it locally before applying anything
+  (:func:`_complete_forgets`), so the backfill never resurrects the
+  memory.  Everything else (an
   ``upsert`` whose memory is gone, a row whose project left the push
   set) is a **stray** and is dropped: acknowledged without any
   cluster write, leaving no file behind.
@@ -151,6 +156,7 @@ class PushStore(Protocol):
         list_memories: Return all memories.
         list_strands: Return all strands as
             ``(source_id, target_id, link_type, weight)`` tuples.
+        forget: Permanently delete one memory and record its delete row.
     """
 
     async def list_memories(self) -> list[Memory]:
@@ -158,6 +164,18 @@ class PushStore(Protocol):
 
         Returns:
             List of :class:`~mem_core.types.Memory` records.
+        """
+        ...
+
+    async def forget(self, memory_id: str) -> None:
+        """Permanently delete one memory and record its delete row.
+
+        The push cycle calls it to complete an interrupted forget
+        (:func:`_complete_forgets`): a ``delete`` row beside a memory
+        the store still holds means the forget stopped after recording
+        its row, and the local copy must go too, or the backfill of a
+        later push would export the memory again.  ``RelationalStore``
+        satisfies it structurally; an unknown id is a no-op.
         """
         ...
 
@@ -214,6 +232,16 @@ class PushPlan:
             cluster holds (once this plan is applied) every memory of
             the project — the projects already exported in full, to
             record in the sync state after a successful push.
+        forget_ids: Memory ids the cycle forgets locally before
+            anything is applied: an interrupted ``forget`` — the row
+            was recorded, then the vector removal raised or a crash
+            struck before the store row was deleted — leaves a
+            ``delete`` row beside a memory the store still holds.  The
+            plan honours the row as the delete intent (the cluster
+            file is planned REMOVE), and the local copy must go too,
+            or the backfill of a later push would export the memory
+            again.  Always a subset of ``ack_ids``.  Ids only, never
+            content.
     """
 
     changes: tuple[PlanChange, ...] = ()
@@ -221,6 +249,7 @@ class PushPlan:
     stray_ids: tuple[str, ...] = ()
     held_ids: tuple[str, ...] = ()
     fully_exported_projects: tuple[str, ...] = ()
+    forget_ids: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +571,11 @@ def build_plan(
         **regardless of whether the store still knows the memory** —
         a real forget leaves the store without it — and the row is
         acknowledged; a memory the cluster does not hold is
-        acknowledged without a write (no file anywhere).  The removed
+        acknowledged without a write (no file anywhere).  A memory the
+        store STILL holds marks an interrupted forget: its id also
+        lands in :attr:`PushPlan.forget_ids`, for the cycle to forget
+        the local copy (the cluster file alone must not go while the
+        backfill of a later push can still export the memory).  The removed
         id is planned, so the backfill never re-exports it.  Every
         other row is a stray, dropped without a cluster write.  The
         backfill then adds one change per remaining memory of a
@@ -576,6 +609,7 @@ def build_plan(
     resolved_rows: set[str] = set()
     held_ids: list[str] = []
     held_set: set[str] = set()
+    forget_ids: list[str] = []
 
     for row in rows:
         if row.memory_id in resolved_rows:
@@ -614,6 +648,17 @@ def build_plan(
             # file to remove, and git history already records deletes.
             # The id is planned either way, so the backfill never
             # re-exports a memory its delete row just removed.
+            #
+            # A memory the store STILL holds is an interrupted forget
+            # (the row was recorded, then the vector removal raised or
+            # a crash struck before the store row was deleted): the
+            # plan honours the row as the delete intent, and the cycle
+            # forgets the local copy too (:attr:`PushPlan.forget_ids`,
+            # :func:`_complete_forgets`) — otherwise the backfill of a
+            # later push, which sees a stored memory the cluster no
+            # longer holds, would export it again.
+            if mem is not None:
+                forget_ids.append(row.memory_id)
             indexed = cluster_index.get(row.memory_id)
             if indexed is not None:
                 changes.append(
@@ -698,6 +743,7 @@ def build_plan(
         stray_ids=tuple(stray_ids),
         held_ids=tuple(held_ids),
         fully_exported_projects=fully_exported,
+        forget_ids=tuple(forget_ids),
     )
 
 
@@ -820,6 +866,9 @@ class PushReport:
         acknowledged: Outbox rows dropped — strays and
             write-less delete rows at once, the rest after a
             successful push.
+        forgotten_ids: Memory ids the cycle forgot locally to complete
+            an interrupted forget (:func:`_complete_forgets`) — ids
+            only, never content.
         state_saved: The sync state file was written (only after a
             successful push).
     """
@@ -834,6 +883,7 @@ class PushReport:
     pushed: bool = False
     retries: int = 0
     acknowledged: int = 0
+    forgotten_ids: tuple[str, ...] = ()
     state_saved: bool = False
 
 
@@ -988,6 +1038,42 @@ async def _take_remote_tree(git: _CheckoutGit, branch: str) -> None:
     await git.run("reset", ["reset", "--hard", "FETCH_HEAD"])
 
 
+async def _complete_forgets(store: PushStore, plan: PushPlan) -> tuple[str, ...]:
+    """Complete, locally, the interrupted forgets *plan* found.
+
+    A ``delete`` row beside a memory the store still holds is a
+    ``forget`` that stopped after recording its row — the vector
+    adapter raised, or a crash struck, before the store row was
+    deleted.  The plan honours the row as the delete intent (the
+    cluster file is planned REMOVE), so the local copy must go too:
+    :meth:`PushStore.forget` removes it and refreshes the pending
+    row (the outbox coalesces by memory id), and the backfill of this
+    or a later push never exports the memory again — the layout-1
+    precedent, without a tombstone.  The forget runs before anything
+    is applied and whatever the push outcome: the copy is the leftover
+    of a delete the user already asked for, and a failing forget (the
+    adapter still broken) propagates with the row left pending.
+    Ids are logged, never content.
+
+    Args:
+        store: The local memory store.
+        plan: The plan the cycle is about to apply.
+
+    Returns:
+        The forgotten ids, in plan order.
+    """
+    forgotten = plan.forget_ids
+    for memory_id in forgotten:
+        await store.forget(memory_id)
+    if forgotten:
+        _LOG.warning(
+            "push: completed %d interrupted forget(s) — %s",
+            len(forgotten),
+            ", ".join(forgotten),
+        )
+    return forgotten
+
+
 async def run_push(
     store: PushStore,
     outbox: Outbox,
@@ -1073,6 +1159,10 @@ async def run_push(
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
     )
+    # Interrupted forgets complete before anything else: the plan
+    # honours their delete rows, and the still-stored copies go
+    # locally here, so no later backfill can export them.
+    forgotten = await _complete_forgets(store, plan)
     if plan.held_ids:
         # Ids only — never content (design.md §13.6, AGENT.md).
         _LOG.warning(
@@ -1085,7 +1175,7 @@ async def run_push(
         # A held-only plan is a noop for the cluster (nothing to write,
         # commit or push) — but the holds are reported, not silent.
         _LOG.debug("push: empty plan — no commit, no push")
-        return PushReport(noop=True, held_ids=plan.held_ids)
+        return PushReport(noop=True, held_ids=plan.held_ids, forgotten_ids=forgotten)
 
     engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
     acknowledged = 0
@@ -1100,7 +1190,11 @@ async def run_push(
         if plan.ack_ids:
             await outbox.acknowledge(list(plan.ack_ids))
             acknowledged += len(plan.ack_ids)
-        return PushReport(acknowledged=acknowledged, held_ids=plan.held_ids)
+        return PushReport(
+            acknowledged=acknowledged,
+            held_ids=plan.held_ids,
+            forgotten_ids=forgotten,
+        )
 
     applied = await asyncio.to_thread(files.apply_plan, plan.changes)
     # Stage exactly what the plan writes or removes — its own paths
@@ -1127,6 +1221,9 @@ async def run_push(
         # re-derives the same work at the paths the remote actually
         # holds; the rows are un-acked until the push lands, so the
         # rebuild sees exactly the same inputs apart from the index.
+        # A forget completed above stays completed; the rebuilt plan
+        # is checked again so whatever it names is completed before
+        # its own changes are applied (the inputs are re-read).
         plan = await build_push_plan(
             store,
             outbox,
@@ -1135,6 +1232,7 @@ async def run_push(
             source_paths=source_paths,
             allow_holdbacks=allow_holdbacks,
         )
+        forgotten += await _complete_forgets(store, plan)
         applied = await asyncio.to_thread(files.apply_plan, plan.changes)
         paths = _staging_paths(plan, checkout)
         count = _memory_change_count(plan)
@@ -1154,6 +1252,7 @@ async def run_push(
             pushed=False,
             retries=retries,
             acknowledged=acknowledged,
+            forgotten_ids=forgotten,
             held_ids=plan.held_ids,
         )
 
@@ -1185,6 +1284,7 @@ async def run_push(
         pushed=True,
         retries=retries,
         acknowledged=acknowledged,
+        forgotten_ids=forgotten,
         state_saved=True,
         held_ids=plan.held_ids,
     )

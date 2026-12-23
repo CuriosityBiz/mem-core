@@ -939,14 +939,24 @@ git history is the record of what was deleted and when.
   (§13.1) — so a bare deletion in git can name the memory without reading
   the old blob. Pull collects the ids of the batch's added and modified
   memory files first; a `D` whose id is in that set is a move and is
-  skipped, and every other `D` calls `store.forget(id)`, which removes the
+  skipped. After the fetch, a `D` whose id the checkout still indexes
+  (the same header-recognising scan the push uses) is skipped too — a
+  hand-removed duplicate copy of a memory whose own file is unchanged
+  cannot forge a forget: the memory is deleted only when it is absent
+  from the cluster, not merely from the batch. Every other `D` calls
+  `store.forget(id)`, which removes the
   memory's strands and occurrences as today (a no-op for an unknown id,
   counted in the pull report's `forgotten`). Any other `D` — a judgment, a
   strand record, a foreign-named file — is ignored.
 - **Push turns a `delete` row into a removed file** — plus the strand
   files that name the memory — when the index holds it; otherwise the row
   is acknowledged without a write. No tombstone is written, no
-  timestamps are compared, and no upsert is dropped at HEAD.
+  timestamps are compared, and no upsert is dropped at HEAD. A `delete`
+  row beside a memory the store still holds is an interrupted forget
+  (the row was recorded, then the vector `remove` raised or a crash
+  struck): the push cycle calls `store.forget` on the still-stored copy
+  before anything is applied, so the next backfill cannot export the
+  memory again.
 - **Every cycle pulls before it pushes**, so a deletion reaches every
   member at its next pull — including the author's: a hand `git rm` on the
   remote deletes everywhere at the next pull, which tombstones never

@@ -379,6 +379,10 @@ def test_deleted_memory_file_forgets_the_memory_it_names(tmp_path: Path) -> None
     _run(store, outbox, _FakeTransport([("A", rel)]), checkout)
     assert _memory(store, mid).project == "local"
 
+    # The cluster deletes the file: a real fast-forward leaves the
+    # checkout without it (the fake transport only reports the ``D``
+    # — the checkout-index guard would otherwise still see the file).
+    (checkout / rel).unlink()
     report = _run(store, outbox, _FakeTransport([("D", rel)]), checkout)
     assert report.forgotten == 1
     assert report.read == 0
@@ -478,7 +482,11 @@ def test_two_stores_converge_through_a_deletion_and_a_move(
     _run(store_two, outbox_two, first, checkout)
 
     # Delete a, move b — the D of b's old path pairs with the A of its
-    # new path in the same batch, so b is never forgotten.
+    # new path in the same batch, so b is never forgotten.  Both old
+    # paths leave the checkout first, as a real fast-forward would
+    # leave it (the fake transport only reports the ``D``).
+    (checkout / rel_a).unlink()
+    (checkout / rel_b).unlink()
     second = _FakeTransport([("D", rel_a), ("D", rel_b), ("A", rel_b_moved)])
     report_one = _run(store_one, outbox_one, second, checkout)
     report_two = _run(store_two, outbox_two, second, checkout)
@@ -492,6 +500,43 @@ def test_two_stores_converge_through_a_deletion_and_a_move(
         moved = asyncio.run(store.find_memory(b))
         assert moved is not None
         assert moved.project == "local"
+
+
+def test_a_removed_duplicate_copy_does_not_forgo_its_memory(tmp_path: Path) -> None:
+    """The checkout-index guard (wave review, finding 5): a hand-made
+    duplicate copy of a memory file under another folder, once removed,
+    reports a bare ``D`` whose id the batch does not keep — but the
+    memory's own file is unchanged and so the checkout still indexes
+    the id after the fetch.  That ``D`` is not a departure: it forges
+    no forget, and the next push's delete-row rule never removes the
+    memory's real, still-indexed file."""
+    checkout = _git_checkout(tmp_path)
+    content = "duplicated memory"
+    mid = _hash(content)
+    rel = f"t1/{mid}.md"
+    dup_rel = f"notes/backup/{mid}.md"
+    _write_memory(checkout, rel, content)
+    _write_memory(checkout, dup_rel, content)  # the hand-made duplicate copy
+    store = RelationalStore(":memory:")
+    outbox = SQLiteOutbox(tmp_path / "o.db")
+    _run(store, outbox, _FakeTransport([("A", rel)]), checkout)
+    assert _memory(store, mid).project == "local"
+
+    # The duplicate copy is removed while the memory's own file stays:
+    # as a real fast-forward would leave it (the fake transport only
+    # reports the ``D``).
+    (checkout / dup_rel).unlink()
+    report = _run(store, outbox, _FakeTransport([("D", dup_rel)]), checkout)
+    assert report.forgotten == 0
+    assert report.read == 0
+    assert asyncio.run(store.find_memory(mid)) is not None
+
+    # The real departure still deletes: without the file the guard
+    # no longer sees the id, and the ``D`` forgets the memory.
+    (checkout / rel).unlink()
+    report = _run(store, outbox, _FakeTransport([("D", rel)]), checkout)
+    assert report.forgotten == 1
+    assert asyncio.run(store.find_memory(mid)) is None
 
 
 def test_rename_reports_destination_and_reads_the_working_tree(tmp_path: Path) -> None:

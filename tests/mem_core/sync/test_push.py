@@ -38,6 +38,7 @@ import subprocess
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -591,6 +592,31 @@ def test_forgotten_memory_with_an_indexed_file_removes_it() -> None:
     assert change.action is ClusterAction.REMOVE
     assert change.path == kept
     assert change.record is None
+    assert plan.forget_ids == ()  # nothing stored: nothing to complete
+
+
+def test_delete_row_beside_a_stored_memory_is_an_interrupted_forget() -> None:
+    """An interrupted forget: the delete row was recorded, then the
+    vector removal raised or a crash struck before the store row was
+    deleted, so the memory is still stored.  The plan honours the row
+    as the delete intent — REMOVE where the index holds the file —
+    AND names the id in ``forget_ids``: the cycle forgets the local
+    copy, so the backfill of a later push cannot export it again.  A
+    memory the cluster does not hold is still completed locally and
+    acknowledged without a write."""
+    mem = _memory("interrupted forget")
+    lying = "t1/" + mem.memory_id + ".md"
+    plan = _plan([_row(mem.memory_id, op="delete")], [mem], {mem.memory_id: lying})
+    assert plan.forget_ids == (mem.memory_id,)
+    assert plan.ack_ids == (mem.memory_id,)
+    assert plan.stray_ids == ()
+    assert [change.action for change in plan.changes] == [ClusterAction.REMOVE]
+    assert plan.changes[0].path == lying
+
+    plan = _plan([_row(mem.memory_id, op="delete")], [mem])
+    assert plan.forget_ids == (mem.memory_id,)
+    assert plan.ack_ids == (mem.memory_id,)
+    assert plan.changes == ()
 
 
 def test_delete_row_for_a_memory_outside_the_push_set_is_stray() -> None:
@@ -918,6 +944,10 @@ def test_plan_invariants_property(
     assert set(ids) <= set(unique)  # every change is a real memory
     assert not set(plan.ack_ids) & set(plan.stray_ids)
     assert sorted(plan.ack_ids + plan.stray_ids) == sorted(row_specs)
+    # Interrupted forgets: every id the cycle must forget locally is
+    # a delete row the plan acknowledges, and never a written file.
+    assert set(plan.forget_ids) <= set(plan.ack_ids)
+    assert not set(plan.forget_ids) & set(ids)
     for change in plan.changes:
         record = change.record
         if change.action is ClusterAction.REMOVE:
@@ -2163,6 +2193,83 @@ def test_forget_then_resave_then_push_repropagates_the_file(
     assert fresh_report.forgotten == 0
     assert asyncio.run(fresh_store.find_memory(mem.memory_id)) is not None
     fresh_store.close()
+    store.close()
+
+
+class _FlakyRemoveIndex:
+    """A vector adapter whose ``remove`` raises a fixed number of
+    times, then works — the shape of an interrupted forget (the row
+    is recorded, the removal raises, the store row survives)."""
+
+    def __init__(self, fail_times: int) -> None:
+        self._fail_times = fail_times
+        self.removed: list[str] = []
+
+    async def remove(self, memory_id: str) -> None:
+        if self._fail_times > 0:
+            self._fail_times -= 1
+            raise RuntimeError("vector adapter unavailable")
+        self.removed.append(memory_id)
+
+    async def search(self, query_embedding: list[float], **kw: Any) -> list[Any]:
+        return []
+
+
+@_NEEDS_GIT
+def test_push_completes_an_interrupted_forget_and_the_backfill_stays_quiet(
+    tmp_path: Path,
+) -> None:
+    """The flap the wave review named (finding 4, option A): a forget
+    interrupted after its delete row was recorded leaves the memory
+    stored.  The push that honours the row removes the cluster file
+    AND forgets the still-stored copy — so the next push, whose
+    backfill exports every stored push-set memory the cluster lacks,
+    has nothing to export.  Without the local forget the memory would
+    be deleted on every member and then resurrected on every member."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    adapter = _FlakyRemoveIndex(fail_times=1)
+    store = RelationalStore(
+        str(tmp_path / "mem.db"), outbox=outbox, vector_index=adapter
+    )
+    asyncio.run(store.upsert_topic("t-p1", "p1", "P1"))
+    mem = _memory("forget me midway", project="p1", topic_id="t-p1")
+    asyncio.run(store.append(mem))
+    cluster = _cluster_cfg(str(remote))
+    transport = GitClusterTransport(cluster, checkout)
+
+    # Push 1: the file lands.
+    assert _run_cycle(store, outbox, checkout, transport, cluster).pushed is True
+
+    # The forget is interrupted: its delete row is recorded, then the
+    # vector removal raises — the memory survives in the store.
+    with pytest.raises(RuntimeError, match="vector adapter unavailable"):
+        asyncio.run(store.forget(mem.memory_id))
+    assert asyncio.run(store.find_memory(mem.memory_id)) is not None
+    pending = asyncio.run(outbox.pending(["p1"]))
+    assert [(r.memory_id, r.op) for r in pending] == [(mem.memory_id, "delete")]
+
+    # Push 2: the row removes the file and the cycle completes the forget.
+    second = _run_cycle(store, outbox, checkout, transport, cluster)
+    assert second.pushed is True
+    assert second.removed == 1
+    assert second.forgotten_ids == (mem.memory_id,)
+    assert adapter.removed == [mem.memory_id]
+    assert asyncio.run(store.find_memory(mem.memory_id)) is None
+    assert asyncio.run(outbox.pending_count()) == 0
+
+    # Push 3: nothing left to export — the backfill does not resurrect
+    # the memory, and the remote keeps no file for it.
+    third = _run_cycle(store, outbox, checkout, transport, cluster)
+    assert third.noop is True
+    assert third.written == 0
+    memory_path = layout.memory_path(
+        topic=mem.topic_id, category=None, subcategory=None, memory_id=mem.memory_id
+    )
+    remote_files = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main")
+    assert memory_path not in remote_files.splitlines()
+    assert asyncio.run(store.list_memories()) == []
     store.close()
 
 
