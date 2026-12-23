@@ -1,7 +1,8 @@
 """Storer — the write-path orchestration layer.
 
-Accepts verbatim records, chunks them, assigns provenance-derived
-topics, batches embedding calls, and appends each chunk as a
+Accepts verbatim records, chunks them, assigns topics (explicit
+``topic`` argument when the caller supplies one, else
+provenance-derived), batches embedding calls, and appends each chunk as a
 memory record with a content-derived idempotency key.
 
 Design source: design.md §9 (write path rules) — verbatim content
@@ -126,8 +127,9 @@ class Storer:
     """Orchestrate the write path: chunk → topic → embed → append.
 
     Accepts a list of verbatim records, chunks them into token-bounded
-    units, assigns a provenance-derived topic per chunk, verifies the
-    window policy, embeds all chunk texts in a single batched call,
+    units, assigns a topic per chunk (the explicit ``topic`` argument
+    when given, else a provenance-derived one), verifies the window
+    policy, embeds all chunk texts in a single batched call,
     and appends each chunk as a memory record.
 
     Args:
@@ -167,6 +169,7 @@ class Storer:
     _store: MemoryStore
     _provider: EmbeddingProvider
     _project: str
+    _topic: str | None
     _vector_index: VectorIndex | None
 
     def __init__(
@@ -177,6 +180,7 @@ class Storer:
         *,
         project: str = "default",
         vector_index: VectorIndex | None = None,
+        topic: str | None = None,
     ) -> None:
         """Create a Storer instance.
 
@@ -189,6 +193,14 @@ class Storer:
             project: Project scope (default ``"default"``).
             vector_index: Vector index for post-append indexing.
                 ``None`` → no-op.
+            topic: Explicit topic id for every chunk.  When set and
+                non-blank after stripping it wins over provenance
+                derivation; ``None``, empty or whitespace-only → the
+                topic is derived from provenance (config
+                ``source_topics`` / ``default_topic``).  The explicit
+                topic is a first-save naming decision by the caller —
+                replays return the existing id and never move a memory
+                to another topic.
 
         Note:
             :class:`~mem_core.storage.relational_store.
@@ -202,6 +214,7 @@ class Storer:
         self._store = store
         self._provider = provider
         self._project = project
+        self._topic = topic
         self._vector_index = vector_index
 
     # -- Public API --------------------------------------------------------
@@ -251,9 +264,19 @@ class Storer:
             return []
 
         # Assign topics for each chunk (before embedding, so topic
-        # assignment doesn't depend on embedding results).
+        # assignment doesn't depend on embedding results).  An explicit
+        # topic from the caller wins over provenance derivation; it is
+        # stripped here, so an empty or whitespace-only value falls back
+        # to derivation instead of storing a blank-looking topic.  A
+        # replay reaches this loop like any chunk, but never reaches
+        # ``_process_chunk`` — so ``ensure_topic`` and ``append`` stay
+        # first-save-only and the stored topic never moves.
+        explicit_topic = self._topic.strip() if self._topic else ""
         topics: list[str] = []
         for chunk in chunks:
+            if explicit_topic:
+                topics.append(explicit_topic)
+                continue
             first_record = self._records[chunk.spans[0]]
             source_uri = (
                 first_record.provenance.source_uri if first_record.provenance else None
