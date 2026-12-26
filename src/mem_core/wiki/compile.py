@@ -63,11 +63,12 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+import math
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import Final, Protocol
 
 from mem_core.config import WikiConfig
@@ -77,6 +78,8 @@ from mem_core.storage.page_store import (
     PageOutboxOp,
     PageRecord,
     PageStore,
+    _page_routed_dt,
+    _parse_stored_dt,
 )
 from mem_core.types import Hit, Memory, Scope
 
@@ -389,13 +392,16 @@ def score_to_cosine(score: float) -> float:
 
         cos = 1 - L2² / 2
 
-    The result is clamped to ``[-1, 1]``.  Routing compares the
-    converted value against ``route_cos`` as a cosine threshold; the
-    raw adapter score must never be compared against it directly (fix
-    round 1 blocker: a same-topic atom at cosine 0.629 scores 0.139
-    and would route nowhere).
+    The result is clamped to ``[-1, 1]``.  A NaN score converts to
+    ``0.0`` — it never routes (fix round 2 non-blocking).  Routing
+    compares the converted value against ``route_cos`` as a cosine
+    threshold; the raw adapter score must never be compared against it
+    directly (fix round 1 blocker: a same-topic atom at cosine 0.629
+    scores 0.139 and would route nowhere).
     """
 
+    if math.isnan(score):
+        return 0.0
     l2 = 1.0 - score
     return max(-1.0, min(1.0, 1.0 - l2 * l2 / 2.0))
 
@@ -670,10 +676,6 @@ class _Candidate:
     the one phase 2 just wrote."""
 
     routed_ids: list[str]
-    fingerprint: str
-    """sha256 of the post-routing sorted ids — the phase-3 gate value,
-    compared against the stored ``atoms_hash`` (the CITED fingerprint)."""
-
     version_changed: bool
 
 
@@ -837,7 +839,10 @@ class WikiCompilePass:
         # transaction (§12.9 W7); the body is untouched and no outbox
         # row is written here.
         now_dt = self._now()
-        routed_at = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        # Format contract (fix round 2): ISO-8601 with 'T' separator and
+        # UTC offset — the same representation as memories.created_at
+        # (types._utc_now_iso).  Compared as parsed datetimes downstream.
+        routed_at = now_dt.isoformat()
         updated_pages: dict[str, PageRecord] = {}
         with self._page_store.tx():
             for page in pages:
@@ -871,7 +876,6 @@ class WikiCompilePass:
                         page=updated,
                         stored=page,
                         routed_ids=list(updated.routed_ids),
-                        fingerprint=fingerprint,
                         version_changed=version_changed,
                     )
                 )
@@ -994,10 +998,18 @@ class WikiCompilePass:
         Otherwise the §12.3 time-based test decides: an atom is NEW
         when it was created after the page's STORED ``routed_at`` within
         the page's stored ``routed_projects`` — the same comparison
-        ``page_status``'s first EXISTS clause runs.  The page compiles
-        when at least ``debounce_stale_min_atoms`` new atoms exist, or
-        the oldest new atom is ``debounce_stale_days`` days old (date
-        granularity).  A page citing a subset of its routed set with no
+        ``page_status``'s first test runs.  Timestamps are compared as
+        PARSED datetimes, never as raw text (fix round 2: text sorting
+        of mixed ISO/space formats puts 'T' above ' ' and misjudges
+        same-date atoms); an unparseable stored ``routed_at`` is the
+        epoch (everything newer — stale, conservative) and an
+        unparseable ``created_at`` cannot be placed in time, so it does
+        not count as new.  The page compiles when at least
+        ``debounce_stale_min_atoms`` new atoms exist, or the oldest new
+        atom is ``debounce_stale_days`` days old (whole days since its
+        creation — the age trigger needs a run gap over the threshold
+        to fire; a page with continuous traffic never ages out, which
+        is intended).  A page citing a subset of its routed set with no
         atoms created since ``routed_at`` never compiles: routed-minus-
         cited is NOT newness (the pre-fix bug — on the deck example 29
         of 46 routed atoms counted as "new" forever, so one model call
@@ -1013,20 +1025,19 @@ class WikiCompilePass:
         if not stored.routed_projects or stored.routed_at is None:
             return False
         projects = set(stored.routed_projects)
+        routed_dt = _page_routed_dt(stored.routed_at)
         new_dates = [
-            memory.created_at
+            parsed
             for memory in atom_map.values()
-            if memory.project in projects and memory.created_at > stored.routed_at
+            if memory.project in projects
+            and (parsed := _parse_stored_dt(memory.created_at)) is not None
+            and parsed > routed_dt
         ]
         if len(new_dates) >= self._config.debounce_stale_min_atoms:
             return True
         if not new_dates:
             return False
-        try:
-            oldest_day = date.fromisoformat(min(new_dates)[:10])
-        except ValueError:
-            return False  # unparseable created_at: treat the atom as young
-        age_days = (now_dt.date() - oldest_day).days
+        age_days = (now_dt - min(new_dates)).days
         return age_days >= self._config.debounce_stale_days
 
     def _staleness_sort_key(
@@ -1036,23 +1047,27 @@ class WikiCompilePass:
 
         "New" is the §12.3 time-based set — atoms created after the
         page's STORED ``routed_at`` within its stored ``routed_projects``
-        (the debounce's own set, fix round 1).  Candidates with no new
+        (the debounce's own set, fix round 1; parsed datetime comparison,
+        fix round 2).  Candidates with no new
         atoms (a shrunk routed set or a dropped citation) sort by the
         page's own ``compiled_at`` date, so they precede pages that only
         just went stale.
         """
 
         stored = candidate.stored
-        new_dates: list[str] = []
+        new_dates: list[datetime] = []
         if stored.routed_projects and stored.routed_at is not None:
             projects = set(stored.routed_projects)
+            routed_dt = _page_routed_dt(stored.routed_at)
             new_dates = [
-                memory.created_at[:10]
+                parsed
                 for memory in atom_map.values()
-                if memory.project in projects and memory.created_at > stored.routed_at
+                if memory.project in projects
+                and (parsed := _parse_stored_dt(memory.created_at)) is not None
+                and parsed > routed_dt
             ]
         if new_dates:
-            return (min(new_dates), candidate.page.page_key)
+            return (min(new_dates).date().isoformat(), candidate.page.page_key)
         compiled_at = candidate.page.compiled_at or ""
         return (compiled_at[:10], candidate.page.page_key)
 
@@ -1169,10 +1184,12 @@ class WikiCompilePass:
                 max_summary_chars=self._config.max_summary_chars,
             )
         except _PageRejectionError as exc:
+            # Type + key only (fix round 2 non-blocking): rejection
+            # messages can echo model output; never log output content.
             _LOG.warning(
-                "wiki compile rejected page_key=%s: %.80s",
+                "wiki compile rejected page_key=%s: %s",
                 page.page_key,
-                str(exc),
+                type(exc).__name__,
             )
             return "rejected"
 

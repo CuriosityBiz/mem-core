@@ -66,11 +66,12 @@ from mem_core.types import OutboxRow
 # Helpers
 # ---------------------------------------------------------------------------
 
-# Fixed timestamps in the memories.created_at format (SQLite
-# datetime('now'), UTC) — the format the §12.3 staleness comparison
-# reads routed_at in (see the migration comment).
-_EPOCH = "2026-12-01 00:00:00"
-_ROUTED_AT = "2026-12-26 00:00:00"
+# Fixed timestamps in the memories.created_at format — ISO-8601 with
+# 'T' separator and UTC offset (fix round 2 format contract): routed_at
+# is written in the same format and the §12.3 comparison reads both
+# sides as PARSED datetimes, never raw text.
+_EPOCH = "2026-12-01T00:00:00+00:00"
+_ROUTED_AT = "2026-12-26T00:00:00+00:00"
 
 
 def _seed_topic(
@@ -613,14 +614,14 @@ def test_page_status_newer_atom_in_routed_project(tmp_path: Path) -> None:
             "a-new-1",
             project="p1",
             topic_id="t1",
-            created_at="2026-12-26 01:00:00",
+            created_at="2026-12-26T01:00:00+00:00",
         )
         _seed_memory(
             conn,
             "a-new-2",
             project="p2",
             topic_id="t2",
-            created_at="2026-12-26 02:00:00",
+            created_at="2026-12-26T02:00:00+00:00",
         )
         # In neither routed project: never counted.
         _seed_memory(
@@ -628,7 +629,7 @@ def test_page_status_newer_atom_in_routed_project(tmp_path: Path) -> None:
             "a-other",
             project="p3",
             topic_id="t3",
-            created_at="2026-12-27 00:00:00",
+            created_at="2026-12-27T00:00:00+00:00",
         )
         # Exactly AT routed_at: not later, not counted (strict >).
         _seed_memory(
@@ -686,7 +687,7 @@ def test_page_status_newer_atom_in_routed_project(tmp_path: Path) -> None:
             atom_ids=["a1"],
             routed_ids=["a1"],
             routed_projects=["p1", "p2"],
-            routed_at="2026-12-28 00:00:00",
+            routed_at="2026-12-28T00:00:00+00:00",
         )
         asyncio.run(store.upsert_page(advanced))
         status = asyncio.run(store.page_status(["pg"]))
@@ -738,7 +739,7 @@ def test_page_status_missing_cited_atom(tmp_path: Path) -> None:
                         page_key="pg",
                         atom_ids=["m1", "m2"],
                         routed_ids=["m1"],
-                        routed_at="2027-01-01 00:00:00",
+                        routed_at="2027-01-01T00:00:00+00:00",
                     )
                 )
             )
@@ -886,3 +887,181 @@ def test_tx_groups_writes_commits_and_rolls_back(tmp_path: Path) -> None:
             with store.tx():
                 with store.tx():
                     pass
+
+
+# ---------------------------------------------------------------------------
+# 8. Fix round 2: timestamp format contract regressions
+# ---------------------------------------------------------------------------
+
+
+def test_page_status_one_microsecond_after_routed_at_is_stale(
+    tmp_path: Path,
+) -> None:
+    """Fix round 2 regression: the §12.3 comparison is EXACT — an atom
+    created one microsecond after routed_at is newer (parsed datetime
+    comparison; SQLite's datetime() would truncate the microseconds)."""
+
+    db_path = tmp_path / "store.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        apply_migrations(conn)
+        _seed_topic(conn, "t1", "p1")
+        _seed_memory(
+            conn,
+            "a1",
+            project="p1",
+            topic_id="t1",
+            created_at="2026-12-26T00:00:00.000001+00:00",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _open_store(db_path) as store:
+        asyncio.run(
+            store.upsert_page(
+                _make_page(
+                    page_key="pg",
+                    project="p1",
+                    atom_ids=["a1"],
+                    routed_ids=["a1"],
+                    routed_projects=["p1"],
+                    routed_at=_ROUTED_AT,
+                )
+            )
+        )
+        status = asyncio.run(store.page_status(["pg"]))
+        assert status == [
+            PageStatus(
+                page_key="pg", stale=True, new_since_routing=1, missing_citations=0
+            )
+        ]
+
+
+def test_page_status_future_created_at_is_stale(tmp_path: Path) -> None:
+    """Fix round 2 regression: a future-dated atom (clock skew) is
+    newer than routed_at — parsed comparison keeps the strict ordering
+    no matter how far ahead the timestamp is."""
+
+    db_path = tmp_path / "store.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        apply_migrations(conn)
+        _seed_topic(conn, "t1", "p1")
+        _seed_memory(
+            conn,
+            "a1",
+            project="p1",
+            topic_id="t1",
+            created_at="2030-01-01T00:00:00+00:00",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _open_store(db_path) as store:
+        asyncio.run(
+            store.upsert_page(
+                _make_page(
+                    page_key="pg",
+                    project="p1",
+                    atom_ids=["a1"],
+                    routed_ids=["a1"],
+                    routed_projects=["p1"],
+                    routed_at=_ROUTED_AT,
+                )
+            )
+        )
+        status = asyncio.run(store.page_status(["pg"]))
+        assert status == [
+            PageStatus(
+                page_key="pg", stale=True, new_since_routing=1, missing_citations=0
+            )
+        ]
+
+
+def test_page_status_legacy_space_routed_at_parses(tmp_path: Path) -> None:
+    """Fix round 2 blocker regression: a LEGACY space-separated
+    routed_at (what the pre-fix build wrote) is PARSED, not text-
+    compared.  An atom created earlier the same day is NOT newer —
+    raw text sorting put 'T' above ' ' and misjudged it — while an
+    atom created later IS."""
+
+    db_path = tmp_path / "store.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        apply_migrations(conn)
+        _seed_topic(conn, "t1", "p1")
+        _seed_memory(
+            conn,
+            "a-early",
+            project="p1",
+            topic_id="t1",
+            created_at="2026-12-26T09:00:00+00:00",
+        )
+        _seed_memory(
+            conn,
+            "a-late",
+            project="p1",
+            topic_id="t1",
+            created_at="2026-12-26T13:00:00+00:00",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _open_store(db_path) as store:
+        asyncio.run(
+            store.upsert_page(
+                _make_page(
+                    page_key="pg",
+                    project="p1",
+                    atom_ids=["a-early", "a-late"],
+                    routed_ids=["a-early", "a-late"],
+                    routed_projects=["p1"],
+                    routed_at="2026-12-26 12:00:00",  # legacy format
+                )
+            )
+        )
+        status = asyncio.run(store.page_status(["pg"]))
+        assert status == [
+            PageStatus(
+                page_key="pg", stale=True, new_since_routing=1, missing_citations=0
+            )
+        ]  # only a-late counts
+
+
+def test_page_status_unparseable_routed_at_is_stale(tmp_path: Path) -> None:
+    """Fix round 2: an unparseable routed_at is treated as the epoch —
+    every atom in the routed projects counts as newer, the page is
+    stale (conservative)."""
+
+    db_path = tmp_path / "store.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        apply_migrations(conn)
+        _seed_topic(conn, "t1", "p1")
+        _seed_memory(conn, "a1", project="p1", topic_id="t1", created_at=_EPOCH)
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _open_store(db_path) as store:
+        asyncio.run(
+            store.upsert_page(
+                _make_page(
+                    page_key="pg",
+                    project="p1",
+                    atom_ids=["a1"],
+                    routed_ids=["a1"],
+                    routed_projects=["p1"],
+                    routed_at="not-a-date",
+                )
+            )
+        )
+        status = asyncio.run(store.page_status(["pg"]))
+        assert status == [
+            PageStatus(
+                page_key="pg", stale=True, new_since_routing=1, missing_citations=0
+            )
+        ]

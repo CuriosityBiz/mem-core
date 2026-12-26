@@ -34,8 +34,12 @@
 --     the newline-joined sorted cited ids (§12.3 keeps it distinct from
 --     the routed set — they differ whenever a page cites a subset).
 --   * ``routed_at`` is compared against ``memories.created_at`` by the
---     first §12.3 staleness test; write it in the same format
---     (SQLite ``datetime('now')``, UTC) for a correct comparison.
+--     first §12.3 staleness test.  Format contract (fix round 2): write
+--     it as ``datetime.now(UTC).isoformat()`` — 'T' separator with a
+--     UTC offset, the store's representation of ``created_at`` — and
+--     compare both sides as PARSED datetimes (``datetime.fromisoformat``),
+--     never as raw text; an unparseable ``routed_at`` is treated as the
+--     epoch (stale, conservative).  Legacy space-separated rows parse.
 --   * ``body`` is markdown without the Sources section and is NULL until
 --     first compiled; ``imported`` is 1 when a row was read back from a
 --     cluster (§8); ``compiler`` is ``"wiki-compile/1"`` plus the model
@@ -67,13 +71,15 @@ CREATE TABLE IF NOT EXISTS pages (
     routed_ids      TEXT NOT NULL DEFAULT '[]',
     -- addendum §12.3: distinct projects of the routed atoms
     routed_projects TEXT NOT NULL DEFAULT '[]',
-    -- addendum §12.3: time of the last routing (compared against
-    -- memories.created_at by the staleness test; advance it to clear
-    -- the first staleness test — see §12.3)
+    -- addendum §12.3: time of the last routing, written as
+    -- datetime.now(UTC).isoformat() (fix round 2 format contract);
+    -- compared against memories.created_at as PARSED datetimes
+    -- (advance it to clear the first staleness test — see §12.3)
     routed_at       TEXT
 );
 
--- The index both §12.3 staleness tests read:
---   EXISTS(memories newer than routed_at in any routed_projects)
+-- The index the §12.3 newer-atom staleness test reads (a Python scan
+-- over the routed projects' atoms with parsed datetime comparison —
+-- fix round 2): memories newer than routed_at in any routed_projects
 CREATE INDEX IF NOT EXISTS idx_memories_project_created
     ON memories(project, created_at);

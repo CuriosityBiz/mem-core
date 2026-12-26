@@ -19,12 +19,13 @@ Design constraints carried from the plan:
   missing atom) and is what makes the page stale.
 * **Staleness at read time** (§12.3): a page is stale when EITHER an
   atom exists with ``created_at`` later than ``routed_at`` in one of the
-  ``routed_projects`` (a conservative proxy — migration 006's
-  ``idx_memories_project_created`` is the index it reads), OR a cited
-  atom is no longer in the store.  Both are one SQL ``EXISTS`` each;
-  :meth:`PageStore.page_status` and :meth:`PageStore.citing_pages`
-  return the flags with their counts.  Advancing ``routed_at`` clears
-  the first test, never the second.
+  ``routed_projects``, OR a cited atom is no longer in the store.  The
+  first test compares PARSED datetimes in Python (fix round 2: raw text
+  sorting of mixed ISO/space formats misjudges same-date atoms, and
+  SQLite's ``datetime()`` would truncate microseconds), the second is
+  one SQL ``EXISTS``; :meth:`PageStore.page_status` and
+  :meth:`PageStore.citing_pages` return the flags with their counts.
+  Advancing ``routed_at`` clears the first test, never the second.
 * **Outbox rows for pages** (§2.2): a page's pending sync state is a
   ``sync_outbox`` row with ``memory_id = "page:<page_key>"`` and
   ``op`` ``"page-upsert"`` or ``"page-delete"`` (both are members of
@@ -35,9 +36,15 @@ Design constraints carried from the plan:
 
 The JSON array columns (``atom_ids``, ``scope_terms``, ``routed_ids``,
 ``routed_projects``) are ``list[str]`` on :class:`PageRecord` and are
-serialised with :mod:`json`; JSON1 ships with SQLite 3.51.2.  ``routed_at``
-is compared against ``memories.created_at`` as text — write it in the
-same format (SQLite ``datetime('now')``, UTC) for a correct comparison.
+serialised with :mod:`json`; JSON1 ships with SQLite 3.51.2.  The
+timestamp format contract (fix round 2): ``routed_at`` and
+``memories.created_at`` are BOTH written as
+``datetime.now(UTC).isoformat()`` — ``'T'`` separator with a UTC
+offset — and are compared as PARSED datetimes (via
+:func:`_parse_stored_dt`), never as raw text.  Legacy space-separated
+rows (``%Y-%m-%d %H:%M:%S``, written by pre-fix-round-2 builds) parse
+too; an unparseable ``routed_at`` is treated as the epoch (stale,
+conservative).
 
 Usage:
     >>> from mem_core.storage.page_store import PageStore, PageRecord
@@ -62,8 +69,9 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, cast
 
@@ -151,9 +159,13 @@ class PageRecord:
             last routing pass (addendum §12.3).
         routed_projects: JSON array of the distinct projects of the
             routed atoms (addendum §12.3).
-        routed_at: Time of the last routing (addendum §12.3), in the
-            ``memories.created_at`` format (SQLite ``datetime('now')``,
-            UTC).  Advancing it clears the first staleness test.
+        routed_at: Time of the last routing (addendum §12.3), written
+            as ``datetime.now(UTC).isoformat()`` — the
+            ``memories.created_at`` format (``'T'`` separator, UTC
+            offset; fix round 2 format contract).  Compared as PARSED
+            datetimes, never as raw text; an unparseable value is
+            treated as the epoch (stale, conservative).  Advancing it
+            clears the first staleness test.
     """
 
     page_key: str
@@ -192,7 +204,8 @@ class PageCitation:
         stale: ``True`` when either §12.3 staleness test marks the page
             (a newer atom in a routed project, or a missing cited atom).
         new_since_routing: Count of atoms with ``created_at`` later than
-            ``routed_at`` in the page's routed projects (§12.3 test 1).
+            ``routed_at`` in the page's routed projects (§12.3 test 1,
+            parsed datetime comparison — fix round 2).
         missing_citations: Count of cited atoms no longer in the store
             (§12.3 test 2).
     """
@@ -216,7 +229,8 @@ class PageStatus:
         page_key: The page's slug.
         stale: ``True`` when either §12.3 staleness test marks the page.
         new_since_routing: Count of atoms with ``created_at`` later than
-            ``routed_at`` in the page's routed projects (§12.3 test 1).
+            ``routed_at`` in the page's routed projects (§12.3 test 1,
+            parsed datetime comparison — fix round 2).
         missing_citations: Count of cited atoms no longer in the store
             (§12.3 test 2).
     """
@@ -260,23 +274,19 @@ _SELECT_COLUMNS = (
     "routed_ids, routed_projects, routed_at"
 )
 
-# §12.3 staleness tests, both correlated on the page row ``p``:
+# §12.3 staleness tests:
 #   test 1 — an atom exists with created_at later than routed_at in one
-#            of the routed_projects (reads idx_memories_project_created);
-#   test 2 — a cited atom is no longer in the store.
-# The COUNT variants share each test's WHERE so the status line can
-# report the counts (§12.5) from the same scan.
-_STALE_NEWER_EXISTS = """\
-EXISTS (
-    SELECT 1 FROM memories m
-    WHERE m.project IN (SELECT value FROM json_each(p.routed_projects))
-      AND m.created_at > p.routed_at
-)"""
-
-_STALE_NEWER_COUNT = """\
-(SELECT COUNT(*) FROM memories m
- WHERE m.project IN (SELECT value FROM json_each(p.routed_projects))
-   AND m.created_at > p.routed_at)"""
+#            of the routed_projects.  Compared as PARSED datetimes in
+#            Python (fix round 2: raw text sorting of mixed ISO/space
+#            formats puts 'T' above ' ' and misjudges same-date atoms;
+#            SQLite's datetime() would truncate microseconds), fed by
+#            _NEWER_ATOMS_SQL below.
+#   test 2 — a cited atom is no longer in the store (correlated on the
+#            page row ``p``; the COUNT variant shares the WHERE so the
+#            status line can report counts (§12.5) from the same scan).
+_NEWER_ATOMS_SQL = """\
+SELECT m.project, m.created_at FROM memories m
+WHERE m.project IN ({placeholders})"""
 
 _STALE_MISSING_EXISTS = """\
 EXISTS (
@@ -308,8 +318,7 @@ def _citing_sql(placeholders: str) -> str:
         "j.value AS atom_id, "
         "p.page_key, p.project, p.title, p.summary, "
         "(p.body IS NOT NULL) AS has_body, "
-        f"{_STALE_NEWER_EXISTS} AS has_newer, "
-        f"{_STALE_NEWER_COUNT} AS new_count, "
+        "p.routed_projects, p.routed_at, "
         f"{_STALE_MISSING_EXISTS} AS has_missing, "
         f"{_STALE_MISSING_COUNT} AS missing_count "
         "FROM pages p, json_each(p.atom_ids) j "
@@ -330,15 +339,80 @@ def _page_status_sql(placeholders: str) -> str:
     """
     return (
         "SELECT "
-        "p.page_key, "
-        f"{_STALE_NEWER_EXISTS} AS has_newer, "
-        f"{_STALE_NEWER_COUNT} AS new_count, "
+        "p.page_key, p.routed_projects, p.routed_at, "
         f"{_STALE_MISSING_EXISTS} AS has_missing, "
         f"{_STALE_MISSING_COUNT} AS missing_count "
         "FROM pages p "
         f"WHERE p.page_key IN ({placeholders}) "
         "ORDER BY p.page_key"
     )
+
+
+# ---------------------------------------------------------------------------
+# §12.3 timestamp handling (fix round 2: one format contract)
+# ---------------------------------------------------------------------------
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+"""Unparseable ``routed_at`` values are treated as the epoch: every atom
+counts as newer, the page is stale (conservative)."""
+
+
+def _parse_stored_dt(value: str | None) -> datetime | None:
+    """Parse a stored timestamp defensively; ``None`` when unparseable.
+
+    The store writes ``datetime.now(UTC).isoformat()`` — ``'T'``
+    separator with a UTC offset (``memories.created_at``,
+    :func:`mem_core.types._utc_now_iso`).  Legacy rows may carry the
+    space-separated ``%Y-%m-%d %H:%M:%S`` format written by
+    pre-fix-round-2 builds; :meth:`datetime.fromisoformat` accepts both
+    on Python 3.11+ (and any offset-carrying form).  Naive values are
+    read as UTC.  Timestamps are compared as PARSED datetimes, never as
+    raw text: text sorting of mixed formats puts ``'T'`` above ``' '``,
+    misjudging same-date atoms (fix round 2 blocker).
+    """
+
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _page_routed_dt(routed_at: str | None) -> datetime:
+    """The page's routing cut-off: stored ``routed_at`` parsed, epoch
+    when absent or unparseable (stale, conservative)."""
+
+    return _parse_stored_dt(routed_at) or _EPOCH
+
+
+def _count_newer_atoms(
+    atom_rows: Sequence[tuple[str, str]],
+    routed_projects: set[str],
+    routed_dt: datetime,
+    created_cache: dict[str, datetime | None],
+) -> int:
+    """Count (project, created_at) rows newer than ``routed_dt`` within
+    the page's routed projects (§12.3 test 1, parsed comparison).
+
+    ``created_cache`` memoises the per-call parse of ``created_at``
+    strings — stores reuse the same values heavily, and the parse is
+    the only per-row cost.
+    """
+
+    count = 0
+    for project, created_at in atom_rows:
+        if project not in routed_projects:
+            continue
+        if created_at not in created_cache:
+            created_cache[created_at] = _parse_stored_dt(created_at)
+        parsed = created_cache[created_at]
+        if parsed is not None and parsed > routed_dt:
+            count += 1
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -702,6 +776,15 @@ class PageStore:
             _citing_sql(placeholders),
             tuple(memory_ids),
         ).fetchall()
+        # §12.3 test 1 in Python (fix round 2): parsed datetime
+        # comparison, never raw text.  One scan of the cited pages'
+        # routed projects feeds every distinct page.
+        newer = self._newer_counts(
+            {
+                (row["page_key"], row["routed_projects"], row["routed_at"])
+                for row in rows
+            }
+        )
         return [
             PageCitation(
                 atom_id=row["atom_id"],
@@ -710,24 +793,65 @@ class PageStore:
                 title=row["title"],
                 summary=row["summary"],
                 has_body=bool(row["has_body"]),
-                stale=bool(row["has_newer"]) or bool(row["has_missing"]),
-                new_since_routing=int(row["new_count"]),
+                stale=bool(newer[row["page_key"]][0]) or bool(row["has_missing"]),
+                new_since_routing=newer[row["page_key"]][1],
                 missing_citations=int(row["missing_count"]),
             )
             for row in rows
         ]
+
+    def _newer_counts(
+        self, pages: set[tuple[str, str, str | None]]
+    ) -> dict[str, tuple[bool, int]]:
+        """§12.3 test 1 per distinct page: ``(has_newer, new_count)``.
+
+        ``pages`` holds ``(page_key, routed_projects_json, routed_at)``
+        triples.  One scan of the memories in the union of the routed
+        projects feeds every page; comparisons are parsed datetimes
+        (fix round 2), never raw text.  An unparseable ``routed_at`` is
+        the epoch (everything counts, stale); an unparseable
+        ``created_at`` cannot be placed in time and does not count.
+        """
+
+        if not pages:
+            return {}
+        routed: dict[str, tuple[set[str], datetime]] = {}
+        projects: set[str] = set()
+        for page_key, routed_projects_json, routed_at in pages:
+            page_projects = set(cast("list[str]", json.loads(routed_projects_json)))
+            routed[page_key] = (page_projects, _page_routed_dt(routed_at))
+            projects |= page_projects
+        if not projects:
+            return {page_key: (False, 0) for page_key in routed}
+        placeholders = ",".join("?" for _ in projects)
+        atom_rows = self._conn.execute(
+            _NEWER_ATOMS_SQL.format(placeholders=placeholders),
+            tuple(sorted(projects)),
+        ).fetchall()
+        rows = [(row["project"], row["created_at"]) for row in atom_rows]
+        created_cache: dict[str, datetime | None] = {}
+        result: dict[str, tuple[bool, int]] = {}
+        for page_key, (page_projects, routed_dt) in routed.items():
+            new_count = _count_newer_atoms(
+                rows, page_projects, routed_dt, created_cache
+            )
+            result[page_key] = (new_count > 0, new_count)
+        return result
 
     # -- Staleness (§12.3) ---------------------------------------------------
 
     async def page_status(self, page_keys: list[str]) -> list[PageStatus]:
         """Return per-page staleness for the given keys.
 
-        Both §12.3 tests, one SQL ``EXISTS`` each: (1) an atom exists
-        with ``created_at`` later than ``routed_at`` in one of the
-        ``routed_projects``; (2) a cited atom is no longer in the
-        store.  Advancing ``routed_at`` clears test 1, never test 2
-        (§12.3): a page whose cited atom was forgotten stays stale
-        until the next compile drops the citation.
+        Both §12.3 staleness tests: (1) an atom exists with
+        ``created_at`` later than ``routed_at`` in one of the
+        ``routed_projects`` — compared as PARSED datetimes in Python
+        (fix round 2: raw text sorting misjudges mixed ISO/space
+        formats); (2) a cited atom is no longer in the store (one SQL
+        ``EXISTS``).  Advancing ``routed_at`` clears test 1, never test
+        2 (§12.3): a page whose cited atom was forgotten stays stale
+        until the next compile drops the citation.  An unparseable
+        ``routed_at`` is treated as the epoch (stale, conservative).
 
         Keys with no page row are absent from the result (the caller
         distinguishes "unknown page" itself).  An empty list returns
@@ -751,11 +875,19 @@ class PageStore:
             _page_status_sql(placeholders),
             tuple(page_keys),
         ).fetchall()
+        # §12.3 test 1 in Python (fix round 2): parsed datetime
+        # comparison, never raw text.
+        newer = self._newer_counts(
+            {
+                (row["page_key"], row["routed_projects"], row["routed_at"])
+                for row in rows
+            }
+        )
         return [
             PageStatus(
                 page_key=row["page_key"],
-                stale=bool(row["has_newer"]) or bool(row["has_missing"]),
-                new_since_routing=int(row["new_count"]),
+                stale=bool(newer[row["page_key"]][0]) or bool(row["has_missing"]),
+                new_since_routing=newer[row["page_key"]][1],
                 missing_citations=int(row["missing_count"]),
             )
             for row in rows
