@@ -403,10 +403,11 @@ def test_pre_l5b_db_migrates_to_single_copy(tmp_path: Path) -> None:
         )
         conn.commit()
 
-        # Phase 2 — the real runner now sees 005 outstanding.
+        # Phase 2 — the real runner now sees 005 (and 006, the pages
+        # table of the wiki layer) outstanding.
         executed = apply_migrations(conn)
-        assert executed == ["005_drop_embedding.sql"], (
-            f"expected only 005 to run, got {executed}"
+        assert executed == ["005_drop_embedding.sql", "006_pages.sql"], (
+            f"expected 005 and 006 to run, got {executed}"
         )
         cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
         assert "embedding" not in cols

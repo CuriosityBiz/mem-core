@@ -101,6 +101,38 @@ class JudgePreset(BaseModel):
     timeout: float = 60.0
 
 
+class WikiPreset(BaseModel):
+    """A single wiki compiler (LLM) preset — a named table like the
+    judge presets (top-level ``wiki_presets`` in settings.yaml).
+
+    The field scheme MIRRORS :class:`JudgePreset` exactly (W6 design:
+    ``mem_core/wiki/`` mirrors ``sync/judge/``) — same names, same
+    defaults, same meaning — so an operator who knows one preset table
+    knows the other.  A value may be a dynaconf template
+    (``"@format {env[VAR]}"``); the loader resolves templates from the
+    environment before validation.
+
+    Attributes:
+        model_id: Identifier of the compiler model as the harness
+            serves it.
+        engine: Backend engine to use.  Both harness families in the
+            plan are OpenAI-compatible endpoints, so that is the default.
+        base_url: Base URL of the compiler endpoint.  Empty string falls
+            back to the provider's built-in default.
+        api_key_env: Name of the environment variable that carries the
+            API key for the provider.  Empty string means "no key needed".
+        timeout: Request timeout in seconds.  Defaults to ``60.0``.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    model_id: str
+    engine: str = "openai"
+    base_url: str = ""
+    api_key_env: str = ""
+    timeout: float = 60.0
+
+
 class FusionConfig(BaseModel):
     """Fusion policy configuration.
 
@@ -282,6 +314,56 @@ class JudgeConfig(BaseModel):
     active_preset: str = ""
 
 
+class WikiConfig(BaseModel):
+    """The ``sync.wiki`` block — the wiki compile pass, off by default.
+
+    Mirrors :class:`JudgeConfig` (design §3.1: ``mem_core/wiki/`` mirrors
+    ``sync/judge/``, opt-in and off by default — invariant 1: the atom
+    write path stays deterministic, the compile is a separate pass).  The
+    cadence defaults are the design's anti-thrash numbers (design §3.4):
+    fingerprint-then-debounce, a run cap, and per-page input/output caps
+    (design §3.3 rule 6).
+
+    Attributes:
+        enabled: Opt-in switch for the compile pass.  False by default
+            (offline by default, like the judge).
+        route_cos: Cosine threshold for atom→page routing (design §3.2:
+            an atom joins every page above this cosine, at most the top
+            two).  Bounded to [0, 1].
+        debounce_stale_min_atoms: A stale page compiles when it has this
+            many or more new atoms (design §3.4 rule 2).
+        debounce_stale_days: A stale page also compiles when its oldest
+            new atom is this many days old (design §3.4 rule 2).
+        run_cap_pages: At most this many pages compile per run,
+            oldest-stale first (design §3.4 rule 3).
+        max_atoms_per_page: At most this many atoms per page input —
+            newest atoms win the last slots (design §3.3 rule 6, §3.4
+            rule 3).
+        max_input_chars_per_page: At most this many characters per page
+            input (design §3.4 rule 3).
+        max_body_chars: Compiled body without Sources is at most this
+            many characters (design §3.3 rule 6).
+        max_summary_chars: The one-line summary is at most this many
+            characters (design §3.3 rule 5).
+        active_preset: Key into :attr:`Settings.wiki_presets` selecting
+            the compiler model by name.  Empty string means no model
+            chosen (same convention as :attr:`JudgeConfig.active_preset`).
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    enabled: bool = False
+    route_cos: float = Field(default=0.50, ge=0.0, le=1.0)
+    debounce_stale_min_atoms: int = Field(default=3, ge=1)
+    debounce_stale_days: int = Field(default=7, ge=1)
+    run_cap_pages: int = Field(default=5, ge=1)
+    max_atoms_per_page: int = Field(default=60, ge=1)
+    max_input_chars_per_page: int = Field(default=16_000, ge=1)
+    max_body_chars: int = Field(default=3_200, ge=1)
+    max_summary_chars: int = Field(default=240, ge=1)
+    active_preset: str = ""
+
+
 class ClusterConfig(BaseModel):
     """One cluster — a remote git repository that memories sync with.
 
@@ -329,6 +411,7 @@ class SyncConfig(BaseModel):
             basename only).
         observer: Empty string means the checkout's git user.name.
         judge: The judge pass (Stage J), off by default.
+        wiki: The wiki compile pass (W6), off by default.
         clusters: Clusters keyed by name.
     """
 
@@ -338,6 +421,7 @@ class SyncConfig(BaseModel):
     source_paths: bool = False
     observer: str = ""
     judge: JudgeConfig = Field(default_factory=JudgeConfig)
+    wiki: WikiConfig = Field(default_factory=WikiConfig)
     clusters: dict[str, ClusterConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -392,6 +476,12 @@ class Settings(BaseModel):
             :attr:`SyncConfig.judge` ``active_preset``.  Empty by
             default; templates inside are resolved from the environment
             by the loader before validation.
+        wiki_presets: Named wiki compiler presets (``{"lemonade-qwen4":
+            WikiPreset, ...}``) selected by name from
+            :attr:`SyncConfig.wiki` ``active_preset``.  Empty by default;
+            a non-empty ``active_preset`` that is not a key here raises a
+            typed validation error (same style as the store x engine
+            matrix check below).
     """
 
     model_config = ConfigDict(strict=True, extra="forbid")
@@ -414,6 +504,7 @@ class Settings(BaseModel):
     default_topic: str
     sync: SyncConfig = Field(default_factory=SyncConfig)
     judge_presets: dict[str, JudgePreset] = Field(default_factory=dict)
+    wiki_presets: dict[str, WikiPreset] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check_store_engine_matrix(self) -> Settings:
@@ -448,6 +539,28 @@ class Settings(BaseModel):
                     "store='sqlite' with the sqlite_vec engine keeps none. "
                     "Use backend='fts5' or store='lance'."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _check_wiki_preset(self) -> Settings:
+        """``sync.wiki.active_preset`` must be a key in ``wiki_presets``.
+
+        A non-empty key that names no preset in the table is a config
+        mistake the compile pass would only discover at run time; it
+        fails here instead, with a typed error naming the available keys
+        (same style as the store x engine matrix check above).  An empty
+        key (the pydantic default — "no model chosen") is valid whatever
+        the table holds.
+        """
+        key = self.sync.wiki.active_preset
+        if key and key not in self.wiki_presets:
+            available = ", ".join(sorted(self.wiki_presets)) or "(none)"
+            raise ValueError(
+                f"sync.wiki.active_preset={key!r} is not a key in "
+                f"wiki_presets (available: {available}); add the preset "
+                "to the wiki_presets table or clear "
+                "sync.wiki.active_preset."
+            )
         return self
 
     # ------------------------------------------------------------------
