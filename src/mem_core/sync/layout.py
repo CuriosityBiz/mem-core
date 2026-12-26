@@ -22,6 +22,12 @@ nothing is lost.
 
 This module is a storage layout only — it decides nothing about recall
 and routes nothing.
+
+Wiki pages (wiki-layer plan §2.3-2.4) live under one reserved root:
+:func:`page_path` maps a page key to ``_wiki/<page_key>.md`` and
+:func:`index_path` names the generated catalog ``_wiki/index.md``.
+Page keys are pure-ASCII slugs — decision (a) of the W1 review — and
+every refusal is a typed :class:`PageKeyError`.
 """
 
 from __future__ import annotations
@@ -144,3 +150,124 @@ def memory_path(
         segments.append(slugify(subcategory) or _DEFAULT_SEGMENT)
     segments.append(f"{memory_id}.md")
     return "/".join(segments)
+
+
+# ---------------------------------------------------------------------------
+# Wiki page paths (wiki-layer plan §2.3-2.4, addendum §12.5)
+# ---------------------------------------------------------------------------
+
+WIKI_ROOT = "_wiki"
+#: The reserved cluster root for every wiki page file.  Pages live under
+#: this one root (``_wiki/<page_key>.md``), so no page can collide with a
+#: topic folder: ``slugify`` maps ``_`` to a hyphen and strips it, so no
+#: topic slug can start with ``_wiki`` (plan §2.3).
+
+INDEX_KEY = "index"
+#: The reserved page key of the generated catalog (``_wiki/index.md``).
+#: The catalog is generated from the page rows on every push, so
+#: ``"index"`` is refused wherever a page key is accepted (plan §2.2-2.3).
+
+_PAGE_KEY_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+"""The page-key shape: ASCII lowercase alphanumerics in single-hyphen
+runs.  The ``\\Z`` anchor plus ``match`` (which anchors the start) make
+the check end-to-end, the idiom of :data:`_MEMORY_ID_PATTERN`.  This is
+the §2.2 schema rule, pinned to the same shape the store enforces
+(``page_store._PAGE_KEY_RE``, W1).  The ASCII-only choice is decision
+(a) of the W1 review: page keys are agent-minted slugs and GitHub URLs
+behave better pure-ASCII, so a key carrying non-ASCII letters — which
+``slugify`` keeps for topic folders — is refused here instead of
+widening the store's regex.  Both sides therefore accept exactly the
+same slug shape."""
+
+
+class PageKeyError(ValueError):
+    """A wiki page key is not a valid page slug.
+
+    A typed refusal — a ``ValueError`` subclass, so callers that already
+    catch ``ValueError`` keep working — naming the rule that failed.  The
+    message carries the offending key only, never memory content.
+    """
+
+
+def validate_page_key(page_key: str, *, max_length: int = MAX_SEGMENT_LENGTH) -> str:
+    """Validate ``page_key`` as a wiki page slug and return it unchanged.
+
+    The rules (plan §2.2, §2.3, §12.5, and decision (a) of the W1 review):
+
+    * not empty;
+    * not :data:`INDEX_KEY` — the generated catalog owns ``"index"``;
+    * at most ``max_length`` characters — the default is the 60-character
+      segment cap; the store's 30-character chip budget (§12.5) is a
+      caller-supplied cap, and both caps share this one shape rule;
+    * never starts with ``_`` — the reserved-root rule of §2.3, so no
+      slug can impersonate a reserved marker;
+    * matches the ``\\Z``-anchored :data:`_PAGE_KEY_PATTERN` end to end —
+      ASCII lowercase alphanumerics in single-hyphen runs.  A pure-ASCII
+      slug passes identically in the store and here; an accent-bearing
+      slug is refused here (decision (a)) exactly as the store's regex
+      refuses it.
+
+    The pattern also guarantees ``slugify(slug) == slug`` (it is the shape
+    ``slugify`` outputs for ASCII text) and that no slug contains ``_``;
+    the tests pin both implications.
+
+    Raises :class:`PageKeyError` otherwise.  Pure function: no filesystem
+    access, same input, same verdict, always.
+    """
+    if not page_key:
+        raise PageKeyError("page key must not be empty")
+    if page_key == INDEX_KEY:
+        raise PageKeyError(
+            f"page key {INDEX_KEY!r} is reserved for the generated wiki index"
+        )
+    if len(page_key) > max_length:
+        raise PageKeyError(
+            f"page key exceeds the {max_length}-character cap: {page_key!r}"
+        )
+    if page_key.startswith("_"):
+        raise PageKeyError(
+            f"page key must not start with '_' (reserved root {WIKI_ROOT!r}): "
+            f"{page_key!r}"
+        )
+    if not _PAGE_KEY_PATTERN.match(page_key):
+        raise PageKeyError(
+            "page key must be a pure-ASCII slug "
+            f"(lowercase alphanumerics in single-hyphen runs): {page_key!r}"
+        )
+    return page_key
+
+
+def page_path(page_key: str) -> str:
+    """Return the cluster-relative path of one wiki page file.
+
+    The path is ``_wiki/<page_key>.md`` (plan §2.3): the reserved root
+    :data:`WIKI_ROOT`, the slug of the key, and ``.md`` — exactly two
+    segments, so a page can never collide with a topic folder.
+
+    ``page_key`` may be a human title: it is slugified first, so
+    ``page_path("Mem Core Deck")`` is ``_wiki/mem-core-deck.md``.  A key
+    whose slug comes out empty, over the 60-character segment cap,
+    reserved (``"index"``), or outside the pure-ASCII slug shape is
+    refused with a :class:`PageKeyError` — an over-length key is refused,
+    never silently truncated.  Pure function, like :func:`memory_path`.
+    """
+    # Probe one character over the cap so an over-length slug is refused
+    # instead of truncated (slugify would cut it to MAX_SEGMENT_LENGTH).
+    slug = slugify(page_key, max_length=MAX_SEGMENT_LENGTH + 1)
+    if len(slug) > MAX_SEGMENT_LENGTH:
+        raise PageKeyError(
+            f"page key exceeds the {MAX_SEGMENT_LENGTH}-character segment "
+            f"cap: {page_key!r}"
+        )
+    validate_page_key(slug)
+    return f"{WIKI_ROOT}/{slug}.md"
+
+
+def index_path() -> str:
+    """Return the cluster-relative path of the generated wiki catalog.
+
+    ``_wiki/index.md`` (plan §2.3): one generated row per pushable page.
+    The path is a constant — the catalog is generated from the page rows
+    and is never keyed by a page key.
+    """
+    return f"{WIKI_ROOT}/{INDEX_KEY}.md"
