@@ -37,6 +37,26 @@ memory id; together they recognise a memory file — recognition is by
 header, never by file name, so a README or any other ``.md`` without a
 valid header is left alone.
 
+Page files
+----------
+A page is the wiki-compiled record kind beside the atom (wiki-layer plan
+§2.3): ``_wiki/<page_key>.md`` holds one compiled page and
+``_wiki/index.md`` the generated catalog.  A page file carries
+:data:`PAGE_FORMAT_MARKER` and a fixed header (``format``, ``page``,
+``project``, ``title``, ``summary``, ``atoms`` — sha256 of the
+newline-joined sorted cited ids — ``count``, ``compiler``,
+``compiled_at``; empty fields omitted, as for memory files), a blank
+line, the body verbatim, and one ``## Sources`` line per cited atom.  It
+carries NO ``layout`` and NO ``key`` field — that is what keeps
+:func:`is_memory_file` false for a page, so scan and pull leave pages
+alone with no change to either; :func:`is_page_file` is the mirror and
+the two recognisers are mutually exclusive on anything either codec
+writes.  The index carries ``generated`` (:data:`INDEX_GENERATED_MARKER`)
+instead of a clock value, so the same page rows always produce the same
+bytes.  Same byte discipline as memory files: UTF-8, LF, no BOM,
+double-quoted header values through :func:`_escape_value`, one final
+newline, and the :data:`MAX_TEXT_BYTES` cap on the body section.
+
 Oversize cap
 ------------
 :data:`MAX_TEXT_BYTES` is 64 KiB of UTF-8 text.  A memory is a short
@@ -74,7 +94,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -152,6 +173,62 @@ _PROVENANCE_KEYS = ("source_uri", "span", "observed_at")
 
 _TIME_KEYS = ("event_from", "event_to", "expired_at")
 
+#: Format marker for page files (wiki-layer plan §2.3): the ``format``
+#: field of every ``_wiki/`` file — a compiled page and the generated
+#: index alike.  A page file carries NO ``layout`` and NO ``key`` field:
+#: that is what keeps :func:`is_memory_file` false for a page, so scan
+#: and pull leave pages alone with no change to either.
+PAGE_FORMAT_MARKER = "mem-core-page/1"
+
+#: ``generated`` marker of the wiki index file (plan §2.3).  The index
+#: carries this marker instead of a clock value, so the same page rows
+#: always produce the same bytes — two runs are byte-identical.
+INDEX_GENERATED_MARKER = "mem-core-wiki-index/1"
+
+#: The page key the generated index owns (plan §2.2).  No page row may
+#: use it; :func:`encode_page_file` refuses it so a written file always
+#: decodes — ``page: "index"`` selects the index's header shape.
+PAGE_INDEX_KEY = "index"
+
+_PAGE_HEADER_FIELDS = (
+    "format",
+    "page",
+    "project",
+    "title",
+    "summary",
+    "atoms",
+    "count",
+    "compiler",
+    "compiled_at",
+)
+"""Fixed header field order of a page file — byte determinism requires it."""
+
+_PAGE_REQUIRED_FIELDS = frozenset(
+    {"format", "page", "project", "title", "atoms", "count"}
+)
+"""Fields every page header must carry.  ``summary``, ``compiler`` and
+``compiled_at`` follow the memory-file rule: a value of ``None`` or the
+empty string is omitted at encode time, and decoding returns ``None``."""
+
+_PAGE_KNOWN_FIELDS = frozenset(_PAGE_HEADER_FIELDS)
+
+_PAGE_INDEX_KNOWN_FIELDS = frozenset({"format", "page", "generated", "count"})
+"""The exact field set of the generated index header (plan §2.3): the
+page fields and any clock value are unknown fields there."""
+
+_SOURCES_HEADING = "## Sources"
+"""The fixed heading of the Sources section — one cited-atom line
+follows it (plan §2.3)."""
+
+_INDEX_INTRO = (
+    "> Compiled pages over verbatim memories. A page cites its sources "
+    "by id prefix; each source is a memory file in a topic folder."
+)
+
+_SOURCE_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}\Z")
+_COUNT_RE = re.compile(r"[0-9]+\Z")
+
 
 @dataclass(frozen=True, slots=True)
 class DecodedMemory:
@@ -194,6 +271,51 @@ class DecodedMemory:
     expired_at: str | None
     importance: float
     text: str
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedPage:
+    """A validated page file: header fields, body and source lines.
+
+    One shape serves both page files of plan §2.3.  For a compiled
+    page, every field except ``generated`` is filled (an omitted header
+    value decodes to ``None``, as for memories) and ``sources`` holds
+    the Sources lines in file order.  For the generated index
+    (``page: "index"``) only ``page_key``, ``generated``, ``count`` and
+    ``body`` are meaningful, ``sources`` is empty, and ``count`` is the
+    number of pages the index lists.
+
+    Attributes:
+        page_key: The ``page`` header field — the slug for a page file,
+            ``"index"`` for the generated catalog.
+        project: Home project (``None`` for the index).
+        title: Page title (``None`` for the index).
+        summary: One-line summary (``None`` when omitted or empty).
+        atoms_hash: sha256 of the newline-joined sorted cited atom ids
+            (``None`` for the index).
+        count: The ``count`` header field — the number of cited atoms
+            for a page, the number of listed pages for the index.
+        compiler: Compiler id (``None`` when omitted or empty).
+        compiled_at: ISO-8601 time of the last compiled version
+            (``None`` when omitted or empty).
+        generated: The index ``generated`` marker (``None`` for a page).
+        body: The body verbatim — markdown WITHOUT the Sources section
+            for a page, the catalog markdown for the index.
+        sources: The Sources lines of a page file, in file order
+            (empty for the index and for a page citing no atom).
+    """
+
+    page_key: str
+    project: str | None
+    title: str | None
+    summary: str | None
+    atoms_hash: str | None
+    count: int
+    compiler: str | None
+    compiled_at: str | None
+    generated: str | None
+    body: str
+    sources: tuple[str, ...]
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +728,448 @@ def memory_record_from_decoded(decoded: DecodedMemory) -> dict[str, Any]:
         "project": decoded.project,
     }
     return record
+
+
+# ---------------------------------------------------------------------------
+# Page files (_wiki/<page_key>.md and _wiki/index.md — wiki-layer plan §2.3)
+# ---------------------------------------------------------------------------
+
+
+def _atoms_hash_for(atom_ids: Iterable[str]) -> str:
+    """sha256 of the newline-joined sorted atom ids (plan §2.2).
+
+    The fingerprint of the cited atoms — the same derivation
+    :mod:`mem_core.storage.page_store` stores in ``atoms_hash`` —
+    exposed here so the encoded header always carries the hash of the
+    ids the encoder actually wrote.
+    """
+    joined = "\n".join(sorted(atom_ids))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def _source_rows(
+    atom_rows: Iterable[Mapping[str, Any]],
+) -> list[tuple[str, str, str]]:
+    """Validate cited atom rows into sorted ``(memory_id, date, project)``.
+
+    Each row is a memory-record shape carrying ``memory_id``,
+    ``created_at`` and ``project``.  Rows are shape-validated (a line
+    break in an id or project would break the one-line-per-atom Sources
+    shape), de-duplicated — a page cites an atom once — and sorted by
+    ``memory_id``, so the Sources lines, and with them the file, are
+    deterministic for the same citation set.  ``created_at`` must start
+    with a ``YYYY-MM-DD`` date (the store writes ``YYYY-MM-DD
+    HH:MM:SS``); the date is what the Sources line shows.
+    """
+    rows: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for row in atom_rows:
+        if not isinstance(row, Mapping):
+            raise ClusterFormatError("cited atom row must be a mapping")
+        memory_id = _require_nonempty_str("cited atom memory_id", row.get("memory_id"))
+        created_at = _require_nonempty_str(
+            "cited atom created_at", row.get("created_at")
+        )
+        project = _require_nonempty_str("cited atom project", row.get("project"))
+        for name, value in (("memory_id", memory_id), ("project", project)):
+            if "\n" in value or "\r" in value:
+                raise ClusterFormatError(
+                    f"cited atom {name} contains a line break — the Sources "
+                    "section is one line per atom"
+                )
+        date = created_at[:10]
+        if not _SOURCE_DATE_RE.match(date):
+            raise ClusterFormatError(
+                f"cited atom created_at {created_at!r} does not start with "
+                "a YYYY-MM-DD date"
+            )
+        if memory_id in seen:
+            raise ClusterFormatError(
+                f"cited atom {memory_id!r} appears twice — a page cites an atom once"
+            )
+        seen.add(memory_id)
+        rows.append((memory_id, date, project))
+    rows.sort(key=lambda item: item[0])
+    return rows
+
+
+def _page_file_bytes(fields: list[tuple[str, str]], body_section: str) -> bytes:
+    """Assemble a page file: fenced header, blank line, body section.
+
+    The body section must already end with exactly one newline, so the
+    file ends with exactly one newline (the byte discipline of the
+    memory files).  Every header value goes through
+    :func:`_escape_value` and is written double-quoted, in the order
+    given.
+    """
+    parts: list[str] = [_OPEN]
+    for name, value in fields:
+        parts.append(f'{name}: "{_escape_value(value)}"\n')
+    parts.append(_CLOSE)
+    parts.append(_BLANK)
+    parts.append(body_section)
+    return "".join(parts).encode("utf-8")
+
+
+def _check_body_cap(body_section: str) -> None:
+    """Reject a body section over :data:`MAX_TEXT_BYTES`.
+
+    The same typed error the memory codec raises —
+    :class:`~mem_core.sync.errors.ClusterOversizeError` — for the body
+    section (the markdown plus the Sources section) of a page file.
+    """
+    size = len(body_section.encode("utf-8"))
+    if size > MAX_TEXT_BYTES:
+        raise ClusterOversizeError(
+            f"page body is {size} bytes, over the {MAX_TEXT_BYTES}-byte cap"
+        )
+
+
+def _decode_count_field(header: Mapping[str, Any]) -> int:
+    """Parse and validate the ``count`` header field (ASCII digits only)."""
+    raw = _require_nonempty_str("count", header["count"])
+    if not _COUNT_RE.match(raw):
+        raise ClusterFormatError(f"header count {raw!r} is not a number")
+    return int(raw)
+
+
+def encode_page_file(
+    page_row: Mapping[str, Any],
+    atom_rows: Iterable[Mapping[str, Any]],
+) -> bytes:
+    """Encode one page row plus its cited atoms into complete page-file bytes.
+
+    ``page_row`` is the ``pages`` row shape of plan §2.2 — it reads
+    ``page_key``, ``project``, ``title``, ``summary``, ``body``,
+    ``compiler`` and ``compiled_at``.  ``atom_ids`` and ``atoms_hash``
+    are NOT read, because ``atom_rows`` is authoritative for the
+    citation: the encoder sorts the cited ids, derives the ``atoms``
+    hash (sha256 of the newline-joined sorted ids, §2.2), the ``count``
+    and the Sources lines — one ``<id8> (YYYY-MM-DD) <project>`` line
+    per cited atom, in the shape of §2.3.  Each ``atom_row`` carries
+    ``memory_id``, ``created_at`` and ``project``.
+
+    The file is the header (fixed field order, every value a forced
+    double-quoted string through :func:`_escape_value`, empty fields
+    omitted as for memory files), a blank line, the body verbatim, and
+    the ``## Sources`` section — always LF, UTF-8, no BOM, one final
+    newline, byte-identical for the same row everywhere.  There is NO
+    ``layout`` and NO ``key`` field: that is what keeps
+    :func:`is_memory_file` false for a page (§2.3).  A body section
+    over :data:`MAX_TEXT_BYTES` raises
+    :class:`~mem_core.sync.errors.ClusterOversizeError` — the same
+    typed error the memory codec raises.  ``page_key`` ``"index"`` is
+    refused: that key belongs to the generated catalog
+    (:func:`encode_page_index_file`).  Pure function: complete bytes or
+    a raise, never a partial value.
+    """
+    if not isinstance(page_row, Mapping):
+        raise ClusterFormatError("page row must be a mapping")
+    page_key = _require_nonempty_str("page_key", page_row.get("page_key"))
+    if page_key == PAGE_INDEX_KEY:
+        raise ClusterFormatError(
+            f"page_key {PAGE_INDEX_KEY!r} is the reserved index key — the "
+            "generated catalog owns it (plan §2.2)"
+        )
+    project = _require_nonempty_str("page project", page_row.get("project"))
+    title = _require_nonempty_str("page title", page_row.get("title"))
+    summary = _validate_optional_str("page summary", page_row.get("summary"))
+    compiler = _validate_optional_str("page compiler", page_row.get("compiler"))
+    compiled_at = _validate_optional_str(
+        "page compiled_at", page_row.get("compiled_at")
+    )
+    body = page_row.get("body")
+    if not isinstance(body, str):
+        raise ClusterFormatError(
+            "page body must be a string — an uncompiled page (body NULL) has no file"
+        )
+
+    sources = _source_rows(atom_rows)
+    source_lines = [f"{mid[:8]} ({date}) {proj}" for mid, date, proj in sources]
+    body_section = (
+        body
+        + "\n"
+        + _SOURCES_HEADING
+        + "\n"
+        + "".join(line + "\n" for line in source_lines)
+    )
+    _check_body_cap(body_section)
+
+    fields: list[tuple[str, str]] = [
+        ("format", PAGE_FORMAT_MARKER),
+        ("page", page_key),
+        ("project", project),
+        ("title", title),
+    ]
+    if summary:  # None and the empty string are both "no value": omitted.
+        fields.append(("summary", summary))
+    fields.append(("atoms", _atoms_hash_for(mid for mid, _, _ in sources)))
+    fields.append(("count", str(len(sources))))
+    if compiler:
+        fields.append(("compiler", compiler))
+    if compiled_at:
+        fields.append(("compiled_at", compiled_at))
+    return _page_file_bytes(fields, body_section)
+
+
+def decode_page_file(data: bytes) -> DecodedPage:
+    """Decode page-file bytes into a validated :class:`DecodedPage`.
+
+    Handles both shapes of plan §2.3.  A page file: no BOM and strict
+    UTF-8, the ``---`` fence structure, the YAML header with every value
+    a double-quoted string, ``format`` exactly :data:`PAGE_FORMAT_MARKER`,
+    the known-and-required field set, the ``atoms`` sha256 shape, the
+    oversize cap, and the Sources section — its line count must equal
+    ``count``, so a hand-edited or truncated file raises.  The generated
+    index (``page: "index"``): the exact ``format``/``page``/
+    ``generated``/``count`` field set and the
+    :data:`INDEX_GENERATED_MARKER` marker — no Sources section, and no
+    clock value to check.  A rejected file raises the typed error family
+    of :mod:`mem_core.sync.errors`; a bare ``UnicodeDecodeError`` never
+    leaks.  Pure function: a validated value or a raise, never a partial
+    one.
+    """
+    text = _decode_bytes(data)
+    header_block, body_section = _split_memory_file(text)
+    header = _parse_header_block(header_block)
+
+    fmt = header.get("format")
+    if fmt is None:
+        raise ClusterFormatError("page header is missing the format field")
+    if fmt != PAGE_FORMAT_MARKER:
+        raise ClusterFormatError(f"page format {fmt!r} is not {PAGE_FORMAT_MARKER!r}")
+    page_key = header.get("page")
+    if not isinstance(page_key, str) or not page_key:
+        raise ClusterFormatError("page header field 'page' must be a non-empty string")
+
+    if page_key == PAGE_INDEX_KEY:
+        return _decode_page_index(header, body_section)
+
+    unknown = sorted(set(header) - _PAGE_KNOWN_FIELDS)
+    if unknown:
+        raise ClusterFormatError(f"unknown header field(s): {unknown}")
+    missing = sorted(_PAGE_REQUIRED_FIELDS - set(header))
+    if missing:
+        raise ClusterFormatError(f"header is missing field(s): {missing}")
+    _check_body_cap(body_section)
+
+    atoms_hash = _require_nonempty_str("page atoms", header["atoms"])
+    if not _SHA256_HEX_RE.match(atoms_hash):
+        raise ClusterFormatError(
+            f"page atoms {atoms_hash!r} is not a sha256 hex digest"
+        )
+    count = _decode_count_field(header)
+
+    lines = body_section.split("\n")
+    heading_at = [i for i, line in enumerate(lines) if line == _SOURCES_HEADING]
+    if not heading_at:
+        raise ClusterFormatError(f"page body has no '{_SOURCES_HEADING}' section")
+    # The appended Sources heading is the LAST such line — a body that
+    # mentions the heading inside itself round-trips byte-identical.
+    split_at = heading_at[-1]
+    body = "\n".join(lines[:split_at])
+    sources = tuple(lines[split_at + 1 :])
+    if len(sources) != count:
+        raise ClusterFormatError(
+            f"header count {count} does not match the {len(sources)} "
+            "Sources line(s) in the body"
+        )
+
+    def opt(name: str) -> str | None:
+        value = header.get(name)
+        return value if isinstance(value, str) and value else None
+
+    project = _require_nonempty_str("page project", header["project"])
+    title = _require_nonempty_str("page title", header["title"])
+    return DecodedPage(
+        page_key=page_key,
+        project=project,
+        title=title,
+        summary=opt("summary"),
+        atoms_hash=atoms_hash,
+        count=count,
+        compiler=opt("compiler"),
+        compiled_at=opt("compiled_at"),
+        generated=None,
+        body=body,
+        sources=sources,
+    )
+
+
+def _decode_page_index(header: Mapping[str, Any], body_section: str) -> DecodedPage:
+    """Validate the generated-index shape and return its :class:`DecodedPage`.
+
+    The exact field set (``format``, ``page``, ``generated``, ``count``)
+    and the :data:`INDEX_GENERATED_MARKER` marker; the body is the
+    catalog markdown and there are no Sources lines.
+    """
+    unknown = sorted(set(header) - _PAGE_INDEX_KNOWN_FIELDS)
+    if unknown:
+        raise ClusterFormatError(f"unknown header field(s): {unknown}")
+    missing = sorted(_PAGE_INDEX_KNOWN_FIELDS - set(header))
+    if missing:
+        raise ClusterFormatError(f"header is missing field(s): {missing}")
+    _check_body_cap(body_section)
+    generated = _require_nonempty_str("index generated", header["generated"])
+    if generated != INDEX_GENERATED_MARKER:
+        raise ClusterFormatError(
+            f"index generated {generated!r} is not {INDEX_GENERATED_MARKER!r}"
+        )
+    return DecodedPage(
+        page_key=PAGE_INDEX_KEY,
+        project=None,
+        title=None,
+        summary=None,
+        atoms_hash=None,
+        count=_decode_count_field(header),
+        compiler=None,
+        compiled_at=None,
+        generated=generated,
+        body=body_section,
+        sources=(),
+    )
+
+
+def is_page_file(data: bytes) -> bool:
+    """Return whether ``data`` is a page file, recognised by its header.
+
+    The mirror of :func:`is_memory_file`, with the same discipline:
+    recognition is by header, never by file name — the bytes must start
+    with ``---`` fences around a header whose every value is a
+    double-quoted string and whose ``format`` is
+    :data:`PAGE_FORMAT_MARKER` and which carries a ``page`` field.  Any
+    malformed input — no fences, an unquoted value, a BOM, non-UTF-8
+    bytes — returns ``False`` and leaves the file alone; a README or any
+    other non-page ``.md`` is never mistaken for a page.  A page file
+    carries no ``layout`` and no ``key`` field, so :func:`is_memory_file`
+    is false for one; a memory file carries no ``format`` field, so this
+    is false for it — the two recognisers are mutually exclusive on
+    anything either codec writes.  The full validation (field set, hash
+    shape, count, cap) is :func:`decode_page_file`'s job, not this one's.
+    """
+    try:
+        text = _decode_bytes(data)
+        header_block, _body = _split_memory_file(text)
+        header = _parse_header_block(header_block)
+    except ClusterDecodeError, ClusterFormatError:
+        return False
+    fmt = header.get("format")
+    page = header.get("page")
+    if not isinstance(fmt, str) or not isinstance(page, str):
+        return False
+    return fmt == PAGE_FORMAT_MARKER
+
+
+def _index_atom_ids(row: Mapping[str, Any]) -> list[str]:
+    """Validate a page row's ``atom_ids`` — list or JSON string — to a list.
+
+    :class:`~mem_core.storage.page_store.PageRecord` carries the cited
+    ids as ``list[str]``; a raw store row holds the JSON string.  Only
+    the count reaches the index, so no ordering or uniqueness check is
+    needed here — the compile pass owns both.
+    """
+    atom_ids: Any = row.get("atom_ids")
+    if isinstance(atom_ids, str):
+        try:
+            atom_ids = json.loads(atom_ids)
+        except json.JSONDecodeError as err:
+            raise ClusterFormatError(f"page atom_ids is not valid JSON: {err}") from err
+    if not isinstance(atom_ids, (list, tuple)):
+        raise ClusterFormatError("page atom_ids must be a list of memory ids")
+    ids: list[str] = []
+    for aid in atom_ids:
+        if not isinstance(aid, str) or not aid:
+            raise ClusterFormatError("page atom_ids entries must be non-empty strings")
+        ids.append(aid)
+    return ids
+
+
+def encode_page_index_file(page_rows: Iterable[Mapping[str, Any]]) -> bytes:
+    """Encode the generated ``_wiki/index.md`` catalog (plan §2.3).
+
+    One table row per page, grouped by home project (projects in
+    lexicographic order, pages within a project by ``page_key``), so
+    the same page rows always produce the same bytes — two runs are
+    byte-identical and a plan can skip an unchanged index.  The header
+    carries ``format``, ``page: "index"``, ``generated``
+    (:data:`INDEX_GENERATED_MARKER`) and ``count`` (the number of rows)
+    — NO clock value: every value comes from the rows, never the clock,
+    exactly as for memory files.
+
+    Each row is the ``pages`` row shape — it reads ``page_key``,
+    ``project``, ``title``, ``summary``, ``atom_ids`` (a list or the
+    JSON string a raw store row holds; :func:`_index_atom_ids`) and
+    ``compiled_at`` (the ``Compiled`` column shows its date, ``-`` when
+    the row has none).  Table cells are written verbatim — the compile
+    pass and lint own cell content.  The plan's ``Unassigned`` section
+    (atoms routed to no page) needs atom data and is not this encoder's
+    input.  Pure function: complete bytes or a raise, never a partial
+    value.
+    """
+    rows: list[tuple[str, str, str, str, int, str]] = []
+    seen: set[str] = set()
+    for row in page_rows:
+        if not isinstance(row, Mapping):
+            raise ClusterFormatError("index page row must be a mapping")
+        page_key = _require_nonempty_str("index page_key", row.get("page_key"))
+        if page_key == PAGE_INDEX_KEY:
+            raise ClusterFormatError(
+                f"page_key {PAGE_INDEX_KEY!r} is the reserved index key — "
+                "the index does not list itself"
+            )
+        if page_key in seen:
+            raise ClusterFormatError(
+                f"page_key {page_key!r} appears twice in the index rows"
+            )
+        seen.add(page_key)
+        project = _require_nonempty_str("index page project", row.get("project"))
+        title = _require_nonempty_str("index page title", row.get("title"))
+        summary = _validate_optional_str("index page summary", row.get("summary"))
+        for name, value in (("title", title), ("summary", summary or "")):
+            if "\n" in value or "\r" in value:
+                raise ClusterFormatError(
+                    f"index page {name} contains a line break — a table row is one line"
+                )
+        atom_ids = _index_atom_ids(row)
+        compiled_at = _validate_optional_str(
+            "index page compiled_at", row.get("compiled_at")
+        )
+        if compiled_at and ("\n" in compiled_at or "\r" in compiled_at):
+            raise ClusterFormatError(
+                "index page compiled_at contains a line break — a table row is one line"
+            )
+        rows.append(
+            (page_key, project, title, summary or "", len(atom_ids), compiled_at or "")
+        )
+
+    by_project: dict[str, list[tuple[str, str, str, int, str]]] = {}
+    for page_key, project, title, summary, count, compiled_at in rows:
+        by_project.setdefault(project, []).append(
+            (page_key, title, summary, count, compiled_at)
+        )
+
+    body_lines = ["# mem-core wiki", "", _INDEX_INTRO, ""]
+    for project in sorted(by_project):
+        body_lines.append(f"## {project}")
+        body_lines.append("")
+        body_lines.append("| Page | Summary | Atoms | Compiled |")
+        body_lines.append("|---|---|---|---|")
+        for page_key, title, summary, count, compiled_at in sorted(by_project[project]):
+            date = compiled_at[:10] if compiled_at else "-"
+            body_lines.append(
+                f"| [{title}](./{page_key}.md) | {summary} | {count} | {date} |"
+            )
+        body_lines.append("")
+    body_section = "\n".join(body_lines).rstrip("\n") + "\n"
+    _check_body_cap(body_section)
+
+    fields: list[tuple[str, str]] = [
+        ("format", PAGE_FORMAT_MARKER),
+        ("page", PAGE_INDEX_KEY),
+        ("generated", INDEX_GENERATED_MARKER),
+        ("count", str(len(rows))),
+    ]
+    return _page_file_bytes(fields, body_section)
 
 
 # ---------------------------------------------------------------------------
