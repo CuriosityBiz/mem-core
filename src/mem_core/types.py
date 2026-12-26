@@ -186,7 +186,7 @@ class VerbatimRecord:
 
 # Sync-outbox operation kinds (clusters plan §3.1).  Named alias so the
 # Outbox port, the SQLite implementation and OutboxRow share one type.
-OutboxOp = Literal["upsert", "delete"]
+OutboxOp = Literal["upsert", "delete", "page-upsert", "page-delete"]
 
 
 @dataclass(frozen=True, slots=True)
