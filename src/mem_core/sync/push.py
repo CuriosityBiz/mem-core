@@ -886,8 +886,13 @@ def _plan_index(
             unplanned = "a project name is not a plain path segment"
             break
         try:
+            # A shard part lives one level deeper than the single index
+            # (``_wiki/index/<project>.md``), so its page links resolve
+            # relative to that directory — ``../<page_key>.md`` points
+            # back up at ``_wiki/<page_key>.md`` (the W5 dead-link fix).
             part = codec.encode_page_index_file(
-                sorted(by_project[project], key=lambda row: str(row["page_key"]))
+                sorted(by_project[project], key=lambda row: str(row["page_key"])),
+                link_base="../",
             )
         except ClusterOversizeError:
             unplanned = "a project part exceeds the 64 KiB cap"

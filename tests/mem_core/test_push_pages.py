@@ -616,6 +616,15 @@ def test_shards_at_cap_boundary_each_part_under_cap() -> None:
     assert "2 pages, sharded by project:" in root
     assert "[p1](./index/p1.md)" in root
     assert "[p2](./index/p2.md)" in root
+    # A part lives one level deeper than the single index, so its page
+    # rows resolve UP and out (../<page_key>.md) back into _wiki/ — not
+    # into the nonexistent _wiki/index/<page_key>.md (the W5 blocker).
+    part_p1 = shards[1].data.decode("utf-8")
+    part_p2 = shards[2].data.decode("utf-8")
+    assert "](../deck-a.md)" in part_p1
+    assert "](./deck-a.md)" not in part_p1
+    assert "../deck-b.md)" in part_p2
+    assert "](./deck-b.md)" not in part_p2
     # The page rows themselves are still planned.
     assert len(_page_changes(plan)) == 2
 
@@ -975,6 +984,16 @@ def test_shard_cycle_writes_parts_and_root_to_remote(tmp_path: Path) -> None:
     assert "_wiki/deck-b.md" in tree
     root = (checkout / "_wiki" / "index.md").read_text(encoding="utf-8")
     assert "[p1](./index/p1.md)" in root
+    # Each part's page rows resolve UP and out (../<page_key>.md) to the
+    # page files this same cycle wrote — the W5 dead-link blocker, closed
+    # end to end (a part is one level deeper than the single index).
+    for part, page_key in (("p1", "deck-a"), ("p2", "deck-b")):
+        part_text = (checkout / "_wiki" / "index" / f"{part}.md").read_text(
+            encoding="utf-8"
+        )
+        assert f"](../{page_key}.md)" in part_text
+        assert f"](./{page_key}.md)" not in part_text
+        assert f"_wiki/{page_key}.md" in tree
     for part in ("p1", "p2"):
         data = (checkout / "_wiki" / "index" / f"{part}.md").read_bytes()
         assert len(data) <= codec.MAX_TEXT_BYTES

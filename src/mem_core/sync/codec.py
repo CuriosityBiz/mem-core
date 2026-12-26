@@ -1084,7 +1084,9 @@ def _index_atom_ids(row: Mapping[str, Any]) -> list[str]:
     return ids
 
 
-def encode_page_index_file(page_rows: Iterable[Mapping[str, Any]]) -> bytes:
+def encode_page_index_file(
+    page_rows: Iterable[Mapping[str, Any]], *, link_base: str = "./"
+) -> bytes:
     """Encode the generated ``_wiki/index.md`` catalog (plan §2.3).
 
     One table row per page, grouped by home project (projects in
@@ -1105,6 +1107,14 @@ def encode_page_index_file(page_rows: Iterable[Mapping[str, Any]]) -> bytes:
     (atoms routed to no page) needs atom data and is not this encoder's
     input.  Pure function: complete bytes or a raise, never a partial
     value.
+
+    *link_base* prefixes every row's page link so it resolves relative
+    to the catalog file's own directory.  The default ``"./"`` is right
+    for the single ``_wiki/index.md``; a per-project shard part lives
+    one level deeper (``_wiki/index/<project>.md``) and passes ``"../"
+    `` so its rows point back up at ``_wiki/<page_key>.md`` instead of
+    into the nonexistent ``_wiki/index/<page_key>.md`` (the W5 shard
+    dead-link blocker).
     """
     rows: list[tuple[str, str, str, str, int, str]] = []
     seen: set[str] = set()
@@ -1156,9 +1166,8 @@ def encode_page_index_file(page_rows: Iterable[Mapping[str, Any]]) -> bytes:
         body_lines.append("|---|---|---|---|")
         for page_key, title, summary, count, compiled_at in sorted(by_project[project]):
             date = compiled_at[:10] if compiled_at else "-"
-            body_lines.append(
-                f"| [{title}](./{page_key}.md) | {summary} | {count} | {date} |"
-            )
+            link = f"{link_base}{page_key}.md"
+            body_lines.append(f"| [{title}]({link}) | {summary} | {count} | {date} |")
         body_lines.append("")
     body_section = "\n".join(body_lines).rstrip("\n") + "\n"
     _check_body_cap(body_section)
