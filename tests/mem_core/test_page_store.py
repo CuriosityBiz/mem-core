@@ -847,3 +847,42 @@ def test_citing_pages_lookup_under_5ms(tmp_path: Path) -> None:
             f"{best_ms:.3f} ms (gate < 5.0 ms)"
         )
         assert best_ms < 5.0, f"citing_pages lookup took {best_ms:.3f} ms (gate: 5 ms)"
+
+
+# ---------------------------------------------------------------------------
+# 8. tx() — the compile pass groups routed-column writes in ONE
+#    transaction (fix round 1 non-blocking (b); house pattern mirrors
+#    RelationalStore.tx: single owner, commit on success, rollback on
+#    exception, re-entry raises RuntimeError).
+# ---------------------------------------------------------------------------
+
+
+def test_tx_groups_writes_commits_and_rolls_back(tmp_path: Path) -> None:
+    with _open_store(tmp_path / "store.db") as store:
+        # Success path: the whole group persists.
+        with store.tx():
+            asyncio.run(store.upsert_page(_make_page(page_key="p-one")))
+            asyncio.run(store.upsert_page(_make_page(page_key="p-two")))
+        assert asyncio.run(store.get_page("p-one")) is not None
+        assert asyncio.run(store.get_page("p-two")) is not None
+
+        # Failure path: nothing in the group persists.
+        with contextlib.suppress(RuntimeError):
+            with store.tx():
+                asyncio.run(store.upsert_page(_make_page(page_key="p-three")))
+                raise RuntimeError("boom")
+        assert asyncio.run(store.get_page("p-three")) is None
+
+        # Deletes join the same boundary.
+        asyncio.run(store.upsert_page(_make_page(page_key="p-four")))
+        with contextlib.suppress(RuntimeError):
+            with store.tx():
+                asyncio.run(store.delete_page("p-four"))
+                raise RuntimeError("boom")
+        assert asyncio.run(store.get_page("p-four")) is not None
+
+        # Re-entry: single-owner rule (RelationalStore pattern).
+        with pytest.raises(RuntimeError):
+            with store.tx():
+                with store.tx():
+                    pass

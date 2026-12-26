@@ -57,10 +57,12 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import sqlite3
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -376,6 +378,7 @@ class PageStore:
 
     _conn: sqlite3.Connection
     _outbox: Outbox | None
+    _in_tx: bool
 
     def __init__(
         self,
@@ -387,6 +390,54 @@ class PageStore:
         self._conn.row_factory = sqlite3.Row
         apply_migrations(self._conn)
         self._outbox = outbox
+        self._in_tx = False
+
+    @contextlib.contextmanager
+    def tx(self) -> Generator[PageStore]:
+        """Transaction context manager (single-owner, house pattern).
+
+        Groups statements in a single explicit transaction — commits on
+        success, rolls back on exception.  While active, the write
+        methods (``upsert_page``, ``delete_page``) skip their own
+        commits so the outer transaction controls the boundary; the
+        transaction owner commits via the context manager itself.
+        The wiki compile pass uses this to advance every page's routed
+        columns in ONE transaction (addendum §12.9 W7).
+
+        Transactions are single-owner: entering ``tx()`` while one is
+        already open on this instance raises :class:`RuntimeError`
+        rather than silently folding the second caller's statements
+        into the first owner's boundary.
+
+        Yields:
+            The store instance (for chaining).
+
+        Note:
+            The outbox is a SEPARATE database file with its own
+            connection; ``tx()`` cannot span it (the atom store's
+            best-effort outbox pattern applies — a failing outbox row
+            never blocks a page write).
+        """
+        if self._in_tx:
+            raise RuntimeError(
+                "PageStore.tx() re-entry detected: this store already has "
+                "an open transaction, and transactions are single-owner.  "
+                "The pending transaction must commit or roll back before "
+                "this caller may open its own."
+            )
+        self._in_tx = True
+        self._conn.execute("BEGIN")
+        try:
+            yield self
+            self._conn.commit()
+        except Exception:
+            try:
+                self._conn.rollback()
+            except sqlite3.ProgrammingError:
+                pass  # no active transaction
+            raise
+        finally:
+            self._in_tx = False
 
     def close(self) -> None:
         """Close the underlying SQLite connection.
@@ -508,7 +559,8 @@ class PageStore:
     def _upsert_page(self, page: PageRecord) -> None:
         """Sync upsert implementation."""
         self._conn.execute(_UPSERT_SQL, self._record_params(page))
-        self._conn.commit()
+        if not self._in_tx:
+            self._conn.commit()
 
     async def get_page(self, page_key: str) -> PageRecord | None:
         """Return one page's record, or ``None`` when no such page.
@@ -566,7 +618,8 @@ class PageStore:
     def _delete_page(self, page_key: str) -> bool:
         """Sync delete implementation."""
         cursor = self._conn.execute("DELETE FROM pages WHERE page_key = ?", (page_key,))
-        self._conn.commit()
+        if not self._in_tx:
+            self._conn.commit()
         return cursor.rowcount > 0
 
     # -- Outbox (§2.2) -------------------------------------------------------

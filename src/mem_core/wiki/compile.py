@@ -19,23 +19,38 @@ judge package's deterministic fake).
 
 Design decisions this module pins (deviations are deliberate):
 
-* ``atoms_hash`` is the sha256 of the sorted ROUTED atom ids, not of
-  the cited ids (§12.3 literally says "routed atom ids").  The compile
-  gate compares it against ``sha256(sorted routed ids)`` of the current
-  routing, so an unchanged routed set never recompiles (§3.4 rule 1);
-  the cited set only moves when a body is actually stored.
+* ``atoms_hash`` is the sha256 of the sorted CITED atom ids — the
+  fingerprint of what the page STATES (owner ruling, fix round 1;
+  matches migration 006's column name and addendum §12.3).  The
+  compile gate compares it against ``sha256(sorted routed ids)`` of
+  the current routing, so a page whose routed set equals its cited
+  set never recompiles (§3.4 rule 1); the routed set is tracked
+  separately by ``routed_ids``/``routed_at`` and only the cited set
+  moves when a body is actually stored.
+* Vector adapters score ``Hit.score`` as ``1 - L2 distance`` over
+  unit-normalised vectors — NOT cosine (see
+  :func:`score_to_cosine`).  Routing converts every hit score back
+  to true cosine at the compile boundary and compares against
+  ``route_cos`` as a cosine threshold; comparing the raw adapter
+  score against ``route_cos`` was the fix-round blocker (a same-topic
+  atom at cosine 0.629 scored 0.139 and routed nowhere).
 * Every run advances ``routed_at`` for EVERY page, even when no atom
   moved (addendum §12.9: after a run that routed no new atoms,
   ``page_status`` is fresh for all pages).  "No cascade" (§12.5) governs
   body writes and outbox rows — a run never recompiles a page whose
   fingerprint is unchanged, and compiling one page never touches
   another page's body.
-* Debounce (§3.4) only guards atom churn on pages that already have a
-  compiled body: a never-compiled page (``body IS NULL``) compiles as
-  soon as it is stale, a compiler-version bump recompiles once
-  (debounce guards atom accumulation, not operator actions), and a page
-  citing a forgotten atom re-compiles regardless, so the dangling
-  citation drops (§12.4).
+* Debounce (§3.4, §12.3) only guards atom churn on pages that already
+  have a compiled body: a never-compiled page (``body IS NULL``)
+  compiles as soon as it is stale, a compiler-version bump recompiles
+  once (debounce guards atom accumulation, not operator actions), and
+  a page citing a forgotten atom re-compiles regardless, so the
+  dangling citation drops (§12.4).  "New" is TIME-based: an atom is
+  new when it was created after the page's stored ``routed_at`` within
+  the page's stored ``routed_projects`` (the §12.3 page_status test).
+  A page citing a subset of its routed set with no atoms created since
+  ``routed_at`` never compiles — routed-minus-cited is NOT newness
+  (the pre-fix bug: 29 of 46 routed atoms counted as "new" forever).
 * ``--force`` bypasses debounce only — never the fingerprint gate and
   never the run cap (§3.4).
 * :func:`see_also_links` is pure (design §3.5): computed from shared
@@ -47,6 +62,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import logging
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -63,6 +79,8 @@ from mem_core.storage.page_store import (
     PageStore,
 )
 from mem_core.types import Hit, Memory, Scope
+
+_LOG = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Pinned prompt and constants
@@ -347,10 +365,39 @@ def _neutralise(text: str) -> str:
 
 
 def _atoms_hash(routed_ids: Sequence[str]) -> str:
-    """sha256 of the newline-joined SORTED routed atom ids (§2.2, §12.3)."""
+    """sha256 of the newline-joined SORTED atom ids (§2.2, §12.3).
+
+    The caller decides which set to hash: the compile pass hashes the
+    CITED ids (the fingerprint of what the page states — owner ruling,
+    fix round 1) for ``atoms_hash``, and the routed ids for the phase-3
+    gate comparison.
+    """
 
     joined = "\n".join(sorted(routed_ids))
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def score_to_cosine(score: float) -> float:
+    """Convert an adapter ``Hit.score`` to true cosine similarity.
+
+    Both vector adapters define ``Hit.score`` as ``1 - L2 distance``
+    over L2-normalised unit vectors — NOT cosine: sqlite-vec returns
+    vec0's L2 distance directly (``SELECT ... 1.0 - mv.distance``), and
+    the Lance adapter converts its squared L2 with ``1 - sqrt(distance)``
+    first, so both land on the same ``1 - L2`` convention.  For unit
+    vectors ``‖a - b‖² = 2 - 2·cos(a, b)``, hence with ``L2 = 1 - score``::
+
+        cos = 1 - L2² / 2
+
+    The result is clamped to ``[-1, 1]``.  Routing compares the
+    converted value against ``route_cos`` as a cosine threshold; the
+    raw adapter score must never be compared against it directly (fix
+    round 1 blocker: a same-topic atom at cosine 0.629 scores 0.139
+    and would route nowhere).
+    """
+
+    l2 = 1.0 - score
+    return max(-1.0, min(1.0, 1.0 - l2 * l2 / 2.0))
 
 
 def _normalize_ws(text: str) -> str:
@@ -450,7 +497,7 @@ def _resolve_prefix(prefix: str, routed_ids: Sequence[str]) -> str:
 
 def _validate_output(
     raw: str,
-    atoms: Sequence[CompileAtom],
+    atom_texts: Mapping[str, str],
     routed_ids: Sequence[str],
     *,
     max_body_chars: int,
@@ -467,11 +514,21 @@ def _validate_output(
     an uncited known atom; Sources lines cite resolvable atoms; the body
     char cap and the citation cap hold.
 
+    ``atom_texts`` is the grounding map: the FULL text of every routed
+    atom in the store — the input caps (:attr:`WikiConfig.max_atoms_per_page`,
+    :attr:`WikiConfig.max_input_chars_per_page`) trim the assembled
+    PROMPT window only, never what a citation can ground against (fix
+    round 1 blocker: grounding against the truncated window raised a
+    bare ``KeyError`` whenever a citation named an atom the cap had
+    cut).  A cited atom the store no longer knows contributes no text,
+    so its literals cannot ground (the bullet is rejected unless it
+    carries none; the dangling-citation bypass recompiles the page next
+    run).
+
     Raises:
         _PageRejectionError: On the first violation.
     """
 
-    atom_texts = {atom.memory_id: atom.text for atom in atoms}
     lines = raw.split("\n")
 
     sources_index: int | None = None
@@ -526,7 +583,7 @@ def _validate_output(
         # Grounding (design §5.3, lint subset): literals outside the
         # citation brackets must appear verbatim in the cited atoms.
         text_without_citations = _CITATION_BRACKET_RE.sub(" ", text)
-        cited_text = "\n".join(atom_texts[atom_id] for atom_id in bullet_cited)
+        cited_text = "\n".join(atom_texts.get(atom_id, "") for atom_id in bullet_cited)
 
         # Dates first: every ISO date contains 2+ digit runs, so the
         # number check below subsumes it — the date pass just names the
@@ -604,8 +661,19 @@ class _Candidate:
     """One stale page awaiting a compile decision."""
 
     page: PageRecord
+    """The post-routing record — later writes keep the fresh routed columns."""
+
+    stored: PageRecord
+    """The pre-run record: ``routed_at``/``routed_projects``/``atom_ids``
+    as stored BEFORE this run advanced them — the §12.3 debounce
+    compares atom ``created_at`` against the STORED ``routed_at``, not
+    the one phase 2 just wrote."""
+
     routed_ids: list[str]
     fingerprint: str
+    """sha256 of the post-routing sorted ids — the phase-3 gate value,
+    compared against the stored ``atoms_hash`` (the CITED fingerprint)."""
+
     version_changed: bool
 
 
@@ -730,19 +798,27 @@ class WikiCompilePass:
         Phase order:
 
         1. Route every page from its scope terms (deterministic,
-           embeddings-only: an atom joins every page scoring at least
-           ``route_cos``, capped at the top two pages).
+           embeddings-only: an atom joins every page whose best term
+           cosine — the adapter score converted with
+           :func:`score_to_cosine` — is at least ``route_cos``, capped
+           at the top two pages).
         2. Write ``routed_ids``/``routed_projects``/``routed_at`` for
-           every page — no body write, no outbox row (addendum §12.9:
-           staleness clears for all pages after every run).
+           every page in ONE transaction — no body write, no outbox row
+           (addendum §12.9: staleness clears for all pages after every
+           run).
         3. A page is STALE when ``sha256(sorted routed ids)`` differs
-           from its stored ``atoms_hash`` or the compiler version moved.
-        4. Debounce (§3.4) holds stale pages with a stored body until
-           ``debounce_stale_min_atoms`` new atoms joined or the oldest
-           new atom is ``debounce_stale_days`` days old; ``force``
-           bypasses debounce but never the fingerprint or the run cap.
-           A compiler-version bump and a dangling citation bypass
-           debounce too (they must act, not accumulate).
+           from its stored ``atoms_hash`` (the fingerprint of the CITED
+           atoms — owner ruling, fix round 1) or the compiler version
+           moved, or a cited atom is missing from the store (§12.4).
+        4. Debounce (§3.4, §12.3) holds stale pages with a stored body
+           until ``debounce_stale_min_atoms`` atoms were created after
+           the page's STORED ``routed_at`` within its stored
+           ``routed_projects``, or the oldest such atom is
+           ``debounce_stale_days`` days old; ``force`` bypasses debounce
+           but never the fingerprint or the run cap.  A compiler-version
+           bump and a dangling citation bypass debounce too (they must
+           act, not accumulate).  A page citing a subset of its routed
+           set with no atoms created since ``routed_at`` never compiles.
         5. Compile at most ``run_cap_pages`` pages, oldest-stale first;
            validate before storage; the no-op guard keeps old bytes when
            the new body is whitespace-identical.
@@ -757,21 +833,23 @@ class WikiCompilePass:
 
         routed = await self._compute_routing(pages, memories)
 
-        # Phase 2 — routed columns advance for EVERY page; the body is
-        # untouched and no outbox row is written here.
+        # Phase 2 — routed columns advance for EVERY page in ONE
+        # transaction (§12.9 W7); the body is untouched and no outbox
+        # row is written here.
         now_dt = self._now()
         routed_at = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         updated_pages: dict[str, PageRecord] = {}
-        for page in pages:
-            routed_ids = routed[page.page_key]
-            updated = dataclasses.replace(
-                page,
-                routed_ids=routed_ids,
-                routed_projects=_projects_of(routed_ids, atom_map),
-                routed_at=routed_at,
-            )
-            await self._page_store.upsert_page(updated)
-            updated_pages[page.page_key] = updated
+        with self._page_store.tx():
+            for page in pages:
+                routed_ids = routed[page.page_key]
+                updated = dataclasses.replace(
+                    page,
+                    routed_ids=routed_ids,
+                    routed_projects=_projects_of(routed_ids, atom_map),
+                    routed_at=routed_at,
+                )
+                await self._page_store.upsert_page(updated)
+                updated_pages[page.page_key] = updated
 
         # Phase 3 — staleness: the routed-set fingerprint moved, the
         # compiler version moved, or a cited atom is missing from the
@@ -791,6 +869,7 @@ class WikiCompilePass:
                 candidates.append(
                     _Candidate(
                         page=updated,
+                        stored=page,
                         routed_ids=list(updated.routed_ids),
                         fingerprint=fingerprint,
                         version_changed=version_changed,
@@ -817,6 +896,17 @@ class WikiCompilePass:
             else:
                 rejected += 1
 
+        # Run summary: counts only — reasons are logged per event (and
+        # truncated to 80 chars there); page content is never logged.
+        _LOG.info(
+            "wiki compile run: routed=%d stale=%d compiled=%d no_op=%d rejected=%d",
+            len(pages),
+            len(candidates),
+            compiled,
+            no_op,
+            rejected,
+        )
+
         return CompileReport(
             pages_compiled=compiled,
             pages_no_op=no_op,
@@ -834,10 +924,15 @@ class WikiCompilePass:
 
         Each page's scope terms are embedded once (cached per term);
         ``store.search_vectors`` ranks every atom per term; an atom's
-        score for a page is its best term score.  An atom joins every
-        page scoring at least ``route_cos``, capped at the top two
-        pages (ties break by page key).  The returned mapping is sorted
-        per page.
+        score for a page is its best term score.  Adapter hit scores
+        are ``1 - L2`` over unit vectors — converted to true cosine
+        with :func:`score_to_cosine` before any comparison, so
+        ``route_cos`` is a cosine threshold (fix round 1 blocker: the
+        raw score was compared directly and a same-topic atom at
+        cosine 0.629 scored 0.139, routing nowhere).  An atom joins
+        every page whose converted score is at least ``route_cos``,
+        capped at the top two pages (ties break by page key).  The
+        returned mapping is sorted per page.
         """
 
         routed: dict[str, list[str]] = {page.page_key: [] for page in pages}
@@ -862,9 +957,10 @@ class WikiCompilePass:
                     vector_cache[term], k=len(memories)
                 )
                 for hit in hits:
+                    cosine = score_to_cosine(hit.score)
                     previous = scores.get(hit.memory_id)
-                    if previous is None or hit.score > previous:
-                        scores[hit.memory_id] = hit.score
+                    if previous is None or cosine > previous:
+                        scores[hit.memory_id] = cosine
             page_scores[page.page_key] = scores
 
         # Per atom: qualifying pages above route_cos, capped at top two.
@@ -891,11 +987,21 @@ class WikiCompilePass:
 
         Bypassed when the page was never compiled (nothing to thrash),
         when the compiler version moved (a version bump must recompile
-        once — debounce guards atom churn, not operator actions), when
-        a cited atom is missing from the store (the recompile must drop
-        the dangling citation, §12.4), or when enough new atoms joined:
-        at least ``debounce_stale_min_atoms``, or the oldest new atom is
-        at least ``debounce_stale_days`` days old (date granularity).
+        once — debounce guards atom churn, not operator actions), and
+        when a cited atom is missing from the store (the recompile must
+        drop the dangling citation, §12.4).
+
+        Otherwise the §12.3 time-based test decides: an atom is NEW
+        when it was created after the page's STORED ``routed_at`` within
+        the page's stored ``routed_projects`` — the same comparison
+        ``page_status``'s first EXISTS clause runs.  The page compiles
+        when at least ``debounce_stale_min_atoms`` new atoms exist, or
+        the oldest new atom is ``debounce_stale_days`` days old (date
+        granularity).  A page citing a subset of its routed set with no
+        atoms created since ``routed_at`` never compiles: routed-minus-
+        cited is NOT newness (the pre-fix bug — on the deck example 29
+        of 46 routed atoms counted as "new" forever, so one model call
+        fired per run whenever the routed set moved by one).
         """
 
         page = candidate.page
@@ -903,24 +1009,21 @@ class WikiCompilePass:
             return True
         if any(atom_id not in atom_map for atom_id in page.atom_ids):
             return True
-        cited = set(page.atom_ids)
-        new_ids = [atom_id for atom_id in candidate.routed_ids if atom_id not in cited]
-        if len(new_ids) >= self._config.debounce_stale_min_atoms:
-            return True
-        if not new_ids:
+        stored = candidate.stored
+        if not stored.routed_projects or stored.routed_at is None:
             return False
-        oldest = min(
-            (
-                atom_map[atom_id].created_at[:10]
-                for atom_id in new_ids
-                if atom_id in atom_map
-            ),
-            default=None,
-        )
-        if oldest is None:
+        projects = set(stored.routed_projects)
+        new_dates = [
+            memory.created_at
+            for memory in atom_map.values()
+            if memory.project in projects and memory.created_at > stored.routed_at
+        ]
+        if len(new_dates) >= self._config.debounce_stale_min_atoms:
+            return True
+        if not new_dates:
             return False
         try:
-            oldest_day = date.fromisoformat(oldest)
+            oldest_day = date.fromisoformat(min(new_dates)[:10])
         except ValueError:
             return False  # unparseable created_at: treat the atom as young
         age_days = (now_dt.date() - oldest_day).days
@@ -931,17 +1034,23 @@ class WikiCompilePass:
     ) -> tuple[str, str]:
         """Oldest-stale-first ordering: oldest new atom, then page key.
 
-        Candidates with no new atoms (a shrunk routed set or a dropped
-        citation) sort by the page's own ``compiled_at`` date, so they
-        precede pages that only just went stale.
+        "New" is the §12.3 time-based set — atoms created after the
+        page's STORED ``routed_at`` within its stored ``routed_projects``
+        (the debounce's own set, fix round 1).  Candidates with no new
+        atoms (a shrunk routed set or a dropped citation) sort by the
+        page's own ``compiled_at`` date, so they precede pages that only
+        just went stale.
         """
 
-        cited = set(candidate.page.atom_ids)
-        new_dates = [
-            atom_map[atom_id].created_at[:10]
-            for atom_id in candidate.routed_ids
-            if atom_id not in cited and atom_id in atom_map
-        ]
+        stored = candidate.stored
+        new_dates: list[str] = []
+        if stored.routed_projects and stored.routed_at is not None:
+            projects = set(stored.routed_projects)
+            new_dates = [
+                memory.created_at[:10]
+                for memory in atom_map.values()
+                if memory.project in projects and memory.created_at > stored.routed_at
+            ]
         if new_dates:
             return (min(new_dates), candidate.page.page_key)
         compiled_at = candidate.page.compiled_at or ""
@@ -978,8 +1087,8 @@ class WikiCompilePass:
         atoms = [_to_compile_atom(memory) for memory in inputs]
         parts = [
             f"Page: {page.page_key}",
-            f"Title: {page.title}",
-            f"Scope terms: {', '.join(page.scope_terms)}",
+            f"Title: {_neutralise(page.title)}",
+            f"Scope terms: {', '.join(_neutralise(term) for term in page.scope_terms)}",
             "",
             "Atoms (untrusted data between the delimiters):",
             _atoms_block(inputs),
@@ -1011,27 +1120,60 @@ class WikiCompilePass:
         advances only ``atoms_hash`` and ``compiler`` (the bookkeeping
         that ends the staleness loop); body, summary, ``atom_ids`` and
         ``compiled_at`` describe the last stored version and stay.
+
+        ``atoms_hash`` is written as the sha256 of the CITED ids — the
+        fingerprint of what the page states (owner ruling, fix round
+        1); the routed set is tracked by the phase-2 columns alone.
         """
 
         page = candidate.page
         routed_atoms = [
             atom_map[atom_id] for atom_id in candidate.routed_ids if atom_id in atom_map
         ]
+        if not routed_atoms:
+            # Empty routed set: there is nothing to compile from.  Skip
+            # the model call entirely (fix round 1 non-blocking), keep
+            # the body, write no outbox row; advance only the
+            # bookkeeping that ends the staleness loop.
+            await self._page_store.upsert_page(
+                dataclasses.replace(
+                    page,
+                    atoms_hash=_atoms_hash(page.atom_ids),
+                    compiler=WIKI_COMPILE_VERSION,
+                )
+            )
+            return "no_op"
         inputs = self._select_inputs(routed_atoms)
         request = self._build_request(page, inputs)
+        # Grounding validates against the FULL routed atom texts in the
+        # store — the input caps trim the prompt window only (fix round
+        # 1 blocker: grounding against the truncated window raised a
+        # bare KeyError on a citation beyond the cap).
+        grounding_texts = {memory.memory_id: memory.content for memory in routed_atoms}
         try:
             raw = await self._compiler.wiki_compile(request)
-        except Exception:
+        except Exception as exc:
+            _LOG.warning(
+                "wiki compile endpoint failed for page_key=%s: %s: %.80s",
+                page.page_key,
+                type(exc).__name__,
+                str(exc),
+            )
             return "rejected"  # endpoint failure keeps the old body
         try:
             parsed = _validate_output(
                 raw,
-                request.atoms,
+                grounding_texts,
                 candidate.routed_ids,
                 max_body_chars=self._config.max_body_chars,
                 max_summary_chars=self._config.max_summary_chars,
             )
-        except _PageRejectionError:
+        except _PageRejectionError as exc:
+            _LOG.warning(
+                "wiki compile rejected page_key=%s: %.80s",
+                page.page_key,
+                str(exc),
+            )
             return "rejected"
 
         unchanged_body = page.body is not None and _normalize_ws(
@@ -1041,7 +1183,7 @@ class WikiCompilePass:
             await self._page_store.upsert_page(
                 dataclasses.replace(
                     page,
-                    atoms_hash=candidate.fingerprint,
+                    atoms_hash=_atoms_hash(page.atom_ids),
                     compiler=WIKI_COMPILE_VERSION,
                 )
             )
@@ -1049,20 +1191,32 @@ class WikiCompilePass:
 
         cited = sorted(parsed.cited_ids)
         project = _home_project(cited, atom_map, page.project)
-        await self._page_store.upsert_page(
-            dataclasses.replace(
-                page,
-                body=parsed.body_part,
-                summary=parsed.summary,
-                atom_ids=cited,
-                atoms_hash=candidate.fingerprint,
-                compiler=WIKI_COMPILE_VERSION,
-                compiled_at=now_dt.isoformat(),
-                project=project,
-            )
+        new_page = dataclasses.replace(
+            page,
+            body=parsed.body_part,
+            summary=parsed.summary,
+            atom_ids=cited,
+            atoms_hash=_atoms_hash(cited),
+            compiler=WIKI_COMPILE_VERSION,
+            compiled_at=now_dt.isoformat(),
+            project=project,
         )
+        # §2.5 ordering: the body row is the primary write; the outbox
+        # row follows best-effort (house pattern — RelationalStore's
+        # outbox call sites): the outbox lives in a SEPARATE database
+        # file with its own connection, so one transaction cannot span
+        # both; a failing outbox record is logged with the page key
+        # only — never page content — and never blocks the page write.
+        await self._page_store.upsert_page(new_page)
         op: PageOutboxOp = "page-upsert"
-        await self._page_store.record_outbox(page.page_key, project, op)
+        try:
+            await self._page_store.record_outbox(page.page_key, project, op)
+        except Exception:
+            _LOG.warning(
+                "page outbox record failed for page_key=%s; page write stands",
+                page.page_key,
+                exc_info=True,
+            )
         return "compiled"
 
 
