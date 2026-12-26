@@ -93,8 +93,9 @@ Cycle decisions, recorded for the review:
   is flushed only by the next run that has changes.  Accepted per §3.4;
   flagged for the 3.10 loop review.
 
-Occurrence shards are out of this segment's scope (coordinator ruling
-on scout Gotcha 7) — ``OccurrenceShardChange`` is left unused here.
+Occurrence shards are routed in ``_change_path``; wiki page changes
+(wiki-layer plan §2.4) join the plan union at W4 and raise there until
+the push page branch (W5) routes them.
 
 The engine's own git calls run through ``asyncio.create_subprocess_exec``
 with an argument list — never a shell (invariant 6) — and share the
@@ -124,9 +125,11 @@ from mem_core.sync.cluster import (
     ClusterAction,
     ClusterFiles,
     MemoryFileChange,
+    OccurrenceShardChange,
     PlanChange,
     StrandFileChange,
 )
+from mem_core.sync.errors import ClusterFormatError
 from mem_core.sync.git_cluster import (
     GitCommandError,
     GitMissingError,
@@ -466,14 +469,25 @@ def _change_path(change: PlanChange) -> str:
     Memory changes carry their path; strand and occurrence changes
     derive it the same way the file layer does
     (:meth:`ClusterFiles.apply_plan`'s ``_prepare``): the fixed root
-    plus the record's id-named file.
+    plus the record's id-named file.  A change type not routed here
+    raises — the routing is exhaustive by type, and the wiki page
+    branch (W5) replaces the raise.
     """
     if isinstance(change, MemoryFileChange):
         return change.path
     if isinstance(change, StrandFileChange):
         return f"{_STRANDS_ROOT}/{change.strand_id}.json"
-    return (
-        f"occurrences/{change.observer}/{codec.occurrence_shard_name(change.memory_id)}"
+    if isinstance(change, OccurrenceShardChange):
+        return (
+            f"occurrences/{change.observer}/"
+            f"{codec.occurrence_shard_name(change.memory_id)}"
+        )
+    # Wiki page changes (wiki-layer plan §2.4) join the plan union at W4;
+    # naming their staging path is the push page branch's job (W5).  The
+    # raise is unreachable until W5 builds page changes into push plans —
+    # that is when this guard becomes the page branch.
+    raise ClusterFormatError(
+        f"plan change type not routed to _change_path: {type(change).__name__}"
     )
 
 
