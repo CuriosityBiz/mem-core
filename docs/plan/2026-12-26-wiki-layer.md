@@ -3,8 +3,6 @@
 **Date:** 2026-12-26 · **Status:** ACTIVE — design approved 2026-12-26 (item 40).
 Base commits: mem-core `main` 8bfe6f6, loci `main` b5bd781. Companion refs: `docs/design.md` §§2-3; loci `extensions/orca-loci-memory` (the extractor). Wave C is a loci-repo companion on branch `feat/wiki-caps`.
 
-Status: DESIGN rung. No code changed. Base: mem-core `main` 8bfe6f6, loci `main` b5bd781, cluster checkout `~/.local/share/mem-core/clusters/memories` at 97a0fe2 (8 commits, `cluster.json` layout_version 2). Store read: `/home/trooteye/workspace/loci/mem-core.db` (the canonical store, item 32; `~/.local/share/loci/mem-core.db` is the untouched 37-row backup).
-
 Tags: **[V]** verified by reading the named file or by a read-only probe on 2026-12-26. **[I]** inferred or an estimate; each names what would verify it.
 
 Amended 2026-12-26 (second task, same day): section 12 is a dated addendum that supersedes section 4.3, corrects the staleness definition of section 4.2 and the schema of section 2.2, and amends sections 9 and 10. Where the earlier text and section 12 differ, section 12 holds.
