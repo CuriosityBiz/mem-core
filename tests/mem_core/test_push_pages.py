@@ -143,6 +143,7 @@ def _page_plan(
     allow_holdbacks: bool = False,
     existing_page_paths: frozenset[str] = frozenset(),
     current_index_bytes: bytes | None = None,
+    existing_index_part_paths: frozenset[str] = frozenset(),
 ) -> PushPlan:
     return build_plan(
         rows,
@@ -155,6 +156,7 @@ def _page_plan(
         pages=pages,
         existing_page_paths=existing_page_paths,
         current_index_bytes=current_index_bytes,
+        existing_index_part_paths=existing_index_part_paths,
     )
 
 
@@ -1043,5 +1045,192 @@ def test_second_cycle_with_unchanged_page_is_idempotent(tmp_path: Path) -> None:
     assert second.written == 0
     assert second.skipped >= 1
     assert _git("-C", str(checkout), "rev-parse", "HEAD") == head_after_first
+    assert asyncio.run(outbox.pending_count()) == 0
+    page_store.close()
+
+
+# ---------------------------------------------------------------------------
+# Stale shard parts (W5 fix 2): a part the plan does not name is removed
+# in the same run, so an emptied project or a flip back to the single
+# index never leaves an orphan part on the remote.
+# ---------------------------------------------------------------------------
+
+
+def test_stale_parts_planned_when_shape_flips_to_single_index() -> None:
+    """Two sharded projects; p1's only page is deleted.  The remaining
+    catalog (p2 alone) fits the cap, so the shape flips back to the
+    single index and EVERY part the checkout held is stale — the plan
+    names none of them (the W5 stale-part fix, detection half)."""
+    summary = "s" * 40_000
+    atom_b = _memory("atom b", project="p2")
+    # Post-delete store state: only p2's page remains.
+    pages = [_page_row("deck-b", "p2", summary=summary, atom_ids=[atom_b.memory_id])]
+    rows = [_row("page:deck-a", project="p1", op="page-delete")]
+    plan = _page_plan(
+        rows,
+        [atom_b],
+        pages,
+        push=("p1", "p2"),
+        existing_index_part_paths=frozenset({"_wiki/index/p1.md", "_wiki/index/p2.md"}),
+    )
+    # The shape is single-index: a generated catalog change, no shards.
+    assert len(_index_changes(plan)) == 1
+    assert plan.index_shards == ()
+    # Every part the checkout held is stale — the plan names none.
+    assert plan.stale_index_parts == ("_wiki/index/p1.md", "_wiki/index/p2.md")
+
+
+def test_stale_part_planned_when_project_empties_and_shape_stays_sharded() -> None:
+    """Three sharded projects; p1's only page is deleted.  p2 + p3 still
+    exceed the cap, so the shape stays sharded — only p1's part is
+    stale, the plan names p2 and p3 (the W5 stale-part fix)."""
+    summary = "s" * 40_000
+    atom_b = _memory("atom b", project="p2")
+    atom_c = _memory("atom c", project="p3")
+    # Post-delete store state: p1's page is gone; p2 and p3 remain.
+    pages = [
+        _page_row("deck-b", "p2", summary=summary, atom_ids=[atom_b.memory_id]),
+        _page_row("deck-c", "p3", summary=summary, atom_ids=[atom_c.memory_id]),
+    ]
+    rows = [_row("page:deck-a", project="p1", op="page-delete")]
+    plan = _page_plan(
+        rows,
+        [atom_b, atom_c],
+        pages,
+        push=("p1", "p2", "p3"),
+        existing_index_part_paths=frozenset(
+            {"_wiki/index/p1.md", "_wiki/index/p2.md", "_wiki/index/p3.md"}
+        ),
+    )
+    # Still sharded (p2 + p3 over the cap): root + p2 + p3 parts.
+    assert [shard.path for shard in plan.index_shards] == [
+        "_wiki/index.md",
+        "_wiki/index/p2.md",
+        "_wiki/index/p3.md",
+    ]
+    # Only p1's part is stale; p2 and p3 are planned.
+    assert plan.stale_index_parts == ("_wiki/index/p1.md",)
+
+
+@_NEEDS_GIT
+def test_stale_part_removed_from_remote_when_project_empties(tmp_path: Path) -> None:
+    """End to end: three sharded projects push, then p1's only page is
+    deleted.  The next run removes p1's stale part from the remote in
+    the same commit — p2 and p3's parts survive, the shape stays
+    sharded (the W5 stale-part fix, wiring half)."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    atom_a = _memory("atom a", project="p1", topic_id="t-p1")
+    atom_b = _memory("atom b", project="p2", topic_id="t-p2")
+    atom_c = _memory("atom c", project="p3", topic_id="t-p3")
+    store = _store_with([atom_a, atom_b, atom_c])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    summary = "s" * 40_000
+    pages = [
+        _page_record("deck-a", "p1", summary=summary, atom_ids=[atom_a.memory_id]),
+        _page_record("deck-b", "p2", summary=summary, atom_ids=[atom_b.memory_id]),
+        _page_record("deck-c", "p3", summary=summary, atom_ids=[atom_c.memory_id]),
+    ]
+    page_store = _page_store_with(tmp_path, outbox, pages)
+    for key, project in (("deck-a", "p1"), ("deck-b", "p2"), ("deck-c", "p3")):
+        asyncio.run(page_store.record_outbox(key, project, "page-upsert"))
+    cluster = _cluster_cfg(str(remote), projects=["p1", "p2", "p3"])
+
+    first = _run_cycle(
+        store,
+        outbox,
+        checkout,
+        GitClusterTransport(cluster, checkout),
+        cluster,
+        page_store=page_store,
+    )
+    assert first.pushed is True
+    tree = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert {"_wiki/index/p1.md", "_wiki/index/p2.md", "_wiki/index/p3.md"} <= set(tree)
+
+    # p1 loses its only page; p2 and p3 keep theirs.
+    asyncio.run(page_store.delete_page("deck-a"))
+    asyncio.run(page_store.record_outbox("deck-a", "p1", "page-delete"))
+    second = _run_cycle(
+        store,
+        outbox,
+        checkout,
+        GitClusterTransport(cluster, checkout),
+        cluster,
+        page_store=page_store,
+    )
+    assert second.pushed is True
+    tree = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    # p1's stale part is gone; p2 and p3's parts survive; still sharded.
+    assert "_wiki/index/p1.md" not in tree
+    assert "_wiki/index/p2.md" in tree
+    assert "_wiki/index/p3.md" in tree
+    assert "_wiki/deck-a.md" not in tree
+    root = (checkout / "_wiki" / "index.md").read_text(encoding="utf-8")
+    assert "sharded by project" in root
+    assert "./index/p1.md" not in root
+    assert "./index/p2.md" in root
+    assert asyncio.run(outbox.pending_count()) == 0
+    page_store.close()
+
+
+@_NEEDS_GIT
+def test_stale_parts_removed_when_shape_flips_to_single_index(tmp_path: Path) -> None:
+    """End to end: two sharded projects push, then p1's only page is
+    deleted.  The remaining catalog fits the cap, so the shape flips
+    back to the single index — the run removes BOTH stale parts and the
+    root becomes the single catalog again (the W5 stale-part fix)."""
+    remote = _init_bare_remote(tmp_path)
+    checkout = _clone_checkout(tmp_path, remote, "checkout")
+    atom_a = _memory("atom a", project="p1", topic_id="t-p1")
+    atom_b = _memory("atom b", project="p2", topic_id="t-p2")
+    store = _store_with([atom_a, atom_b])
+    outbox = SQLiteOutbox(tmp_path / "outbox.db")
+    summary = "s" * 40_000
+    pages = [
+        _page_record("deck-a", "p1", summary=summary, atom_ids=[atom_a.memory_id]),
+        _page_record("deck-b", "p2", summary=summary, atom_ids=[atom_b.memory_id]),
+    ]
+    page_store = _page_store_with(tmp_path, outbox, pages)
+    asyncio.run(page_store.record_outbox("deck-a", "p1", "page-upsert"))
+    asyncio.run(page_store.record_outbox("deck-b", "p2", "page-upsert"))
+    cluster = _cluster_cfg(str(remote), projects=["p1", "p2"])
+
+    first = _run_cycle(
+        store,
+        outbox,
+        checkout,
+        GitClusterTransport(cluster, checkout),
+        cluster,
+        page_store=page_store,
+    )
+    assert first.pushed is True
+    tree = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert "_wiki/index/p1.md" in tree
+    assert "_wiki/index/p2.md" in tree
+
+    # p1 loses its only page; the catalog (p2 alone) now fits the cap.
+    asyncio.run(page_store.delete_page("deck-a"))
+    asyncio.run(page_store.record_outbox("deck-a", "p1", "page-delete"))
+    second = _run_cycle(
+        store,
+        outbox,
+        checkout,
+        GitClusterTransport(cluster, checkout),
+        cluster,
+        page_store=page_store,
+    )
+    assert second.pushed is True
+    tree = _git("-C", str(remote), "ls-tree", "-r", "--name-only", "main").splitlines()
+    # Both stale parts are gone; the root is the single catalog again.
+    assert "_wiki/index/p1.md" not in tree
+    assert "_wiki/index/p2.md" not in tree
+    assert "_wiki/index.md" in tree
+    root = (checkout / "_wiki" / "index.md").read_text(encoding="utf-8")
+    assert "sharded by project" not in root
+    # The single catalog links pages with the default ./ base — the
+    # byte-identity the link_base param must preserve (no ../ leak).
+    assert "](./deck-b.md)" in root
+    assert "](../deck-b.md)" not in root
     assert asyncio.run(outbox.pending_count()) == 0
     page_store.close()

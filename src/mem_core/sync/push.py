@@ -339,6 +339,12 @@ class PushPlan:
             the single-index shape, where the catalog is a regular
             :class:`~mem_core.sync.cluster.PageFileChange` in
             :attr:`changes`.
+        stale_index_parts: ``_wiki/index/<project>.md`` shard parts the
+            checkout holds that this plan does not name — a project that
+            lost its last pages, or the shape flipped back to the single
+            index.  The engine removes them in the same run, so an
+            emptied project never leaves an orphan part behind.  Empty
+            when every part the checkout holds is planned.
     """
 
     changes: tuple[PlanChange, ...] = ()
@@ -350,6 +356,7 @@ class PushPlan:
     held_page_keys: tuple[str, ...] = ()
     held_index_parts: tuple[str, ...] = ()
     index_shards: tuple[IndexShard, ...] = ()
+    stale_index_parts: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -813,8 +820,10 @@ def _plan_index(
     *,
     changes: list[PlanChange],
     index_shards: list[IndexShard],
+    stale_index_parts: list[str],
     held_index_parts: list[str],
     current_index_bytes: bytes | None,
+    existing_index_part_paths: frozenset[str],
     mem_by_id: Mapping[str, Memory],
     push_set: set[str],
     source_paths: bool,
@@ -834,7 +843,11 @@ def _plan_index(
     unplanned, logged by count — never a broken index pushed
     (coordinator condition 4).  The export guard scans every part's
     bytes and path, and the root's: a secret holds the whole index,
-    reported by part name (coordinator condition 2).
+    reported by part name (coordinator condition 2).  A shard part the
+    checkout holds that this plan does not name — its project lost its
+    last pages, or the shape flipped back to the single index — is
+    stale and lands in *stale_index_parts* for the cycle to remove in
+    the same run.
     """
     page_change = any(isinstance(change, PageFileChange) for change in changes)
     indexable = _pushable_pages(
@@ -862,6 +875,10 @@ def _plan_index(
                         generated=tuple(indexable),
                     )
                 )
+                # The shape flipped back to the single index: every part
+                # the checkout holds is now stale and is removed in the
+                # same run (the W5 stale-part fix).
+                stale_index_parts.extend(existing_index_part_paths)
             else:
                 _hold_index(held_index_parts, index_path)
         return
@@ -916,6 +933,14 @@ def _plan_index(
         index_shards.extend(
             IndexShard(path=path, data=data) for path, data in shard_files
         )
+        # A part the checkout holds that this plan does not name — its
+        # project lost its last pages — is stale and is removed in the
+        # same run, so an emptied project leaves no orphan part behind.
+        planned_parts = {
+            f"{layout.WIKI_ROOT}/index/{project}.md" for project, _ in parts
+        }
+        for path in sorted(existing_index_part_paths - planned_parts):
+            stale_index_parts.append(path)
 
 
 def _page_paths_on_disk(checkout: Path) -> frozenset[str]:
@@ -931,6 +956,27 @@ def _page_paths_on_disk(checkout: Path) -> frozenset[str]:
         return frozenset(
             f"{layout.WIKI_ROOT}/{path.name}"
             for path in wiki.glob("*.md")
+            if path.is_file()
+        )
+    except OSError:
+        return frozenset()
+
+
+def _index_part_paths_on_disk(checkout: Path) -> frozenset[str]:
+    """The ``_wiki/index/<project>.md`` shard part paths the checkout holds.
+
+    The stale-part scan: a part the current plan does not name — its
+    project lost its last pages, or the shape flipped back to the single
+    index — is stale and is removed in the same run (:attr:`PushPlan.
+    stale_index_parts`).  Only the files directly under ``_wiki/index/``
+    are listed; the thin root ``_wiki/index.md`` sits one level up and
+    is never stale — whichever index shape the plan picks rewrites it.
+    """
+    index_dir = Path(checkout) / layout.WIKI_ROOT / "index"
+    try:
+        return frozenset(
+            f"{layout.WIKI_ROOT}/index/{path.name}"
+            for path in index_dir.glob("*.md")
             if path.is_file()
         )
     except OSError:
@@ -1027,7 +1073,10 @@ def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
     files (:attr:`PushPlan.index_shards`) join the same list — the
     engine writes them before staging, and they are staged exactly like
     the planned changes' paths (they are not plan changes, so the
-    commit-message count excludes them, as judgments are).
+    commit-message count excludes them, as judgments are).  Stale shard
+    parts (:attr:`PushPlan.stale_index_parts`) join too: the engine
+    removed them, and ``git add -A`` on the exact path stages the
+    deletion, so an orphan part never survives the run.
 
     ``cluster.json`` and ``.gitattributes`` live at the checkout root,
     outside every topic folder (:func:`run_push` bootstraps them
@@ -1052,6 +1101,7 @@ def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
     paths = sorted(
         {_change_path(change) for change in plan.changes}
         | {shard.path for shard in plan.index_shards}
+        | set(plan.stale_index_parts)
     )
     if _judgment_files_exist(checkout):
         paths.append(JUDGMENTS_ROOT)
@@ -1088,6 +1138,7 @@ def build_plan(
     pages: Sequence[Mapping[str, Any]] | None = None,
     existing_page_paths: frozenset[str] = frozenset(),
     current_index_bytes: bytes | None = None,
+    existing_index_part_paths: frozenset[str] = frozenset(),
 ) -> PushPlan:
     """Build the push plan from fetched inputs — pure, no I/O.
 
@@ -1121,6 +1172,11 @@ def build_plan(
             the caller did not read one).  The generated catalog is
             planned when the plan holds a page change or these bytes
             differ.
+        existing_index_part_paths: The ``_wiki/index/<project>.md``
+            shard part paths the checkout already holds.  A part this
+            plan does not name is stale and lands in
+            :attr:`PushPlan.stale_index_parts` for removal.  Empty when
+            unknown.
 
     Returns:
         The :class:`PushPlan`.  An ``upsert`` row becomes a file change
@@ -1187,6 +1243,7 @@ def build_plan(
     held_page_set: set[str] = set()
     held_index_parts: list[str] = []
     index_shards: list[IndexShard] = []
+    stale_index_parts: list[str] = []
     pages_by_key: dict[str, Mapping[str, Any]] = {
         page["page_key"]: page
         for page in (pages or ())
@@ -1350,8 +1407,10 @@ def build_plan(
             pages_by_key,
             changes=changes,
             index_shards=index_shards,
+            stale_index_parts=stale_index_parts,
             held_index_parts=held_index_parts,
             current_index_bytes=current_index_bytes,
+            existing_index_part_paths=existing_index_part_paths,
             mem_by_id=mem_by_id,
             push_set=push_set,
             source_paths=source_paths,
@@ -1368,6 +1427,7 @@ def build_plan(
         held_page_keys=tuple(held_page_keys),
         held_index_parts=tuple(held_index_parts),
         index_shards=tuple(index_shards),
+        stale_index_parts=tuple(sorted(stale_index_parts)),
     )
 
 
@@ -1427,9 +1487,11 @@ async def build_push_plan(
     if page_store is not None:
         pages = [asdict(record) for record in await page_store.list_pages()]
     existing_page_paths: frozenset[str] = frozenset()
+    existing_index_part_paths: frozenset[str] = frozenset()
     current_index_bytes: bytes | None = None
     if checkout is not None:
         existing_page_paths = _page_paths_on_disk(checkout)
+        existing_index_part_paths = _index_part_paths_on_disk(checkout)
         try:
             current_index_bytes = (Path(checkout) / layout.index_path()).read_bytes()
         except OSError:
@@ -1445,6 +1507,7 @@ async def build_push_plan(
         allow_holdbacks=allow_holdbacks,
         pages=pages,
         existing_page_paths=existing_page_paths,
+        existing_index_part_paths=existing_index_part_paths,
         current_index_bytes=current_index_bytes,
     )
     _LOG.debug(
@@ -1741,7 +1804,9 @@ async def _apply_plan_with_shards(
     The planned changes go through the file layer; the shard files
     (derived, not planned — the coordinator decision on the W5 sharded
     index) are written after them with the apply's own discipline
-    (:func:`_write_index_shards`), so the tree is whole before staging.
+    (:func:`_write_index_shards`), and the stale shard parts the checkout
+    holds that the plan does not name are removed in the same pass, so
+    the tree is whole before staging.
 
     Returns:
         ``(applied, shard_written, shard_skipped)`` — the shard counts
@@ -1753,6 +1818,14 @@ async def _apply_plan_with_shards(
         shard_written, shard_skipped = await asyncio.to_thread(
             _write_index_shards, checkout, plan.index_shards
         )
+    # Stale shard parts — ones the checkout holds that this plan does
+    # not name — are removed here, in the same run, so an emptied project
+    # (or a flip back to the single index) leaves no orphan behind.
+    for rel in plan.stale_index_parts:
+        try:
+            (Path(checkout) / rel).unlink()
+        except FileNotFoundError:
+            pass
     return applied, shard_written, shard_skipped
 
 
@@ -1870,7 +1943,9 @@ async def run_push(
             "push: export guard held the wiki index — %s",
             ", ".join(plan.held_index_parts),
         )
-    has_cluster_work = bool(plan.changes) or bool(plan.index_shards)
+    has_cluster_work = (
+        bool(plan.changes) or bool(plan.index_shards) or bool(plan.stale_index_parts)
+    )
     if not has_cluster_work and not plan.ack_ids and not plan.stray_ids:
         # A held-only plan is a noop for the cluster (nothing to write,
         # commit or push) — but the holds are reported, not silent.
