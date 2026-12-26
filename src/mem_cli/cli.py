@@ -31,6 +31,7 @@ from mem_core.reembed import run as reembed_run
 from mem_core.search import LocalSearch
 from mem_core.source.source_pi import PiSessionSource
 from mem_core.storage.outbox_sqlite import SQLiteOutbox
+from mem_core.storage.page_store import PAGE_KEY_RESERVED, PageStore
 from mem_core.storage.relational_store import RelationalStore
 from mem_core.storer import Storer
 from mem_core.sync.cluster import ClusterFiles
@@ -40,6 +41,12 @@ from mem_core.sync.loop import parse_interval, run_loop
 from mem_core.sync.state import load as load_sync_state
 from mem_core.types import Scope
 from mem_core.vector.factory import build_vector_index
+from mem_core.wiki.compile import (
+    CompileReport,
+    ProposeReport,
+    WikiCompilePass,
+)
+from mem_core.wiki.lint import lint_wiki
 from mem_core.wiring import build_provider as _build_provider
 from mem_core.wiring import build_store as _build_store
 
@@ -48,6 +55,14 @@ app = typer.Typer(
     help="Local-first AI memory system",
     add_completion=False,
 )
+
+wiki_app = typer.Typer(
+    name="wiki",
+    help="Wiki-page layer over the atom store — propose, compile, lint, "
+    "browse and drop pages (W10).",
+    add_completion=False,
+)
+app.add_typer(wiki_app, name="wiki")
 
 
 # ---------------------------------------------------------------------------
@@ -425,14 +440,24 @@ def sync(
         help="Loop threshold on the global pending outbox count "
         "(default: settings sync.outbox_threshold)",
     ),
+    with_wiki: bool = typer.Option(
+        False,
+        "--with-wiki",
+        help="Run the wiki compile pass (sync.wiki) before the cycle; "
+        "with --dry-run, print the stale pages that would compile and "
+        "write nothing.  Refused with --loop.",
+    ),
 ) -> None:
     """Sync a cluster: one cycle of pull, judge and push.
 
     With ``--dry-run`` the cycle builds the push plan read-only, prints
     its counts and stops.  With ``--loop`` the trigger loop runs instead
     (a cycle when the pending outbox count reaches ``--threshold`` or
-    ``--interval`` elapses, until interrupted).  Reports are counts
-    only — never memory content.
+    ``--interval`` elapses, until interrupted).  With ``--with-wiki`` the
+    wiki compile pass runs first (when ``sync.wiki.enabled``), then the
+    normal cycle; ``--dry-run --with-wiki`` only prints the stale pages
+    that would compile and writes nothing.  Reports are counts only —
+    never memory content.
     """
     # Review fix: make failure visibility explicit — ``run_loop`` logs
     # failed cluster rounds at WARNING; this guarantees they reach the
@@ -443,6 +468,8 @@ def sync(
         raise ValueError(f"Unknown provider: '{provider}'. Use 'config' or 'fake'.")
     if dry_run and loop:
         raise ValueError("--dry-run cannot be combined with --loop")
+    if loop and with_wiki:
+        raise ValueError("--loop cannot be combined with --with-wiki")
     cluster_config = _cluster_config(cluster)
     settings = get_settings()
 
@@ -453,6 +480,13 @@ def sync(
     # handle is private to the store; the CLI builds its own beside it).
     outbox = SQLiteOutbox(f"{db}.outbox.db")
     try:
+        # --with-wiki (W10): the wiki compile pass runs FIRST (when
+        # sync.wiki.enabled), then the normal cycle.  Read
+        # settings.sync.wiki only here so a sync without --with-wiki
+        # never touches the wiki config.  ``--dry-run`` prints the stale
+        # pages that would compile and writes nothing.
+        if with_wiki:
+            _wiki_sync_step(db, settings, store, embedder, outbox, dry_run=dry_run)
         checkout = _cluster_checkout(cluster)
         # ``git clone`` creates only the final directory — the parent
         # must exist before the transport opens (plan §3.8).
@@ -716,3 +750,543 @@ def import_cmd(
     """
     typer.echo("error: import core feature not yet available (pending core segment)")
     sys.exit(2)
+
+
+# ---------------------------------------------------------------------------
+# Wiki commands (W10) — a thin typer surface over mem_core.wiki and the
+# page store.  No business logic: every command builds adapters from the
+# wiring helpers and calls the core functions.  Compile / lint / propose /
+# list / sync output is counts-and-keys only — never page content; only
+# ``wiki show`` is a deliberate page reader.
+# ---------------------------------------------------------------------------
+
+
+def _echo_table(headers: list[str], rows: list[list[str]]) -> None:
+    """Echo a simple left-aligned table (a ``(none)`` line when empty)."""
+
+    if not rows:
+        typer.echo("(none)")
+        return
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            if i < len(widths):
+                widths[i] = max(widths[i], len(cell))
+    typer.echo("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip())
+    for row in rows:
+        typer.echo(
+            "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip()
+        )
+
+
+def _resolve_wiki_preset(settings: Any) -> Any:
+    """Resolve the active wiki compiler preset from *settings*.
+
+    Raises:
+        ValueError: When ``sync.wiki.active_preset`` is empty — the
+            shallow-merge caveat: a user ``settings.yaml`` with a
+            ``sync:`` block refills it empty — or names no configured
+            preset.
+    """
+
+    cfg = settings.sync.wiki
+    if not cfg.active_preset:
+        raise ValueError(
+            "no active wiki compiler preset — add "
+            "sync.wiki.active_preset: lemonade-qwen4 to "
+            "~/.config/mem-core/settings.yaml"
+        )
+    preset = settings.wiki_presets.get(cfg.active_preset)
+    if preset is None:
+        known = ", ".join(sorted(settings.wiki_presets)) or "none"
+        raise ValueError(
+            f"unknown wiki preset: '{cfg.active_preset}' (configured: {known})"
+        )
+    return preset
+
+
+def _build_wiki_embedder(settings: Any) -> EmbeddingProvider:
+    """Routing embedder: the active embedding preset.  Test seam."""
+
+    return build_embedding_provider(settings.active)
+
+
+def _build_wiki_compiler(preset: Any) -> Any:
+    """Compile endpoint (W8 OpenAI adapter).  Test seam.
+
+    Imported lazily so a sync without ``--with-wiki`` never loads the
+    compiler package (mirrors the judge wiring).
+    """
+
+    from mem_core.wiki.openai_compiler import WikiOpenAICompiler
+
+    return WikiOpenAICompiler(preset)
+
+
+def _build_wiki_proposer(model_call: str, settings: Any) -> Any:
+    """Propose endpoint for ``wiki propose``.  Test seam.
+
+    No production :class:`~mem_core.wiki.compile.SubjectProposer` adapter
+    is wired yet (a later segment owns it); the command runs W7's
+    ``propose_subjects`` behind the port, so production fails loudly here
+    rather than silently no-op.  Tests inject a fake proposer.
+    """
+
+    raise ValueError(
+        "wiki propose: no SubjectProposer adapter is wired yet (later "
+        "segment); the propose pass runs behind the SubjectProposer port"
+    )
+
+
+def _open_wiki_pass(
+    db: Path, settings: Any, cfg: Any, compiler: Any
+) -> tuple[Any, PageStore, Callable[[], None]]:
+    """Build the wiki compile pass over *db*.
+
+    Returns ``(pass, page_store, close)``.  Wiring mirrors ``sync``: one
+    embedding provider, the wiring store, a CLI-owned outbox beside it,
+    and a :class:`PageStore` on the same db.  Test seam: patch the
+    ``_build_wiki_*`` / ``_build_store`` factories to drive this with
+    fakes.
+    """
+
+    embedder = _build_wiki_embedder(settings)
+    dim = asyncio.run(embedder.dim())
+    store, vec_idx, lex_idx = _build_store(db, dim)
+    outbox = SQLiteOutbox(f"{db}.outbox.db")
+    page_store = PageStore(db, outbox=outbox)
+    pass_obj = WikiCompilePass(
+        page_store=page_store,
+        atom_store=store,
+        embedder=embedder,
+        compiler=compiler,
+        config=cfg,
+    )
+
+    def _close() -> None:
+        page_store.close()
+        outbox.close()
+        if vec_idx is not None:
+            vec_idx.close()
+        if lex_idx is not None:
+            lex_idx.close()
+        store.close()
+
+    return pass_obj, page_store, _close
+
+
+def _echo_compile_report(report: CompileReport, *, with_report: bool) -> None:
+    """Echo compile counts only — never page content."""
+
+    if not with_report:
+        typer.echo(
+            f"wiki compile: compiled={report.pages_compiled} "
+            f"no_op={report.pages_no_op} rejected={report.pages_rejected} "
+            f"routed={report.pages_routed} "
+            f"stale_flagged={report.pages_stale_flagged}"
+        )
+        return
+    typer.echo("wiki compile report (counts only — never page content):")
+    typer.echo(f"  pages_compiled:     {report.pages_compiled}")
+    typer.echo(f"  pages_no_op:        {report.pages_no_op}")
+    typer.echo(f"  pages_rejected:     {report.pages_rejected}")
+    typer.echo(f"  pages_routed:       {report.pages_routed}")
+    typer.echo(f"  pages_stale_flagged: {report.pages_stale_flagged}")
+
+
+def _echo_propose_report(report: ProposeReport, pages: list[Any]) -> None:
+    """Echo the propose counts + the written (NULL-body) subjects table."""
+
+    typer.echo(
+        f"wiki propose: proposed={report.proposed} written={report.written} "
+        f"rejected={report.rejected} truncated={report.truncated} "
+        f"skipped_existing={report.skipped_existing}"
+    )
+    proposed_pages = [p for p in pages if p.body is None]
+    if not proposed_pages:
+        return
+    rows = [
+        [p.page_key, p.title, " ".join(p.scope_terms), str(len(p.atom_ids))]
+        for p in proposed_pages
+    ]
+    _echo_table(["slug", "title", "scope terms", "seeds"], rows)
+
+
+def _extract_section(body: str, heading: str) -> str:
+    """Return the ``## <heading>`` section of *body* (heading included).
+
+    Raises:
+        ValueError: When no ``##`` heading matches *heading*.
+    """
+
+    target = heading.strip().lower()
+    out: list[str] = []
+    capturing = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            if capturing:
+                break
+            if stripped[3:].strip().lower() == target:
+                capturing = True
+                out.append(line)
+            continue
+        if capturing:
+            out.append(line)
+    if not capturing:
+        raise ValueError(f"section not found: {heading}")
+    return "\n".join(out).strip()
+
+
+def _wiki_dry_run(db: Path) -> None:
+    """``sync --dry-run --with-wiki``: print the stale pages, write nothing."""
+
+    page_store = PageStore(db)
+    try:
+        pages = asyncio.run(page_store.list_pages())
+        keys = [p.page_key for p in pages]
+        statuses = asyncio.run(page_store.page_status(keys)) if keys else []
+        stale = [s for s in statuses if s.stale]
+        if not stale:
+            typer.echo("wiki (dry-run): no stale pages")
+            return
+        typer.echo("wiki (dry-run): stale pages that would compile:")
+        for s in stale:
+            typer.echo(
+                f"  stale: {s.page_key} "
+                f"(new_since_routing={s.new_since_routing}, "
+                f"missing_citations={s.missing_citations})"
+            )
+    finally:
+        page_store.close()
+
+
+def _wiki_sync_step(
+    db: Path,
+    settings: Any,
+    store: Any,
+    embedder: Any,
+    outbox: SQLiteOutbox,
+    *,
+    dry_run: bool,
+) -> None:
+    """The ``sync --with-wiki`` step: compile first, or print stale pages.
+
+    Reuses the sync command's store / embedder / outbox handles.  A
+    misconfigured wiki (disabled, or no active preset) warns and skips —
+    it never crashes the cycle (mirrors the judge wiring).
+    """
+
+    cfg = settings.sync.wiki
+    if dry_run:
+        _wiki_dry_run(db)
+        return
+    if not cfg.enabled:
+        logging.warning(
+            "sync: --with-wiki but sync.wiki.enabled=false — skipping the compile pass"
+        )
+        return
+    try:
+        preset = _resolve_wiki_preset(settings)
+    except ValueError as exc:
+        logging.warning("sync: --with-wiki skipped: %s", exc)
+        return
+    compiler = _build_wiki_compiler(preset)
+    page_store = PageStore(db, outbox=outbox)
+    try:
+        pass_obj = WikiCompilePass(
+            page_store=page_store,
+            atom_store=store,
+            embedder=embedder,
+            compiler=compiler,
+            config=cfg,
+        )
+        report = asyncio.run(pass_obj.run())
+    finally:
+        page_store.close()
+    _echo_compile_report(report, with_report=False)
+
+
+@wiki_app.command("propose")
+@_cli_exception_handler
+def wiki_propose(
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        "-d",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+    model_call: str = typer.Option(
+        "",
+        "-k",
+        "--model-call",
+        help="Wiki preset key for the propose model call "
+        "(default: sync.wiki.active_preset)",
+    ),
+) -> None:
+    """Propose wiki subjects from the atom store (W7 propose_subjects).
+
+    Runs ONE model call that proposes up to 12 subjects, stored as
+    NULL-body rows the next ``wiki compile`` routes and compiles.  Prints
+    the run counts and a table of the written subjects (slug | title |
+    scope terms | seed count).
+
+    Caveat: no production SubjectProposer adapter is wired yet (a later
+    segment owns it); the pass runs behind the SubjectProposer port, so
+    this command reports that cleanly in production until then.
+    """
+
+    settings = get_settings()
+    cfg = settings.sync.wiki
+    # The proposer is built FIRST: production fails loudly here (no
+    # adapter yet) before any store / embedder / compiler is touched.
+    proposer = _build_wiki_proposer(model_call, settings)
+    preset = _resolve_wiki_preset(settings)
+    compiler = _build_wiki_compiler(preset)
+    pass_obj, page_store, close = _open_wiki_pass(db, settings, cfg, compiler)
+    try:
+        report = asyncio.run(pass_obj.propose_subjects(proposer))
+        pages = asyncio.run(page_store.list_pages())
+    finally:
+        close()
+    _echo_propose_report(report, pages)
+
+
+@wiki_app.command("compile")
+@_cli_exception_handler
+def wiki_compile(
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        "-d",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+    all_pages: bool = typer.Option(
+        False,
+        "--all",
+        help="Compile every stale page (default: up to the run cap)",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Compile even when sync.wiki.enabled=false, and bypass debounce",
+    ),
+    limit: int | None = typer.Option(
+        None,
+        "--limit",
+        "-n",
+        help="Max pages to compile per run (default: the configured run cap)",
+    ),
+    with_report: bool = typer.Option(
+        False,
+        "--with-report",
+        help="Echo a labeled counts breakdown (still never page content)",
+    ),
+) -> None:
+    """Compile stale wiki pages through the configured LLM (W7 run).
+
+    Output is counts only — compiled / no-op / rejected / routed pages —
+    never page content.  Refuses when ``sync.wiki.enabled=false`` unless
+    ``--force`` is passed.
+
+    Caveat (shallow merge): on hosts with a ``sync:`` block in the user
+    settings.yaml, ``sync.wiki.active_preset`` refills empty and compile
+    fails loudly with ``no active wiki compiler preset``; fix it by
+    adding ``sync.wiki.active_preset: lemonade-qwen4`` to
+    ~/.config/mem-core/settings.yaml.
+    """
+
+    settings = get_settings()
+    cfg = settings.sync.wiki
+    if not cfg.enabled and not force:
+        raise ValueError(
+            "wiki compiler disabled (sync.wiki.enabled=false) — set "
+            "sync.wiki.enabled: true in ~/.config/mem-core/settings.yaml "
+            "or pass --force"
+        )
+    if all_pages:
+        cfg = cfg.model_copy(update={"run_cap_pages": sys.maxsize})
+    elif limit is not None:
+        cfg = cfg.model_copy(update={"run_cap_pages": limit})
+    preset = _resolve_wiki_preset(settings)
+    compiler = _build_wiki_compiler(preset)
+    pass_obj, _page_store, close = _open_wiki_pass(db, settings, cfg, compiler)
+    try:
+        report = asyncio.run(pass_obj.run(force=force))
+    finally:
+        close()
+    _echo_compile_report(report, with_report=with_report)
+
+
+@wiki_app.command("lint")
+@_cli_exception_handler
+def wiki_lint(
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        "-d",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+    embed_check: bool = typer.Option(
+        False,
+        "--embed-check",
+        help="Also run the embedding-reachability check (two model calls)",
+    ),
+) -> None:
+    """Lint the wiki pages (W9): structural + citation + link checks.
+
+    Read-only and deterministic — zero model calls unless ``--embed-check``
+    is passed (then exactly two).  Exits 0 when clean, 1 when there are
+    findings.  Findings carry page keys and the smallest actionable units
+    — never page content.
+    """
+
+    embedder: EmbeddingProvider | None = None
+    if embed_check:
+        embedder = _build_wiki_embedder(get_settings())
+    page_store = PageStore(db)
+    atom_store = RelationalStore(db)
+    try:
+        report = asyncio.run(
+            lint_wiki(
+                page_store,
+                atom_store,
+                checkout_root=None,
+                embed_check=embed_check,
+                embedder=embedder,
+            )
+        )
+    finally:
+        page_store.close()
+        atom_store.close()
+    typer.echo(report.render())
+    if report.findings:
+        raise SystemExit(1)
+
+
+@wiki_app.command("list")
+@_cli_exception_handler
+def wiki_list(
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        "-d",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+) -> None:
+    """List the wiki pages: slug | project | title | atoms | compiled | stale."""
+
+    page_store = PageStore(db)
+    try:
+        pages = asyncio.run(page_store.list_pages())
+        keys = [p.page_key for p in pages]
+        statuses = (
+            {s.page_key: s for s in asyncio.run(page_store.page_status(keys))}
+            if keys
+            else {}
+        )
+        rows = []
+        for p in pages:
+            st = statuses.get(p.page_key)
+            rows.append(
+                [
+                    p.page_key,
+                    p.project,
+                    p.title,
+                    str(len(p.atom_ids)),
+                    "yes" if p.body is not None else "no",
+                    "yes" if (st is not None and st.stale) else "no",
+                ]
+            )
+    finally:
+        page_store.close()
+    _echo_table(["slug", "project", "title", "atoms", "compiled", "stale"], rows)
+
+
+@wiki_app.command("show")
+@_cli_exception_handler
+def wiki_show(
+    key: str = typer.Argument(..., help="Page key (slug) to show"),
+    section: str | None = typer.Option(
+        None,
+        "--section",
+        help="Print only the '## <heading>' section of the page body",
+    ),
+    full_ids: bool = typer.Option(
+        False,
+        "--full-ids",
+        help="Print the cited atom ids in full (default: first 8 chars)",
+    ),
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        "-d",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+) -> None:
+    """Show one wiki page (the deliberate page reader).
+
+    Prints the title, project and compiled body.  ``--section`` narrows
+    to one ``##`` heading; ``--full-ids`` prints the cited atom ids in
+    full instead of truncated.
+    """
+
+    page_store = PageStore(db)
+    try:
+        page = asyncio.run(page_store.get_page(key))
+    finally:
+        page_store.close()
+    if page is None:
+        raise ValueError(f"no such wiki page: {key}")
+    typer.echo(f"{page.page_key} — {page.title}")
+    typer.echo(f"project: {page.project}")
+    if page.body is None:
+        if section is not None:
+            raise ValueError(f"page {key!r} has no compiled body — nothing to section")
+        typer.echo("(no compiled body — proposed subject; run wiki compile)")
+    elif section is not None:
+        typer.echo(_extract_section(page.body, section))
+    else:
+        typer.echo(page.body)
+    ids = page.atom_ids
+    shown = ids if full_ids else [i[:8] for i in ids]
+    if shown:
+        typer.echo("sources: " + " ".join(shown))
+
+
+@wiki_app.command("drop")
+@_cli_exception_handler
+def wiki_drop(
+    key: str = typer.Argument(..., help="Page key (slug) to drop"),
+    db: Path = typer.Option(
+        Path("mem-core.db"),
+        "--db",
+        "-d",
+        help="Path to the SQLite database file (default: mem-core.db)",
+    ),
+) -> None:
+    """Drop a wiki page: delete the row + record a page-delete outbox op.
+
+    Only the page row goes — cited atoms are untouched.  Dropping an
+    already-absent key is not an error (absence is the goal state).  The
+    reserved ``index`` page is refused.
+    """
+
+    if key == PAGE_KEY_RESERVED:
+        raise ValueError(
+            f"wiki drop: {PAGE_KEY_RESERVED!r} is the reserved wiki index "
+            "page — refusing to drop it"
+        )
+    outbox = SQLiteOutbox(f"{db}.outbox.db")
+    page_store = PageStore(db, outbox=outbox)
+    try:
+        page = asyncio.run(page_store.get_page(key))
+        if page is None:
+            typer.echo(f"wiki drop: no such page: {key}")
+            return
+        asyncio.run(page_store.delete_page(key))
+        asyncio.run(page_store.record_outbox(key, page.project, "page-delete"))
+        typer.echo(f"dropped: {key}")
+    finally:
+        page_store.close()
+        outbox.close()
