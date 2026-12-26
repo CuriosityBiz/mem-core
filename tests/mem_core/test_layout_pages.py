@@ -108,6 +108,16 @@ class TestPagePathShapes:
         second = page_path("Mem Core Deck")
         assert first == second
 
+    def test_page_path_slug_round_trips(self) -> None:
+        """Note (c): the path stem IS the key — slugifying the stem gives
+        the stem back and the stem validates as a page key, so the
+        cluster shape guard's ``slugify(slug) == slug`` check can never
+        disagree with this layout."""
+        for key in ("deck-v2", "Mem Core Deck", "a" * 60, "9", "x-b-c"):
+            stem = page_path(key).split("/")[-1][: -len(".md")]
+            assert slugify(stem) == stem
+            assert validate_page_key(stem) == stem
+
 
 class TestPageKeyRefusals:
     """Every refused key raises the typed :class:`PageKeyError`."""
@@ -161,6 +171,19 @@ class TestPageKeyRefusals:
         # The cap is inclusive: exactly 60 characters pass.
         cap_slug = "a" * MAX_SEGMENT_LENGTH
         assert page_path(cap_slug) == f"_wiki/{cap_slug}.md"
+
+    def test_truncation_collision_is_refused_not_reused(self) -> None:
+        """The W3 collision edge (W4 review note b): a key whose
+        slugified form cuts onto a shorter key's slug is refused — two
+        keys must never share one path, which would silently overwrite
+        the other page."""
+        cap_slug = "a" * MAX_SEGMENT_LENGTH
+        assert page_path(cap_slug) == f"_wiki/{cap_slug}.md"
+        # "a"*60 + "-x" cuts to the same 60-character slug under
+        # slugify's truncation; the unshortened length check refuses
+        # it instead of reusing the shorter key's path.
+        with pytest.raises(PageKeyError):
+            page_path(cap_slug + "-x")
 
     def test_accent_bearing_slug_refused_with_typed_error(self) -> None:
         """Decision (a): the layout refuses what the store's regex refuses."""

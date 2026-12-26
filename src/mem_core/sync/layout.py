@@ -251,9 +251,15 @@ def page_path(page_key: str) -> str:
     refused with a :class:`PageKeyError` — an over-length key is refused,
     never silently truncated.  Pure function, like :func:`memory_path`.
     """
-    # Probe one character over the cap so an over-length slug is refused
-    # instead of truncated (slugify would cut it to MAX_SEGMENT_LENGTH).
-    slug = slugify(page_key, max_length=MAX_SEGMENT_LENGTH + 1)
+    # Refuse an over-length key instead of truncating it: slugify cuts a
+    # long key to the cap, and the cut slug can land exactly on another
+    # key's slug — two keys, one path, one page silently overwritten
+    # (the W3 collision: ``"a"*60 + "-x"`` and ``"a"*60`` both cut to
+    # the same 60-character slug).  The length check therefore runs on
+    # the UNSHORTENED slug — a ``max_length`` one past the key's own
+    # length never truncates — so a key whose natural slug is over the
+    # cap is refused even when truncation would have made it fit.
+    slug = slugify(page_key, max_length=len(page_key) + 1)
     if len(slug) > MAX_SEGMENT_LENGTH:
         raise PageKeyError(
             f"page key exceeds the {MAX_SEGMENT_LENGTH}-character segment "
