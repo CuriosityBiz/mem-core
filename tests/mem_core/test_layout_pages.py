@@ -7,6 +7,7 @@ regression pin that the memory path functions are byte-identical after
 W3.
 """
 
+import random
 import re
 
 import pytest
@@ -184,6 +185,79 @@ class TestPageKeyRefusals:
         # it instead of reusing the shorter key's path.
         with pytest.raises(PageKeyError):
             page_path(cap_slug + "-x")
+
+    def test_nfkc_expansion_never_truncates_onto_a_shorter_slug(self) -> None:
+        """The W5 truncation collision, closed over the whole corpus.
+
+        NFKC normalisation and case-folding EXPAND several characters —
+        ``ﬁ`` folds to ``fi``, ``ß`` to ``ss``, ``İ`` to ``i`` plus a
+        combining dot, and fullwidth or circled forms fold to their
+        ASCII equivalents — so a key's natural slug can be LONGER than
+        the key.  The cap first tied to ``len(page_key)`` truncated
+        such a slug onto a shorter key's path (``page_path("ﬁ"*31)``
+        landed on ``"fi"*16``'s slug).  Over
+        a 20,019-key corpus — the review's edge-case list plus 20,000
+        seeded random keys across a mixed ASCII / NFKC-expanding
+        alphabet — the fixed ``page_path`` must refuse every key whose
+        natural slug exceeds the segment cap, so no accepted key is a
+        cut-down version of a longer one.
+        """
+        from mem_core.sync.layout import _normalize, _sanitize_chars
+
+        def natural(key: str) -> str:
+            return _sanitize_chars(_normalize(key))
+
+        alphabet = "abcXYZ019 -_.éﬁßİ①Ｍ"
+        rng = random.Random(7)
+        cases = [
+            "a" * 60,
+            "a" * 60 + "-x",
+            "a" * 59 + "-x",
+            "a" * 61,
+            "Mem Core Deck",
+            "deck",
+            "x" * 59 + " ",
+            "x" * 58 + "-y",
+            "x" * 58 + "--y",
+            "",
+            "index",
+            "_x",
+            "Ｍem-core-deck",  # noqa: RUF001 — the fullwidth M is the point
+            "ß" * 30,
+            "ß" * 31,
+            "İ" * 35,
+            "ﬁ" * 31,
+            "İ" * 30,
+            "ß" * 29 + "x",
+            "ﬁ" * 32,
+            "i-" * 17 + "i",
+        ]
+        cases += [
+            "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 64)))
+            for _ in range(20_000)
+        ]
+        accepted = 0
+        for key in cases:
+            try:
+                page_path(key)
+            except PageKeyError:
+                # Refused — over the cap or an invalid slug, never a
+                # silent truncation.
+                continue
+            accepted += 1
+            # An accepted key's slug is its own natural slug within the
+            # cap: the fix refuses anything longer, so nothing accepted
+            # here is a truncation of a longer slug onto this path.
+            assert len(natural(key)) <= MAX_SEGMENT_LENGTH, repr(key)
+        assert accepted > 0  # the corpus still exercises real pages
+
+        # The review's named collisions: the expanding key is refused
+        # while its shorter partner still resolves to its own path.
+        for expanding in ("ﬁ" * 31, "ß" * 31, "İ" * 35):
+            with pytest.raises(PageKeyError):
+                page_path(expanding)
+        assert page_path("fi" * 16) == f"_wiki/{'fi' * 16}.md"
+        assert page_path("s" * 32) == f"_wiki/{'s' * 32}.md"
 
     def test_accent_bearing_slug_refused_with_typed_error(self) -> None:
         """Decision (a): the layout refuses what the store's regex refuses."""

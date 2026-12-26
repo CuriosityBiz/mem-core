@@ -255,16 +255,27 @@ def page_path(page_key: str) -> str:
     # long key to the cap, and the cut slug can land exactly on another
     # key's slug — two keys, one path, one page silently overwritten
     # (the W3 collision: ``"a"*60 + "-x"`` and ``"a"*60`` both cut to
-    # the same 60-character slug).  The length check therefore runs on
-    # the UNSHORTENED slug — a ``max_length`` one past the key's own
-    # length never truncates — so a key whose natural slug is over the
-    # cap is refused even when truncation would have made it fit.
-    slug = slugify(page_key, max_length=len(page_key) + 1)
-    if len(slug) > MAX_SEGMENT_LENGTH:
+    # the same 60-character slug).  The length check must run on the
+    # slug BEFORE slugify truncates it.  The first cut tied ``max_length
+    # `` to the key's own length (``len(page_key) + 1``), but NFKC
+    # normalisation and case-folding EXPAND characters — ``ﬁ`` folds to
+    # ``fi``, ``ß`` to ``ss``, ``İ`` to ``i`` plus a combining dot — so
+    # a key's natural slug can be LONGER than the key, and a cap tied to
+    # ``len(page_key)`` would truncate an expanded slug onto a shorter
+    # key's path (``page_path("ﬁ"*31)`` landing on ``"fi"*16``'s slug).
+    # Measure the un-truncated natural slug — slugify's own transform
+    # with no length cut — and refuse what exceeds the cap; the store
+    # never reaches here (its regex is pure-ASCII and caps keys at 30),
+    # so this is the defensive refusal for a human title handed straight
+    # to ``page_path``.
+    if len(_sanitize_chars(_normalize(page_key))) > MAX_SEGMENT_LENGTH:
         raise PageKeyError(
             f"page key exceeds the {MAX_SEGMENT_LENGTH}-character segment "
             f"cap: {page_key!r}"
         )
+    # The natural slug fits the cap, so slugify's default window cannot
+    # shorten it; slugify still applies the reserved-name rule.
+    slug = slugify(page_key)
     validate_page_key(slug)
     return f"{WIKI_ROOT}/{slug}.md"
 
