@@ -125,12 +125,9 @@ only, never memory content (AGENT.md security rules).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
-import os
 import re
-import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -561,12 +558,6 @@ at runtime (the ``_STRANDS_ROOT`` precedent)."""
 _PAGE_OPS = frozenset(("page-upsert", "page-delete"))
 """The page-typed outbox ops (design §2.2 ``OutboxOp``)."""
 
-_TEMP_FILE_PREFIX = ".cluster-tmp-"
-"""The apply's temp-file prefix (:mod:`mem_core.sync.cluster`'s
-:data:`_TEMP_FILE_PREFIX`, restated) — the engine's shard writes reuse
-it, so a crash leftover is swept by the next ``apply_plan`` like any
-other (coordinator condition 1 on the W5 sharded index)."""
-
 
 def _page_key_of(row: OutboxRow) -> str:
     """The page key of a page row — its id minus the reserved prefix.
@@ -946,37 +937,17 @@ def _page_paths_on_disk(checkout: Path) -> frozenset[str]:
         return frozenset()
 
 
-def _atomic_write_file(path: Path, data: bytes) -> None:
-    """Replace *path* with *data* atomically — the file layer's
-    :meth:`~mem_core.sync.cluster.ClusterFiles._atomic_write` discipline,
-    restated for the engine's shard writes: temp file in the target's
-    own directory, flush, fsync, ``os.replace``; a crash leftover keeps
-    the ``.cluster-tmp-`` prefix so the next apply sweeps it.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=_TEMP_FILE_PREFIX)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
-
-
 def _write_index_shards(
     checkout: Path, shards: Sequence[IndexShard]
 ) -> tuple[int, int]:
     """Write the sharded-index files with the apply's own discipline.
 
     Coordinator condition 1 on the W5 sharded index: every shard part
-    and the thin root go through the same temp+fsync+replace path as
-    :meth:`ClusterFiles.apply_plan` (same ``.cluster-tmp-`` prefix, so
-    the next apply sweeps a crash leftover), and a file that already
+    and the thin root go through :meth:`ClusterFiles._atomic_write` —
+    the file layer's own temp+fsync+replace helper, called directly so
+    there is ONE atomic-write implementation, not two that must change
+    together (the W5 review).  Its ``.cluster-tmp-`` prefix means the
+    next ``apply_plan`` sweeps a crash leftover, and a file that already
     holds the planned bytes is skipped — the same idempotency the
     planned index change gets.
 
@@ -994,7 +965,7 @@ def _write_index_shards(
                 continue
         except FileNotFoundError:
             pass
-        _atomic_write_file(path, shard.data)
+        ClusterFiles._atomic_write(path, shard.data)
         written += 1
     return written, skipped
 
