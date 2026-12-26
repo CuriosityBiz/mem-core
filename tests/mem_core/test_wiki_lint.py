@@ -492,7 +492,7 @@ def test_embed_check_default_off_makes_zero_calls(tmp_path: Path) -> None:
             routed_ids=[atom],
             routed_at=_FRESH,
         )
-        report = _run(lint_wiki(env.page_store, env.atom_store))
+        report = _run(lint_wiki(env.page_store, env.atom_store, embedder=embedder))
     assert embedder.calls == 0
     assert [f for f in report.findings if f.check == CHECK_EMBED_SUMMARY] == []
     # Flag on without an embedder: typed error, not a crash.
