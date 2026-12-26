@@ -15,6 +15,10 @@ the gates the wave set for this segment:
   — never page content (only ``wiki show`` reads a page),
 * ``wiki lint`` exits 0 clean / 1 with findings,
 * ``wiki drop`` refuses the reserved ``index`` key,
+* ``wiki propose`` production wiring (W12): the unpatched factory
+  builds the real adapter and the command exits 0 on a temp db — the
+  endpoint answers through an ``httpx.MockTransport`` fake, so no test
+  ever makes a real HTTP call,
 * the compile and propose endpoints are fakes (W7 protocols) — no test
   ever makes a real HTTP call.
 
@@ -25,6 +29,7 @@ no network).  Every test uses a temporary database.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 import sqlite3
@@ -32,6 +37,7 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
@@ -48,6 +54,7 @@ from mem_core.wiki.compile import (
     FakeWikiCompiler,
     SubjectProposal,
 )
+from mem_core.wiki.propose import WIKI_PROPOSE_SYSTEM_PROMPT
 
 runner = CliRunner()
 
@@ -637,19 +644,104 @@ def test_wiki_propose_injected_proposer_writes_subjects(
     assert page is not None and page.body is None
 
 
-def test_wiki_propose_production_reports_no_adapter(
+def test_wiki_propose_production_wires_adapter_and_exits_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Unpatched: production fails loudly (no SubjectProposer wired yet)."""
+    """Unpatched ``_build_wiki_proposer``: the real W12 adapter is built,
+    the endpoint answers through a fake transport (no network) and the
+    command exits 0 on a temp db (the W12 wave-level gate)."""
 
     db = tmp_path / "t.db"
     _open_store_tables(db)
-    monkeypatch.setattr(
-        "mem_cli.cli.get_settings", lambda: _wiki_settings(enabled=True)
+    _seed_memory(db, "aa000001", content="deck decision")
+    _seed_memory(db, "aa000002", content="slides notes")
+
+    content = json.dumps(
+        [
+            {
+                "slug": "Deck",
+                "title": "Deck",
+                "scope_terms": ["deck", "slides", "notes"],
+                "seed_ids": ["aa000001"],
+            },
+            {
+                "slug": "slides",
+                "title": "Slides",
+                "scope_terms": ["slides", "notes", "deck"],
+                "seed_ids": ["aa000002"],
+            },
+        ]
     )
+    calls: list[httpx.Request] = []
+    bodies: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 7,
+                    "total_tokens": 18,
+                },
+            },
+        )
+
+    transport = httpx.MockTransport(_handler)
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "mem_core.wiki.propose.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    )
+
+    settings = _wiki_settings(enabled=True)
+    settings.wiki_presets["test"] = WikiPreset(
+        model_id="test-model", base_url="http://localhost:13305/v1"
+    )
+    monkeypatch.setattr("mem_cli.cli.get_settings", lambda: settings)
+    _patch_wiki_factories(
+        monkeypatch,
+        embedder=_FakeWikiEmbedder({}),
+        store=RelationalStore(db, vector_index=_FakeVectorIndex()),
+        compiler=FakeWikiCompiler(),
+    )
+
+    result = runner.invoke(app, ["wiki", "propose", "--db", str(db)])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert "written=2" in result.stdout
+    # Exactly one request, on the propose endpoint, carrying the
+    # pinned wiki-propose/1 system prompt.
+    assert len(calls) == 1
+    assert calls[0].url.path == "/v1/chat/completions"
+    assert bodies[0]["messages"][0]["content"] == WIKI_PROPOSE_SYSTEM_PROMPT
+    # The two subjects are stored as NULL-body rows with resolved seeds.
+    reader = PageStore(db)
+    try:
+        deck = asyncio.run(reader.get_page("deck"))
+        slides = asyncio.run(reader.get_page("slides"))
+    finally:
+        reader.close()
+    assert deck is not None and deck.body is None
+    assert deck.atom_ids == ["aa000001"]
+    assert slides is not None and slides.body is None
+
+
+def test_wiki_propose_production_requires_active_preset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unpatched, no active preset: the shallow-merge caveat error, exit 1."""
+
+    db = tmp_path / "t.db"
+    _open_store_tables(db)
+    settings = _wiki_settings(enabled=True, active_preset="")
+    monkeypatch.setattr("mem_cli.cli.get_settings", lambda: settings)
     result = runner.invoke(app, ["wiki", "propose", "--db", str(db)])
     assert result.exit_code == 1
-    assert "no SubjectProposer adapter" in result.stderr
+    assert "no active wiki compiler preset" in result.stderr
+    assert "sync.wiki.active_preset: lemonade-qwen4" in result.stderr
     assert "Traceback" not in result.stderr
 
 

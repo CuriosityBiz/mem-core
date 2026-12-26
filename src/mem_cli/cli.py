@@ -824,18 +824,28 @@ def _build_wiki_compiler(preset: Any) -> Any:
 
 
 def _build_wiki_proposer(model_call: str, settings: Any) -> Any:
-    """Propose endpoint for ``wiki propose``.  Test seam.
+    """Propose endpoint (W12 OpenAI adapter).  Test seam.
 
-    No production :class:`~mem_core.wiki.compile.SubjectProposer` adapter
-    is wired yet (a later segment owns it); the command runs W7's
-    ``propose_subjects`` behind the port, so production fails loudly here
-    rather than silently no-op.  Tests inject a fake proposer.
+    Resolves the preset named by ``--model-call`` (default:
+    ``sync.wiki.active_preset``) and returns the production
+    :class:`~mem_core.wiki.propose.WikiOpenAIProposer` behind W7's
+    ``SubjectProposer`` port.  Imported lazily so a sync without
+    ``--with-wiki`` never loads the propose adapter (mirrors the
+    compiler wiring).  Tests inject a fake proposer.
     """
 
-    raise ValueError(
-        "wiki propose: no SubjectProposer adapter is wired yet (later "
-        "segment); the propose pass runs behind the SubjectProposer port"
-    )
+    from mem_core.wiki.propose import WikiOpenAIProposer
+
+    if model_call:
+        preset = settings.wiki_presets.get(model_call)
+        if preset is None:
+            known = ", ".join(sorted(settings.wiki_presets)) or "none"
+            raise ValueError(
+                f"unknown wiki preset: '{model_call}' (configured: {known})"
+            )
+    else:
+        preset = _resolve_wiki_preset(settings)
+    return WikiOpenAIProposer(preset)
 
 
 def _open_wiki_pass(
@@ -1031,15 +1041,17 @@ def wiki_propose(
     the run counts and a table of the written subjects (slug | title |
     scope terms | seed count).
 
-    Caveat: no production SubjectProposer adapter is wired yet (a later
-    segment owns it); the pass runs behind the SubjectProposer port, so
-    this command reports that cleanly in production until then.
+    Caveat (shallow merge): on hosts with a ``sync:`` block in the user
+    settings.yaml, ``sync.wiki.active_preset`` refills empty and propose
+    fails loudly with ``no active wiki compiler preset``; fix it by
+    adding ``sync.wiki.active_preset: lemonade-qwen4`` to
+    ~/.config/mem-core/settings.yaml.
     """
 
     settings = get_settings()
     cfg = settings.sync.wiki
-    # The proposer is built FIRST: production fails loudly here (no
-    # adapter yet) before any store / embedder / compiler is touched.
+    # The proposer is built FIRST: a misconfigured preset fails loudly
+    # here before any store / embedder / compiler is touched.
     proposer = _build_wiki_proposer(model_call, settings)
     preset = _resolve_wiki_preset(settings)
     compiler = _build_wiki_compiler(preset)
