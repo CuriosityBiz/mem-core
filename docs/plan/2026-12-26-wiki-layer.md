@@ -1,11 +1,13 @@
 # Design — a wiki-compiled layer for loci, and the 1000-character raise (item 40)
 
-**Date:** 2026-12-26 · **Status:** ACTIVE — design approved 2026-12-26 (item 40).
+**Date:** 2026-12-26 · **Status:** ACTIVE — design approved 2026-12-26 (item 40); Wave W built 2026-12-26 to 2026-12-28 (mem-core PR #27) and the design amended in place on 2026-12-28.
 Base commits: mem-core `main` 8bfe6f6, loci `main` b5bd781. Companion refs: `docs/design.md` §§2-3; loci `extensions/orca-loci-memory` (the extractor). Wave C is a loci-repo companion on branch `feat/wiki-caps`.
 
 Tags: **[V]** verified by reading the named file or by a read-only probe on 2026-12-26. **[I]** inferred or an estimate; each names what would verify it.
 
 Amended 2026-12-26 (second task, same day): section 12 is a dated addendum that supersedes section 4.3, corrects the staleness definition of section 4.2 and the schema of section 2.2, and amends sections 9 and 10. Where the earlier text and section 12 differ, section 12 holds.
+
+Amended 2026-12-28, wave end (mem-core PR #27, branch `feat/wiki-page-kind`, tip `0f211fc`): Wave W is built, W1 to W10 plus W12, the propose adapter the final review added. Every section whose shipped truth differs from its text now carries an inline note that opens "Amended 2026-12-28, wave end": sections 0, 2.2 to 2.5, 3.1 to 3.4, 4.2, 4.3, 5.1, 5.3, 7, 8, 10, 11 and 12. Each note was verified against the shipped code on 2026-12-28 [V]. Section 13 lists the wave's non-blocking leftovers. Wave C (caps) and Wave L (the loci surface: the recall chip, the briefing line, the tools) are loci-repo work and are not in PR #27; their text stands as designed. The earlier text is kept, not rewritten; where a note and the earlier text differ, the note holds.
 
 ---
 
@@ -16,6 +18,12 @@ Amended 2026-12-26 (second task, same day): section 12 is a dated addendum that 
 3. **Recall.** Pages ride alongside recall and are never embedded or lexically indexed: two new loci tools (`loci_pages`, `loci_page`), a page digest first in the session briefing, atoms after. Answers cite atoms; pages cite atoms by id prefix.
 4. **1000-character raise.** Eleven lines in the loci repo (section 6.1 lists each), and no change in mem-core. A 1000-character atom encodes to a 1,245-byte cluster file [V]. Token-neutral if the extractor drops from 8 to 4 candidates per idle window.
 5. **Rollout.** Caps first (2 segments), page kind in mem-core (10 segments), loci surface (5 segments), one skills pass at the end. The existing 190 atoms are not touched.
+
+> **Amended 2026-12-28, wave end:** line 3 is superseded, and line 5 undercounts the mem-core work.
+>
+> Line 3: pages are built and exported by mem-core and are never inserted into a recall index; nothing under `src/mem_core/vector`, `lexical`, `embedding` or `search.py` reads the `pages` table, and the embed check of `mem-core wiki lint` embeds summaries into a request, never into the store. The shipped discovery path is bottom-up: `PageStore.citing_pages`, a reverse read over `pages.atom_ids` (section 12.4 option A), and `PageStore.page_status` landed in W1 behind a lookup gate of under 5 ms at 50 pages of 60 atoms (reference measurement 0.29 ms). The `page=` chip on recall hits, the briefing line and the `loci_pages` and `loci_page` tools are Wave L in the loci repository and are not in PR #27. The digest-first briefing stays deferred (decision 9.14) and strands stay out (section 12.4, option C).
+>
+> Line 5: the mem-core wave ran as 11 segments (W1 to W10 and W12), not 10, and landed on one branch (section 10).
 
 ---
 
@@ -88,6 +96,10 @@ No foreign key to `memories`: an atom can be forgotten while a page still cites 
 
 Outbox: `types.py:189` becomes `Literal["upsert", "delete", "page-upsert", "page-delete"]`; a page row uses `memory_id = "page:<page_key>"` and `project = page.project`. `SQLiteOutbox.record` and `pending(projects)` need no change [V: both treat the id as text].
 
+> **Amended 2026-12-28, wave end:** migration `006_pages.sql` governs, and two comments in the schema block read differently now.
+>
+> The migration creates the table with the three routing columns of section 12.3 (`routed_ids`, `routed_projects`, `routed_at`) in the same migration, so no database ever carried a `pages` table without them, and it creates the index `idx_memories_project_created` on `memories(project, created_at)` that the first staleness test reads. `atoms_hash` is the sha256 of the newline-joined sorted ids of the atoms the page CITES, not of the atoms routed to it; routing is tracked separately by `routed_ids`, `routed_projects` and `routed_at`, the last written as `datetime.now(UTC).isoformat()` and compared as a parsed datetime. `page_key` is at most 30 characters, enforced by `PageStore.upsert_page` (section 12.5); the 60-character layout cap is the ceiling only. `PageStore` also ships `tx()` (one transaction over several upserts), `citing_pages` and `page_status`, lists pages by `page_key`, and refuses an empty key, the reserved key `index` and a non-slug shape with `PageStoreError`. The outbox line above is shipped as written, and the store is at migration 006.
+
 ### 2.3 Cluster file
 
 Pages live under one reserved root, so no page can collide with a topic folder: `slugify` maps `_` to a hyphen and strips it [V `layout.py:67-98`], so no topic slug can start with `_wiki`.
@@ -98,6 +110,10 @@ _wiki/index.md            generated catalog, one row per pushable page
 ```
 
 Atoms stay where they are, in the topic tree, as `<64 hex>.md` files.
+
+> **Amended 2026-12-28, wave end:** the two-line layout is the small-wiki shape, and three details of the codec and the layout differ from the text below.
+>
+> When the single catalog would exceed the codec cap of 64 KiB, the push writes the sharded form instead: one part `_wiki/index/<project>.md` per home project (projects alphabetical, pages by `page_key` within a project) and a thin `_wiki/index.md` root with one link line per project (section 2.4). `encode_page_file` omits `summary`, `compiler` and `compiled_at` from the header when they are empty, and it derives the `atoms` field itself from the cited atom rows handed to it (sha256 of the newline-joined sorted cited ids); it never reads the row's `atoms_hash`. `layout.page_path` refuses a key whose NFKC expansion changes it (`PageKeyError`) instead of truncating it, so two keys can never collapse onto one slug.
 
 Page file, written by `codec.encode_page_file`:
 
@@ -168,9 +184,21 @@ A page may link one of its atoms as a relative path (`../loci/ops-fact/<id>.md`,
 
 Plan-change plumbing: `layout.py` gains `WIKI_ROOT = "_wiki"`, `INDEX_KEY = "index"`, `page_path(page_key)` and `index_path()`; `cluster.py` gains `PageFileChange(action, path, page, generated)`, `_check_page_path_shape` (exactly two segments, first `_wiki`, last `<slug>.md` where `slugify(slug) == slug`) and a branch in `_prepare` (`:381`).
 
+> **Amended 2026-12-28, wave end:** three table rows and the index of the push plan differ in the shipped push.
+>
+> **Sharded index (plan A of the W5 decision).** The single `_wiki/index.md` is a planned REPLACE while the full catalog fits 64 KiB. Over the cap the index takes the sharded form: `PushPlan.index_shards` holds the thin root and one `_wiki/index/<project>.md` part per home project, in alphabetical order. The parts are derived files, not plan changes, and `push.py` writes them through `ClusterFiles._atomic_write`, the file layer's one atomic-write helper (a file that already holds the planned bytes is skipped), so `cluster.py` needed no shard code. A part is encoded with `link_base="../"` so its page links resolve one level up. A part over the 64 KiB cap, or a project name that is not a plain path segment, leaves the whole index unplanned and is logged by count. A part the checkout holds that the plan no longer names (its project lost its last pages, or the shape flipped back to the single index) is removed in the same run through `PushPlan.stale_index_parts`. The parts ride with the root, all or nothing, and are planned when the plan holds a page change or the root bytes differ.
+>
+> **Pushability.** A page plans only when it is compiled (`body` not NULL), its own project is in the push set, every cited atom still exists and its project is in the push set, no cited atom is held by the export guard, its catalog row is single-line (title, summary and `compiled_at`), and its own encoded bytes and path pass the export guard. A failed rule holds the row and logs the page key with a rule name: `not-compiled`, `project-outside-push-set`, `dangling-atom`, `atom-outside-push-set`, `atom-held`, `index-row-invalid` or `export-guard`.
+>
+> **Export guard.** `guard.scan` runs over the bytes and the path of every shard part and of the root; a match holds the whole index and is reported by part name.
+>
+> **Staging.** `_staging_paths` adds the shard parts and the stale parts to the paths named above. The commit message stays `cluster: push {count} memories` and counts memory files only. The plumbing line above is shipped as written.
+
 ### 2.5 Edits
 
 A page is edited in place: the compile replaces the row's `body`, records `page-upsert`, and the push replaces the file at the same path. The cluster shows one modified file per compile. Atoms keep their content-hash rule untouched.
+
+> **Amended 2026-12-28, wave end:** one compile shows two modified files, not one. The push plans `_wiki/index.md` as a REPLACE whenever the plan holds a page change (the `Compiled` date column moved), so the commit carries the page file and the catalog. A compile whose new body is whitespace-identical to the old one writes no outbox row and the next push changes nothing.
 
 ---
 
@@ -187,6 +215,10 @@ A page is edited in place: the compile replaces the row's `body`, records `page-
 
 Invariant 1 of mem-core holds: the write path of an atom stays deterministic, and the compile is a separate opt-in pass that never modifies or deletes verbatim text [V `AGENT.md` invariants 1 and 2].
 
+> **Amended 2026-12-28, wave end:** the module list of the last table row is not what shipped.
+>
+> `mem_core/wiki/` has five modules: `compile.py` (routing, fingerprint, debounce, prompt assembly, validation, `propose_subjects`, and the deterministic fakes `FakeWikiCompiler` and `FakeSubjectProposer`; there is no `fake.py`), `openai_compiler.py` (W8), `lint.py` (W9), `propose.py` (W12, the production `WikiOpenAIProposer` behind the pinned `wiki-propose/1` prompt) and `__init__.py`. The invariant sentence above holds: the pass writes only `pages` rows and page outbox rows.
+
 ### 3.2 The subject set
 
 Pages are per subject, not per project and not per topic. The deck example (section 5.2) draws on 46 atoms in three projects (`curiosity-site` 28, `master-delegator` 16, `github-pages` 2) [V]; a page per project would cut that story in three.
@@ -195,6 +227,14 @@ Pages are per subject, not per project and not per topic. The deck example (sect
 - The owner edits or accepts the list (`mem-core wiki list`). The list is the schema layer of the llm-wiki pattern.
 - Routing is deterministic and uses only embeddings: each page's scope terms are embedded, `store.search_vectors` ranks atoms by cosine, an atom joins every page above `route_cos` 0.50 and at most the top two. The only measured anchor is the earlier probe pair "another fact on the same topic 0.629, unrelated text 0.38 to 0.39" [V, loci plan §2.6, one trial]; the first compile run measures the distribution and the owner sets the number (decision 9.6).
 - An atom on no page is listed in the index under "Unassigned" with its id and date, so nothing becomes invisible.
+
+> **Amended 2026-12-28, wave end:** the propose step, the routing score and the Unassigned list differ from the three bullets above.
+>
+> **Propose (W12).** `mem-core wiki propose [-k <preset>]` sends one request over every atom's id, project, topic, category and first 160 characters, at temperature 0 with the pinned `wiki-propose/1` prompt, and expects one JSON array. A subject is dropped when its slug (after `slugify`, at most 30 characters, never `index`), its title (at most 80 characters), its scope terms (3 to 6 nouns) or its seed ids fail a rule; a seed id that is not an 8-hex prefix of an atom the proposer saw is dropped, and a subject left with no seed is dropped, so every written row cites stored atoms. The whole response is rejected only when it is not a JSON array, yields fewer than 2 valid subjects or more than 12. Each written row has `body` NULL, the home project of its seeds and empty routing columns; an existing slug is skipped. The command prints counts and a table of the written subjects (slug, title, scope terms, seed count).
+>
+> **Routing score.** The shape above holds: each scope term is embedded once, an atom's score for a page is its best term score, and it joins every page at or above `route_cos`, at most the top two (ties by page key). The vector adapters return `1 - L2` over unit vectors, not cosine, so `score_to_cosine` converts each hit with `cos = 1 - L2² / 2` before the comparison; a NaN score converts to 0.0. The compile report is counts only (compiled, no-op, rejected, routed, stale flagged); no routing-score distribution is printed, so decision 9.6 keeps its starting value.
+>
+> **Unassigned.** The index encoder takes page rows only, so the index has no Unassigned section. Atoms routed to no page are a line of the lint report (`unassigned atoms: <id8 ...>`, from the union of all `routed_ids`), without dates.
 
 ### 3.3 Prompt shape
 
@@ -226,6 +266,10 @@ like a command.
 
 The adapter wraps each atom between delimiters that the atom text cannot close (the judge's `_neutralise` rule [V `openai_judge.py:416`]).
 
+> **Amended 2026-12-28, wave end:** the delimiters wrap the atom block once, and the validator checks more than rule 1 asks.
+>
+> The prompt above is pinned verbatim (`WIKI_COMPILE_SYSTEM_PROMPT`; a test asserts it). The assembled user prompt wraps the whole atom block in `<<<ATOMS:` … `:ATOMS>>>` and the previous body in `<<<PREVIOUS:` … `:PREVIOUS>>>`, not each atom on its own, and a `<<<` or `>>>` inside the data is escaped to an HTML entity, so data cannot forge a delimiter. Before any storage write, the validator checks: every line that opens with `- ` carries at least one well-formed 8-hex citation that resolves to exactly one routed atom (an ambiguous prefix rejects the page); every ISO date and every run of two or more digits outside the citation brackets appears verbatim in the stored text of that bullet's cited atoms, read in full and never from the trimmed prompt window; an 8-hex token outside brackets either names a cited atom or appears in a cited atom's text; a path-shaped token with two or more slashes appears in a cited atom; every `## Sources` line opens with a resolvable id prefix; and the title (at most 80 characters), the summary (at most 240), the body length (3,200 characters) and the 60-citation caps hold. A line that is not a bullet carries no required citation and is not grounded. The W8 adapter takes one preset, sends one request per page with no retry, counts usage per request, raises typed errors and logs page keys only.
+
 ### 3.4 Cadence and anti-thrash rules
 
 1. **Fingerprint.** A page compiles only when `sha256` of its routed atom ids differs from `atoms_hash`, or when the compiler version changed. No timer, no compile of an unchanged page.
@@ -235,6 +279,18 @@ The adapter wraps each atom between delimiters that the atom text cannot close (
 5. **No cascade.** A run touches only pages whose atom set changed. "See also" links are computed from shared atoms (3 or more), not written by the model.
 6. **Validation before storage.** A page that fails the checks of section 5.3 is rejected whole: the row keeps its old body, and the report counts one rejection.
 7. **Index without a model.** `_wiki/index.md` is generated from rows, so it cannot thrash.
+
+> **Amended 2026-12-28, wave end:** rules 1 to 5 changed in the build; rules 6 and 7 hold as written.
+>
+> **1. Fingerprint.** `atoms_hash` is the sha256 of the sorted CITED ids (the owner's ruling in fix round 1; migration 006 and section 12.3 govern). Every run routes first, writes `routed_ids`, `routed_projects` and `routed_at` for every page in one transaction, without a body write or an outbox row (section 12.9), and then compares `sha256(sorted routed ids)` with the stored `atoms_hash`. A page whose routed set equals its cited set never recompiles; a page that cites a subset stays a candidate that rule 2 holds. A compiler-version change and a cited atom missing from the store also make a page a candidate.
+>
+> **2. Debounce.** An atom is new when it was created after the page's stored `routed_at` within its stored `routed_projects`, compared as parsed datetimes (the fix round 2 contract: both sides are written as `datetime.now(UTC).isoformat()`; an unparseable `routed_at` reads as the epoch). A stale page compiles when at least 3 such atoms exist, or when the oldest of them is 7 whole days old (the age fires on a run after the threshold), or with `--force`. Debounce is bypassed for a page never compiled, after a compiler-version change and for a page that cites a missing atom. Routed-minus-cited is not newness: a page that cites a subset with no newer atom never compiles. A stored `routed_at` of NULL (a hand-edited row) never passes the debounce.
+>
+> **3. Run cap.** Five pages per run by default, oldest-stale first; `mem-core wiki compile --all` lifts the cap and `--limit <n>` replaces it. The input window keeps the newest 60 atoms and drops the oldest until the wrapped atom block fits 16,000 characters; one atom larger than the cap is kept. `--force` bypasses the debounce and the `sync.wiki.enabled` check, never the fingerprint.
+>
+> **4. No-op guard.** A no-op advances only `atoms_hash` and `compiler`; body, summary, `atom_ids` and `compiled_at` stay. A page whose routed set is empty skips the model call and is handled the same way. The `page-upsert` row follows the body write as a best effort (the outbox is a separate database file): a failed record is logged by page key and the page write stands.
+>
+> **5. No cascade.** `see_also_links` (3 or more shared routed atoms) is a pure function; no caller outside its test exists, so no see-also link is written to a row, a file or the index in this wave.
 
 ### 3.5 Cost
 
@@ -278,6 +334,10 @@ loci_page(page_key: str, section: str = "", full_ids: bool = False) -> str
 
 `stale` is computed at read time: the fingerprint of the atoms now routed to the page against `atoms_hash`. `loci_status` adds a `pages:` count. Failures are text starting `error:`, as today.
 
+> **Amended 2026-12-28, wave end:** the `stale` sentence above is not what ships.
+>
+> Staleness is the two-test definition of section 12.3, implemented in `PageStore.page_status` (W1): an atom exists with a `created_at` later than the page's `routed_at` in one of its `routed_projects`, compared as parsed datetimes, or a cited atom is no longer stored. The same tests serve `citing_pages`, so a chip can carry `:stale`. The two tools, the chip and the `pages:` count are Wave L in the loci repository and are not in PR #27.
+
 ### 4.3 Briefing
 
 Today the briefing recalls `k = 6` and keeps up to 4 atoms of 240-character excerpts inside 1,200 characters; the last live run used 3 items and 1,179 characters [V `pi-hooks/hook.log`, `brief 88ms 3 1179`]. The budget is already full.
@@ -289,6 +349,10 @@ New order in `extensions/orca-loci-memory/index.ts` after the recall call (`:512
 3. Atoms fill the rest: 2 items at most.
 
 `LOCI_MEMORY_BRIEF_CHARS` default moves from 1,200 to 1,500 (`index.ts:129`; `tests/pi_hooks/test_e2e_roundtrip.py:283` asserts 1,200 and moves with it). Cost: up to 300 more characters, about 75 tokens, once per session. The two calls stay inside the 2,500 millisecond bound: the private client is already up and the live brief took 88 milliseconds.
+
+> **Amended 2026-12-28, wave end:** the order of this section is superseded by sections 12.3, 12.5 and 12.6.
+>
+> The briefing line carries a chip (`[page: <key>[:stale]]`, shown once per page) and makes no page call; the digest-first order is deferred (decision 9.14). Nothing of this section is in PR #27: it is Wave L in the loci repository.
 
 ### 4.4 Citations
 
@@ -314,6 +378,10 @@ New order in `extensions/orca-loci-memory/index.ts` after the recall call (`:512
 | Query | `loci_recall` for atoms, `loci_pages` and `loci_page` for the map; the briefing reads the page first |
 | Lint | `mem-core wiki lint` (section 5.3) |
 | A good answer filed back (Karpathy, Query) | Save it as an atom with its tag; the next compile folds it into its page. No second write path. |
+
+> **Amended 2026-12-28, wave end:** two rows of the table read differently now.
+>
+> The index row: `_wiki/index.md`, or its shard parts, lists pushable pages only and has no Unassigned section; atoms routed to no page are listed by the lint report (section 3.2). The Query row: `loci_pages` and `loci_page` and the page-first briefing are Wave L in the loci repository and are not built in PR #27; the mem-core side ships the lookup they will read (section 12.4, option A).
 
 ### 5.2 Example page
 
@@ -414,6 +482,17 @@ fe395b00 (2026-12-23) curiosity-site
 7. Pushability: pages held because a cited atom is outside the push set or held by the guard.
 8. Secrets: `guard.scan` over each page body.
 
+> **Amended 2026-12-28, wave end:** `mem-core wiki lint` ships the subset below, read-only and deterministic; it exits 0 when clean and 1 on findings, and a finding carries a page key and the smallest actionable unit, never body text.
+>
+> 1. `dangling-citation` (ERROR): a bracketed 8-hex prefix in the body that matches no stored atom's cluster path.
+> 2. `missing-atom` (ERROR): an id in `atom_ids` that the store no longer holds, reported for proposed rows too.
+> 3. `stale-page` (WARN): `page_status`, with the count of newer atoms and of missing citations. One forgotten cited atom is therefore reported by checks 1, 2 and 3 together.
+> 4. `broken-link` (ERROR): a relative link that does not resolve in a checkout. `lint_wiki` runs it only when it is given a checkout root, and the command passes none, so no command run checks links today.
+> 5. `unsupported-literal` (ERROR): an ISO date or a run of two or more digits outside the citation brackets that appears in no cited atom's stored text. An 8-hex token outside brackets and a path are checked by the compile validator only.
+> 6. `embed-summary` (WARN, opt-in): with `--embed-check`, a page summary whose best cosine to its own cited atoms is below 0.95; the run makes exactly two embedding calls. Without the flag the pass makes no embedding call, and a test fails if that changes.
+>
+> The report also lists the atoms in no page's `routed_ids` (unassigned atoms). Checks 4, 6 (pages with no atom), 7 and 8 of the list above are not lint checks: shape and caps are enforced by the compile validator before a page is stored, and pushability and the secret scan are enforced by the push plan, which holds the row and logs its key (section 2.4).
+
 ### 5.4 Pipeline
 
 ```mermaid
@@ -483,6 +562,10 @@ A page takes over the need for long text: it is where a procedure, a story or a 
 - **Activation after each merge** (the item 39 flow [V, memory 32fc5ace]): `uv tool install --reinstall /home/trooteye/workspace/mem-core`, then `uv tool install --reinstall /home/trooteye/workspace/loci`; `~/.pi/agent/mcp.json` starts `~/.local/bin/loci`, and a running pi session keeps its old server until restarted. The extension loads from the checkout path (`~/.pi/agent/settings.json`: `/home/trooteye/workspace/loci/extensions/orca-loci-memory`), so `/reload` picks up its changes without a reinstall. The installed skills are copies under `~/.agents/skills/`, recorded from a path that no longer exists (`langouste/skills`), so `npx skills update -g` cannot refresh them; install from the checkout: `DISABLE_TELEMETRY=1 npx skills add /home/trooteye/workspace/loci --skill loci --skill loci-store --skill loci-recall -g -a pi -y`.
 - **First page run.** Add the `sync.wiki` block and one preset to `~/.config/mem-core/settings.yaml`; `mem-core wiki propose --db /home/trooteye/workspace/loci/mem-core.db` (the command's default database is `mem-core.db` relative to the working directory, as `mem-core sync` is today); review `mem-core wiki list`; `mem-core wiki compile --all`; `mem-core sync memories`; check `_wiki/` on GitHub.
 
+> **Amended 2026-12-28, wave end:** the settings step of the first page run is more precise than the line above.
+>
+> In `~/.config/mem-core/settings.yaml`, under the user's own `sync:` block, set `wiki.enabled: true` and `wiki.active_preset: lemonade-qwen4`. The user file merges shallowly, so a user `sync:` block resets every key it omits to the built-in defaults, and the default preset key is empty; the `wiki_presets` table ships with `lemonade-qwen4` and needs no user copy. Then run `mem-core wiki propose`, review `mem-core wiki list`, run `mem-core wiki compile` (it refuses while `enabled` is false unless `--force` is passed), `mem-core sync memories` and check `_wiki/` on GitHub. `mem-core sync <cluster> --with-wiki` runs the compile first when `enabled` is true and warns and skips otherwise; `--dry-run --with-wiki` prints the stale pages and writes nothing.
+
 ---
 
 ## 8. Failure modes
@@ -501,6 +584,10 @@ A page takes over the need for long text: it is where a procedure, a story or a 
 | Compile reads local-only atoms | A page on `master-delegator` atoms would leak into the shared repo | The pushability rule holds it. Local pages are readable through `loci_page`. |
 | Rejected push | The checkout is reset to the remote tree | Page rows are unacknowledged until the push lands; the rebuilt plan re-derives the page bytes. |
 | Two members compile the same subject | Two rows for one slug diverge | A cluster has one compiler (`curator: true` on this machine). Other members read pages from the cluster (an optional read-back segment: decode a page file into an `imported` row). |
+
+> **Amended 2026-12-28, wave end:** four rows of the table read differently after the build.
+>
+> "A claim in the page that no atom supports": the validator checks bullet lines only; a line that is not a bullet needs no citation and is not grounded, and the summary is one such line (leftover i in section 13). "Pages against atoms in deduplication": the opt-in lint check does not compare an atom with a summary; it reports a page whose summary's best cosine to its own cited atoms is below 0.95 (section 5.3). "Scale": sharding does not wait for about 150 pages; it starts when the single catalog passes the 64 KiB cap, with one part per project under `_wiki/index/` (section 2.4). "Subject sprawl": the cap is 12, and a response with fewer than 2 valid subjects is rejected (section 3.2).
 
 ---
 
@@ -548,6 +635,10 @@ Common gates. mem-core: `uv run pytest -q` (coverage at least 80 percent is enfo
 | W9 `wiki-lint` | `src/mem_core/wiki/lint.py`, `tests/mem_core/test_wiki_lint.py` | Section 5.3 | Each of the eight checks has one passing and one failing fixture; citations inside brackets are not grounded |
 | W10 `wiki-cli` | `src/mem_cli/cli.py`, `tests/mem_cli/test_cli_wiki.py` | `mem-core wiki propose, compile, lint, list, show, drop`; `--db`; `mem-core sync --with-wiki` | Reports are counts only; `--loop` refuses `--with-wiki`; `--dry-run` prints the stale pages and writes nothing |
 
+> **Amended 2026-12-28, wave end:** the wave landed as one stack of commits on `feat/wiki-page-kind` (mem-core PR #27), not as one branch per segment, and several rows grew in the build.
+>
+> W3 also refuses NFKC-expanded page keys (section 2.3). W5 also built the sharded index of section 2.4 (plan A; later fixes made shard links resolve one level up, removed stale parts in the same run and moved the writes onto `ClusterFiles._atomic_write`). W7 shipped with the corrections of sections 3.2 and 3.4 from fix rounds 1 and 2 (cited-set fingerprint, cosine conversion, grounding against the stored atoms, time-based debounce, the isoformat timestamp contract). W8 is preset-driven with one request per page. W9 ships the subset of section 5.3 with the embed check off by default. W10 adds `--all`, `--force`, `--limit` and `--with-report` to `compile`, `-k`/`--model-call` to `propose`, `--embed-check` to `lint`, and `--section` and `--full-ids` to `show`; `sync --dry-run --with-wiki` is the dry run of the gate. W11 (`wiki-authored`, decision 9.15) was not built. W12 `wiki-propose-adapter` was added by the wave: `src/mem_core/wiki/propose.py`, `tests/mem_core/test_wiki_propose.py` and the wiring in `src/mem_cli/cli.py`; its gate runs one request per pass against a scripted HTTP server, a forged delimiter neutralised, typed errors after a single attempt, per-item drops and whole-batch rejections counted, the pinned prompt asserted and the shipped default preset named. The Wave L rows are unchanged and not built in PR #27.
+
 ### Wave L — loci surface (loci repo)
 
 | Segment | Files | Build | Gate |
@@ -567,6 +658,10 @@ A verification rung after L5 runs every gate from a clean checkout of both repos
 - The routing threshold (9.6) and the cost table (3.5) are replaced by measurements from the first compile run.
 - Page read-back on a second member and `mem-core wiki adopt` are optional segments after the first month of use.
 - The extractor's topic instruction (`extract.ts:46-47`) stays as it is unless decision 9.8 asks for the change.
+
+> **Amended 2026-12-28, wave end:** the three open items stay open after the wave.
+>
+> The compile report prints counts only, so the routing distribution that would settle decision 9.6 has no source yet, and the cost table of section 3.5 is still an estimate (the adapters record `usage` per request, so the first real run can fill it in). Section 13 lists the wave's own leftovers.
 
 ---
 
@@ -710,3 +805,24 @@ Wave L (loci):
 | L5 `docs-readme` | The recall line format gains `page=` | unchanged files | `uv run pytest -q` |
 
 A verification rung after L5 runs every gate from a clean checkout of both repositories and reports the output verbatim.
+
+> **Amended 2026-12-28, wave end:** the mem-core half of this addendum is shipped in PR #27; the loci half is not.
+>
+> Shipped: the three routing columns and the `memories(project, created_at)` index in migration 006; `PageStore.citing_pages` (option A: one query over `json_each(p.atom_ids)` plus the two staleness tests) and `PageStore.page_status` with the parsed-datetime comparison and the isoformat contract (an unparseable `routed_at` reads as the epoch, and a legacy space-separated value still parses); the W1 measurement gate as `test_citing_pages_lookup_under_5ms` (6 ids over 50 pages of 60 atoms, under 5 ms; the reference measurement stays 0.29 ms). Not built in PR #27: the `page=` chip, the briefing line, the `loci_page` status line, the parser change and the skills rules (Wave L). The read-time costs quoted in 12.3 and 12.9 (9.0 ms for 1 key, 41 ms for 50 keys) belong to the parsed-datetime path; the SQL note of 0.013 ms on the same table is the indexed path left for later (section 13, item 1).
+
+---
+
+## 13. Wave-end leftovers (non-blocking)
+
+Added 2026-12-28, wave end: the notes the wave closed with, taken from the description of mem-core PR #27. Each names the file it belongs to and is a follow-up candidate. None blocks the merge of PR #27, and none changes a rule of this document.
+
+1. **Read-time staleness cost note.** `src/mem_core/storage/page_store.py` (module and method docstrings) and sections 12.3 and 12.9 here. The parsed-datetime path measures 6.9 to 41 ms for 1 to 50 keys; the SQL note on the same 15,000-row table measured 0.013 ms with the index. An indexed SQL path that compares `created_at` as text against an isoformat-shaped `routed_at` is possible later.
+2. **NaN score against `route_cos` 0.0.** `src/mem_core/wiki/compile.py` (`score_to_cosine`) and `src/mem_core/config.py` (`route_cos` accepts 0.0). A NaN adapter score converts to 0.0, which passes a threshold set to 0.0.
+3. **Rejection reason codes.** `src/mem_core/wiki/compile.py` (`_compile_one`). A rejected page logs its key and the exception type only; a reason code per event would let a report count rejections by cause without logging content.
+4. **Age-trigger wording.** `src/mem_core/wiki/compile.py` (`_debounce_allows`) and rule 2 of section 3.4. The age is whole days since the oldest new atom's creation and fires on a later run; the two texts should say it the same way.
+5. **One space-format fixture.** `tests/mem_core/test_page_store.py` and `tests/mem_core/test_wiki_compile.py`. The legacy space-separated `routed_at` case is covered in both files; one fixture is enough.
+6. **NULL `routed_at` on a hand-edited row.** `src/mem_core/wiki/compile.py` (`_debounce_allows`) and `src/mem_core/storage/page_store.py`. A compiled page whose stored `routed_at` is NULL never passes the debounce; a hand edit of the row is the only way to get there.
+7. **W8 adapter notes.** `src/mem_core/wiki/openai_compiler.py`. The docstring wording on the API key, the unused `_engine` attribute, and `httpx.InvalidURL`, which is not an `httpx.HTTPError` and so sits outside the adapter's typed error mapping.
+8. **Lint finding inflation.** `src/mem_core/wiki/lint.py`. One forgotten cited atom raises up to three findings (section 5.3); one finding per cause is a possible change of shape.
+9. **Grounding shapes.** `src/mem_core/wiki/compile.py` (`_validate_output`). Only lines that open with `- ` are citation-checked and grounded; the rule for other bullet markers, for a bracket that holds a tag or link text instead of ids (today a malformed token that rejects the page) and for blank lines inside the expected shape deserves one explicit decision, and per-event reason codes overlap with item 3.
+10. **Backend fixture skip.** `tests/mem_cli/test_backend_integration.py`. The `configured_backend` fixture and `test_sqlite_lance_sqlite_switch_retains_new_and_reembedded_memories` each repeat the in-body `lancedb` guard; a skip marker would replace both.
