@@ -18,9 +18,9 @@ Three concerns, all plain file-system work on a checked-out cluster repo:
   whose text no longer hashes to its id is reported and skipped; its
   bytes are never touched.
 * **Apply** — carry out a plan (write, replace or remove a memory file,
-  a strand record or an occurrence shard) with atomic replaces.  The
-  plan is a plain value object built by the push engine (segment 3.8);
-  this module only validates and applies it.
+  a wiki page file, a strand record or an occurrence shard) with atomic
+  replaces.  The plan is a plain value object built by the push engine
+  (segment 3.8); this module only validates and applies it.
 
 Namespace rule: only paths inside the cluster namespace are ever written
 — memory files in the layout v2 topic tree (two to four segments:
@@ -29,7 +29,12 @@ Namespace rule: only paths inside the cluster namespace are ever written
 segment a slug, the file ``<64 hex>.md``), strand records under
 ``strands/`` (``<64 hex>.json``; fixed roots are recognised by shape,
 never by name, so a topic folder named ``strands`` cannot collide with
-the strand root) and ``occurrences/<observer>/<id[:2]>.jsonl`` shards.
+the strand root), ``occurrences/<observer>/<id[:2]>.jsonl`` shards and
+wiki page files under the reserved root ``_wiki/`` — ``_wiki/<slug>.md``
+for a compiled page, the generated ``_wiki/index.md`` for the catalog
+(wiki-layer plan §2.3-2.4).  The wiki root is page-only: a memory path
+under ``_wiki`` is refused, and a page path outside it is refused
+before any write.
 A README or notes the team keeps in the same repo and ``judgments/``
 are outside the write namespace and are left alone (ACTIVE.md §3.3).
 The plan is untrusted input: every path is jailed
@@ -157,6 +162,58 @@ class MemoryFileChange:
 
 
 @dataclass(frozen=True, slots=True)
+class PageFileChange:
+    """One planned change to a wiki page file (wiki-layer plan §2.3-2.4).
+
+    Two shapes share this type.  A **page change** writes
+    ``_wiki/<slug>.md`` from a ``pages`` row (plan §2.2 shape) plus its
+    cited atom rows, encoded by :func:`~mem_core.sync.codec.encode_page_file`.
+    A **generated change** writes the catalog ``_wiki/index.md`` from the
+    page rows it lists, encoded by
+    :func:`~mem_core.sync.codec.encode_page_index_file` — the
+    ``generated`` field carries those rows and ``page`` stays ``None``.
+    The builder (the push engine) decides whether a change is a write or
+    a replace and whether the catalog is planned at all; this module
+    only validates.
+
+    Attributes:
+        action: write, replace or remove.  ``WRITE`` and ``REPLACE``
+            differ only in intent — the target exists or does not —
+            because the application is the same idempotent atomic
+            replace.  ``REMOVE`` deletes the page file and is a no-op
+            when it is absent; the generated catalog is never removed
+            by a plan (a page delete removes page files only).
+        path: the cluster-relative POSIX path of the file —
+            ``_wiki/<slug>.md`` for a page change, ``_wiki/index.md``
+            for a generated change.  Validated before anything is
+            written: exactly two segments, the first the reserved root
+            ``_wiki``, the last ``<slug>.md`` with ``slugify(slug) ==
+            slug``, and never the reserved index key for a page change.
+        page: the ``pages`` row of a page change — the plan §2.2 shape
+            :func:`~mem_core.sync.codec.encode_page_file` reads
+            (``page_key``, ``project``, ``title``, ``summary``, ``body``,
+            ``compiler``, ``compiled_at``).  ``None`` for a generated
+            change; ignored for a remove.
+        atom_rows: the cited atom rows of a page change, each carrying
+            ``memory_id``, ``created_at`` and ``project`` — the
+            authoritative citation the encoder sorts, hashes and lists
+            in Sources.  Empty for a page citing no atom; must be empty
+            for a generated change.
+        generated: the page rows the generated catalog is built from —
+            the ``pages`` row shape
+            :func:`~mem_core.sync.codec.encode_page_index_file` reads.
+            ``None`` for a page change; required for a generated
+            write/replace.
+    """
+
+    action: ClusterAction
+    path: str
+    page: Mapping[str, Any] | None = None
+    atom_rows: tuple[Mapping[str, Any], ...] = ()
+    generated: tuple[Mapping[str, Any], ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StrandFileChange:
     """One planned change to a strand record file.
 
@@ -221,8 +278,13 @@ class OccurrenceShardChange:
 
 #: The plain value object a plan is made of.  Building plans — reading
 #: the outbox, detecting missing memories — is segment 3.8's job; this
-#: module only validates and applies them.
-PlanChange = MemoryFileChange | OccurrenceShardChange | StrandFileChange
+#: module only validates and applies them.  A wiki page change (plan
+#: §2.4) is built by the push engine's page branch, which handles
+#: ``page-upsert``/``page-delete`` rows before the memory lookup — a
+#: ``page:<key>`` row is never a memory lookup, never a stray.
+PlanChange = (
+    MemoryFileChange | OccurrenceShardChange | StrandFileChange | PageFileChange
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +400,43 @@ def _check_memory_path_shape(rel: str) -> None:
             raise ClusterFormatError(f"memory plan folder is not a plain slug: {rel!r}")
 
 
+def _check_page_path_shape(rel: str) -> None:
+    """Refuse a plan path that is not a wiki page path (plan §2.3-2.4).
+
+    A page file lives under one reserved root: exactly two segments, the
+    first ``_wiki`` (:data:`~mem_core.sync.layout.WIKI_ROOT`) and the
+    last ``<slug>.md`` where ``slugify(slug) == slug`` — the same slug
+    discipline as a memory folder, so a page path can never carry an
+    uppercase letter, an underscore, a separator or an escape.  The
+    reserved index key is refused: ``_wiki/index.md`` is the generated
+    catalog's path, never a page's (a generated change owns it through
+    :attr:`PageFileChange.generated`).  The caller jails the path first,
+    so segments are known non-empty and separator-free; the slug check
+    still guards the emptiness rule (``slugify("")`` is ``""``).
+    """
+    parts = rel.split("/")
+    if len(parts) != 2:
+        raise ClusterFormatError(
+            f"page plan path is not a _wiki/<slug>.md path (two segments): {rel!r}"
+        )
+    if parts[0] != layout.WIKI_ROOT:
+        raise ClusterFormatError(
+            f"page plan path is not under the reserved root "
+            f"{layout.WIKI_ROOT!r}: {rel!r}"
+        )
+    last = parts[1]
+    if not last.endswith(".md"):
+        raise ClusterFormatError(f"page plan file name is not <slug>.md: {rel!r}")
+    slug = last.removesuffix(".md")
+    if slug == layout.INDEX_KEY:
+        raise ClusterFormatError(
+            f"page key {layout.INDEX_KEY!r} is reserved for the generated "
+            f"wiki index; a page change never writes it: {rel!r}"
+        )
+    if not slug or layout.slugify(slug) != slug:
+        raise ClusterFormatError(f"page plan slug is not a plain slug: {rel!r}")
+
+
 def _memory_file_bytes(change: MemoryFileChange) -> bytes:
     """Encode the bytes a memory-file change plans to write."""
     if change.record is None:
@@ -345,6 +444,24 @@ def _memory_file_bytes(change: MemoryFileChange) -> bytes:
     return codec.encode_memory_file(
         change.record, category=change.category, subcategory=change.subcategory
     )
+
+
+def _page_file_bytes(change: PageFileChange) -> bytes:
+    """Encode the bytes a page-file change plans to write.
+
+    A generated change encodes the catalog through
+    :func:`~mem_core.sync.codec.encode_page_index_file`; a page change
+    encodes its row plus its cited atoms through
+    :func:`~mem_core.sync.codec.encode_page_file`.  Both are the page
+    codec's functions (W2): pure and deterministic — the same rows give
+    the same bytes everywhere — so a plan rebuilt after a rejected push
+    re-derives exactly the bytes it planned before (plan §2.4).
+    """
+    if change.generated is not None:
+        return codec.encode_page_index_file(change.generated)
+    if change.page is None:
+        raise ClusterFormatError(f"page change for {change.path!r} carries no page row")
+    return codec.encode_page_file(change.page, change.atom_rows)
 
 
 def _strand_file_bytes(change: StrandFileChange) -> bytes:
@@ -393,6 +510,34 @@ def _prepare(change: PlanChange) -> tuple[str, bytes | None]:
             None
             if change.action is ClusterAction.REMOVE
             else _memory_file_bytes(change)
+        )
+        return rel, data
+    if isinstance(change, PageFileChange):
+        rel = change.path
+        _check_relative_path(rel)
+        if change.generated is not None:
+            # A generated change owns the catalog path and carries the
+            # catalog rows; no page row or atom row rides along, and a
+            # plan never removes the generated catalog.
+            if change.page is not None or change.atom_rows:
+                raise ClusterFormatError(
+                    f"generated page change for {rel!r} carries no page "
+                    "row or atom rows"
+                )
+            if rel != layout.index_path():
+                raise ClusterFormatError(
+                    f"generated page change path is not the wiki index "
+                    f"{layout.index_path()!r}: {rel!r}"
+                )
+            if change.action is ClusterAction.REMOVE:
+                raise ClusterFormatError(
+                    "the generated wiki index is never removed by a plan; "
+                    "a page delete removes page files only"
+                )
+        else:
+            _check_page_path_shape(rel)
+        data = (
+            None if change.action is ClusterAction.REMOVE else _page_file_bytes(change)
         )
         return rel, data
     if isinstance(change, OccurrenceShardChange):

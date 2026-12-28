@@ -28,6 +28,17 @@ sources and nothing else:
   files that name the deleted memory (either endpoint).  A strand file
   carries only the four row fields under its derived id — never
   content.
+* the **wiki pages** (wiki-layer plan §2.4, wired at W5) — outbox rows
+  whose id is ``page:<page_key>`` (``op`` ``page-upsert`` /
+  ``page-delete``) are consumed ahead of the memory lookup: a page row
+  becomes a :class:`~mem_core.sync.cluster.PageFileChange` at
+  ``_wiki/<page_key>.md`` only when every cited atom is pushable
+  (project in the push set, not guard-held) and the page itself passes
+  the export guard; the generated catalog ``_wiki/index.md`` is planned
+  from the pushable rows — or, when the full catalog would exceed the
+  codec cap, as per-project shards under ``_wiki/index/`` with a thin
+  root (:class:`IndexShard` — derived files the engine writes, not plan
+  changes).
 
 The push set is ``cluster.projects`` minus ``cluster.local_project``
 (§3.5:291 — local_project is excluded, pulls never propagate onward);
@@ -79,6 +90,14 @@ Cycle decisions, recorded for the review:
   refuses a diverged checkout, and divergence is exactly what a
   rejected push leaves behind.  Bounded to
   :data:`MAX_REPLAY_RETRIES`, then stop and report.
+* **Wiki pages** — page rows are consumed ahead of the memory lookup
+  (a page id is never a memory id), gated by push-set membership, the
+  citation rule and the export guard; a held page stays pending —
+  never stray-acked.  The generated catalog is planned from the
+  pushable rows, or sharded per project over the codec cap (the shard
+  mechanism is the coordinator decision recorded on the W5 task).
+  Pages ride the same commit and the same acknowledge-after-success;
+  the count-only message still counts memories only.
 * **Dry-run** — the engine's dry-run counts are the plan's counts:
   every change the plan carries is a memory-file change.
 * **Acknowledge** — only after ``push()`` returns True; stray rows are
@@ -93,8 +112,9 @@ Cycle decisions, recorded for the review:
   is flushed only by the next run that has changes.  Accepted per §3.4;
   flagged for the 3.10 loop review.
 
-Occurrence shards are out of this segment's scope (coordinator ruling
-on scout Gotcha 7) — ``OccurrenceShardChange`` is left unused here.
+Occurrence shards and wiki page changes (wiki-layer plan §2.4) are
+routed in ``_change_path``: page changes carry their validated
+``_wiki/`` path, so a plan change type that is neither routed raises.
 
 The engine's own git calls run through ``asyncio.create_subprocess_exec``
 with an argument list — never a shell (invariant 6) — and share the
@@ -108,11 +128,11 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from mem_core.config import ClusterConfig
 from mem_core.exchange import build_memory_record
@@ -121,12 +141,16 @@ from mem_core.sync import codec, guard, layout
 from mem_core.sync.cluster import (
     GITATTRIBUTES_NAME,
     MANIFEST_NAME,
+    ApplyResult,
     ClusterAction,
     ClusterFiles,
     MemoryFileChange,
+    OccurrenceShardChange,
+    PageFileChange,
     PlanChange,
     StrandFileChange,
 )
+from mem_core.sync.errors import ClusterFormatError, ClusterOversizeError
 from mem_core.sync.git_cluster import (
     GitCommandError,
     GitMissingError,
@@ -138,6 +162,9 @@ from mem_core.sync.state import SyncState, load, save
 from mem_core.types import Memory, OutboxRow
 
 _LOG = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from mem_core.storage.page_store import PageRecord
 
 # ---------------------------------------------------------------------------
 # The store side of the plan builder
@@ -194,9 +221,60 @@ class PushStore(Protocol):
         ...
 
 
+class PageStoreRead(Protocol):
+    """Narrow structural protocol for the page store the plan reads.
+
+    Follows the :class:`PushStore` precedent (and the sync-package
+    independence rule): only the method the push plan needs is
+    declared, and
+    :class:`~mem_core.storage.page_store.PageStore` satisfies it
+    structurally — ``mem_core.sync`` never imports ``mem_core.storage``
+    at runtime, so the page rows reach the plan through this protocol
+    (or a test double) and nothing else.
+
+    Required methods:
+        list_pages: Return every page row, ordered by ``page_key`` —
+            the shape :meth:`~mem_core.storage.page_store.PageStore.list_pages`
+            returns.
+    """
+
+    async def list_pages(self) -> list[PageRecord]:
+        """Return every page row in the store, ordered by ``page_key``.
+
+        Returns:
+            List of :class:`~mem_core.storage.page_store.PageRecord`
+            rows — the push plan reads them (never writes) to plan page
+            rows and to regenerate the wiki index.
+        """
+        ...
+
+
 # ---------------------------------------------------------------------------
 # The plan value object
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class IndexShard:
+    """One sharded wiki-index file: its cluster-relative path and bytes.
+
+    The shard mechanism (coordinator decision on the W5 sharded index)
+    replaces the single generated ``_wiki/index.md`` when the full
+    catalog would exceed :data:`~mem_core.sync.codec.MAX_TEXT_BYTES`:
+    one part per home project (``_wiki/index/<project>.md`` — the full
+    per-project catalog through
+    :func:`~mem_core.sync.codec.encode_page_index_file`) plus a thin
+    root ``_wiki/index.md`` linking the parts.  Parts are **derived**
+    files, not plan-change types: the engine writes them with the
+    apply's own discipline (:func:`_write_index_shards`), so the file
+    layer's page-shape guards stay untouched and ``cluster.py`` needs
+    no change.  Path and bytes are a pure function of the page rows —
+    no clock value anywhere, parts ordered alphabetically by project —
+    so unchanged rows yield byte-identical shards across pushes.
+    """
+
+    path: str
+    data: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +320,31 @@ class PushPlan:
             or the backfill of a later push would export the memory
             again.  Always a subset of ``ack_ids``.  Ids only, never
             content.
+        held_page_keys: Wiki page keys the plan held back — a page row
+            the page store cannot resolve, a page whose citations are
+            not pushable (dangling atom, atom outside the push set,
+            guard-held atom), a page whose own bytes or path match the
+            export guard, or a data error.  Their outbox rows stay
+            pending — never stray-acked — so a later fix or override
+            re-plans them.  Keys only, never page content.
+        held_index_parts: Paths of the wiki-index files (parts, or the
+            thin root) the export guard held — a secret in any part
+            holds the WHOLE index (nothing is planned), reported by
+            part name.  Empty in the single-index shape, where a guard
+            hold surfaces through the page rows instead.
+        index_shards: The sharded wiki-index files the engine writes
+            after the planned changes apply: a thin ``_wiki/index.md``
+            root first, then one ``_wiki/index/<project>.md`` part per
+            home project with pushable pages, alphabetical.  Empty in
+            the single-index shape, where the catalog is a regular
+            :class:`~mem_core.sync.cluster.PageFileChange` in
+            :attr:`changes`.
+        stale_index_parts: ``_wiki/index/<project>.md`` shard parts the
+            checkout holds that this plan does not name — a project that
+            lost its last pages, or the shape flipped back to the single
+            index.  The engine removes them in the same run, so an
+            emptied project never leaves an orphan part behind.  Empty
+            when every part the checkout holds is planned.
     """
 
     changes: tuple[PlanChange, ...] = ()
@@ -250,6 +353,10 @@ class PushPlan:
     held_ids: tuple[str, ...] = ()
     fully_exported_projects: tuple[str, ...] = ()
     forget_ids: tuple[str, ...] = ()
+    held_page_keys: tuple[str, ...] = ()
+    held_index_parts: tuple[str, ...] = ()
+    index_shards: tuple[IndexShard, ...] = ()
+    stale_index_parts: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -445,6 +552,470 @@ def _hold(held_ids: list[str], held_set: set[str], memory_id: str) -> None:
         held_ids.append(memory_id)
 
 
+# ---------------------------------------------------------------------------
+# Wiki pages (wiki-layer plan §2.4, wired at W5)
+# ---------------------------------------------------------------------------
+
+_PAGE_ID_PREFIX = "page:"
+"""The outbox-id prefix of a wiki page row (``page:<page_key>``) — the
+:data:`mem_core.storage.page_store.PAGE_OUTBOX_ID_PREFIX` contract,
+restated here so ``mem_core.sync`` never imports ``mem_core.storage``
+at runtime (the ``_STRANDS_ROOT`` precedent)."""
+
+_PAGE_OPS = frozenset(("page-upsert", "page-delete"))
+"""The page-typed outbox ops (design §2.2 ``OutboxOp``)."""
+
+
+def _page_key_of(row: OutboxRow) -> str:
+    """The page key of a page row — its id minus the reserved prefix.
+
+    A malformed row without the prefix yields its own id: logs and the
+    report carry the row's identity (a key or an id), never content.
+    """
+    return row.memory_id.removeprefix(_PAGE_ID_PREFIX)
+
+
+def _hold_page(
+    held_page_keys: list[str], held_page_set: set[str], page_key: str, reason: str
+) -> None:
+    """Record a held page key — deduplicated, first-seen order.
+
+    The *reason* is a rule name (never page content): it reaches the
+    debug log only; the plan, the report and the warning carry keys
+    alone (design §2.4 — logged by page key, never content).
+    """
+    if page_key not in held_page_set:
+        held_page_set.add(page_key)
+        held_page_keys.append(page_key)
+        _LOG.debug("push: page %s held — %s", page_key, reason)
+
+
+def _hold_index(held_index_parts: list[str], path: str) -> None:
+    """Record a held wiki-index file path — a guard match holds the
+    whole index (all parts), reported by part name."""
+    if path not in held_index_parts:
+        held_index_parts.append(path)
+
+
+def _is_plain_segment(name: str) -> bool:
+    """Whether *name* is safe as one path segment of a shard part path.
+
+    Shard part paths embed the project name (``_wiki/index/<project>.md``),
+    so a project carrying a separator, a line break, a ``..`` step or
+    an empty name would write outside the part root — or corrupt the
+    pathspec encoding — and the index is then left unplanned (a config
+    data error; sane cluster projects are slugs).  Pure function.
+    """
+    return (
+        bool(name)
+        and name not in (".", "..")
+        and not any(ch in name for ch in "/\\\n\r\x00")
+    )
+
+
+def _page_plan_inputs(
+    page: Mapping[str, Any],
+    *,
+    mem_by_id: Mapping[str, Memory],
+    push_set: set[str],
+    source_paths: bool,
+    allow_holdbacks: bool,
+) -> tuple[str | None, tuple[Mapping[str, Any], ...]]:
+    """Whether a page is pushable, plus its cited atom rows.
+
+    Pushability (design §2.4): the page is compiled (``body`` not
+    ``None`` — an uncompiled page has no file), its project is in the
+    push set, every cited atom exists and its project is in the push
+    set, no cited atom is guard-held (unless ``allow_holdbacks``), the
+    page's own encoded bytes and derived path pass the export guard —
+    the same scan :func:`_holds_secret` runs for memories — and its
+    catalog row is index-encodable (single-line ``title``/
+    ``summary``/``compiled_at``: :func:`~mem_core.sync.codec.encode_page_index_file`'s
+    rule), so a page that would break the generated index never enters
+    the pushable set.
+
+    Returns:
+        ``(reason, atom_rows)`` — ``reason`` is ``None`` when the page
+        is pushable, else a rule name (never page content); ``atom_rows``
+        is the cited atoms' rows (each ``memory_id``, ``created_at``,
+        ``project`` — the shape the page encoder reads) when pushable,
+        else empty.  A malformed row (bad ``atom_ids``, an empty title,
+        an unusable key) raises the codec/layout typed errors — a data
+        error the callers turn into a hold or an index exclusion.
+    """
+    if page.get("body") is None:
+        return "not-compiled", ()
+    if page.get("project") not in push_set:
+        return "project-outside-push-set", ()
+    atom_rows: list[dict[str, Any]] = []
+    # The index encoder's own atom-id normalization (list or JSON
+    # string), so the citation check and the catalog can never drift.
+    for atom_id in codec._index_atom_ids(page):
+        mem = mem_by_id.get(atom_id)
+        if mem is None:
+            return "dangling-atom", ()
+        if mem.project not in push_set:
+            return "atom-outside-push-set", ()
+        if not allow_holdbacks and _holds_secret(mem, source_paths=source_paths):
+            return "atom-held", ()
+        atom_rows.append(
+            {
+                "memory_id": mem.memory_id,
+                "created_at": mem.created_at,
+                "project": mem.project,
+            }
+        )
+    for field in ("title", "summary", "compiled_at"):
+        value = page.get(field)
+        if isinstance(value, str) and ("\n" in value or "\r" in value):
+            return "index-row-invalid", ()
+    if not allow_holdbacks:
+        data = codec.encode_page_file(page, atom_rows)
+        path = layout.page_path(str(page.get("page_key", "")))
+        if guard.scan(data.decode("utf-8")) or guard.scan(path):
+            return "export-guard", ()
+    return None, tuple(atom_rows)
+
+
+def _pushable_pages(
+    pages: Iterable[Mapping[str, Any]],
+    *,
+    mem_by_id: Mapping[str, Memory],
+    push_set: set[str],
+    source_paths: bool,
+    allow_holdbacks: bool,
+) -> list[Mapping[str, Any]]:
+    """The pushable page rows, in input order — the index's source.
+
+    A row whose pushability cannot be decided (a data error) is out of
+    the catalog: the index is generated from the pages the cluster
+    holds, never from corrupt rows.
+    """
+    indexable: list[Mapping[str, Any]] = []
+    for page in pages:
+        try:
+            reason, _ = _page_plan_inputs(
+                page,
+                mem_by_id=mem_by_id,
+                push_set=push_set,
+                source_paths=source_paths,
+                allow_holdbacks=allow_holdbacks,
+            )
+        except ClusterFormatError, ClusterOversizeError, layout.PageKeyError:
+            continue
+        if reason is None:
+            indexable.append(page)
+    return indexable
+
+
+def _plan_page_row(
+    row: OutboxRow,
+    *,
+    pages_by_key: Mapping[str, Mapping[str, Any]],
+    mem_by_id: Mapping[str, Memory],
+    push_set: set[str],
+    source_paths: bool,
+    allow_holdbacks: bool,
+    existing_page_paths: frozenset[str],
+    changes: list[PlanChange],
+    ack_ids: list[str],
+    held_page_keys: list[str],
+    held_page_set: set[str],
+) -> None:
+    """Plan one wiki page outbox row (design §2.4).
+
+    Called from the row loop ahead of the memory lookup — a page id is
+    never a memory id, so the memory path must never see one.  A
+    ``page-upsert`` becomes a :class:`~mem_core.sync.cluster.PageFileChange`
+    at ``_wiki/<page_key>.md`` — WRITE when the checkout does not hold
+    the path, REPLACE when it does (the apply is the same idempotent
+    atomic replace either way; only the intent differs) — and the row
+    is acknowledged after a successful push.  A ``page-delete`` becomes
+    a REMOVE of the page's canonical path regardless of the stored row
+    (deletion is final: a delete row beside a missing page row still
+    removes the file the cluster holds, and a missing file is a no-op
+    at apply).  A row the page store cannot resolve, that is not
+    pushable, or that carries a data error is HELD (rule name logged,
+    keys only): no change, no ack — the row stays pending, never
+    stray-acked, so a later fix or override re-plans it.
+    """
+    page_key = _page_key_of(row)
+    if not (row.memory_id.startswith(_PAGE_ID_PREFIX) and row.op in _PAGE_OPS):
+        # A page id with a memory op, or a page op without the id:
+        # malformed — held, never stray-acked.
+        _hold_page(held_page_keys, held_page_set, page_key, "malformed-page-row")
+        return
+    if row.op == "page-delete":
+        changes.append(
+            PageFileChange(action=ClusterAction.REMOVE, path=layout.page_path(page_key))
+        )
+        ack_ids.append(row.memory_id)
+        return
+    page = pages_by_key.get(page_key)
+    if page is None:
+        # The row cites a page the store does not hold — a data error:
+        # held by key, the row stays pending.
+        _hold_page(held_page_keys, held_page_set, page_key, "missing-page-row")
+        return
+    reason, atom_rows = _page_plan_inputs(
+        page,
+        mem_by_id=mem_by_id,
+        push_set=push_set,
+        source_paths=source_paths,
+        allow_holdbacks=allow_holdbacks,
+    )
+    if reason is not None:
+        _hold_page(held_page_keys, held_page_set, page_key, reason)
+        return
+    path = layout.page_path(page_key)
+    action = (
+        ClusterAction.REPLACE if path in existing_page_paths else ClusterAction.WRITE
+    )
+    changes.append(
+        PageFileChange(action=action, path=path, page=page, atom_rows=atom_rows)
+    )
+    ack_ids.append(row.memory_id)
+
+
+def _thin_index_bytes(
+    pages: Sequence[Mapping[str, Any]],
+    by_project: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> bytes:
+    """The thin shard root: a clock-free catalog header and the part links.
+
+    Mirrors :func:`~mem_core.sync.codec.encode_page_index_file`'s
+    header — same fields, same order, every value a quoted string, the
+    shape :func:`~mem_core.sync.codec.is_page_file` recognises — with
+    ``count`` the total page count, and a body of one link line per
+    project, alphabetical: ``- [<project>](./index/<project>.md): <n>
+    pages``.  No clock value anywhere: a pure function of the rows, so
+    unchanged rows keep the root byte-stable across pushes
+    (coordinator condition 3 on the W5 sharded index).
+    """
+    body_lines = [
+        "# mem-core wiki",
+        "",
+        f"{len(pages)} pages, sharded by project:",
+        "",
+    ]
+    for project in sorted(by_project):
+        body_lines.append(
+            f"- [{project}](./index/{project}.md): {len(by_project[project])} pages"
+        )
+    body = "\n".join(body_lines).rstrip("\n") + "\n"
+    fields: list[tuple[str, str]] = [
+        ("format", codec.PAGE_FORMAT_MARKER),
+        ("page", codec.PAGE_INDEX_KEY),
+        ("generated", codec.INDEX_GENERATED_MARKER),
+        ("count", str(len(pages))),
+    ]
+    # The codec's own page-file assembler — the byte discipline (fenced
+    # header, blank line, body ending in exactly one newline) is the
+    # codec's to own, not this module's to re-derive.
+    return codec._page_file_bytes(fields, body)
+
+
+def _plan_index(
+    pages_by_key: Mapping[str, Mapping[str, Any]],
+    *,
+    changes: list[PlanChange],
+    index_shards: list[IndexShard],
+    stale_index_parts: list[str],
+    held_index_parts: list[str],
+    current_index_bytes: bytes | None,
+    existing_index_part_paths: frozenset[str],
+    mem_by_id: Mapping[str, Memory],
+    push_set: set[str],
+    source_paths: bool,
+    allow_holdbacks: bool,
+) -> None:
+    """Plan the generated wiki index for one push (design §2.4).
+
+    The catalog is planned whenever the plan holds a page change or the
+    catalog bytes differ from the checkout's — a REPLACE the apply
+    skips when the bytes are identical.  Over the codec cap the single
+    catalog gives way to per-project shards with a thin root (the
+    coordinator decision on the W5 sharded index): the parts are
+    derived files in *index_shards*, not plan changes, so the file
+    layer's page-shape guards stay untouched and ``cluster.py`` stays
+    out of scope.  A part over the cap (or a project name that is not a
+    plain path segment) is a data error: the whole index stays
+    unplanned, logged by count — never a broken index pushed
+    (coordinator condition 4).  The export guard scans every part's
+    bytes and path, and the root's: a secret holds the whole index,
+    reported by part name (coordinator condition 2).  A shard part the
+    checkout holds that this plan does not name — its project lost its
+    last pages, or the shape flipped back to the single index — is
+    stale and lands in *stale_index_parts* for the cycle to remove in
+    the same run.
+    """
+    page_change = any(isinstance(change, PageFileChange) for change in changes)
+    indexable = _pushable_pages(
+        pages_by_key.values(),
+        mem_by_id=mem_by_id,
+        push_set=push_set,
+        source_paths=source_paths,
+        allow_holdbacks=allow_holdbacks,
+    )
+    try:
+        full = codec.encode_page_index_file(indexable)
+    except ClusterOversizeError:
+        full = None
+    if full is not None:
+        # Single-index shape: the catalog is a planned generated change.
+        if page_change or full != current_index_bytes:
+            index_path = layout.index_path()
+            if allow_holdbacks or not (
+                guard.scan(full.decode("utf-8")) or guard.scan(index_path)
+            ):
+                changes.append(
+                    PageFileChange(
+                        action=ClusterAction.REPLACE,
+                        path=index_path,
+                        generated=tuple(indexable),
+                    )
+                )
+                # The shape flipped back to the single index: every part
+                # the checkout holds is now stale and is removed in the
+                # same run (the W5 stale-part fix).
+                stale_index_parts.extend(existing_index_part_paths)
+            else:
+                _hold_index(held_index_parts, index_path)
+        return
+    # Shard shape: one full-catalog part per home project —
+    # alphabetical — plus a thin root linking them.
+    by_project: dict[str, list[Mapping[str, Any]]] = {}
+    for page in indexable:
+        by_project.setdefault(str(page["project"]), []).append(page)
+    parts: list[tuple[str, bytes]] = []
+    unplanned: str | None = None
+    for project in sorted(by_project):
+        if not _is_plain_segment(project):
+            unplanned = "a project name is not a plain path segment"
+            break
+        try:
+            # A shard part lives one level deeper than the single index
+            # (``_wiki/index/<project>.md``), so its page links resolve
+            # relative to that directory — ``../<page_key>.md`` points
+            # back up at ``_wiki/<page_key>.md`` (the W5 dead-link fix).
+            part = codec.encode_page_index_file(
+                sorted(by_project[project], key=lambda row: str(row["page_key"])),
+                link_base="../",
+            )
+        except ClusterOversizeError:
+            unplanned = "a project part exceeds the 64 KiB cap"
+            break
+        parts.append((project, part))
+    if unplanned is not None:
+        # A part over the cap is a compile-data error: the whole index
+        # stays unplanned — logged by count, never broken.
+        _LOG.warning(
+            "push: wiki index unplanned — %s (%d pages)", unplanned, len(indexable)
+        )
+        return
+    root_data = _thin_index_bytes(indexable, by_project)
+    shard_files = [(layout.index_path(), root_data)] + [
+        (f"{layout.WIKI_ROOT}/index/{project}.md", data) for project, data in parts
+    ]
+    for path, data in shard_files:
+        if guard.scan(data.decode("utf-8")) or guard.scan(path):
+            _hold_index(held_index_parts, path)
+    if held_index_parts:
+        return
+    # Plan when the plan holds a page change or the thin root differs
+    # from the checkout's; the parts ride with the root, all or nothing.
+    # Unchanged rows keep the root byte-stable, so an unchanged push
+    # plans nothing.  The one corner a thin root cannot see: same
+    # project set, same counts, different titles inside an unchanged
+    # root — the page rows themselves still plan their own changes, and
+    # the next row change re-syncs the parts.
+    if page_change or root_data != current_index_bytes:
+        index_shards.extend(
+            IndexShard(path=path, data=data) for path, data in shard_files
+        )
+        # A part the checkout holds that this plan does not name — its
+        # project lost its last pages — is stale and is removed in the
+        # same run, so an emptied project leaves no orphan part behind.
+        planned_parts = {
+            f"{layout.WIKI_ROOT}/index/{project}.md" for project, _ in parts
+        }
+        for path in sorted(existing_index_part_paths - planned_parts):
+            stale_index_parts.append(path)
+
+
+def _page_paths_on_disk(checkout: Path) -> frozenset[str]:
+    """The ``_wiki/<slug>.md`` paths the checkout already holds.
+
+    Read-only existence check for the WRITE-vs-REPLACE intent: a page
+    change at a path the checkout holds is planned REPLACE.  Only the
+    first directory level is listed — ``_wiki/index/`` shards live one
+    level deeper and are not page files.
+    """
+    wiki = Path(checkout) / layout.WIKI_ROOT
+    try:
+        return frozenset(
+            f"{layout.WIKI_ROOT}/{path.name}"
+            for path in wiki.glob("*.md")
+            if path.is_file()
+        )
+    except OSError:
+        return frozenset()
+
+
+def _index_part_paths_on_disk(checkout: Path) -> frozenset[str]:
+    """The ``_wiki/index/<project>.md`` shard part paths the checkout holds.
+
+    The stale-part scan: a part the current plan does not name — its
+    project lost its last pages, or the shape flipped back to the single
+    index — is stale and is removed in the same run (:attr:`PushPlan.
+    stale_index_parts`).  Only the files directly under ``_wiki/index/``
+    are listed; the thin root ``_wiki/index.md`` sits one level up and
+    is never stale — whichever index shape the plan picks rewrites it.
+    """
+    index_dir = Path(checkout) / layout.WIKI_ROOT / "index"
+    try:
+        return frozenset(
+            f"{layout.WIKI_ROOT}/index/{path.name}"
+            for path in index_dir.glob("*.md")
+            if path.is_file()
+        )
+    except OSError:
+        return frozenset()
+
+
+def _write_index_shards(
+    checkout: Path, shards: Sequence[IndexShard]
+) -> tuple[int, int]:
+    """Write the sharded-index files with the apply's own discipline.
+
+    Coordinator condition 1 on the W5 sharded index: every shard part
+    and the thin root go through :meth:`ClusterFiles._atomic_write` —
+    the file layer's own temp+fsync+replace helper, called directly so
+    there is ONE atomic-write implementation, not two that must change
+    together (the W5 review).  Its ``.cluster-tmp-`` prefix means the
+    next ``apply_plan`` sweeps a crash leftover, and a file that already
+    holds the planned bytes is skipped — the same idempotency the
+    planned index change gets.
+
+    Returns:
+        ``(written, skipped)`` — the counts fold into the push report's
+        ``written``/``skipped`` like any applied change.
+    """
+    written = 0
+    skipped = 0
+    for shard in shards:
+        path = Path(checkout) / shard.path
+        try:
+            if path.read_bytes() == shard.data:
+                skipped += 1
+                continue
+        except FileNotFoundError:
+            pass
+        ClusterFiles._atomic_write(path, shard.data)
+        written += 1
+    return written, skipped
+
+
 def _judgment_files_exist(checkout: Path) -> bool:
     """Whether the checkout's ``judgments/`` root holds at least one
     file — the condition for the root joining the staging list.
@@ -466,14 +1037,25 @@ def _change_path(change: PlanChange) -> str:
     Memory changes carry their path; strand and occurrence changes
     derive it the same way the file layer does
     (:meth:`ClusterFiles.apply_plan`'s ``_prepare``): the fixed root
-    plus the record's id-named file.
+    plus the record's id-named file.  Wiki page changes (wiki-layer
+    plan §2.4) carry their validated ``_wiki/`` path — ``_wiki/<slug>.md``
+    for a page change, ``_wiki/index.md`` for the generated catalog.
+    A change type not routed here raises — the routing is exhaustive
+    by type.
     """
     if isinstance(change, MemoryFileChange):
         return change.path
     if isinstance(change, StrandFileChange):
         return f"{_STRANDS_ROOT}/{change.strand_id}.json"
-    return (
-        f"occurrences/{change.observer}/{codec.occurrence_shard_name(change.memory_id)}"
+    if isinstance(change, OccurrenceShardChange):
+        return (
+            f"occurrences/{change.observer}/"
+            f"{codec.occurrence_shard_name(change.memory_id)}"
+        )
+    if isinstance(change, PageFileChange):
+        return change.path
+    raise ClusterFormatError(
+        f"plan change type not routed to _change_path: {type(change).__name__}"
     )
 
 
@@ -487,7 +1069,14 @@ def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
     never their directories, so a foreign folder that happens to carry
     a topic's name is never staged — only the file the plan names is.
     Strand changes name their file through the same derivation the
-    file layer applies (:func:`_change_path`).
+    file layer applies (:func:`_change_path`).  Sharded wiki-index
+    files (:attr:`PushPlan.index_shards`) join the same list — the
+    engine writes them before staging, and they are staged exactly like
+    the planned changes' paths (they are not plan changes, so the
+    commit-message count excludes them, as judgments are).  Stale shard
+    parts (:attr:`PushPlan.stale_index_parts`) join too: the engine
+    removed them, and ``git add -A`` on the exact path stages the
+    deletion, so an orphan part never survives the run.
 
     ``cluster.json`` and ``.gitattributes`` live at the checkout root,
     outside every topic folder (:func:`run_push` bootstraps them
@@ -509,7 +1098,11 @@ def _staging_paths(plan: PushPlan, checkout: Path) -> list[str]:
     commit-message count stays the memory-only form (see
     :func:`_commit_if_dirty`).
     """
-    paths = sorted({_change_path(change) for change in plan.changes})
+    paths = sorted(
+        {_change_path(change) for change in plan.changes}
+        | {shard.path for shard in plan.index_shards}
+        | set(plan.stale_index_parts)
+    )
     if _judgment_files_exist(checkout):
         paths.append(JUDGMENTS_ROOT)
     for name in (MANIFEST_NAME, GITATTRIBUTES_NAME):
@@ -542,6 +1135,10 @@ def build_plan(
     push_projects: Sequence[str],
     source_paths: bool,
     allow_holdbacks: bool = False,
+    pages: Sequence[Mapping[str, Any]] | None = None,
+    existing_page_paths: frozenset[str] = frozenset(),
+    current_index_bytes: bytes | None = None,
+    existing_index_part_paths: frozenset[str] = frozenset(),
 ) -> PushPlan:
     """Build the push plan from fetched inputs — pure, no I/O.
 
@@ -561,6 +1158,25 @@ def build_plan(
             (``True``) or minimised to its basename (``False``).
         allow_holdbacks: Override — when ``True`` the export guard is
             skipped and every memory is planned (segment 3.21).
+        pages: Every page row of the page store (the §2.2 shape, as
+            :func:`dataclasses.asdict` returns), or ``None`` when the
+            caller has no page store — the plan then carries no page
+            change and no wiki index.  Page outbox rows are planned
+            from it; the generated catalog is built from it.
+        existing_page_paths: The ``_wiki/<slug>.md`` paths the checkout
+            already holds — a page change at an existing path is
+            planned REPLACE (intent only; the apply is the same
+            idempotent atomic replace).  Empty when unknown.
+        current_index_bytes: The checkout's current ``_wiki/index.md``
+            bytes, or ``None`` when the checkout holds no index (or
+            the caller did not read one).  The generated catalog is
+            planned when the plan holds a page change or these bytes
+            differ.
+        existing_index_part_paths: The ``_wiki/index/<project>.md``
+            shard part paths the checkout already holds.  A part this
+            plan does not name is stale and lands in
+            :attr:`PushPlan.stale_index_parts` for removal.  Empty when
+            unknown.
 
     Returns:
         The :class:`PushPlan`.  An ``upsert`` row becomes a file change
@@ -597,6 +1213,19 @@ def build_plan(
         now would leave a dangling file.  A strand naming a deleted
         memory is removed, never written, even when the deletion's
         file change is absent (the apply skips a missing file).
+
+        Wiki pages (wiki-layer plan §2.4) close the plan: a page row
+        (``page:<page_key>``) becomes a :class:`PageFileChange` when the
+        page is pushable — compiled, every cited atom in the push set
+        and not guard-held, the page's own bytes and path past the
+        export guard — and the row is acknowledged after a successful
+        push; a held or malformed page row stays pending, never
+        stray-acked.  A ``page-delete`` removes the page's path
+        regardless of the stored row.  The generated catalog
+        ``_wiki/index.md`` is planned from the pushable rows whenever
+        the plan holds a page change or the catalog bytes differ; over
+        the codec cap it is planned as per-project shards with a thin
+        root in :attr:`PushPlan.index_shards` instead.
     """
     push_set = set(push_projects)
     mem_by_id = {mem.memory_id: mem for mem in memories}
@@ -610,6 +1239,16 @@ def build_plan(
     held_ids: list[str] = []
     held_set: set[str] = set()
     forget_ids: list[str] = []
+    held_page_keys: list[str] = []
+    held_page_set: set[str] = set()
+    held_index_parts: list[str] = []
+    index_shards: list[IndexShard] = []
+    stale_index_parts: list[str] = []
+    pages_by_key: dict[str, Mapping[str, Any]] = {
+        page["page_key"]: page
+        for page in (pages or ())
+        if isinstance(page.get("page_key"), str) and page["page_key"]
+    }
 
     for row in rows:
         if row.memory_id in resolved_rows:
@@ -618,6 +1257,32 @@ def build_plan(
             # resolves the row and the rest are ignored.
             continue
         resolved_rows.add(row.memory_id)
+        if row.memory_id.startswith(_PAGE_ID_PREFIX) or row.op in _PAGE_OPS:
+            # Wiki page rows (design §2.4) are consumed ahead of the
+            # memory lookup: a page id is never a memory id, so the
+            # memory path below must never see one — and a malformed
+            # page row is held here, never stray-acked.
+            try:
+                _plan_page_row(
+                    row,
+                    pages_by_key=pages_by_key,
+                    mem_by_id=mem_by_id,
+                    push_set=push_set,
+                    source_paths=source_paths,
+                    allow_holdbacks=allow_holdbacks,
+                    existing_page_paths=existing_page_paths,
+                    changes=changes,
+                    ack_ids=ack_ids,
+                    held_page_keys=held_page_keys,
+                    held_page_set=held_page_set,
+                )
+            except ClusterFormatError, ClusterOversizeError, layout.PageKeyError:
+                # A data error (a malformed row, an over-cap body, an
+                # unusable key): the row stays pending, held by key.
+                _hold_page(
+                    held_page_keys, held_page_set, _page_key_of(row), "page-data-error"
+                )
+            continue
         mem = mem_by_id.get(row.memory_id)
         project = mem.project if mem is not None else row.project
         if row.op == "upsert" and mem is not None and project in push_set:
@@ -737,6 +1402,21 @@ def build_plan(
         )
     )
 
+    if pages is not None:
+        _plan_index(
+            pages_by_key,
+            changes=changes,
+            index_shards=index_shards,
+            stale_index_parts=stale_index_parts,
+            held_index_parts=held_index_parts,
+            current_index_bytes=current_index_bytes,
+            existing_index_part_paths=existing_index_part_paths,
+            mem_by_id=mem_by_id,
+            push_set=push_set,
+            source_paths=source_paths,
+            allow_holdbacks=allow_holdbacks,
+        )
+
     return PushPlan(
         changes=tuple(changes),
         ack_ids=tuple(ack_ids),
@@ -744,6 +1424,10 @@ def build_plan(
         held_ids=tuple(held_ids),
         fully_exported_projects=fully_exported,
         forget_ids=tuple(forget_ids),
+        held_page_keys=tuple(held_page_keys),
+        held_index_parts=tuple(held_index_parts),
+        index_shards=tuple(index_shards),
+        stale_index_parts=tuple(sorted(stale_index_parts)),
     )
 
 
@@ -760,16 +1444,24 @@ async def build_push_plan(
     *,
     source_paths: bool,
     allow_holdbacks: bool = False,
+    page_store: PageStoreRead | None = None,
+    checkout: Path | None = None,
 ) -> PushPlan:
     """Fetch the plan inputs and build the push plan (plan §3.4:3).
 
     Reads the pending rows for the push set from the outbox, every
-    memory and every strand from the store, and the cluster index
-    through the checkout's file layer (the sync-class
+    memory and every strand from the store, the page rows through the
+    narrow :class:`PageStoreRead` protocol (when a page store is
+    injected — the sync package never imports ``mem_core.storage`` at
+    runtime), and the cluster index through the checkout's file layer
+    (the sync-class
     :class:`~mem_core.sync.cluster.ClusterFiles` scan runs via
     :func:`asyncio.to_thread`), then delegates to :func:`build_plan`.
-    Read-only: nothing is applied, committed, pushed or acknowledged
-    here — that is the cycle's job.
+    When a *checkout* is given, the page paths it already holds and the
+    current ``_wiki/index.md`` bytes are read from it, so the plan knows
+    the WRITE-vs-REPLACE intent and whether the catalog changed.  Read-only:
+    nothing is applied, committed, pushed or acknowledged here — that
+    is the cycle's job.
 
     Args:
         store: The local memory store.
@@ -778,6 +1470,11 @@ async def build_push_plan(
         cluster: The cluster configuration (projects and scopes).
         source_paths: Share provenance URIs verbatim or minimised.
         allow_holdbacks: Override — skip the export guard (3.21).
+        page_store: The page store the plan reads page rows from (or
+            ``None`` — the plan then carries no page change and no
+            wiki index).
+        checkout: The cluster checkout directory — when given, its
+            existing page paths and current index bytes feed the plan.
 
     Returns:
         The :class:`PushPlan` for one push run.
@@ -786,6 +1483,19 @@ async def build_push_plan(
     rows = await outbox.pending(push_projects)
     memories = await store.list_memories()
     strands = await store.list_strands()
+    pages: list[dict[str, Any]] | None = None
+    if page_store is not None:
+        pages = [asdict(record) for record in await page_store.list_pages()]
+    existing_page_paths: frozenset[str] = frozenset()
+    existing_index_part_paths: frozenset[str] = frozenset()
+    current_index_bytes: bytes | None = None
+    if checkout is not None:
+        existing_page_paths = _page_paths_on_disk(checkout)
+        existing_index_part_paths = _index_part_paths_on_disk(checkout)
+        try:
+            current_index_bytes = (Path(checkout) / layout.index_path()).read_bytes()
+        except OSError:
+            current_index_bytes = None
     index = await asyncio.to_thread(files.scan)
     plan = build_plan(
         rows,
@@ -795,6 +1505,10 @@ async def build_push_plan(
         push_projects=push_projects,
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
+        pages=pages,
+        existing_page_paths=existing_page_paths,
+        existing_index_part_paths=existing_index_part_paths,
+        current_index_bytes=current_index_bytes,
     )
     _LOG.debug(
         "push plan built: %d changes, %d rows to ack, %d strays, %d held",
@@ -869,6 +1583,12 @@ class PushReport:
         forgotten_ids: Memory ids the cycle forgot locally to complete
             an interrupted forget (:func:`_complete_forgets`) — ids
             only, never content.
+        held_page_keys: Wiki page keys held back — not pushable, a
+            guard-matched page, or a data error.  Their rows stay
+            pending, never stray-acked.  Keys only, never page content.
+        held_index_parts: Paths of the wiki-index files (parts, or the
+            thin root) the export guard held — a secret in any part
+            holds the whole index.  Part names only.
         state_saved: The sync state file was written (only after a
             successful push).
     """
@@ -884,6 +1604,8 @@ class PushReport:
     retries: int = 0
     acknowledged: int = 0
     forgotten_ids: tuple[str, ...] = ()
+    held_page_keys: tuple[str, ...] = ()
+    held_index_parts: tuple[str, ...] = ()
     state_saved: bool = False
 
 
@@ -1074,6 +1796,39 @@ async def _complete_forgets(store: PushStore, plan: PushPlan) -> tuple[str, ...]
     return forgotten
 
 
+async def _apply_plan_with_shards(
+    files: ClusterFiles, plan: PushPlan, checkout: Path
+) -> tuple[ApplyResult, int, int]:
+    """Apply *plan* and write its sharded-index files.
+
+    The planned changes go through the file layer; the shard files
+    (derived, not planned — the coordinator decision on the W5 sharded
+    index) are written after them with the apply's own discipline
+    (:func:`_write_index_shards`), and the stale shard parts the checkout
+    holds that the plan does not name are removed in the same pass, so
+    the tree is whole before staging.
+
+    Returns:
+        ``(applied, shard_written, shard_skipped)`` — the shard counts
+        fold into the report's ``written``/``skipped``.
+    """
+    applied = await asyncio.to_thread(files.apply_plan, plan.changes)
+    shard_written = shard_skipped = 0
+    if plan.index_shards:
+        shard_written, shard_skipped = await asyncio.to_thread(
+            _write_index_shards, checkout, plan.index_shards
+        )
+    # Stale shard parts — ones the checkout holds that this plan does
+    # not name — are removed here, in the same run, so an emptied project
+    # (or a flip back to the single index) leaves no orphan behind.
+    for rel in plan.stale_index_parts:
+        try:
+            (Path(checkout) / rel).unlink()
+        except FileNotFoundError:
+            pass
+    return applied, shard_written, shard_skipped
+
+
 async def run_push(
     store: PushStore,
     outbox: Outbox,
@@ -1084,6 +1839,7 @@ async def run_push(
     checkout: Path,
     source_paths: bool,
     allow_holdbacks: bool = False,
+    page_store: PageStoreRead | None = None,
     now: str | None = None,
     git: str = "git",
     timeout: float = _GIT_TIMEOUT,
@@ -1096,7 +1852,8 @@ async def run_push(
     cluster holds them), build the plan (:func:`build_push_plan`), apply
     it to the checkout — memory-file changes through
     :class:`~mem_core.sync.cluster.ClusterFiles` (a sync class: every
-    call goes through :func:`asyncio.to_thread`) —
+    call goes through :func:`asyncio.to_thread`), wiki page changes and
+    the generated (or sharded) wiki index riding the same apply —
     stage and commit when the worktree differs from HEAD, push through
     the transport, and on a rejection rebuild the plan against the
     remote tree and re-apply it with bounded retries
@@ -1131,6 +1888,8 @@ async def run_push(
         source_paths: Share provenance URIs verbatim or minimised.
         allow_holdbacks: Override — push memories the export guard
             would hold back (segment 3.21).
+        page_store: The page store the plan reads page rows from (or
+            ``None`` — no page change and no wiki index are planned).
         now: ISO-8601 timestamp for ``last_run``; defaults to the
             current UTC time.
         git: Git executable for the engine's own calls — ``"git"`` by
@@ -1158,6 +1917,8 @@ async def run_push(
         cluster,
         source_paths=source_paths,
         allow_holdbacks=allow_holdbacks,
+        page_store=page_store,
+        checkout=checkout,
     )
     # Interrupted forgets complete before anything else: the plan
     # honours their delete rows, and the still-stored copies go
@@ -1170,12 +1931,32 @@ async def run_push(
             len(plan.held_ids),
             ", ".join(plan.held_ids),
         )
-    has_cluster_work = bool(plan.changes)
+    if plan.held_page_keys:
+        # Keys only — never page content (design §2.4).
+        _LOG.warning(
+            "push: held %d pages — %s",
+            len(plan.held_page_keys),
+            ", ".join(plan.held_page_keys),
+        )
+    if plan.held_index_parts:
+        _LOG.warning(
+            "push: export guard held the wiki index — %s",
+            ", ".join(plan.held_index_parts),
+        )
+    has_cluster_work = (
+        bool(plan.changes) or bool(plan.index_shards) or bool(plan.stale_index_parts)
+    )
     if not has_cluster_work and not plan.ack_ids and not plan.stray_ids:
         # A held-only plan is a noop for the cluster (nothing to write,
         # commit or push) — but the holds are reported, not silent.
         _LOG.debug("push: empty plan — no commit, no push")
-        return PushReport(noop=True, held_ids=plan.held_ids, forgotten_ids=forgotten)
+        return PushReport(
+            noop=True,
+            held_ids=plan.held_ids,
+            forgotten_ids=forgotten,
+            held_page_keys=plan.held_page_keys,
+            held_index_parts=plan.held_index_parts,
+        )
 
     engine_git = _CheckoutGit(checkout, git=git, timeout=timeout)
     acknowledged = 0
@@ -1194,11 +1975,17 @@ async def run_push(
             acknowledged=acknowledged,
             held_ids=plan.held_ids,
             forgotten_ids=forgotten,
+            held_page_keys=plan.held_page_keys,
+            held_index_parts=plan.held_index_parts,
         )
 
-    applied = await asyncio.to_thread(files.apply_plan, plan.changes)
+    applied, shard_written, shard_skipped = await _apply_plan_with_shards(
+        files, plan, checkout
+    )
     # Stage exactly what the plan writes or removes — its own paths
-    # (memory and strand files alike), and the judgments root when the
+    # (memory, strand and wiki page files alike, plus the sharded
+    # index files when the plan carries them), and the judgments root
+    # when the
     # checkout holds judgment files (the judge pass's output — staged
     # so a member's judgments reach the cluster and every member
     # reuses them; they are not plan changes, so the commit-message
@@ -1231,9 +2018,13 @@ async def run_push(
             cluster,
             source_paths=source_paths,
             allow_holdbacks=allow_holdbacks,
+            page_store=page_store,
+            checkout=checkout,
         )
         forgotten += await _complete_forgets(store, plan)
-        applied = await asyncio.to_thread(files.apply_plan, plan.changes)
+        applied, shard_written, shard_skipped = await _apply_plan_with_shards(
+            files, plan, checkout
+        )
         paths = _staging_paths(plan, checkout)
         count = _memory_change_count(plan)
         committed = await _commit_if_dirty(engine_git, paths, count) or committed
@@ -1245,8 +2036,8 @@ async def run_push(
             retries,
         )
         return PushReport(
-            written=len(applied.written),
-            skipped=len(applied.skipped),
+            written=len(applied.written) + shard_written,
+            skipped=len(applied.skipped) + shard_skipped,
             removed=len(applied.removed),
             committed=committed,
             pushed=False,
@@ -1254,6 +2045,8 @@ async def run_push(
             acknowledged=acknowledged,
             forgotten_ids=forgotten,
             held_ids=plan.held_ids,
+            held_page_keys=plan.held_page_keys,
+            held_index_parts=plan.held_index_parts,
         )
 
     head = (await engine_git.run("rev-parse", ["rev-parse", "HEAD"])).strip()
@@ -1276,8 +2069,8 @@ async def run_push(
     )
     _LOG.debug("push: landed %s — %d rows acknowledged", head, acknowledged)
     return PushReport(
-        written=len(applied.written),
-        skipped=len(applied.skipped),
+        written=len(applied.written) + shard_written,
+        skipped=len(applied.skipped) + shard_skipped,
         removed=len(applied.removed),
         committed=committed,
         head=head,
@@ -1287,4 +2080,6 @@ async def run_push(
         forgotten_ids=forgotten,
         state_saved=True,
         held_ids=plan.held_ids,
+        held_page_keys=plan.held_page_keys,
+        held_index_parts=plan.held_index_parts,
     )

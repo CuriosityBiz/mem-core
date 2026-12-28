@@ -210,6 +210,17 @@ sync:
   judge:                  # Stage J; off by default. The preset is a recommendation, not a rule (§7.6)
     enabled: false
     active_preset: "gemma4-31b"  # 3.20 gate J pin (2026-12-19): cheapest PASSING cloud candidate — precision(same)=1.0000, min category 0.8333, $0.0019 per 48-pair run at ollama.com list prices; local entry excluded from the pin per owner. Judge stays opt-in (enabled false).
+  wiki:                   # wiki compile pass (W6); off by default — mirrors sync.judge (design §3.1)
+    enabled: false        # opt-in; the compile never runs by default (design §3.1)
+    route_cos: 0.50       # atom→page routing cosine threshold (design §3.2)
+    debounce_stale_min_atoms: 3   # stale page compiles at ≥ this many new atoms (design §3.4 rule 2)
+    debounce_stale_days: 7        # …or when the oldest new atom is this many days old (design §3.4 rule 2)
+    run_cap_pages: 5      # at most this many pages per run, oldest-stale first (design §3.4 rule 3)
+    max_atoms_per_page: 60        # per-page input atom cap — newest win the last slots (design §3.4 rule 3)
+    max_input_chars_per_page: 16000  # per-page input character cap (design §3.4 rule 3)
+    max_body_chars: 3200  # compiled body without Sources (design §3.3 rule 6)
+    max_summary_chars: 240        # one-line summary (design §3.3 rule 5)
+    active_preset: "lemonade-qwen4"  # key into wiki_presets below; empty = no model chosen (judge precedent: pinned key, pass off)
 
   clusters: {}
   #   team-otter:
@@ -246,3 +257,26 @@ judge_presets:
     base_url: "https://ollama.com/v1"  # public endpoint; a deployment overrides this (or templates it) in a user-level settings file
     api_key_env: "OLLAMA_API_KEY"      # key read from the environment at request time; never stored here
     timeout: 60.0
+
+# ---------------------------------------------------------------------------
+# Wiki compiler presets (named table, mirroring judge_presets — W6)
+# ---------------------------------------------------------------------------
+# Each entry: model_id, engine, base_url, api_key_env, timeout — the judge
+# preset scheme verbatim (design §3.1: mem_core/wiki/ mirrors sync/judge/).
+# Selected by sync.wiki.active_preset; an unknown key is a typed config
+# error at load.  A value may be a dynaconf template (see judge_presets
+# above for the unset-env caveat).
+wiki_presets:
+  lemonade-qwen4:           # local Lemonade endpoint — free at list price (design §3.5)
+    model_id: "Qwen4-35B-A3B-UD-Q6_K_XL-Loom"
+    engine: "openai"
+    base_url: "http://localhost:13305/v1"
+    api_key_env: "LEMONADE_API_KEY"   # key read from the environment at request time; never stored here
+    timeout: 60.0
+  # ollama-cloud-glm-5.4:   # hosted OpenAI-compatible endpoint — uncomment to use (design §3.5 pricing)
+  #   model_id: "glm-5.4"
+  #   engine: "openai"
+  #   base_url: "https://ollama.com/v1"
+  #   api_key_env: "OLLAMA_CLOUD_API_KEY"
+  #   timeout: 30.0
+

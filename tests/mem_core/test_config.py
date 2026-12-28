@@ -4,7 +4,9 @@ Verifies: YAML default load, environment variable override (DYNACONF_
 prefix), preset table shape, per-preset query prefix matching eval
 reference table, validation failure on bad input, the segment 3.5 sync
 block (defaults, clusters-only user file, local_project cluster-name
-default), the user-level settings file merged over the package
+default), the segment W6 wiki block (defaults, preset mirroring, typed
+unknown-preset error, strict extra guard), the user-level settings file
+merged over the package
 defaults (hermetic explicit loads, env overrides last), dynaconf
 ``@format`` template resolution from the environment, and the
 platformdirs-resolved user settings location.
@@ -31,6 +33,8 @@ from mem_core.config import (
     JudgePreset,
     Settings,
     SyncConfig,
+    WikiConfig,
+    WikiPreset,
     load_settings,
     user_settings_file,
 )
@@ -499,6 +503,18 @@ def test_sync_and_judge_model_defaults() -> None:
     assert sync.judge.enabled is False
     assert sync.judge.active_preset == ""
     assert sync.clusters == {}
+    wiki = WikiConfig()
+    assert wiki.enabled is False
+    assert wiki.route_cos == 0.50
+    assert wiki.debounce_stale_min_atoms == 3
+    assert wiki.debounce_stale_days == 7
+    assert wiki.run_cap_pages == 5
+    assert wiki.max_atoms_per_page == 60
+    assert wiki.max_input_chars_per_page == 16000
+    assert wiki.max_body_chars == 3200
+    assert wiki.max_summary_chars == 240
+    assert wiki.active_preset == ""
+    assert sync.wiki == wiki  # SyncConfig refills the whole wiki block
 
     sync = SyncConfig(clusters={"team": {"remote": "git@example.com:a/b.git"}})
     assert sync.clusters["team"].branch == "main"
@@ -523,3 +539,184 @@ def test_user_settings_location_uses_platformdirs() -> None:
     """
     expected = Path(platformdirs.user_config_dir("mem-core")) / "settings.yaml"
     assert user_settings_file() == expected
+
+
+# ---------------------------------------------------------------------------
+# Tests — segment W6: wiki config and presets
+# ---------------------------------------------------------------------------
+
+
+def test_wiki_defaults_validate_without_wiki_block(
+    user_config_dir_redirect: Path,
+) -> None:
+    """A settings file with NO ``sync.wiki`` block validates: the package
+    ``sync`` block (and the pydantic defaults behind it) carry every
+    wiki field, and the compile pass is off with the design §3.4
+    cadence defaults explicit.
+    """
+    settings = load_settings()  # default path: package + (absent) user file
+
+    wiki = settings.sync.wiki
+    assert isinstance(wiki, WikiConfig)
+    assert wiki.enabled is False
+    assert wiki.route_cos == 0.50
+    assert wiki.debounce_stale_min_atoms == 3
+    assert wiki.debounce_stale_days == 7
+    assert wiki.run_cap_pages == 5
+    assert wiki.max_atoms_per_page == 60
+    assert wiki.max_input_chars_per_page == 16000
+    assert wiki.max_body_chars == 3200
+    assert wiki.max_summary_chars == 240
+    assert wiki.active_preset == "lemonade-qwen4"  # pinned in the package file
+    # The pinned key resolves against the package wiki_presets table.
+    preset = settings.wiki_presets[wiki.active_preset]
+    assert preset.model_id == "Qwen4-35B-A3B-UD-Q6_K_XL-Loom"
+    assert preset.engine == "openai"
+    assert preset.base_url == "http://localhost:13305/v1"
+    assert preset.api_key_env == "LEMONADE_API_KEY"
+    assert preset.timeout == 60.0
+    # The commented ollama-cloud preset is NOT in the live table.
+    assert "ollama-cloud-glm-5.4" not in settings.wiki_presets
+
+
+def test_user_file_enables_wiki_and_resolves_preset(
+    user_config_dir_redirect: Path,
+) -> None:
+    """A user file setting ``sync.wiki.enabled`` true plus a preset key
+    resolves: the shallow top-level merge replaces the user's ``sync:``
+    block wholesale, the wiki block inside it wins, and the package
+    ``wiki_presets`` table (a non-colliding top-level key) supplies the
+    named preset.
+    """
+    user_config_dir_redirect.mkdir(parents=True)
+    (user_config_dir_redirect / "settings.yaml").write_text(
+        dedent("""\
+            sync:
+              wiki:
+                enabled: true
+                active_preset: "lemonade-qwen4"
+        """)
+    )
+
+    settings = load_settings()
+
+    assert settings.sync.wiki.enabled is True
+    assert settings.sync.wiki.active_preset == "lemonade-qwen4"
+    # Omitted wiki keys refill from the pydantic defaults.
+    assert settings.sync.wiki.route_cos == 0.50
+    assert settings.sync.wiki.max_body_chars == 3200
+    preset = settings.wiki_presets[settings.sync.wiki.active_preset]
+    assert isinstance(preset, WikiPreset)
+    assert preset.base_url == "http://localhost:13305/v1"
+
+
+def test_user_file_with_only_sync_clusters_keeps_wiki_defaults(
+    user_config_dir_redirect: Path,
+) -> None:
+    """A user file setting ONLY ``sync.clusters`` keeps every wiki
+    default — the known shallow-merge behavior asserted: the user's
+    ``sync:`` block replaces the package's wholesale, so the wiki keys
+    the user omits refill from the pydantic field defaults (which
+    therefore carry the design §3.4 numbers), and ``active_preset``
+    resets to the pydantic default empty string (the judge precedent:
+    the package pins the key, the pydantic default is "no model").
+    """
+    user_config_dir_redirect.mkdir(parents=True)
+    (user_config_dir_redirect / "settings.yaml").write_text(
+        dedent("""\
+            sync:
+              clusters:
+                team-otter:
+                  remote: "git@github.com:acme/team-otter-memory.git"
+        """)
+    )
+
+    settings = load_settings()
+
+    wiki = settings.sync.wiki
+    assert wiki.enabled is False
+    assert wiki.route_cos == 0.50
+    assert wiki.debounce_stale_min_atoms == 3
+    assert wiki.debounce_stale_days == 7
+    assert wiki.run_cap_pages == 5
+    assert wiki.max_atoms_per_page == 60
+    assert wiki.max_input_chars_per_page == 16000
+    assert wiki.max_body_chars == 3200
+    assert wiki.max_summary_chars == 240
+    assert wiki.active_preset == ""  # pydantic default, not the package pin
+    # The package wiki_presets table survives (non-colliding top-level).
+    assert "lemonade-qwen4" in settings.wiki_presets
+    # The clusters themselves still land.
+    assert settings.sync.clusters["team-otter"].remote == (
+        "git@github.com:acme/team-otter-memory.git"
+    )
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ["model_id", "engine", "base_url", "api_key_env", "timeout"],
+)
+def test_wiki_preset_fields_mirror_judge_preset(field_name: str) -> None:
+    """``WikiPreset`` mirrors ``JudgePreset``'s field scheme exactly —
+    same names, same types, same defaults (design §3.1: the wiki
+    compiler is preset-driven like the judge).
+    """
+    assert set(WikiPreset.model_fields) == set(JudgePreset.model_fields)
+    wiki_field = WikiPreset.model_fields[field_name]
+    judge_field = JudgePreset.model_fields[field_name]
+    assert wiki_field.annotation is judge_field.annotation
+    assert wiki_field.default == judge_field.default
+
+
+def test_wiki_unknown_preset_key_raises_typed_error() -> None:
+    """A non-empty ``sync.wiki.active_preset`` naming no key in
+    ``wiki_presets`` raises a typed pydantic error at load — the
+    compile pass never discovers a missing preset at run time.
+    """
+    data: dict[str, Any] = {
+        "presets": {
+            "mxbai": {
+                "model_id": "mixedbread-ai/mxbai-embed-large-v1",
+                "dim": 1024,
+                "window_tokens": 512,
+                "query_prefix": "",
+            }
+        },
+        "active_preset": "mxbai",
+        "batch_size": 32,
+        "cache_dir": "/tmp/cache",
+        "fusion": {"k": 61},
+        "retrieval": {"k": 3},
+        "window_policy": "full",
+        "source_topics": {},
+        "default_topic": "uncategorized",
+        "wiki_presets": {
+            "some-other": {
+                "model_id": "m",
+                "engine": "openai",
+                "base_url": "http://localhost:1/v1",
+                "api_key_env": "",
+                "timeout": 60.0,
+            }
+        },
+        "sync": {"wiki": {"enabled": True, "active_preset": "lemonade-qwen4"}},
+    }
+
+    with pytest.raises(ValidationError, match="wiki_presets"):
+        Settings(**data)
+
+
+def test_wiki_extra_field_rejected() -> None:
+    """``extra='forbid'`` on ``WikiConfig`` rejects a mistyped wiki key
+    (the typo guard for user files — same convention as ClusterConfig).
+    """
+    with pytest.raises(ValidationError, match="route_coss"):
+        WikiConfig(route_coss=0.6)
+    with pytest.raises(ValidationError):
+        WikiConfig(enabled=False, debounce_stale_dayz=7)
+
+
+def test_wiki_preset_extra_field_rejected() -> None:
+    """``WikiPreset`` carries the same strict/forbid convention."""
+    with pytest.raises(ValidationError):
+        WikiPreset(model_id="m", model_ids="typo")
