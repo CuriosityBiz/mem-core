@@ -2,7 +2,7 @@
 
 Date: 2026-12-30 · Status: DESIGN with addendum of the same date (public-dataset benchmark from issues #6 and #7), awaiting owner review in chat · Branch: `nkanish2002/loci-eval-design` (off `main` @ `8bfe6f6`)
 
-Goal (owner): evaluate loci + mem-core's usefulness versus not using it, on three axes — **speed** (turns to final response), **accuracy**, and **token saving** — with a design that is model-agnostic (Ollama models: `ollama-cloud/glm-5.4` primary, `ollama-cloud/gemma4:31b` second) and extendable to claude and codex launched through Orca.
+Goal (owner): evaluate loci + mem-core's usefulness versus not using it, on three axes — **speed** (turns to final response), **accuracy**, and **token saving** — with a design that is model-agnostic (Ollama models: `ollama-cloud/glm-5.4` primary, then `gemma4:31b`, `deepseek-v4.1-flash` and `gpt-oss:120b`) and extendable to claude and codex launched through Orca.
 
 Everything below was checked read-only against the real seams on this machine (pi 1.6.0, the `orca` CLI, the `orca-loci-memory` extension, the loci MCP server, the live store schema). Where a seam is assumed rather than verified, the text says so and names the fallback.
 
@@ -129,7 +129,7 @@ Not available, stated plainly: pi records `cost.total = 0` for ollama-cloud mode
 
 ## 6. Run protocol (the eval protocol, step by step)
 
-1. **Freeze.** Pin the checkout (`8bfe6f6`, clean, read-only), the store snapshot (sqlite backup API copy of the live db into `eval/out/<batch>/store/`, fingerprint F0 = sha256 + row count + max `created_at`), `pricing.json`, the grader, the task file version, and per model the thinking level (glm-5.4 `medium`, gemma4:31b `medium`; one level per model, identical across arms).
+1. **Freeze.** Pin the checkout (`8bfe6f6`, clean, read-only), the store snapshot (sqlite backup API copy of the live db into `eval/out/<batch>/store/`, fingerprint F0 = sha256 + row count + max `created_at`), `pricing.json`, the grader, the task file version, and per model the thinking level (glm-5.4 `medium`, gemma4:31b `medium`, deepseek-v4.1-flash `medium`, gpt-oss:120b `medium`; one level per model, identical across arms).
 2. **Build the agent home** (§3 L1): copied credentials, settings without extensions/skills, `mcp.json` only for ON pointing at the sandbox directory.
 3. **Pair and randomize.** For each task and model, one pair = {ON, OFF}; a seeded coin flip decides the order; the seed is recorded in the batch manifest so the order is reproducible.
 4. **Run one cell** with the single driver command `eval run --model <id> --task <id> --condition on|off`: fresh session, fresh process, the task prompt as the only user message; the driver writes `<batch>/runs/<model>/<task>/<condition>/<n>/` with `events.jsonl`, the pi session file, `run.json` (RunRecord), the sandbox fingerprint after the run, and the checkout's `git status --porcelain` after the run.
@@ -158,11 +158,13 @@ Model-agnostic core: the task, store, prompts and grader are identical per model
 | Model (`orca agent models` id) | Where | Context / max out | Price in/out per 1M | Est. cost per pair | Pilot (30 pairs) est. | Role |
 |---|---|---|---|---|---|---|
 | `ollama-cloud/glm-5.4` | cloud | 1.0M / 32.8k | 1.40 / 4.40 (cache-read 0.26) | ≈ $0.20 | ≈ $6 | primary agent model; also the grader |
-| `ollama-cloud/gemma4:31b` | cloud | 262k / 262k | 0.14 / 0.40 | ≈ $0.02 | ≈ $0.6 | second agent model (the default pi model on this host) |
+| `ollama-cloud/gemma4:31b` | cloud | 262k / 262k | 0.14 / 0.40 | ≈ $0.02 | ≈ $0.6 | the default pi model on this host |
+| `ollama-cloud/deepseek-v4.1-flash` | cloud | 1.0M / 393k | 0.15 / 0.60 | ≈ $0.02 | ≈ $0.6 | cheap mid-size check (optional 4th) |
+| `ollama-cloud/gpt-oss:120b` | cloud | 131k / 131k | 0.15 / 0.60 | ≈ $0.02 | ≈ $0.6 | optional |
 
 Lemonade/Loom excluded from the agent matrix by owner decision 2026-12-30 (wall-clock too slow; it remains free for BUILD rungs, which are not part of the evaluated agent behavior).
 
-Per-pair estimate = 130k billed input + 3.2k output (§6), ignoring cache discounts, so an upper bound. Grader cost per model pilot ≈ $0.15 (60 verdicts on glm-5.4); Q/A generation ≈ $0.30 once. Pilot total over two models ≈ $7 and about 1–2 hours of wall-clock; cheap enough that the time budget, not money, sizes N.
+Per-pair estimate = 130k billed input + 3.2k output (§6), ignoring cache discounts, so an upper bound. Grader cost per model pilot ≈ $0.15 (60 verdicts on glm-5.4); Q/A generation ≈ $0.30 once. Pilot total over four models ≈ $8 and about 2–3 hours of wall-clock; cheap enough that the time budget, not money, sizes N.
 
 Thinking level: one level per model, fixed across arms (the thinking level changes token counts strongly; mixing it across arms would confound). Reasoning tokens are inside `output` and counted.
 
@@ -263,18 +265,18 @@ Report layout: one table per axis. The evidence table keeps the published scorec
 
 ### A5. The bridge row and the revised cost table
 
-**Bridge row:** 100 public questions, 25 per dataset, drawn from the scored subsets only (unresolved and category-excluded questions stay out, as in the harness), one model (`ollama-cloud/glm-5.4`; `gemma4:31b` as the cheap second). Each question gets the §6 pair (ON, OFF) plus the harness's `retrieved`, `gold` and `full` answer arms with the same answer model, and every answer is graded by its dataset grader. Evidence rows for the same 100 questions are scored under A3. Only the histories behind the sampled questions are imported into the sandbox (about 25 LongMemEval sessions, 10 LoCoMo, 20 BEAM, 25 MemOps conversations; local embedding only). The OFF arm cannot answer from a checkout here, so its score is the abstention/hallucination baseline and its cost is the no-memory floor.
+**Bridge row:** 100 public questions, 25 per dataset, drawn from the scored subsets only (unresolved and category-excluded questions stay out, as in the harness), one model per column (`ollama-cloud/glm-5.4`; `gemma4:31b`, `deepseek-v4.1-flash` and `gpt-oss:120b` as the cheaper cloud models). Each question gets the §6 pair (ON, OFF) plus the harness's `retrieved`, `gold` and `full` answer arms with the same answer model, and every answer is graded by its dataset grader. Evidence rows for the same 100 questions are scored under A3. Only the histories behind the sampled questions are imported into the sandbox (about 25 LongMemEval sessions, 10 LoCoMo, 20 BEAM, 25 MemOps conversations; local embedding only). The OFF arm cannot answer from a checkout here, so its score is the abstention/hallucination baseline and its cost is the no-memory floor.
 
 Per public-question pair the estimate is lower than the M-subset pair because the OFF arm stops early: ON ≈ 42k billed input + 1.2k output (recall, two or three fetches, answer), OFF ≈ 25k + 0.6k, so a pair ≈ 67k–110k input + 1.7k–3k output depending on fetch depth.
 
-| Row | Runs | glm-5.4 | gemma4:31b |
-|---|---:|---:|---:|
-| Synthetic pilot, M 20 + C 10 (§6) | 60 + 60 grader calls | ≈ $6 | ≈ $0.6 + $0.15 grader |
-| Bridge, 100 public questions, agentic pairs | 200 | ≈ $10–17 | ≈ $1–1.7 |
-| Bridge, harness answer arms (3 arms × 100) | 300 | ≈ $2.6 | ≈ $0.3 |
-| Bridge, dataset graders (≈ 250 model calls, pinned glm-5.4; LoCoMo F1 is mechanical) | ≈ 250 | ≈ $1.0 | ≈ $1.0 (grader stays on glm-5.4) |
-| Evidence scorecard, 100 questions in-process (MiniLM + production + fake rows) | 0 model calls | $0 | $0 |
-| **Pilot total per model** | | **≈ $20–27** | **≈ $2–3** |
+| Row | Runs | glm-5.4 | gemma4:31b | deepseek-v4.1-flash | gpt-oss:120b |
+|---|---:|---:|---:|---:|---:|
+| Synthetic pilot, M 20 + C 10 (§6) | 60 + 60 grader calls | ≈ $6 | ≈ $0.6 + $0.15 grader | ≈ $0.6 + $0.15 grader | ≈ $0.6 + $0.15 grader |
+| Bridge, 100 public questions, agentic pairs | 200 | ≈ $10–17 | ≈ $1–1.7 | ≈ $1–1.8 | ≈ $1–1.8 |
+| Bridge, harness answer arms (3 arms × 100) | 300 | ≈ $2.6 | ≈ $0.3 | ≈ $0.3 | ≈ $0.3 |
+| Bridge, dataset graders (≈ 250 model calls, pinned glm-5.4; LoCoMo F1 is mechanical) | ≈ 250 | ≈ $1.0 | ≈ $1.0 (grader stays on glm-5.4) | ≈ $1.0 (grader stays on glm-5.4) | ≈ $1.0 (grader stays on glm-5.4) |
+| Evidence scorecard, 100 questions in-process (MiniLM + production + fake rows) | 0 model calls | $0 | $0 | $0 | $0 |
+| **Pilot total per model** | | **≈ $20–27** | **≈ $2–3** | **≈ $3–3.7** | **≈ $3–3.7** |
 
 Grader and arm costs assume about 2k input / 0.3k output tokens per grading call and about 5k input per arm prompt (the arms are capped by the 4,096-token evidence budget or the model window). Numbers are token estimates times the `pricing.json` snapshot of §2, not bills, and ignore cache discounts, so they are upper bounds. Scaling the bridge to all 2,652 questions multiplies the agentic rows by 26.5.
 
