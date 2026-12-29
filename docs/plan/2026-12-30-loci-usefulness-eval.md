@@ -1,6 +1,6 @@
 # Plan — loci usefulness evaluation (DESIGN only, no eval code yet)
 
-Date: 2026-12-30 · Status: DESIGN, awaiting owner review in chat · Branch: `nkanish2002/loci-eval-design` (off `main` @ `8bfe6f6`)
+Date: 2026-12-30 · Status: DESIGN with addendum of the same date (public-dataset benchmark from issues #6 and #7), awaiting owner review in chat · Branch: `nkanish2002/loci-eval-design` (off `main` @ `8bfe6f6`)
 
 Goal (owner): evaluate loci + mem-core's usefulness versus not using it, on three axes — **speed** (turns to final response), **accuracy**, and **token saving** — with a design that is model-agnostic (Ollama models first: Lemonade Loom, glm-5.4, other `ollama-cloud` ids) and extendable to claude and codex launched through Orca.
 
@@ -200,3 +200,91 @@ Suggested order: B1 → B3 → B4 → B2 (the owner audit runs while B5 is built
 - **Lemonade down or slow.** Loom runs are scheduled separately; the vector leg's absence is an environment failure, never re-scored as a memory miss.
 - **Extension changes under the design.** `LOCI_MEMORY_*` names and the `loci-memory-brief` entry type are pinned in the launcher with a fixture test; a rename fails the test loudly instead of contaminating a batch.
 - **Headless mode is not the product's interactive mode.** The Orca sub-sample (L2) exists to check that headless results transfer to the product's own launch path.
+
+---
+
+## Addendum — 2026-12-30: folding the public-dataset benchmark in (issues #6 and #7)
+
+Owner direction: integrate what exists rather than rebuild it. Sources read in full: mem-core issues [#6](https://github.com/CuriosityBiz/mem-core/issues/6) "Benchmark the temporal retrieval baseline" and [#7](https://github.com/CuriosityBiz/mem-core/issues/7) "Measure native Phase 2 temporal filters off and on" (bodies and every comment, including the maintainer reviews of 2026-11-27 and 2026-12-09), the two linked assets at the memAI pins the issues cite — [`eval/TEMPORAL_BENCHMARK.md` and `eval/temporal_scoring.py` at `88ae689`](https://github.com/Bowenislandsong/memAI/blob/88ae689/eval/temporal_scoring.py) for #6 and [`eval/temporal_scoring.py` at `87898f6`](https://github.com/Bowenislandsong/memAI/blob/87898f6dc458012bf4c4c39986020b3268e20012/eval/temporal_scoring.py) for #7 — and the [Stage T gate record in tantu `eval/RESULTS.md` at `07d34dd`](https://github.com/nkanish2002/tantu/blob/07d34dd/eval/RESULTS.md#L2258-L2293).
+
+**Pin note (verified 2026-12-29).** The fork repository `Bowenislandsong/memAI` answers 404 to anonymous and authenticated GitHub API calls today, so the memAI blob pins cannot be fetched directly. Both issues are open, unmerged pull requests on mem-core, and GitHub keeps their heads on the base repository: `refs/pull/6/head` = `ea26dec5da91634b09ef0313c1dcfabc6fc9868b` (18 files, 2,989 insertions) and `refs/pull/7/head` = `61471618cebd0d897c269cc9853e16a86b09b820` (5 files). This addendum was read from those two heads with `git fetch origin refs/pull/6/head:refs/remotes/pr/6` and `refs/pull/7/head:refs/remotes/pr/7`; they are the pins the BUILD phase vendors from. Both PR trees are still the pre-rename layout (`src/tantu_core`, package `tantu-mem`), which main replaced with `src/mem_core`, and the maintainer's last review holds both open pending rebase, verification and scorer consolidation (#5 → #7 → #6). The design adopts their content at the pinned heads; it does not wait for the merge.
+
+### A1. What the two issues supply
+
+- **2,652 eligible public questions with gold evidence ids**, from four pinned public datasets, and 34 unresolved labels excluded from scoring: LongMemEval-S cleaned 177 scored / 22 unresolved (temporal-reasoning and knowledge-update, evidence unit = session); LoCoMo-10 320 / 1 (category 2 temporal, evidence unit = dialogue turn); BEAM 100K 157 / 3 (temporal reasoning, knowledge update, event ordering, contradiction resolution; evidence unit = chat message); MemOps longitudinal 1,998 / 8 (provenance turns across six probe categories). Inputs, licenses and SHA-256 pins are tabulated in `eval/TEMPORAL_BENCHMARK.md` (LongMemEval MIT, LoCoMo CC BY-NC 4.0, BEAM CC BY-SA 4.0, MemOps MIT).
+- **One deterministic scorer**, `eval.temporal_scoring.score_histories`, imported by both runners: native top 10 queried once, ranked prefixes scored at 3, 5 and 10 under a literal-text `cl100k_base` budget of 4,096 tokens for public data (128 for the seven hand-labeled fixtures), reporting Hit@k (any gold in the prefix), Fractional Recall@k (mean share of distinct gold found) and All-evidence@k (every gold found), macro-averaged over completely labeled questions, plus native recall@3/MRR and a `labeled_window_diagnostic` counter.
+- **A published scorecard to preserve** (full deterministic Linux run, fake 384-dim vectors, unfiltered hybrid sqlite-vec + FTS5 + RRF k=61):
+
+| Full deterministic scorecard | Scored / unresolved | Hit / fractional recall / all @3 | @5 | @10 |
+|---|---:|---:|---:|---:|
+| LongMemEval-S | 177 / 22 | 60.45% / 35.35% / 11.86% | 80.79% / 57.12% / 35.59% | 89.27% / 77.29% / 66.67% |
+| LoCoMo-10 | 320 / 1 | 31.25% / 28.72% / 26.88% | 42.50% / 39.82% / 37.81% | 54.69% / 51.59% / 48.75% |
+| BEAM 100K | 157 / 3 | 35.67% / 19.65% / 5.10% | 51.59% / 29.86% / 10.83% | 63.06% / 41.98% / 24.20% |
+| MemOps longitudinal | 1,998 / 8 | 31.58% / 11.75% / 2.05% | 44.89% / 17.57% / 3.50% | 65.17% / 28.93% / 7.56% |
+
+  and the matched raw top-five rows against the published ModelBrain 0.6.8 baseline (same question ids, gold ids and distinct-record uncapped top five): BEAM 126 questions 66.67% / 22.22% vs 74.60% / 38.89%; LoCoMo 1,145 questions 58.08% / 47.42% vs 81.05% / 66.90%; LongMemEval-S 12-question session pilot 91.67% / 66.67% vs 100.00% / 75.00%; MemOps pending.
+- **A warm-timing protocol**: p50 (median) and p95 (nearest rank) over two passes of native k=5 calls per joined question id, each call including query embedding, vec0 and FTS5 retrieval and RRF, after a warming search, excluding ingestion and answer generation; pinned MiniLM on a 10-core Apple M4 (BEAM 5.15/7.29 ms, LoCoMo 4.40/5.41 ms, LongMemEval 4.52/5.15 ms p50/p95).
+- **An opt-in answer stage** (`eval/temporal_qa.py`): retrieved, gold and full-history arms from one retrieval report, same answer model and settings, per-dataset graders (LongMemEval binary judge, LoCoMo Porter-stemmed token F1, BEAM and MemOps rubric judges), official-grader export.
+- **Scale references**: a 115-question MiniLM pilot, the 211-question Stage T run (hybrid recall@3 0.2985 → +as_of 0.3203, +2.2 pp against the +10 pp threshold, FAIL, Stage D cut), and the seven-question filters-off/on fixture diagnostic (9 → 0 out-of-window hits).
+
+### A2. How the two efforts compose
+
+The memAI harness measures **retrieval quality** at scale, with no agent in the loop: public conversations, gold evidence ids, a fixed token budget, a deterministic scorecard. The A/B usefulness eval of §1–§6 measures **agentic usefulness**: an agent answering a question with memory on or off, counted in completions, tokens and graded answers. They join on the question. Each public question can be scored twice:
+
+1. **Evidence row (retrieval axis).** The question's gold ids are looked up in the ranked ids that the memory system returns for the question, under the shared scorecard. Adopted unchanged, so every row we publish is comparable with the four published rows above.
+2. **Answer row (agentic axis).** The same question goes to the agent through the same `eval run --model --task --condition on|off` cell as the M and C subsets; the final answer is graded by the dataset's own grader (A3), and turns, tokens and wall-clock are measured as in §2.
+
+Report layout: one table per axis. The evidence table keeps the published scorecard format exactly (dataset | scored / unresolved | @3 | @5 | @10) and quotes the published rows beside ours; the answer table uses the §6 paired format (ON − OFF) with the dataset grader in a column. The two axes answer different questions and are never merged into one number: a system can score 89% hit@10 on LongMemEval-S and still produce wrong answers when the agent mishandles the evidence, and the reverse.
+
+### A3. Adopted versus adapted
+
+| Item | Decision | Why / what changes |
+|---|---|---|
+| `temporal_fixtures.py` (`Evidence`, `History`, `Question`), `temporal_datasets.py` loaders, the pinned public input table | **Adopted**, vendored with attribution at the pinned PR head | Zero `tantu_core` imports in the loaders; pins, licenses and formatter conventions travel with the files |
+| `score`, `scorecard_at_k`, `_report_scorecard`, the constants (`SCORECARD_CUTOFFS` 3/5/10, `PUBLIC_BUDGET` 4,096, `FIXTURE_BUDGET` 128, `RRF_K` 61), the scorecard table format | **Adopted** verbatim | Pure functions over ranked ids, costs and a budget; the test oracle reproduces the four published scorecards in fake mode |
+| `score_histories` | **Adapted** into `eval/usefulness/scorecard.py` | It imports `tantu_core` seven times (pre-rename package, unmerged); the vendored copy calls `mem_core.wiring.build_store` and `mem_core.search.LocalSearch` on the sandbox store with the loci embedding preset, so the evidence row measures the same engine the agent's `loci_recall` calls |
+| One fresh index per history in a temporary directory | **Adapted**: one sandbox store, one `project` per history | loci is one shared store; `loci_recall` takes a `project` scope, and the briefing scopes by the workspace directory name, so each history gets its own project slug and workspace directory; the in-process scorecard filters the same way |
+| 4,096-token budget | **Adopted for evidence rows only** | An agent has no evidence cap; the evidence table reports both the budgeted prefix (comparable) and the unbudgeted native-k row (what the agent actually saw) |
+| Embedder (published rows: fake 384-dim deterministic; pilot: MiniLM) | **Adapted**: three rows | `provider="fake"` through the MCP server reproduces the fixture convention; `all-MiniLM-L6-v2` (an existing mem-core preset) makes our row comparable with the MiniLM pilot; `lemonade-embed` (Qwen3-Embedding-0.6B-GGUF) is the production row the agent uses |
+| Warm timing (p50/p95, native k=5, two passes) | **Adopted** as the retrieval-latency row | It measures the memory lookup only (milliseconds); it is reported beside agent wall-clock as its lookup component, never compared with it directly |
+| Answer arms (`retrieved`, `gold`, `full`) and per-dataset graders | **Adopted** for the bridge row | The agent's ON answer is one more arm beside the harness's three; the dataset graders replace the generic glm-5.4 rubric for public questions, which stays for M and C |
+| `RESULTS.md` as an append-only gate ledger | **Adopted** the boundary | Usefulness rows live in their own note (`eval/USEFULNESS.md`), with at most a pointer in `RESULTS.md`; no gate claims |
+| Time filters | **Off** for all public rows, as in the baseline | The public datasets carry observation dates only; the filters are a seven-fixture diagnostic, Stage T is FAIL and Stage D is cut, and this eval makes no Stage T or Stage D claim |
+
+### A4. Where the issues contradict the design (read before building)
+
+1. **Store shape.** The scorer builds an isolated index per history with `RelationalStore`, `SqliteVecIndex`, `FTS5Index` and `LocalSearch` directly, never through the loci server or the shared-database write path. Adapter work: per-history project scoping in one sandbox store (A3), and one parity test that the in-process `LocalSearch` and an MCP `loci_recall` call return the same ids for a sample of questions.
+2. **Record size.** A LongMemEval evidence unit is a whole session, often several thousand tokens. The sandbox keeps it as one verbatim record, but `retrieval.fetch_max_chars` defaults to 2,048 characters in `mem_core/settings.yaml`, so `loci_fetch` would truncate it; the bridge row raises that value in the sandbox settings and records it, and the truncation itself is reported as a product finding.
+3. **Embedder parity.** The published rows were not produced with the production embedder, so our production row is expected to differ; without the MiniLM row the comparison with the published numbers is invalid.
+4. **Different quantities.** The 4,096-token budget and the warm k=5 timing are retrieval-harness conventions. An agent neither has a token budget for evidence nor spends milliseconds; the two conventions stay in their own rows.
+5. **Evidence ids, not answers.** The harness scores whether the labeled sources came back; its answer stage is opt-in and uses per-dataset graders. The generic glm-5.4 rubric of §2 is kept only for the store-derived M and C subsets; public questions use their own graders, and the two accuracy columns are never pooled.
+6. **PR status.** Both PRs are open and were reviewed as needing a rebase and verification on a tree that no longer exists under that name; the fork repository is unreachable today. Vendoring from `refs/pull/6/head` and `refs/pull/7/head` is possible now, but a later rebase of the PRs may change the files; the BUILD segment pins the two SHAs and diffs the vendored copy against them.
+7. **Platform.** The PR tree imports `fcntl` during migration setup, so the native-Windows limitation applies to the vendored scorecard too; this matches today's CI (macOS and Windows jobs disabled).
+8. **Scale versus agent cost.** 2,652 questions is a retrieval-scale number (about three minutes in the hosted deterministic run). Running them all through agent pairs is roughly 178M billed input tokens, about $250 on glm-5.4 and about 90 hours serially; the agent bridge is therefore a stratified top-N row (A5), not the full set.
+
+### A5. The bridge row and the revised cost table
+
+**Bridge row:** 100 public questions, 25 per dataset, drawn from the scored subsets only (unresolved and category-excluded questions stay out, as in the harness), one model (`ollama-cloud/glm-5.4`; `gemma4:31b` as the cheap second). Each question gets the §6 pair (ON, OFF) plus the harness's `retrieved`, `gold` and `full` answer arms with the same answer model, and every answer is graded by its dataset grader. Evidence rows for the same 100 questions are scored under A3. Only the histories behind the sampled questions are imported into the sandbox (about 25 LongMemEval sessions, 10 LoCoMo, 20 BEAM, 25 MemOps conversations; local embedding only). The OFF arm cannot answer from a checkout here, so its score is the abstention/hallucination baseline and its cost is the no-memory floor.
+
+Per public-question pair the estimate is lower than the M-subset pair because the OFF arm stops early: ON ≈ 42k billed input + 1.2k output (recall, two or three fetches, answer), OFF ≈ 25k + 0.6k, so a pair ≈ 67k–110k input + 1.7k–3k output depending on fetch depth.
+
+| Row | Runs | glm-5.4 | gemma4:31b | Loom (local) |
+|---|---:|---:|---:|---:|
+| Synthetic pilot, M 20 + C 10 (§6) | 60 + 60 grader calls | ≈ $6 | ≈ $0.6 + $0.15 grader | $0, ≈ 1–2 h |
+| Bridge, 100 public questions, agentic pairs | 200 | ≈ $10–17 | ≈ $1–1.7 | $0, ≈ 6–7 h |
+| Bridge, harness answer arms (3 arms × 100) | 300 | ≈ $2.6 | ≈ $0.3 | $0, ≈ 5 h |
+| Bridge, dataset graders (≈ 250 model calls, pinned glm-5.4; LoCoMo F1 is mechanical) | ≈ 250 | ≈ $1.0 | ≈ $1.0 (grader stays on glm-5.4) | — |
+| Evidence scorecard, 100 questions in-process (MiniLM + production + fake rows) | 0 model calls | $0 | $0 | $0, minutes |
+| **Pilot total per model** | | **≈ $20–27** | **≈ $2–3** | **$0, ≈ 12–14 h** |
+
+Grader and arm costs assume about 2k input / 0.3k output tokens per grading call and about 5k input per arm prompt (the arms are capped by the 4,096-token evidence budget or the model window). Numbers are token estimates times the `pricing.json` snapshot of §2, not bills, and ignore cache discounts, so they are upper bounds. Scaling the bridge to all 2,652 questions multiplies the agentic rows by 26.5.
+
+### A6. Changes to the BUILD segments
+
+- **B9 (new): `eval/usefulness/scorecard.py`, `tests/eval/eval_test_scorecard.py`.** Vendored scorer functions, fixtures and loaders at the pinned PR heads with attribution; the `mem_core` adapter for `score_histories`; per-history project scoping; the three embedder rows; the warm timing row; a test that reproduces the four published scorecards in fake mode and the seven fixture rows as its oracle.
+- **B2** unchanged (the store-derived M subset stays: it tests recall in realistic use on the owner's own memories, which no public dataset supplies).
+- **B5** gains `--suite bridge` (public question import into the sandbox, pair execution) beside `--suite m|c`.
+- **B6** gains the per-dataset graders (vendored from `temporal_qa.py`, LoCoMo F1 first) beside the generic rubric.
+- **B7** renders two tables per the A2 layout.
+- Suggested order becomes B1 → B3 → B4 → B9 → B2 → B5 → B6 → B7 → B8; B9 is the first segment that yields published-comparable numbers without any agent run.
+
