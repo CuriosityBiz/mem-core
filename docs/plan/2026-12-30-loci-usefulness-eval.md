@@ -2,7 +2,7 @@
 
 Date: 2026-12-30 · Status: DESIGN with addendum of the same date (public-dataset benchmark from issues #6 and #7), awaiting owner review in chat · Branch: `nkanish2002/loci-eval-design` (off `main` @ `8bfe6f6`)
 
-Goal (owner): evaluate loci + mem-core's usefulness versus not using it, on three axes — **speed** (turns to final response), **accuracy**, and **token saving** — with a design that is model-agnostic (Ollama models first: Lemonade Loom, glm-5.4, other `ollama-cloud` ids) and extendable to claude and codex launched through Orca.
+Goal (owner): evaluate loci + mem-core's usefulness versus not using it, on three axes — **speed** (turns to final response), **accuracy**, and **token saving** — with a design that is model-agnostic (Ollama models: `ollama-cloud/glm-5.4` primary, `ollama-cloud/gemma4:31b` second) and extendable to claude and codex launched through Orca.
 
 Everything below was checked read-only against the real seams on this machine (pi 1.6.0, the `orca` CLI, the `orca-loci-memory` extension, the loci MCP server, the live store schema). Where a seam is assumed rather than verified, the text says so and names the fallback.
 
@@ -56,7 +56,7 @@ Token saving = `in_billed(ON) − in_billed(OFF)` per pair, also reported as `ou
 4. Agreement estimate: a random 10% of answers are graded a second time by `ollama-cloud/gemma4:31b`; the two graders' agreement is reported, the pinned glm-5.4 verdict is the one scored.
 5. Grader tokens are counted in the report's cost table and never inside the agent's token saving.
 
-**Cost proxy.** Per run: `{model, in_uncached, cached_in, out} × price row`. The price table is a checked-in `pricing.json` snapshot of `models.dev` (provider `ollama-cloud`, USD per 1M tokens) with a snapshot date; the driver refuses to score cost when a model is missing from the table. Snapshot pulled 2026-12-29: glm-5.4 input 1.40 / output 4.40 / cache-read 0.26; glm-5.3-flash 0.15 / 0.50 / 0.03; gemma4:31b 0.14 / 0.40 / 0.05; deepseek-v4.1-flash 0.15 / 0.60 / 0.003; gpt-oss:120b 0.15 / 0.60 / 0.014; kimi-k2.6 0.95 / 4.00 / 0.16. Lemonade models run locally: price 0, cost reported as wall-clock instead. The cost column is an estimate from tokens, not a bill.
+**Cost proxy.** Per run: `{model, in_uncached, cached_in, out} × price row`. The price table is a checked-in `pricing.json` snapshot of `models.dev` (provider `ollama-cloud`, USD per 1M tokens) with a snapshot date; the driver refuses to score cost when a model is missing from the table. Snapshot pulled 2026-12-29: glm-5.4 input 1.40 / output 4.40 / cache-read 0.26; glm-5.3-flash 0.15 / 0.50 / 0.03; gemma4:31b 0.14 / 0.40 / 0.05; deepseek-v4.1-flash 0.15 / 0.60 / 0.003; gpt-oss:120b 0.15 / 0.60 / 0.014; kimi-k2.6 0.95 / 4.00 / 0.16. The cost column is an estimate from tokens, not a bill.
 
 **Recall usage (process metric).** Counts of `loci_recall`, `loci_fetch` calls (by `toolName` on `toolResult` entries) and of briefed memory ids (the `custom_message` entry with `customType == "loci-memory-brief"` carries `details.ids`). Whether the gold memory id was briefed or recalled lets the report split M results into "memory reached" and "memory never reached" — the difference between a retrieval failure and a usage failure.
 
@@ -129,7 +129,7 @@ Not available, stated plainly: pi records `cost.total = 0` for ollama-cloud mode
 
 ## 6. Run protocol (the eval protocol, step by step)
 
-1. **Freeze.** Pin the checkout (`8bfe6f6`, clean, read-only), the store snapshot (sqlite backup API copy of the live db into `eval/out/<batch>/store/`, fingerprint F0 = sha256 + row count + max `created_at`), `pricing.json`, the grader, the task file version, and per model the thinking level (Loom `low` = its default, glm-5.4 `medium`, gemma4:31b `medium`; one level per model, identical across arms).
+1. **Freeze.** Pin the checkout (`8bfe6f6`, clean, read-only), the store snapshot (sqlite backup API copy of the live db into `eval/out/<batch>/store/`, fingerprint F0 = sha256 + row count + max `created_at`), `pricing.json`, the grader, the task file version, and per model the thinking level (glm-5.4 `medium`, gemma4:31b `medium`; one level per model, identical across arms).
 2. **Build the agent home** (§3 L1): copied credentials, settings without extensions/skills, `mcp.json` only for ON pointing at the sandbox directory.
 3. **Pair and randomize.** For each task and model, one pair = {ON, OFF}; a seeded coin flip decides the order; the seed is recorded in the batch manifest so the order is reproducible.
 4. **Run one cell** with the single driver command `eval run --model <id> --task <id> --condition on|off`: fresh session, fresh process, the task prompt as the only user message; the driver writes `<batch>/runs/<model>/<task>/<condition>/<n>/` with `events.jsonl`, the pi session file, `run.json` (RunRecord), the sandbox fingerprint after the run, and the checkout's `git status --porcelain` after the run.
@@ -157,13 +157,12 @@ Model-agnostic core: the task, store, prompts and grader are identical per model
 
 | Model (`orca agent models` id) | Where | Context / max out | Price in/out per 1M | Est. cost per pair | Pilot (30 pairs) est. | Role |
 |---|---|---|---|---|---|---|
-| `Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom` | local GPU | 131k / 16.4k | 0 / 0 | $0 (≈ 2–4 min wall) | $0, ≈ 1–2 h | local baseline, the repo's worker model |
-| `ollama-cloud/glm-5.4` | cloud | 1.0M / 32.8k | 1.40 / 4.40 (cache-read 0.26) | ≈ $0.20 | ≈ $6 | the repo's reviewer model; also the grader |
-| `ollama-cloud/gemma4:31b` | cloud | 262k / 262k | 0.14 / 0.40 | ≈ $0.02 | ≈ $0.6 | the default pi model on this host |
-| `ollama-cloud/deepseek-v4.1-flash` | cloud | 1.0M / 393k | 0.15 / 0.60 | ≈ $0.02 | ≈ $0.6 | cheap mid-size check (optional 4th) |
-| `ollama-cloud/gpt-oss:120b` | cloud | 131k / 131k | 0.15 / 0.60 | ≈ $0.02 | ≈ $0.6 | optional |
+| `ollama-cloud/glm-5.4` | cloud | 1.0M / 32.8k | 1.40 / 4.40 (cache-read 0.26) | ≈ $0.20 | ≈ $6 | primary agent model; also the grader |
+| `ollama-cloud/gemma4:31b` | cloud | 262k / 262k | 0.14 / 0.40 | ≈ $0.02 | ≈ $0.6 | second agent model (the default pi model on this host) |
 
-Per-pair estimate = 130k billed input + 3.2k output (§6), ignoring cache discounts, so an upper bound. Grader cost per model pilot ≈ $0.15 (60 verdicts on glm-5.4); Q/A generation ≈ $0.30 once. Pilot total over three models ≈ $7 and about 3 hours of wall-clock. Loom's speed is the real cost (a 35B MoE served locally); the cloud runs are cheap enough that the time budget, not money, sizes N.
+Lemonade/Loom excluded from the agent matrix by owner decision 2026-12-30 (wall-clock too slow; it remains free for BUILD rungs, which are not part of the evaluated agent behavior).
+
+Per-pair estimate = 130k billed input + 3.2k output (§6), ignoring cache discounts, so an upper bound. Grader cost per model pilot ≈ $0.15 (60 verdicts on glm-5.4); Q/A generation ≈ $0.30 once. Pilot total over two models ≈ $7 and about 1–2 hours of wall-clock; cheap enough that the time budget, not money, sizes N.
 
 Thinking level: one level per model, fixed across arms (the thinking level changes token counts strongly; mixing it across arms would confound). Reasoning tokens are inside `output` and counted.
 
@@ -197,7 +196,7 @@ Suggested order: B1 → B3 → B4 → B2 (the owner audit runs while B5 is built
 - **Grader bias or noise.** Blinding, a frozen rubric, temperature 0 and the agreement sub-sample bound it; a low agreement rate invalidates the accuracy axis for that batch and is reported as such.
 - **Thinking-level and provider drift.** Pin both per batch; a provider that silently changes a model id invalidates cross-batch comparison — every report carries the model id and date.
 - **Cache reporting differences across providers.** `cached_in` is reported as reported; cross-model token comparisons use `in_billed`, and cost uses each model's own cache-read price.
-- **Lemonade down or slow.** Loom runs are scheduled separately; the vector leg's absence is an environment failure, never re-scored as a memory miss.
+- **Lemonade down or slow.** The vector leg's absence (the `lemonade-embed` preset serves the sandbox server) is an environment failure, never re-scored as a memory miss.
 - **Extension changes under the design.** `LOCI_MEMORY_*` names and the `loci-memory-brief` entry type are pinned in the launcher with a fixture test; a rename fails the test loudly instead of contaminating a batch.
 - **Headless mode is not the product's interactive mode.** The Orca sub-sample (L2) exists to check that headless results transfer to the product's own launch path.
 
@@ -268,14 +267,14 @@ Report layout: one table per axis. The evidence table keeps the published scorec
 
 Per public-question pair the estimate is lower than the M-subset pair because the OFF arm stops early: ON ≈ 42k billed input + 1.2k output (recall, two or three fetches, answer), OFF ≈ 25k + 0.6k, so a pair ≈ 67k–110k input + 1.7k–3k output depending on fetch depth.
 
-| Row | Runs | glm-5.4 | gemma4:31b | Loom (local) |
-|---|---:|---:|---:|---:|
-| Synthetic pilot, M 20 + C 10 (§6) | 60 + 60 grader calls | ≈ $6 | ≈ $0.6 + $0.15 grader | $0, ≈ 1–2 h |
-| Bridge, 100 public questions, agentic pairs | 200 | ≈ $10–17 | ≈ $1–1.7 | $0, ≈ 6–7 h |
-| Bridge, harness answer arms (3 arms × 100) | 300 | ≈ $2.6 | ≈ $0.3 | $0, ≈ 5 h |
-| Bridge, dataset graders (≈ 250 model calls, pinned glm-5.4; LoCoMo F1 is mechanical) | ≈ 250 | ≈ $1.0 | ≈ $1.0 (grader stays on glm-5.4) | — |
-| Evidence scorecard, 100 questions in-process (MiniLM + production + fake rows) | 0 model calls | $0 | $0 | $0, minutes |
-| **Pilot total per model** | | **≈ $20–27** | **≈ $2–3** | **$0, ≈ 12–14 h** |
+| Row | Runs | glm-5.4 | gemma4:31b |
+|---|---:|---:|---:|
+| Synthetic pilot, M 20 + C 10 (§6) | 60 + 60 grader calls | ≈ $6 | ≈ $0.6 + $0.15 grader |
+| Bridge, 100 public questions, agentic pairs | 200 | ≈ $10–17 | ≈ $1–1.7 |
+| Bridge, harness answer arms (3 arms × 100) | 300 | ≈ $2.6 | ≈ $0.3 |
+| Bridge, dataset graders (≈ 250 model calls, pinned glm-5.4; LoCoMo F1 is mechanical) | ≈ 250 | ≈ $1.0 | ≈ $1.0 (grader stays on glm-5.4) |
+| Evidence scorecard, 100 questions in-process (MiniLM + production + fake rows) | 0 model calls | $0 | $0 |
+| **Pilot total per model** | | **≈ $20–27** | **≈ $2–3** |
 
 Grader and arm costs assume about 2k input / 0.3k output tokens per grading call and about 5k input per arm prompt (the arms are capped by the 4,096-token evidence budget or the model window). Numbers are token estimates times the `pricing.json` snapshot of §2, not bills, and ignore cache discounts, so they are upper bounds. Scaling the bridge to all 2,652 questions multiplies the agentic rows by 26.5.
 
