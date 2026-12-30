@@ -1,0 +1,113 @@
+# eval-usefulness image — the per-run sandbox of docs/plan/2026-12-30-loci-usefulness-eval.md §4.2.
+# Build and run it through eval-container.sh (same directory); the appendix is docs/plan/container.md.
+#
+# Shape: python:3.14-slim + system tools + pinned uv, Node, pi CLI, and the loci install built
+# from the pinned mem-core and loci sources; a non-root `eval` user; nothing from any home
+# directory. The Orca runtime is NOT in the image: it is mounted read-only at run time (see
+# `run` in eval-container.sh) and started daemon-direct by the entrypoint.
+
+ARG BASE=python:3.14-slim
+FROM ${BASE}
+
+# Pins. Changing any of them or any instruction below changes the image digest (the script
+# hashes this file and itself), so the tag eval-usefulness:<digest> never silently reuses a build.
+ARG NODE_VERSION=22.23.3
+# sha256 of node-v22.23.3-linux-x64.tar.xz from https://nodejs.org/dist/v22.23.3/SHASUMS256.txt
+ARG NODE_SHA256=df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de
+ARG PI_VERSION=1.6.0
+# The provider package of the eval's models: pi 1.6.0 bundles no ollama-cloud provider.
+ARG PI_OLLAMA_CLOUD_VERSION=0.13.1
+ARG UV_VERSION=0.13.1
+ARG MEM_CORE_URL=https://github.com/CuriosityBiz/mem-core.git
+# nkanish2002/loci-eval-design tip at the time this recipe landed (the eval branch of the plan).
+ARG MEM_CORE_REF=fa88f447e3d80e1a24e0e1dcde8872fd3014af0f
+ARG LOCI_URL=https://github.com/CuriosityBiz/loci.git
+# loci main at the time this recipe landed.
+ARG LOCI_REF=b5bd781fde610c9aabeab706a8b01df84e603d2c
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    UV_PYTHON=/usr/local/bin/python3.14 \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_TOOL_BIN_DIR=/usr/local/bin \
+    UV_TOOL_DIR=/opt/uv-tools \
+    UV_LINK_MODE=copy \
+    NPM_CONFIG_UPDATE_NOTIFIER=false
+
+# 1. System tools: curl for the egress tests, git for the pinned source clones, tini as PID 1.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git tini xz-utils procps \
+ && rm -rf /var/lib/apt/lists/*
+
+# 2. uv (the host's version), pinned from PyPI.
+RUN pip install "uv==${UV_VERSION}"
+
+# 3. Node runtime for the pi CLI: the official tarball, checked against its published sha256.
+RUN curl -fsSL -o /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+ && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
+ && tar -xJf /tmp/node.tar.xz -C /opt \
+ && rm -f /tmp/node.tar.xz
+ENV PATH=/opt/node-v${NODE_VERSION}-linux-x64/bin:${PATH}
+
+# 4. pi CLI, pinned to the release the host runs (1.6.0).
+RUN npm install -g --no-audit --no-fund "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+ && npm cache clean --force
+#    The ollama-cloud provider is a pi package (npm:pi-ollama-cloud), not part of the CLI; the
+#    host runs it from its agent home. The image keeps it in a seed agent home, which the
+#    entrypoint copies into the per-run agent home; a run loads it with an explicit
+#    `-e $PI_PROVIDER_PACKAGE_DIR` (docs/plan/container.md).
+RUN PI_CODING_AGENT_DIR=/opt/pi-seed pi install "npm:pi-ollama-cloud@${PI_OLLAMA_CLOUD_VERSION}" \
+ && chmod -R a+rX /opt/pi-seed
+
+# 5. The pinned sources, then the loci tool with mem-core built from the sibling checkout
+#    (loci's pyproject names mem-core as a path source). CPU-only torch wheels: nothing inside
+#    a run container embeds locally (the embedder is Lemonade on the host), and the default
+#    Linux wheels would add about 5 GB of CUDA libraries. The sources stay root-owned and
+#    read-only for the eval user; `git` in them is allowed through safe.directory.
+RUN git clone --filter=blob:none "${MEM_CORE_URL}" /opt/src/mem-core \
+ && git -C /opt/src/mem-core checkout --detach "${MEM_CORE_REF}" \
+ && git clone --filter=blob:none "${LOCI_URL}" /opt/src/loci \
+ && git -C /opt/src/loci checkout --detach "${LOCI_REF}"
+LABEL eval.base="${BASE}" \
+      eval.node.version="${NODE_VERSION}" \
+      eval.pi.version="${PI_VERSION}" \
+      eval.pi-ollama-cloud.version="${PI_OLLAMA_CLOUD_VERSION}" \
+      eval.uv.version="${UV_VERSION}" \
+      eval.mem-core.ref="${MEM_CORE_REF}" \
+      eval.loci.ref="${LOCI_REF}"
+RUN git config --system --add safe.directory /opt/src/mem-core \
+ && git config --system --add safe.directory /opt/src/loci
+ENV UV_TORCH_BACKEND=cpu
+RUN uv tool install /opt/src/loci && uv cache clean
+ENV LOCI_EXTENSION_DIR=/opt/src/loci/extensions/orca-loci-memory
+
+# 6. The non-root eval user and the sandbox layout. The per-run directories live under /run
+#    (the run directory mounted read-write at run time); the sandbox environment of §4.2 is
+#    image environment, so every `podman exec` process inherits it and nothing outside the
+#    container is consulted. The Orca profile is container-local and dies with the container.
+RUN useradd --uid 1000 --create-home --shell /bin/bash eval \
+ && mkdir -p /opt/eval/bin /run /var/lib/eval/orca \
+ && chown -R eval:eval /opt/eval /run /var/lib/eval
+
+COPY --chmod=0755 eval-container.sh /usr/local/bin/eval-container
+
+ENV HOME=/run/sandbox-home \
+    XDG_CONFIG_HOME=/run/sandbox-home/.config \
+    XDG_DATA_HOME=/run/sandbox-home/.local/share \
+    XDG_CACHE_HOME=/run/sandbox-home/.cache \
+    XDG_STATE_HOME=/run/sandbox-home/.local/state \
+    PI_CODING_AGENT_DIR=/run/home \
+    PI_CODING_AGENT_SESSION_DIR=/run/sessions \
+    PI_PROVIDER_PACKAGE_DIR=/run/home/npm/node_modules/pi-ollama-cloud \
+    ORCA_USER_DATA_PATH=/var/lib/eval/orca \
+    ORCA_USER_DATA=/var/lib/eval/orca \
+    PATH=/opt/eval/bin:${PATH}
+
+USER eval
+WORKDIR /run
+ENTRYPOINT ["tini", "--", "eval-container", "entry"]
+CMD ["sleep", "infinity"]
