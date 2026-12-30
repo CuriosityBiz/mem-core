@@ -88,8 +88,8 @@ class TestThresholdConstants:
 
     def test_latency_budgets_cover_ladder_and_default(self) -> None:
         """Budgets exist per backend for every ladder size, plus fallback."""
-        expected_sizes = {100, 500, 2000, 5000}
-        assert bench.DEFAULT_ROOM_SIZES == (100, 500, 2000, 5000)
+        expected_sizes = {100, 500, 2000, 5000, 10_000, 100_000}
+        assert bench.DEFAULT_ROOM_SIZES == (100, 500, 2000, 5000, 10_000, 100_000)
         for backend in (
             "exact_scan",
             "vec0",
