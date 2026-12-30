@@ -1193,6 +1193,20 @@ def _threshold_rows(
                 subset,
             )
         )
+    if not c_cells:
+        for name, rule in (
+            ("C accuracy ON - OFF", ">= -0.05 (one-sided 90% lower bound > -0.10)"),
+            ("C turns, tokens", "delta turns <= +0.5 mean, delta tokens <= +15% mean"),
+        ):
+            rows.append(
+                _m_rows(
+                    name,
+                    rule,
+                    "not measured in this batch (no C tasks)",
+                    "not applicable",
+                    subset,
+                )
+            )
     if c_cells:
         c_stats = paired_stats(c_cells, samples=BOOTSTRAP_SAMPLES, seed=BOOTSTRAP_SEED)
         c_accuracy = _stat(c_stats, "score")
@@ -1257,16 +1271,6 @@ def _threshold_rows(
                 )
             )
     for name, rule, measured in (
-        (
-            "C accuracy ON - OFF",
-            ">= -0.05 (one-sided 90% lower bound > -0.10)",
-            "not measured in this batch (no C tasks)",
-        ),
-        (
-            "C turns, tokens",
-            "delta turns <= +0.5 mean, delta tokens <= +15% mean",
-            "not measured in this batch (no C tasks)",
-        ),
         (
             "F frozen families ON - FILES",
             ">= +0.15 pooled on the six pilot cases",
@@ -1359,6 +1363,20 @@ class BatchReport:
         return sum(count for _code, count in self.violation_codes)
 
     @property
+    def pairs_c(self) -> int:
+        """Return the graded ON - OFF pairs of the C (control) subset."""
+        return sum(
+            1
+            for _task, off, on in _pair_tasks(
+                [cell for cell in self.cells if (cell.subset or "").lower() == "c"]
+            )
+            if off is not None
+            and on is not None
+            and off.score is not None
+            and on.score is not None
+        )
+
+    @property
     def pairs_files(self) -> int:
         """Return the number of graded ON - FILES pairs (0 without the arm)."""
         return sum(
@@ -1385,6 +1403,7 @@ class BatchReport:
             },
             "caveat": smoke_caveat(self.pairs),
             "pairs": self.pairs,
+            "pairs_c": self.pairs_c,
             "pairs_files": self.pairs_files,
             "unpaired": self.unpaired,
             "cells": [cell.to_dict() for cell in self.cells],
@@ -1686,7 +1705,7 @@ def load_batch(
         crashed=crashed,
         pairs=sum(
             1
-            for _task, off, on in pairs
+            for _task, off, on in _pair_tasks(base_cells)
             if off is not None
             and on is not None
             and off.score is not None
@@ -1981,7 +2000,8 @@ def render_reach_table(report: BatchReport) -> str:
 def render_hygiene(report: BatchReport) -> str:
     """Render caps, violations, isolation labels and the store audit counts."""
     lines = [
-        f"cells {len(report.cells)} · pairs {report.pairs} · "
+        f"cells {len(report.cells)} · pairs (M, ON - OFF) {report.pairs} · "
+        f"pairs (ON - FILES) {report.pairs_files} · pairs (C) {report.pairs_c} · "
         f"unpaired {report.unpaired}",
         f"timeouts {report.timeouts} · capped {report.capped} · "
         f"crashed exits {report.crashed}",
@@ -2014,7 +2034,8 @@ def render_report(report: BatchReport) -> str:
             "",
             f"model `{report.model}` · suite `{report.suite}` · subset "
             f"`{report.subset}` · {len(report.cells)} cells · "
-            f"{report.pairs} pairs · batch seed {report.seed}"
+            f"{report.pairs} M pairs (ON - OFF), {report.pairs_files} "
+            f"(ON - FILES), {report.pairs_c} C pairs · batch seed {report.seed}"
             + (f" · thinking `{report.thinking}`" if report.thinking else ""),
             "",
             f"> {smoke_caveat(report.pairs)}",

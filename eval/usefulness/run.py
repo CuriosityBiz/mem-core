@@ -866,6 +866,8 @@ class SuiteResult:
     cells_reused: int
     store_record: Mapping[str, Any]
     artifacts: Mapping[str, str] = field(default_factory=dict)
+    subset: str = "m"
+    subsets: tuple[str, ...] = ()
 
     def summary(self) -> dict[str, Any]:
         """Return the JSON summary written beside the run directories."""
@@ -874,6 +876,8 @@ class SuiteResult:
             "suite": self.suite,
             "model": self.model,
             "seed": self.seed,
+            "subset": self.subset,
+            "subsets": list(self.subsets),
             "grading": "none (B5 emits raw numbers; B6 grades)",
             "cells": [row.to_dict() for row in self.cells],
             "violations": self.violations,
@@ -1170,6 +1174,8 @@ def run_suite(
         model=model,
         seed=seed,
         cells=ordered,
+        subset="+".join(subsets) if subsets is not None else subset,
+        subsets=tuple(subsets) if subsets is not None else (subset,),
         manifest_path=layout.manifest_path,
         table=render_cell_table(ordered),
         paired_table=render_paired_table(ordered),
@@ -1654,6 +1660,8 @@ def _run_suite(args: argparse.Namespace) -> int:
         seed=result.seed,
         cells=result.cells,
         manifest_path=result.manifest_path,
+        subset=result.subset,
+        subsets=result.subsets,
         table=result.table,
         paired_table=result.paired_table,
         violations=result.violations,
