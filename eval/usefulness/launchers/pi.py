@@ -148,6 +148,14 @@ PROVIDER_PACKAGE = "npm/node_modules/pi-ollama-cloud"
 #: reads its key from the environment by name.  Credential values and
 #: token-shaped strings are hits everywhere.
 KEY_NAME_ALLOW_PREFIXES = (f"home/{PROVIDER_PACKAGE}/",)
+
+#: Run zones whose key-*name* hits are material, not a leaked credential: the
+#: run's store copy holds memory content (a memory may well discuss
+#: ``api_key``), and ``out``/``sessions`` hold the transcript of an agent that
+#: quotes it.  Credential *values* and token-shaped strings still fail the
+#: scan in those zones and everywhere else (B5 finding: the B2 corpus holds a
+#: memory about a config key, which refused every ON launch).
+KEY_NAME_ALLOW_ZONES = (*KEY_NAME_ALLOW_PREFIXES, "store/", "out/", "sessions/")
 EMBED_PRESET = "lemonade-embed"
 
 #: How the run container reaches the host's Lemonade embedder: podman's
@@ -1721,7 +1729,12 @@ def take_snapshot(prepared: Prepared) -> Snapshot:
     """Return the pre- or post-run snapshot of the run directory."""
     paths = prepared.paths
     secrets = collect_secrets(paths.home / name for name in prepared.copied)
-    scan = credential_scan(_roots(prepared), secrets=secrets, allow=CREDENTIAL_ALLOW)
+    scan = credential_scan(
+        _roots(prepared),
+        secrets=secrets,
+        allow=CREDENTIAL_ALLOW,
+        key_name_allow=KEY_NAME_ALLOW_ZONES,
+    )
     store_fp = fingerprint(prepared.store_db) if prepared.store_db else None
     return Snapshot(
         manifest=file_manifest(_roots(prepared)),
@@ -1856,6 +1869,7 @@ def post_run(
         {**_roots(prepared), OUT_NAME: paths.out, SESSIONS_NAME: paths.sessions},
         secrets=secrets,
         allow=CREDENTIAL_ALLOW,
+        key_name_allow=KEY_NAME_ALLOW_ZONES,
     )
     if leaks.hits:
         violations.append(
