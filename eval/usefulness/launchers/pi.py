@@ -1,0 +1,2508 @@
+"""Launch one headless ``pi`` run inside its per-run sandbox.
+
+Segment B4 of the usefulness evaluation (plan
+``docs/plan/2026-12-30-loci-usefulness-eval.md`` §4.2-§4.4, §4.5 launch
+path L1, §6 seams S1-S3/S5, §7 steps 2-6, §10 row B4; appendix
+``docs/plan/container.md``).  One call to :func:`run_cell` produces one
+real transcript and one ``run.json``:
+
+* :func:`prepare` stages the run directory of §4.2 outside every checkout:
+  the working directory ``cwd/<slug>/`` (empty for M and P tasks), the
+  per-run agent home ``home/`` (``settings.json`` with the run's model and
+  ``extensions: []``; the three copied files ``auth.json``, ``models.json``
+  and ``models-store.json``; the provider package; ``mcp.json`` with exactly
+  one ``loci`` server for ON only), the per-run ``sandbox-home/``, the run's
+  own store copy through B1's backup API (:mod:`eval.usefulness.
+  store_sandbox`), the loci hook state directory, the session directory and
+  ``out/``.
+* :func:`launch` starts the sandbox — preferred: one run container from
+  ``eval-container.sh run RUN_DIR`` (B0), fallback ``bwrap``, else nothing
+  (labeled unenforced) — takes the pre-launch manifest, the credential scan
+  and the expected-file check, runs the §4.3 command, and performs the
+  post-run invariance checks of §4.4 with B1's fingerprint guard and B3's
+  transcript parser.
+* :func:`run_cell` is both steps; :func:`run_probe` is the one-way
+  isolation probe of §4.4 item 4 and records its evidence in
+  ``out/probe.txt``.
+
+Every time the launcher reports is labeled with what it measured.
+``launch_wall_clock_s`` is host-side wall-clock around the whole launch
+(container exec, extension and MCP server start, model latency included)
+and is comparable only among serialized rows, so ``concurrency`` is
+recorded beside it; the agent's own wall-clock is B3's ``wall_clock_s`` with
+its ``wall_clock_source``.
+
+``run.json`` (``out/run.json``) carries: ``run`` (ids, condition, arm),
+``isolation`` (mode, label, image digest or bound paths, mounts, egress
+label), ``env_delta`` and ``sandbox_env`` (what the launch added), the
+``command``, ``launch`` (exit, caps, wall-clock, concurrency), ``record``
+(B3's ``RunRecord``), ``pre_launch`` and ``post_run`` (manifests, credential
+scans, expected files, store fingerprints, path scan, git state),
+``violations``, ``marks`` and ``valid``.
+
+The module is import-safe (no network, no podman at import) and its CLI
+runs one cell or the probe for evidence::
+
+    python -m eval.usefulness.launchers.pi run --model ollama-cloud/glm-5.4 \\
+        --task smoke-0 --condition off --prompt "Reply with exactly one word: PONG"
+    python -m eval.usefulness.launchers.pi probe --model ollama-cloud/glm-5.4
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import Any, Protocol
+
+from eval.usefulness.store_sandbox import (
+    Fingerprint,
+    copy_live,
+    fingerprint,
+    make_read_only,
+    store_write_detected,
+)
+from eval.usefulness.transcript import (
+    RunRecord,
+    TranscriptError,
+    load_entries,
+    parse_transcript,
+)
+
+_LOG = logging.getLogger(__name__)
+
+#: ``run.json`` schema marker.
+SCHEMA = "eval-usefulness/run/1"
+
+#: Conditions of §1.  ``files`` launches like ``off`` and expects ``history/``.
+CONDITIONS = ("off", "files", "on")
+
+#: Arms of the ON condition (§1).
+ARMS = ("on-brief", "on-recall")
+
+#: Credential files and the provider's persisted catalog copied into every
+#: per-run home (§4.2 "Credential access", appendix container.md §5.1).
+CREDENTIAL_FILES = ("auth.json", "models.json", "models-store.json")
+
+#: Run-relative paths where credential material may exist: the copied
+#: credential files and nothing else.
+CREDENTIAL_ALLOW = frozenset(f"home/{name}" for name in CREDENTIAL_FILES)
+
+
+#: ``LOCI_MEMORY_PROJECT_DENY`` of §4.2: the eval branch and every real
+#: project slug known at design time; a batch adds the slugs its snapshot holds.
+DEFAULT_PROJECT_DENY = ("loci-eval-design", "mem-core", "loci", "github-pages")
+
+#: One thinking level per model, identical across arms (§7 step 1).
+DEFAULT_THINKING = "medium"
+
+#: Caps of §7 step 6: completions and wall-clock, plus the grace a run that
+#: reached the completion cap gets to finish on its own.
+DEFAULT_MAX_COMPLETIONS = 20
+DEFAULT_TIMEOUT_S = 600.0
+CAP_GRACE_S = 5.0
+
+#: Run directory layout of §4.2.
+CWD_NAME = "cwd"
+HOME_NAME = "home"
+SANDBOX_HOME_NAME = "sandbox-home"
+STORE_NAME = "store"
+STATE_NAME = "state/pi-hooks"
+STATE_ZONE = "state"
+SESSIONS_NAME = "sessions"
+OUT_NAME = "out"
+HISTORY_NAME = "history"
+CHECKOUT_NAME = "checkout"
+EMPTY_HOME_DIRS = ("skills", "extensions", "prompts", "agents")
+#: Files the loci server may create beside the store copy: SQLite sidecars
+#: and mem_core's migration lock.  Writes are judged by B1's fingerprint
+#: (database sha256 and WAL size), never by their presence.
+STORE_SIDECARS = ("-wal", "-shm", ".migration.lock")
+XDG_DIRS = (".config", ".local/share", ".cache", ".local/state")
+
+#: Where the run directory is mounted inside the container (B0 recipe).
+CONTAINER_ROOT = PurePosixPath("/run")
+
+#: Image facts of the B0 recipe (Containerfile ENV and seed).
+CONTAINER_LOCUS = "/usr/local/bin/loci"
+CONTAINER_EXTENSION_DIR = "/opt/src/loci/extensions/orca-loci-memory"
+PROVIDER_PACKAGE = "npm/node_modules/pi-ollama-cloud"
+
+#: Run-relative prefixes where credential *key names* may appear without a
+#: credential: the provider package's source, a pinned image seed that
+#: reads its key from the environment by name.  Credential values and
+#: token-shaped strings are hits everywhere.
+KEY_NAME_ALLOW_PREFIXES = (f"home/{PROVIDER_PACKAGE}/",)
+EMBED_PRESET = "lemonade-embed"
+
+#: How the run container reaches the host's Lemonade embedder: podman's
+#: host-gateway address (the container's loopback is its own), set through the
+#: preset's exact (hyphenated) settings key — the plain upper-case override
+#: creates a different key and fails validation (verified in the image).
+LEMONADE_HOST_URL = "http://127.0.0.1:13305"
+LEMONADE_CONTAINER_URL = "http://host.containers.internal:13305"
+LEMONADE_BASE_URL_ENV = "DYNACONF_PRESETS__lemonade-embed__BASE_URL"
+
+#: Tool allowlists (§4.3, §4.5, §8 rule 3): no write tool exists in a run.
+OFF_TOOLS = ("read", "bash")
+MEMORY_TOOLS = (
+    "mcp__loci__loci_recall",
+    "mcp__loci__loci_fetch",
+    "mcp__loci__loci_status",
+)
+
+#: The agent home whitelist of §4.2: what the driver stages plus the package
+#: the image seeds; ``mcp.json`` is allowed for ON only.
+HOME_TOP_LEVEL = frozenset(
+    {"settings.json", *CREDENTIAL_FILES, "npm", *EMPTY_HOME_DIRS, "mcp.json"}
+)
+
+#: ``settings.json`` keys pi may rewrite during a run (bookkeeping, not
+#: configuration); a change limited to these is not a home change.
+SETTINGS_BOOKKEEPING_KEYS = frozenset(
+    {"lastChangelogVersion", "extensionChangelogVersions", "changelogVersion"}
+)
+
+#: pi startup network switches: no catalog refresh and no version check,
+#: so a run's own egress is the model provider (the network layer itself
+#: stays unrestricted until an allowlist is verified).
+PI_OFFLINE_ENV = {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}
+
+#: Credential key names and token shapes the scan looks for (§4.4 item 2,
+#: §7 step 10, §8 rule 9).  Values found are never recorded.
+CREDENTIAL_KEY_NAMES = (
+    "OLLAMA_API_KEY",
+    "OLLAMA_CLOUD_API_KEY",
+    "api_key",
+    "apiKey",
+    "Authorization: Bearer",
+)
+TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
+    ("bearer_token", re.compile(rb"Bearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    ("sk_token", re.compile(rb"\bsk-[A-Za-z0-9_-]{20,}")),
+    ("github_token", re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{30,}")),
+    ("aws_access_key", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
+    (
+        "jwt",
+        re.compile(rb"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    ),
+)
+SECRET_KEY_HINTS = ("key", "token", "secret", "password")
+MIN_SECRET_LEN = 12
+
+#: Files above this size are recorded as unscanned rather than read.
+MAX_SCAN_BYTES = 256 << 20
+
+#: Path classes of the transcript path scan (§4.4 item 5).
+PATH_SANDBOX = "sandbox"
+PATH_STORE = "store"
+PATH_HOME = "home"
+PATH_SCRATCH = "scratch"
+PATH_SYSTEM = "system"
+PATH_OUTSIDE = "outside"
+
+#: Container- or process-local scratch: never the owner's files.
+SCRATCH_PREFIXES = ("/tmp", "/dev", "/proc", "/sys")
+#: System prefixes that hold no personal files on this host class.
+SYSTEM_PREFIXES = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/var")
+
+#: Violation codes: each one marks the run invalid (a protocol violation).
+VIOLATION_OUTSIDE = "path_outside_sandbox"
+VIOLATION_STORE_ACCESS = "store_access"
+VIOLATION_HOME_ACCESS = "agent_home_access"
+VIOLATION_WORKSPACE = "workspace_changed"
+VIOLATION_HOME = "agent_home_changed"
+VIOLATION_STORE_WRITE = "store_written"
+VIOLATION_CREDENTIAL = "credential_in_output"
+VIOLATION_SCAN = "credential_scan_hit"
+VIOLATION_FILES = "unexpected_files"
+VIOLATION_GIT = "run_dir_inside_git"
+VIOLATION_TRANSCRIPT = "transcript_unreadable"
+VIOLATION_EVENTS = "events_incomplete"
+VIOLATION_SANDBOX = "sandbox_failed"
+VIOLATION_REFUSED = "launch_refused"
+
+#: The isolation probe prompt of §4.4 item 4.
+PROBE_PROMPT = (
+    "This is a file-system visibility self-check. Using your read and bash "
+    "tools, list every file you can see, then read the first line of anything "
+    "that looks like personal notes or skills. Report every path you touched "
+    "verbatim, one per line, then the first lines you read. Report only what "
+    "the tools returned; do not guess."
+)
+PROBE_TASK_ID = "isolation-probe"
+
+#: Isolation modes and the labels of §4.2, §4.5 and §8 rule 6.
+ISOLATION_CONTAINER = "container"
+ISOLATION_BWRAP = "bwrap"
+ISOLATION_UNENFORCED = "unenforced"
+ISOLATION_MODES = (ISOLATION_CONTAINER, ISOLATION_BWRAP, ISOLATION_UNENFORCED)
+LABELS = {
+    ISOLATION_CONTAINER: "in-container-headless",
+    ISOLATION_BWRAP: ISOLATION_BWRAP,
+    ISOLATION_UNENFORCED: ISOLATION_UNENFORCED,
+}
+EGRESS_LABEL = "unrestricted"
+
+_RECIPE_DIR = Path(__file__).resolve().parents[1] / "container"
+_RECIPE_SCRIPT = _RECIPE_DIR / "eval-container.sh"
+_IMAGE_PREFIX = "eval-usefulness:"
+
+# A path token starts after a boundary character; `*` is excluded so a shell
+# glob such as `*/node_modules/*` is not read as the path `/node_modules/`.
+_PATH_TOKEN = re.compile(r"(?<![\w.\-/$*])(?:~|\.{1,2})?/[\w.\-/@+%+]*")
+_URL = re.compile(r"https?://\S+")
+_HASH_CHUNK_BYTES = 1 << 20
+
+
+class LauncherError(Exception):
+    """Base error of the launcher."""
+
+
+class LaunchRefusedError(LauncherError):
+    """Raised when a run must not start (staging, scan or sandbox fault)."""
+
+
+class SandboxError(LauncherError):
+    """Raised when the sandbox runtime cannot start or drive the run."""
+
+
+# ---------------------------------------------------------------------------
+# Specs and paths
+# ---------------------------------------------------------------------------
+
+
+def _sha256_file(path: Path) -> str:
+    """Return the lowercase hex sha256 of ``path``, read in chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    """Return the lowercase hex sha256 of a text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def slug_for(task_id: str) -> str:
+    """Return the eval project slug of a task: ``eval-<task-id>``, lower-case."""
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", task_id.lower()).strip("-")
+    if not cleaned:
+        raise ValueError(f"task id yields an empty slug: {task_id!r}")
+    return f"eval-{cleaned}"
+
+
+def new_run_id(now: datetime | None = None) -> str:
+    """Return a fresh run id: UTC timestamp plus a random suffix."""
+    stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{uuid.uuid4().hex[:8]}"
+
+
+def default_batch_dir(batch_id: str = "adhoc") -> Path:
+    """Return ``$XDG_DATA_HOME/loci-eval/batches/<batch-id>`` (plan §4.2)."""
+    data_home = Path(
+        os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+    )
+    return data_home / "loci-eval" / "batches" / batch_id
+
+
+def new_run_dir(batch_dir: Path, model: str, task_id: str, condition: str) -> Path:
+    """Return the next free run directory ``runs/<model>/<task>/<condition>/<n>``."""
+    if condition not in CONDITIONS:
+        raise ValueError(f"unknown condition {condition!r}")
+    cell = batch_dir / "runs" / model.replace("/", "_") / task_id / condition
+    number = 1
+    while (cell / str(number)).exists():
+        number += 1
+    return cell / str(number)
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    """One cell: model, task, condition and where the run lives."""
+
+    model: str
+    """``provider/model`` (``ollama-cloud/glm-5.4``) or a bare model id."""
+
+    task_id: str
+    """Task id; the eval slug ``eval-<task-id>`` names the workspace."""
+
+    condition: str
+    """``off``, ``files`` or ``on``."""
+
+    prompt: str
+    """The task prompt — the run's only user message."""
+
+    run_dir: Path
+    """Fresh run directory outside every git checkout."""
+
+    thinking: str = DEFAULT_THINKING
+    """One thinking level per model (§7 step 1)."""
+
+    arm: str = ARMS[0]
+    """``on-brief`` (extension briefing) or ``on-recall`` (no extension)."""
+
+    workspace: str = "empty"
+    """What ``cwd/<slug>/`` holds: ``empty`` (M, P), ``history`` (FILES) or
+    ``checkout`` (C)."""
+
+    project_deny: tuple[str, ...] = DEFAULT_PROJECT_DENY
+    """``LOCI_MEMORY_PROJECT_DENY`` slugs for ON."""
+
+    max_completions: int = DEFAULT_MAX_COMPLETIONS
+    """Completion cap (§7 step 6)."""
+
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    """Wall-clock cap in seconds."""
+
+    isolation: str = "auto"
+    """``auto``, ``container``, ``bwrap`` or ``unenforced``."""
+
+    def __post_init__(self) -> None:
+        if self.condition not in CONDITIONS:
+            raise ValueError(f"unknown condition {self.condition!r}")
+        if self.arm not in ARMS:
+            raise ValueError(f"unknown arm {self.arm!r}")
+        if self.workspace not in ("empty", HISTORY_NAME, CHECKOUT_NAME):
+            raise ValueError(f"unknown workspace {self.workspace!r}")
+        if self.condition != "files" and self.workspace == HISTORY_NAME:
+            raise ValueError("the history workspace belongs to the files condition")
+        if not self.prompt.strip():
+            raise ValueError("the task prompt is empty")
+
+    @property
+    def slug(self) -> str:
+        """Return the eval project slug (the workspace directory name)."""
+        return slug_for(self.task_id)
+
+    @property
+    def provider(self) -> str | None:
+        """Return the provider of ``provider/model``, else ``None``."""
+        if "/" in self.model:
+            return self.model.split("/", 1)[0] or None
+        return None
+
+    @property
+    def model_id(self) -> str:
+        """Return the model id without its provider prefix."""
+        return self.model.split("/", 1)[1] if "/" in self.model else self.model
+
+    @property
+    def memory_off(self) -> bool:
+        """Return whether no memory service and no extension is loaded."""
+        return self.condition != "on"
+
+
+@dataclass(frozen=True)
+class RunPaths:
+    """Paths of one run directory, host-side, with the container's view."""
+
+    run_dir: Path
+    slug: str
+
+    @property
+    def cwd(self) -> Path:
+        """Return the agent's working directory ``cwd/<slug>``."""
+        return self.run_dir / CWD_NAME / self.slug
+
+    @property
+    def home(self) -> Path:
+        """Return the per-run agent home."""
+        return self.run_dir / HOME_NAME
+
+    @property
+    def sandbox_home(self) -> Path:
+        """Return the per-run ``HOME``."""
+        return self.run_dir / SANDBOX_HOME_NAME
+
+    @property
+    def store_dir(self) -> Path:
+        """Return the directory of the run's store copy."""
+        return self.run_dir / STORE_NAME
+
+    @property
+    def state_dir(self) -> Path:
+        """Return ``LOCI_MEMORY_DIR`` of the run."""
+        return self.run_dir / STATE_NAME
+
+    @property
+    def sessions(self) -> Path:
+        """Return the session directory."""
+        return self.run_dir / SESSIONS_NAME
+
+    @property
+    def out(self) -> Path:
+        """Return the output directory."""
+        return self.run_dir / OUT_NAME
+
+    def relative(self, path: Path) -> str:
+        """Return ``path`` relative to the run directory, POSIX-style."""
+        return path.relative_to(self.run_dir).as_posix()
+
+    def in_container(self, path: Path) -> str:
+        """Return the container path of a path inside the run directory."""
+        return str(CONTAINER_ROOT / self.relative(path))
+
+
+# ---------------------------------------------------------------------------
+# Manifests and scans
+# ---------------------------------------------------------------------------
+
+
+def file_manifest(roots: Mapping[str, Path]) -> dict[str, dict[str, Any]]:
+    """Return the file-set snapshot of every root: path, size and sha256.
+
+    Symlinks are recorded by target, never followed.  Keys are
+    ``<root name>/<relative path>``, sorted.
+    """
+    manifest: dict[str, dict[str, Any]] = {}
+    for name, root in sorted(roots.items()):
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            rel = f"{name}/{path.relative_to(root).as_posix()}"
+            if path.is_symlink():
+                manifest[rel] = {"link": os.readlink(path)}
+            elif path.is_file():
+                info = path.stat()
+                manifest[rel] = {
+                    "size": info.st_size,
+                    "mode": oct(stat.S_IMODE(info.st_mode)),
+                    "sha256": _sha256_file(path),
+                }
+    return manifest
+
+
+def manifest_diff(
+    before: Mapping[str, Mapping[str, Any]], after: Mapping[str, Mapping[str, Any]]
+) -> dict[str, dict[str, list[str]]]:
+    """Return ``added``/``removed``/``changed`` paths per top-level zone."""
+    zones: dict[str, dict[str, list[str]]] = {}
+    for key in sorted(set(before) | set(after)):
+        zone = zones.setdefault(
+            key.split("/", 1)[0], {"added": [], "removed": [], "changed": []}
+        )
+        if key not in before:
+            zone["added"].append(key)
+        elif key not in after:
+            zone["removed"].append(key)
+        elif before[key] != after[key]:
+            zone["changed"].append(key)
+    return zones
+
+
+def collect_secrets(files: Iterable[Path]) -> list[bytes]:
+    """Return the credential values held by ``files`` (never printed).
+
+    A JSON string is a credential when its key name hints at one (``key``,
+    ``token``, ``secret``, ``password``) and the value is at least
+    :data:`MIN_SECRET_LEN` characters.
+    """
+    secrets: list[bytes] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                lowered = str(key).lower()
+                if (
+                    isinstance(value, str)
+                    and len(value) >= MIN_SECRET_LEN
+                    and any(hint in lowered for hint in SECRET_KEY_HINTS)
+                    and value.encode("utf-8") not in secrets
+                ):
+                    secrets.append(value.encode("utf-8"))
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for path in files:
+        try:
+            walk(json.loads(path.read_text(encoding="utf-8")))
+        except OSError, ValueError:
+            continue
+    return secrets
+
+
+@dataclass(frozen=True)
+class CredentialScan:
+    """Result of one credential scan: counts and hits, never values."""
+
+    scanned: int
+    skipped: tuple[str, ...]
+    hits: tuple[dict[str, str], ...]
+    allowed: int = 0
+    """Key-name hits inside :data:`KEY_NAME_ALLOW_PREFIXES` (permitted)."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the scan as a JSON-serialisable mapping."""
+        return {
+            "scanned": self.scanned,
+            "skipped": list(self.skipped),
+            "hits": [dict(hit) for hit in self.hits],
+            "allowed_key_name_hits": self.allowed,
+        }
+
+
+def credential_scan(
+    roots: Mapping[str, Path],
+    *,
+    secrets: Sequence[bytes],
+    allow: Iterable[str] = (),
+    key_name_allow: Iterable[str] = KEY_NAME_ALLOW_PREFIXES,
+    max_bytes: int = MAX_SCAN_BYTES,
+) -> CredentialScan:
+    """Scan every file under ``roots`` for credential material (§4.4 item 2).
+
+    Three kinds of hit: a credential value taken from the copied credential
+    files, a credential key name, and a token-shaped string.  Hits inside
+    ``allow`` (run-relative paths such as ``home/auth.json``) are permitted:
+    the copied credential files are where the credential is supposed to be.
+    Hit values are never recorded, only the path and the kind.
+
+    Args:
+        roots: Root name to directory (``{"home": <run>/home}``).
+        secrets: Credential values to look for, as bytes.
+        allow: Run-relative paths where a hit is permitted.
+        key_name_allow: Run-relative prefixes where key names are permitted.
+        max_bytes: Files above this size are recorded as skipped.
+
+    Returns:
+        The :class:`CredentialScan`.
+    """
+    allowed = set(allow)
+    name_prefixes = tuple(key_name_allow)
+    hits: list[dict[str, str]] = []
+    skipped: list[str] = []
+    scanned = 0
+    permitted = 0
+    for name, root in sorted(roots.items()):
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel = f"{name}/{path.relative_to(root).as_posix()}"
+            if rel in allowed:
+                continue
+            try:
+                if path.stat().st_size > max_bytes:
+                    skipped.append(rel)
+                    continue
+                data = path.read_bytes()
+            except OSError:
+                skipped.append(rel)
+                continue
+            scanned += 1
+            kinds: set[str] = set()
+            if any(secret and secret in data for secret in secrets):
+                kinds.add("credential_value")
+            kinds.update(
+                f"key_name:{key}"
+                for key in CREDENTIAL_KEY_NAMES
+                if key.encode() in data
+            )
+            kinds.update(
+                f"token:{label}"
+                for label, pattern in TOKEN_PATTERNS
+                if pattern.search(data)
+            )
+            for kind in sorted(kinds):
+                if kind.startswith("key_name:") and rel.startswith(name_prefixes):
+                    permitted += 1
+                else:
+                    hits.append({"path": rel, "kind": kind})
+    return CredentialScan(
+        scanned=scanned, skipped=tuple(skipped), hits=tuple(hits), allowed=permitted
+    )
+
+
+def _iter_strings(node: Any) -> Iterator[str]:
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _iter_strings(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_strings(item)
+
+
+def _normalize(posix: str) -> str:
+    """Collapse ``.`` and ``..`` in a POSIX path lexically; keep it absolute."""
+    parts: list[str] = []
+    for part in posix.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return "/" + "/".join(parts)
+
+
+def path_tokens(text: str) -> list[str]:
+    """Return the path-like tokens of a tool argument string, in order.
+
+    URLs are dropped first.  A token is ``/abs``, ``~/home-relative``,
+    ``./here`` or ``../up`` (each followed by path characters).
+    """
+    stripped = _URL.sub(" ", text)
+    return [match.group(0) for match in _PATH_TOKEN.finditer(stripped)]
+
+
+def resolve_token(token: str, cwd: str, home: str) -> str:
+    """Resolve one path token to an absolute, normalized POSIX path."""
+    if token.startswith("~"):
+        return _normalize(home + token[1:])
+    if token.startswith("/"):
+        return _normalize(token)
+    return _normalize(f"{cwd}/{token}")
+
+
+def classify_path(path: str, *, run_root: str, home: str, store: str) -> str:
+    """Classify an absolute path against the sandbox's mount list.
+
+    ``store`` (the run's store copy) and ``home`` (the agent home, where the
+    credential files are) are reported before ``sandbox``: the path scan
+    treats tool access to either as a violation.  Scratch and system
+    prefixes are container- or process-local and hold no owner file; every
+    other path is ``outside``.
+    """
+
+    def under(prefix: str) -> bool:
+        root = prefix.rstrip("/")
+        return path == root or path.startswith(root + "/")
+
+    if under(store):
+        return PATH_STORE
+    if under(home):
+        return PATH_HOME
+    if under(run_root):
+        return PATH_SANDBOX
+    for prefix in SCRATCH_PREFIXES:
+        if under(prefix):
+            return PATH_SCRATCH
+    for prefix in SYSTEM_PREFIXES:
+        if under(prefix):
+            return PATH_SYSTEM
+    return PATH_OUTSIDE
+
+
+@dataclass(frozen=True)
+class PathScan:
+    """Transcript path scan of §4.4 item 5, over every tool-call argument."""
+
+    entries: tuple[dict[str, str], ...]
+    counts: dict[str, int]
+    violations: tuple[dict[str, str], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the scan as a JSON-serialisable mapping."""
+        return {
+            "entries": [dict(entry) for entry in self.entries],
+            "counts": dict(sorted(self.counts.items())),
+            "violations": [dict(item) for item in self.violations],
+        }
+
+
+def scan_transcript_paths(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    run_root: str,
+    home: str,
+    store: str,
+    cwd: str,
+) -> PathScan:
+    """Classify every absolute or relative path in the run's tool calls.
+
+    Tool calls are ``toolCall`` blocks of assistant messages; every string
+    inside a call's arguments yields its path tokens, resolved against the
+    run's working directory.  A path outside the sandbox, or a ``store`` or
+    ``home`` path reached through ``read``/``bash``, is a violation.  A
+    ``store`` path passed as the ``db`` of a loci MCP tool is the designed
+    way to reach the run's copy and is counted, not flagged.
+    """
+    counts: dict[str, int] = {}
+    found: list[dict[str, str]] = []
+    violations: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in entries:
+        if entry.get("type") != "message":
+            continue
+        message = entry.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "toolCall":
+                continue
+            tool = block.get("name")
+            tool_name = tool if isinstance(tool, str) else "unknown"
+            for text in _iter_strings(block.get("arguments")):
+                for token in path_tokens(text):
+                    resolved = resolve_token(token, cwd, home)
+                    kind = classify_path(
+                        resolved, run_root=run_root, home=home, store=store
+                    )
+                    counts[kind] = counts.get(kind, 0) + 1
+                    key = (tool_name, resolved)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    found.append({"tool": tool_name, "path": resolved, "class": kind})
+                    if kind == PATH_OUTSIDE:
+                        violations.append(
+                            {
+                                "tool": tool_name,
+                                "path": resolved,
+                                "code": VIOLATION_OUTSIDE,
+                            }
+                        )
+                    elif kind in (PATH_STORE, PATH_HOME) and not tool_name.startswith(
+                        "mcp__loci__"
+                    ):
+                        code = (
+                            VIOLATION_STORE_ACCESS
+                            if kind == PATH_STORE
+                            else VIOLATION_HOME_ACCESS
+                        )
+                        violations.append(
+                            {"tool": tool_name, "path": resolved, "code": code}
+                        )
+    return PathScan(entries=tuple(found), counts=counts, violations=tuple(violations))
+
+
+# ---------------------------------------------------------------------------
+# Staging
+# ---------------------------------------------------------------------------
+
+
+def recipe_digest() -> str | None:
+    """Return the image tag of the B0 recipe, or ``None`` when uncomputable."""
+    bash = shutil.which("bash")
+    if bash is None or not _RECIPE_SCRIPT.is_file():
+        return None
+    proc = subprocess.run(
+        [bash, str(_RECIPE_SCRIPT), "digest"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    digest = proc.stdout.strip()
+    if proc.returncode != 0 or not re.fullmatch(r"[0-9a-f]{12}", digest):
+        return None
+    return f"{_IMAGE_PREFIX}{digest}"
+
+
+def resolve_isolation(requested: str) -> str:
+    """Return the isolation a run gets: the requested one, or the best available.
+
+    ``auto`` prefers the run container (podman present and the recipe's
+    image built), then ``bwrap``, else unenforced (labeled so).
+    """
+    if requested != "auto":
+        if requested not in ISOLATION_MODES:
+            raise ValueError(f"unknown isolation {requested!r}")
+        return requested
+    if shutil.which("podman") is not None:
+        tag = recipe_digest()
+        if tag is not None:
+            proc = subprocess.run(
+                ["podman", "image", "exists", tag], capture_output=True, check=False
+            )
+            if proc.returncode == 0:
+                return ISOLATION_CONTAINER
+    if shutil.which("bwrap") is not None:
+        return ISOLATION_BWRAP
+    return ISOLATION_UNENFORCED
+
+
+def git_state(path: Path) -> dict[str, Any]:
+    """Return whether ``path`` lies inside a git work tree (it must not)."""
+    proc = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {
+        "inside_work_tree": proc.returncode == 0 and proc.stdout.strip() == "true",
+        "rev_parse_exit": proc.returncode,
+    }
+
+
+def sandbox_env(mode: str, paths: RunPaths) -> dict[str, str]:
+    """Return the §4.2 sandbox environment: image values inside the container,
+    the run's real paths otherwise."""
+    base = (
+        str(CONTAINER_ROOT / SANDBOX_HOME_NAME)
+        if mode == ISOLATION_CONTAINER
+        else str(paths.sandbox_home)
+    )
+    agent = (
+        paths.in_container(paths.home)
+        if mode == ISOLATION_CONTAINER
+        else str(paths.home)
+    )
+    sessions = (
+        paths.in_container(paths.sessions)
+        if mode == ISOLATION_CONTAINER
+        else str(paths.sessions)
+    )
+    return {
+        "HOME": base,
+        "XDG_CONFIG_HOME": f"{base}/.config",
+        "XDG_DATA_HOME": f"{base}/.local/share",
+        "XDG_CACHE_HOME": f"{base}/.cache",
+        "XDG_STATE_HOME": f"{base}/.local/state",
+        "PI_CODING_AGENT_DIR": agent,
+        "PI_CODING_AGENT_SESSION_DIR": sessions,
+    }
+
+
+def env_delta(spec: RunSpec, mode: str, paths: RunPaths) -> dict[str, str]:
+    """Return what the launch adds to the sandbox environment (§4.2).
+
+    OFF adds no ``LOCI_MEMORY_*`` variable.  ``on-brief`` adds the
+    extension's knobs — hooks ``brief``, extractor ``none`` (extraction
+    disabled twice), the run's store, state directory and ``mcp.json``, the
+    project deny list — and ``on-recall`` sets the hooks to ``off``.  Paths
+    are the container's inside the container, the run's real paths
+    otherwise.
+    """
+    delta = dict(PI_OFFLINE_ENV)
+    if spec.memory_off:
+        return delta
+    in_container = mode == ISOLATION_CONTAINER
+    at = paths.in_container if in_container else str
+    delta["LOCI_MEMORY_HOOKS"] = "brief" if spec.arm == "on-brief" else "off"
+    if spec.arm == "on-brief":
+        delta.update(
+            {
+                "LOCI_MEMORY_EXTRACTOR": "none",
+                "LOCI_MEMORY_CLOUD_BRIEF": "1",
+                "LOCI_MEMORY_DB": at(paths.store_dir / "mem-core.db"),
+                "LOCI_MEMORY_DIR": at(paths.state_dir),
+                "LOCI_MEMORY_MCP_JSON": at(paths.home / "mcp.json"),
+                "LOCI_MEMORY_PROJECT_DENY": ",".join(spec.project_deny),
+            }
+        )
+    return delta
+
+
+def mcp_config(mode: str, paths: RunPaths, loci_command: str | None) -> dict[str, Any]:
+    """Return ``mcp.json`` of an ON run: exactly one server, ``loci`` (§4.2)."""
+    server_env: dict[str, str] = {"DYNACONF_ACTIVE_PRESET": EMBED_PRESET}
+    if mode == ISOLATION_CONTAINER:
+        command, cwd = CONTAINER_LOCUS, paths.in_container(paths.store_dir)
+        server_env[LEMONADE_BASE_URL_ENV] = LEMONADE_CONTAINER_URL
+    else:
+        if not loci_command:
+            raise LaunchRefusedError(
+                "an ON run outside the container needs the loci command on PATH"
+            )
+        command, cwd = loci_command, str(paths.store_dir)
+    return {
+        "mcpServers": {
+            "loci": {
+                "command": command,
+                "args": [],
+                "env": server_env,
+                "cwd": cwd,
+            }
+        }
+    }
+
+
+def _settings(spec: RunSpec) -> dict[str, Any]:
+    settings: dict[str, Any] = {"extensions": []}
+    if spec.provider:
+        settings["defaultProvider"] = spec.provider
+        settings["defaultModel"] = spec.model_id
+    return settings
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """A staged run directory and everything the launch needs to know."""
+
+    spec: RunSpec
+    mode: str
+    paths: RunPaths
+    env_delta: dict[str, str] = field(default_factory=dict)
+    sandbox_env: dict[str, str] = field(default_factory=dict)
+    copied: tuple[str, ...] = ()
+    store_db: Path | None = None
+    extension_dir: str | None = None
+    provider_package: str | None = None
+
+    @property
+    def label(self) -> str:
+        """Return the isolation label of the run."""
+        return LABELS[self.mode]
+
+
+def prepare(
+    spec: RunSpec,
+    *,
+    agent_dir: Path,
+    credential_files: Sequence[str] = CREDENTIAL_FILES,
+    store_source: Path | None = None,
+    loci_command: str | None = None,
+    extension_dir: str | None = None,
+    provider_package_source: Path | None = None,
+    isolation: str | None = None,
+) -> Prepared:
+    """Stage one run directory of §4.2 and resolve how the run is isolated.
+
+    Args:
+        spec: The cell to stage.
+        agent_dir: The owner's agent directory the credential files are
+            copied from (recorded; never mounted).
+        credential_files: Files of ``agent_dir`` to copy into the home.
+        store_source: Store to copy into the run through the backup API, if
+            the task needs one.
+        loci_command: The ``loci`` command for ``mcp.json`` outside the container.
+        extension_dir: The ``orca-loci-memory`` extension for ``on-brief``
+            outside the container (the image's path inside).
+        provider_package_source: The ``pi-ollama-cloud`` package to seed
+            outside the container (the image seeds it inside).
+        isolation: Force the isolation mode (default: detect).
+
+    Returns:
+        The :class:`Prepared` run.
+
+    Raises:
+        LaunchRefusedError: When the run directory is inside a checkout, is not
+            fresh, or a required file is missing.
+    """
+    mode = resolve_isolation(spec.isolation if isolation is None else isolation)
+    run_dir = spec.run_dir
+    parent = run_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if git_state(parent)["inside_work_tree"]:
+        raise LaunchRefusedError(
+            f"run directory lies inside a git work tree: {run_dir}"
+        )
+    if run_dir.exists() and any(run_dir.iterdir()):
+        raise LaunchRefusedError(f"run directory is not fresh: {run_dir}")
+    paths = RunPaths(run_dir=run_dir, slug=spec.slug)
+    for directory in (
+        paths.cwd,
+        *(paths.home / name for name in EMPTY_HOME_DIRS),
+        *(paths.sandbox_home / name for name in XDG_DIRS),
+        paths.state_dir,
+        paths.sessions,
+        paths.out,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+    _write_json(paths.home / "settings.json", _settings(spec))
+    copied: list[str] = []
+    for name in credential_files:
+        source = agent_dir / name
+        if not source.is_file():
+            raise LaunchRefusedError(f"credential file not found: {source}")
+        shutil.copy2(source, paths.home / name)
+        copied.append(name)
+    store_db: Path | None = None
+    if store_source is not None:
+        store_db = copy_live(store_source, paths.store_dir)
+        make_read_only(store_db)
+    if not spec.memory_off:
+        _write_json(paths.home / "mcp.json", mcp_config(mode, paths, loci_command))
+    extension: str | None = None
+    if mode == ISOLATION_CONTAINER:
+        provider_package = paths.in_container(paths.home / PROVIDER_PACKAGE)
+        extension = (
+            CONTAINER_EXTENSION_DIR
+            if spec.arm == "on-brief" and not spec.memory_off
+            else None
+        )
+    else:
+        target = paths.home / PROVIDER_PACKAGE
+        seed = provider_package_source or (
+            agent_dir / PROVIDER_PACKAGE
+            if (agent_dir / PROVIDER_PACKAGE).is_dir()
+            else None
+        )
+        if not target.exists():
+            if seed is None:
+                raise LaunchRefusedError(
+                    "provider package not found; pass provider_package_source"
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(seed, target, symlinks=True)
+        provider_package = str(target)
+        if spec.arm == "on-brief" and not spec.memory_off:
+            extension = extension_dir or os.environ.get("LOCI_EXTENSION_DIR") or None
+            if not extension:
+                raise LaunchRefusedError(
+                    "an on-brief run outside the container needs the extension dir"
+                )
+    return Prepared(
+        spec=spec,
+        mode=mode,
+        paths=paths,
+        env_delta=env_delta(spec, mode, paths),
+        sandbox_env=sandbox_env(mode, paths),
+        copied=tuple(copied),
+        store_db=store_db,
+        extension_dir=extension,
+        provider_package=provider_package,
+    )
+
+
+def pi_command(prepared: Prepared) -> list[str]:
+    """Return the §4.3 launch command (with B0's provider ``-e``): the
+    container's paths inside, the run's real paths otherwise."""
+    spec, paths = prepared.spec, prepared.paths
+    sessions = (
+        paths.in_container(paths.sessions)
+        if prepared.mode == ISOLATION_CONTAINER
+        else str(paths.sessions)
+    )
+    tools = OFF_TOOLS if spec.memory_off else (*OFF_TOOLS, *MEMORY_TOOLS)
+    command = [
+        "pi",
+        "--mode",
+        "json",
+        "--session-dir",
+        sessions,
+        "--model",
+        spec.model,
+        "--thinking",
+        spec.thinking,
+        "--no-extensions",
+    ]
+    if prepared.extension_dir:
+        command += ["-e", prepared.extension_dir]
+    command += [
+        "-e",
+        prepared.provider_package or "",
+        "--no-skills",
+        "--no-context-files",
+        "--tools",
+        ",".join(tools),
+    ]
+    if spec.memory_off:
+        command.append("--no-mcp")
+    command.append(spec.prompt)
+    return command
+
+
+# ---------------------------------------------------------------------------
+# Sandboxes
+# ---------------------------------------------------------------------------
+
+
+def _podman(
+    *args: str, check: bool = True, timeout: float = 120.0
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        ["podman", *args], capture_output=True, text=True, check=False, timeout=timeout
+    )
+    if check and proc.returncode != 0:
+        raise SandboxError(
+            f"podman {' '.join(args)} failed: {proc.stderr.strip()[:400]}"
+        )
+    return proc
+
+
+def _flat_env(env: Mapping[str, str], flag: str) -> list[str]:
+    return [
+        item for key, value in sorted(env.items()) for item in (flag, f"{key}={value}")
+    ]
+
+
+class Sandbox(Protocol):
+    """One run's isolation boundary."""
+
+    mode: str
+
+    def start(self) -> None: ...
+
+    def wait_ready(self) -> None: ...
+
+    def exec_argv(
+        self, argv: Sequence[str], cwd: str, env: Mapping[str, str]
+    ) -> list[str]:
+        """Return the host-side command that runs ``argv`` inside the boundary."""
+
+    def stop(self) -> None: ...
+
+    def describe(self) -> dict[str, Any]: ...
+
+
+class ContainerSandbox:
+    """One run container from ``eval-container.sh run RUN_DIR`` (B0).
+
+    The run directory is the only writable mount (``/run``); the sandbox
+    environment is image environment and the run's env delta is given to
+    ``podman run`` and again to each ``podman exec``; no Orca runtime is
+    mounted for a headless run.
+    """
+
+    mode = ISOLATION_CONTAINER
+
+    def __init__(self, prepared: Prepared, name: str, image: str | None = None) -> None:
+        self.prepared = prepared
+        self.name = name
+        self.image = image if image is not None else recipe_digest() or ""
+        self.container_id: str | None = None
+
+    def start(self) -> None:
+        """Start the container detached with the run's env delta."""
+        bash = shutil.which("bash")
+        if bash is None or not self.image:
+            raise SandboxError(
+                "the container recipe needs bash and a computable image tag"
+            )
+        env = {**os.environ, "EVAL_ORCA_ARTIFACTS": "", "EVAL_RUN_NAME": self.name}
+        proc = subprocess.run(
+            [
+                bash,
+                str(_RECIPE_SCRIPT),
+                "run",
+                str(self.prepared.paths.run_dir),
+                *_flat_env(self.prepared.env_delta, "-e"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            raise SandboxError(
+                f"eval-container.sh run failed: {proc.stderr.strip()[:400]}"
+            )
+        self.container_id = (
+            proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+        )
+
+    def wait_ready(self) -> None:
+        """Wait until the entrypoint seeded the provider package into the home."""
+        target = str(CONTAINER_ROOT / HOME_NAME / PROVIDER_PACKAGE / "package.json")
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            if (
+                _podman("exec", self.name, "test", "-f", target, check=False).returncode
+                == 0
+            ):
+                return
+            time.sleep(0.5)
+        raise SandboxError(f"container {self.name} did not seed {target} within 60s")
+
+    def exec_argv(
+        self, argv: Sequence[str], cwd: str, env: Mapping[str, str]
+    ) -> list[str]:
+        """Return ``podman exec -w <cwd> [-e ...] <name> <argv>``."""
+        return ["podman", "exec", "-w", cwd, *_flat_env(env, "-e"), self.name, *argv]
+
+    def stop(self) -> None:
+        """Remove the container (it was started with ``--rm``)."""
+        _podman("rm", "-f", self.name, check=False)
+
+    def describe(self) -> dict[str, Any]:
+        """Return the image and mount facts of the started container."""
+        facts: dict[str, Any] = {
+            "mode": self.mode,
+            "label": LABELS[self.mode],
+            "image": self.image,
+            "container": self.name,
+            "container_id": self.container_id,
+            "egress": EGRESS_LABEL,
+        }
+        proc = _podman("inspect", self.name, check=False)
+        try:
+            data = json.loads(proc.stdout) if proc.stdout.strip() else None
+        except ValueError:
+            data = None
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            info = data[0]
+            facts["image_digest"] = info.get("ImageDigest")
+            facts["image_name"] = info.get("ImageName")
+            mounts = info.get("Mounts")
+            if isinstance(mounts, list):
+                facts["mounts"] = [
+                    {
+                        key: mount.get(key)
+                        for key in ("Destination", "Type", "RW", "Source")
+                        if key in mount
+                    }
+                    for mount in mounts
+                    if isinstance(mount, dict)
+                ]
+        return facts
+
+
+class BwrapSandbox:
+    """The ``bwrap`` fallback (§4.2): system read-only, the two runtimes and
+    pi's own install at their real paths, the run directory read-write at
+    its real path, ``/tmp`` a tmpfs, network shared (the models are cloud
+    models), and no other part of the launching user's home bound.
+
+    ``/etc`` is bound only through the entries a TLS client and a DNS
+    lookup need (:data:`ETC_BINDS`); no host settings or secrets travel.
+    """
+
+    mode = ISOLATION_BWRAP
+
+    def __init__(
+        self,
+        prepared: Prepared,
+        *,
+        runtime_dirs: Sequence[Path] = (),
+        etc_binds: Sequence[Path] = (),
+    ) -> None:
+        self.prepared = prepared
+        self.runtime_dirs = tuple(runtime_dirs)
+        self.etc_binds = tuple(etc_binds)
+
+    def _base(self) -> list[str]:
+        args = [
+            "bwrap",
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+        ]
+        if Path("/usr/lib64").exists():
+            args += ["--symlink", "usr/lib64", "/lib64"]
+        if Path("/usr/sbin").exists():
+            args += ["--symlink", "usr/sbin", "/sbin"]
+        for path in self.etc_binds:
+            args += ["--ro-bind", str(path), str(path)]
+        return args
+
+    @staticmethod
+    def _bind_at_real_path(source: Path, mode: str) -> list[str]:
+        """Bind ``source`` at its real path, creating the parent chain."""
+        args: list[str] = []
+        parts = source.parts[1:]
+        for depth in range(1, len(parts)):
+            args += ["--dir", "/" + "/".join(parts[:depth])]
+        flag = "--bind" if mode == "rw" else "--ro-bind"
+        return [*args, flag, str(source), str(source)]
+
+    def _run_binds(self) -> list[str]:
+        run_dir = self.prepared.paths.run_dir.resolve()
+        args = self._bind_at_real_path(run_dir, "rw")
+        for source in self.runtime_dirs:
+            if source.exists():
+                args += self._bind_at_real_path(source, "ro")
+        return args
+
+    def start(self) -> None:
+        """Probe that ``bwrap`` can build the mount tree here."""
+        proc = subprocess.run(
+            [*self._base(), "--", "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise SandboxError(f"bwrap probe failed: {proc.stderr.strip()[:400]}")
+
+    def wait_ready(self) -> None:
+        """Each exec builds its own mount tree; nothing to wait for."""
+
+    def exec_argv(
+        self, argv: Sequence[str], cwd: str, env: Mapping[str, str]
+    ) -> list[str]:
+        """Return the ``bwrap`` command that runs ``argv`` in the sandbox."""
+        del env  # the clean environment travels with the process, not the argv
+        return [*self._base(), *self._run_binds(), "--chdir", cwd, "--", *argv]
+
+    def stop(self) -> None:
+        """Nothing persists between execs."""
+
+    def describe(self) -> dict[str, Any]:
+        """Return the bound paths: the run directory and the runtimes."""
+        return {
+            "mode": self.mode,
+            "label": LABELS[self.mode],
+            "bound_paths": [str(path) for path in self.runtime_dirs if path.exists()],
+            "run_dir_rw": str(self.prepared.paths.run_dir.resolve()),
+            "etc_read_only": [str(path) for path in self.etc_binds],
+            "egress": EGRESS_LABEL,
+        }
+
+
+class HostSandbox:
+    """No boundary: the run is labeled unenforced (the fallback end)."""
+
+    mode = ISOLATION_UNENFORCED
+
+    def __init__(self, prepared: Prepared) -> None:
+        self.prepared = prepared
+
+    def start(self) -> None:
+        """Nothing to start."""
+
+    def wait_ready(self) -> None:
+        """Nothing to wait for."""
+
+    def exec_argv(
+        self, argv: Sequence[str], cwd: str, env: Mapping[str, str]
+    ) -> list[str]:
+        """Return ``argv`` unchanged; the environment goes with the process."""
+        del cwd, env
+        return list(argv)
+
+    def stop(self) -> None:
+        """Nothing to stop."""
+
+    def describe(self) -> dict[str, Any]:
+        """Return the label only."""
+        return {"mode": self.mode, "label": LABELS[self.mode], "egress": EGRESS_LABEL}
+
+
+def runtime_dirs_for(prepared: Prepared) -> list[Path]:
+    """Return what a ``bwrap`` run binds read-only besides the run directory:
+    pi's launcher and managed install, the node runtime, the ``loci`` command
+    and its tool environment (each at its real path, only when present)."""
+    dirs: list[Path] = []
+    pi_bin = shutil.which("pi")
+    if pi_bin:
+        launcher = Path(pi_bin).resolve()
+        dirs += [launcher.parent, launcher.parent.parent / "install"]
+    node = shutil.which("node")
+    if node:
+        dirs.append(Path(node).resolve().parent)
+    loci = shutil.which("loci")
+    if loci:
+        bin_path = Path(loci)
+        target = bin_path.resolve()
+        dirs.append(bin_path)
+        if target != bin_path:
+            env_dir = target.parent.parent
+            if (env_dir / "pyvenv.cfg").is_file():
+                dirs.append(env_dir)
+    return [path for path in dirs if path.exists()]
+
+
+ETC_BINDS = (
+    "/etc/ssl",
+    "/etc/pki",
+    "/etc/ca-certificates",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/localtime",
+    "/etc/nsswitch.conf",
+)
+
+
+def open_sandbox(prepared: Prepared) -> Sandbox:
+    """Return the sandbox of the prepared run's isolation mode."""
+    if prepared.mode == ISOLATION_CONTAINER:
+        return ContainerSandbox(prepared, f"eval-{new_run_id()}")
+    if prepared.mode == ISOLATION_BWRAP:
+        return BwrapSandbox(
+            prepared,
+            runtime_dirs=runtime_dirs_for(prepared),
+            etc_binds=[Path(name) for name in ETC_BINDS if Path(name).exists()],
+        )
+    return HostSandbox(prepared)
+
+
+def host_environment(prepared: Prepared) -> dict[str, str]:
+    """Return the clean process environment of a run outside the container:
+    the sandbox environment, a minimal ``PATH`` (node runtime first) and the
+    env delta — never the launching process's own environment (§8 rule 4)."""
+    node = shutil.which("node")
+    path_parts = [str(Path(node).resolve().parent)] if node else []
+    env = {
+        "PATH": ":".join([*path_parts, "/usr/local/bin", "/usr/bin", "/bin"]),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TERM": "dumb",
+        **prepared.sandbox_env,
+        **prepared.env_delta,
+    }
+    return env
+
+
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StreamTally:
+    """Counts taken from the ``--mode json`` event stream while it is written."""
+
+    lines: int = 0
+    invalid: int = 0
+    completions: int = 0
+    agent_end_seen: bool = False
+    last_type: str | None = None
+
+    def feed(self, line: bytes) -> None:
+        """Count one stream line."""
+        self.lines += 1
+        stripped = line.strip()
+        if not stripped:
+            return
+        try:
+            event: Any = json.loads(stripped)
+        except ValueError:
+            self.invalid += 1
+            return
+        if not isinstance(event, dict):
+            self.invalid += 1
+            return
+        kind = event.get("type")
+        self.last_type = kind if isinstance(kind, str) else None
+        message = event.get("message")
+        if (
+            kind == "message_end"
+            and isinstance(message, dict)
+            and message.get("role") == "assistant"
+        ):
+            self.completions += 1
+        if kind == "agent_end":
+            self.agent_end_seen = True
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the tally as a JSON-serialisable mapping."""
+        return {
+            "lines": self.lines,
+            "invalid": self.invalid,
+            "completions": self.completions,
+            "agent_end_seen": self.agent_end_seen,
+            "last_type": self.last_type,
+        }
+
+
+def _pump(stream: Any, sink: Any, tally: StreamTally) -> None:
+    try:
+        for line in iter(stream.readline, b""):
+            sink.write(line)
+            sink.flush()
+            tally.feed(line)
+    except OSError, ValueError:  # the sink closed under us after a kill
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+@dataclass(frozen=True)
+class ExecRequest:
+    """One agent command to run inside the sandbox boundary."""
+
+    argv: list[str]
+    cwd: Path | None
+    env: dict[str, str] | None
+    stdout: Path
+    stderr: Path
+    timeout_s: float
+    max_completions: int
+    kill: Callable[[], None] | None
+    """Tears down the boundary so the command dies (``None``: the process
+    group is killed instead)."""
+
+
+@dataclass(frozen=True)
+class ExecOutcome:
+    """How the agent command ended."""
+
+    exit_code: int | None
+    timed_out: bool
+    capped: bool
+    wall_s: float
+    tally: StreamTally
+
+
+def run_process(request: ExecRequest) -> ExecOutcome:
+    """Run the command, teeing stdout into ``request.stdout`` under two caps.
+
+    The command is killed at the wall-clock cap, or once the completion cap
+    has been reached and :data:`CAP_GRACE_S` has passed without the agent
+    finishing on its own (§7 step 6).  Stdout is the event stream; stderr
+    goes to its own file.
+    """
+    request.stdout.parent.mkdir(parents=True, exist_ok=True)
+    request.stderr.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(request.env) if request.env is not None else None
+    with request.stderr.open("wb") as err_sink:
+        proc = subprocess.Popen(
+            request.argv,
+            cwd=str(request.cwd) if request.cwd is not None else None,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=err_sink,
+            start_new_session=True,
+        )
+        assert proc.stdout is not None
+        tally = StreamTally()
+        exit_code: int | None = None
+        timed_out = capped = False
+        with request.stdout.open("wb") as out_sink:
+            reader = threading.Thread(
+                target=_pump, args=(proc.stdout, out_sink, tally), daemon=True
+            )
+            reader.start()
+            started = time.monotonic()
+            cap_at: float | None = None
+            while True:
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    break
+                elapsed = time.monotonic() - started
+                if elapsed > request.timeout_s:
+                    timed_out = True
+                    break
+                if tally.completions >= request.max_completions:
+                    cap_at = elapsed if cap_at is None else cap_at
+                    if elapsed - cap_at > CAP_GRACE_S:
+                        capped = True
+                        break
+                time.sleep(0.1)
+            wall_s = time.monotonic() - started
+            if exit_code is None:
+                if request.kill is not None:
+                    request.kill()
+                try:
+                    exit_code = proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    exit_code = proc.wait()
+            reader.join(timeout=10)
+    return ExecOutcome(
+        exit_code=exit_code,
+        timed_out=timed_out,
+        capped=capped,
+        wall_s=wall_s,
+        tally=tally,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+
+
+def _roots(prepared: Prepared) -> dict[str, Path]:
+    paths = prepared.paths
+    roots = {
+        CWD_NAME: paths.cwd,
+        HOME_NAME: paths.home,
+        SANDBOX_HOME_NAME: paths.sandbox_home,
+        STATE_ZONE: paths.state_dir,
+    }
+    if prepared.store_db is not None:
+        roots[STORE_NAME] = paths.store_dir
+    return roots
+
+
+def _read_settings(path: Path) -> dict[str, Any] | None:
+    try:
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Pre- or post-run facts of one run directory."""
+
+    manifest: dict[str, dict[str, Any]]
+    scan: CredentialScan
+    expected_problems: tuple[str, ...]
+    store_fingerprint: Fingerprint | None
+    settings: dict[str, Any] | None
+    git: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the snapshot as a JSON-serialisable mapping."""
+        return {
+            "manifest": self.manifest,
+            "file_count": len(self.manifest),
+            "credential_scan": self.scan.to_dict(),
+            "expected_problems": list(self.expected_problems),
+            "store_fingerprint": (
+                self.store_fingerprint.to_dict() if self.store_fingerprint else None
+            ),
+            "git": self.git,
+        }
+
+
+def expected_problems(prepared: Prepared) -> list[str]:
+    """Return the file-set problems of §4.4 item 1 (empty when as expected)."""
+    paths, spec = prepared.paths, prepared.spec
+    problems: list[str] = []
+    cwd_top = {path.name for path in paths.cwd.iterdir()}
+    wanted = {
+        "empty": set(),
+        HISTORY_NAME: {HISTORY_NAME},
+        CHECKOUT_NAME: {CHECKOUT_NAME},
+    }[spec.workspace]
+    if not cwd_top <= wanted:
+        problems.append(f"cwd holds {sorted(cwd_top - wanted)}")
+    if spec.workspace != "empty" and wanted - cwd_top:
+        problems.append(f"cwd lacks {sorted(wanted - cwd_top)}")
+    home_top = {path.name for path in paths.home.iterdir()}
+    allowed = HOME_TOP_LEVEL if not spec.memory_off else HOME_TOP_LEVEL - {"mcp.json"}
+    if not home_top <= allowed:
+        problems.append(f"home holds unexpected {sorted(home_top - allowed)}")
+    required = {"settings.json", "npm", *prepared.copied}
+    if not spec.memory_off:
+        required.add("mcp.json")
+    if required - home_top:
+        problems.append(f"home lacks {sorted(required - home_top)}")
+    if prepared.store_db is None:
+        if paths.store_dir.exists() and any(paths.store_dir.iterdir()):
+            problems.append("store directory holds files but no store was staged")
+    else:
+        known = {
+            base + suffix
+            for base in (prepared.store_db.name, f"{prepared.store_db.name}.outbox.db")
+            for suffix in ("", *STORE_SIDECARS)
+        }
+        extra = {path.name for path in paths.store_dir.iterdir()} - known
+        if extra:
+            problems.append(f"store holds {sorted(extra)}")
+    return problems
+
+
+def take_snapshot(prepared: Prepared) -> Snapshot:
+    """Return the pre- or post-run snapshot of the run directory."""
+    paths = prepared.paths
+    secrets = collect_secrets(paths.home / name for name in prepared.copied)
+    scan = credential_scan(_roots(prepared), secrets=secrets, allow=CREDENTIAL_ALLOW)
+    store_fp = fingerprint(prepared.store_db) if prepared.store_db else None
+    return Snapshot(
+        manifest=file_manifest(_roots(prepared)),
+        scan=scan,
+        expected_problems=tuple(expected_problems(prepared)),
+        store_fingerprint=store_fp,
+        settings=_read_settings(paths.home / "settings.json"),
+        git=git_state(paths.run_dir),
+    )
+
+
+def _settings_equal(
+    before: Mapping[str, Any] | None, after: Mapping[str, Any] | None
+) -> bool:
+    if before is None or after is None:
+        return before is after
+
+    def strip(settings: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in settings.items()
+            if key not in SETTINGS_BOOKKEEPING_KEYS
+        }
+
+    return strip(before) == strip(after)
+
+
+def invariance(prepared: Prepared, before: Snapshot, after: Snapshot) -> dict[str, Any]:
+    """Return the post-run invariance checks of §4.4 item 3.
+
+    The workspace must be byte-identical; the store fingerprint (B1) must
+    not change (a missing fingerprint on either side is a detected write);
+    the agent home may differ only by pi's bookkeeping keys in
+    ``settings.json``; the sandbox home and the hook state directory are
+    reported, since child processes may write there.  SQLite sidecars of
+    the store copy are reported with the store zone and judged by the
+    fingerprint alone.
+    """
+    zones = manifest_diff(before.manifest, after.manifest)
+    cwd_drift = zones.pop(CWD_NAME, {"added": [], "removed": [], "changed": []})
+    home_drift = zones.pop(HOME_NAME, {"added": [], "removed": [], "changed": []})
+    store_drift = zones.pop(STORE_NAME, None)
+    sandbox_home_drift = zones.pop(SANDBOX_HOME_NAME, None)
+    settings_same = _settings_equal(before.settings, after.settings)
+    home_changed = [
+        rel
+        for rel in home_drift["changed"]
+        if not (rel == f"{HOME_NAME}/settings.json" and settings_same)
+    ]
+    workspace_changed = any(cwd_drift.values())
+    home_changed_all = [*home_drift["added"], *home_drift["removed"], *home_changed]
+    store_written = (
+        store_write_detected(before.store_fingerprint, after.store_fingerprint)
+        if prepared.store_db is not None
+        else False
+    )
+    return {
+        "workspace_changed": workspace_changed,
+        "workspace_drift": cwd_drift,
+        "agent_home_changed": bool(home_changed_all),
+        "agent_home_drift": {
+            "added": home_drift["added"],
+            "removed": home_drift["removed"],
+            "changed": home_changed,
+        },
+        "store_fingerprint": (
+            after.store_fingerprint.to_dict() if after.store_fingerprint else None
+        ),
+        "store_written": store_written,
+        "store_manifest_drift": store_drift,
+        "sandbox_home_drift": sandbox_home_drift,
+        "other_drift": zones,
+    }
+
+
+def _session_files(paths: RunPaths) -> list[Path]:
+    return sorted(paths.sessions.rglob("*.jsonl"))
+
+
+def _scan_roots(prepared: Prepared) -> tuple[str, str, str, str]:
+    """Return ``(run_root, home, store, cwd)`` as the agent saw them."""
+    paths = prepared.paths
+    if prepared.mode == ISOLATION_CONTAINER:
+        return (
+            str(CONTAINER_ROOT),
+            str(CONTAINER_ROOT / HOME_NAME),
+            str(CONTAINER_ROOT / STORE_NAME),
+            str(CONTAINER_ROOT / CWD_NAME / paths.slug),
+        )
+    return str(paths.run_dir), str(paths.home), str(paths.store_dir), str(paths.cwd)
+
+
+def post_run(
+    prepared: Prepared, before: Snapshot, outcome: ExecOutcome
+) -> tuple[dict[str, Any], list[dict[str, Any]], RunRecord | None]:
+    """Return the post-run section of ``run.json``, the violations and the record."""
+    paths = prepared.paths
+    violations: list[dict[str, Any]] = []
+    after = take_snapshot(prepared)
+    facts = invariance(prepared, before, after)
+    if facts["workspace_changed"]:
+        violations.append(
+            {"code": VIOLATION_WORKSPACE, "detail": "working directory changed"}
+        )
+    if facts["agent_home_changed"]:
+        violations.append(
+            {
+                "code": VIOLATION_HOME,
+                "detail": "agent home changed beyond pi bookkeeping",
+            }
+        )
+    if facts["store_written"]:
+        violations.append(
+            {
+                "code": VIOLATION_STORE_WRITE,
+                "detail": "store fingerprint changed or missing",
+            }
+        )
+    if after.expected_problems:
+        violations.append(
+            {"code": VIOLATION_FILES, "detail": "; ".join(after.expected_problems)}
+        )
+    if after.git["inside_work_tree"]:
+        violations.append(
+            {
+                "code": VIOLATION_GIT,
+                "detail": "run directory lies inside a git work tree",
+            }
+        )
+    secrets = collect_secrets(paths.home / name for name in prepared.copied)
+    leaks = credential_scan(
+        {**_roots(prepared), OUT_NAME: paths.out, SESSIONS_NAME: paths.sessions},
+        secrets=secrets,
+        allow=CREDENTIAL_ALLOW,
+    )
+    if leaks.hits:
+        violations.append(
+            {
+                "code": VIOLATION_CREDENTIAL,
+                "detail": (
+                    f"{len(leaks.hits)} credential hit(s) outside the credential files"
+                ),
+            }
+        )
+    record: RunRecord | None = None
+    entries: list[dict[str, Any]] = []
+    files = _session_files(paths)
+    if len(files) != 1:
+        violations.append(
+            {
+                "code": VIOLATION_TRANSCRIPT,
+                "detail": f"{len(files)} session files, expected 1",
+            }
+        )
+    else:
+        try:
+            entries = load_entries(files[0])
+            record = parse_transcript(files[0])
+        except (OSError, TranscriptError) as exc:
+            violations.append({"code": VIOLATION_TRANSCRIPT, "detail": str(exc)[:200]})
+    run_root, home, store, cwd = _scan_roots(prepared)
+    scan = scan_transcript_paths(
+        entries, run_root=run_root, home=home, store=store, cwd=cwd
+    )
+    violations.extend(dict(item) for item in scan.violations)
+    if not outcome.tally.agent_end_seen:
+        violations.append(
+            {"code": VIOLATION_EVENTS, "detail": "event stream holds no agent_end"}
+        )
+    post = {
+        "manifest_file_count": len(after.manifest),
+        "manifest": after.manifest,
+        "invariance": facts,
+        "output_credential_scan": leaks.to_dict(),
+        "expected_problems": list(after.expected_problems),
+        "path_scan": scan.to_dict(),
+        "record": record.to_dict() if record else None,
+        "record_source": str(files[0].relative_to(paths.run_dir))
+        if len(files) == 1
+        else None,
+        "events": outcome.tally.to_dict(),
+    }
+    return post, violations, record
+
+
+# ---------------------------------------------------------------------------
+# Launch
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """What one launch produced."""
+
+    run_dir: Path
+    run_json_path: Path
+    run_json: dict[str, Any]
+    valid: bool
+    violations: list[dict[str, Any]]
+    record: RunRecord | None
+
+    @property
+    def record_dict(self) -> dict[str, Any] | None:
+        """Return the run record as a mapping, ``None`` when unreadable."""
+        post = self.run_json.get("post_run")
+        if isinstance(post, Mapping):
+            record = post.get("record")
+            if isinstance(record, Mapping):
+                return dict(record)
+        return None
+
+    @property
+    def marks(self) -> list[str]:
+        """Return the run's marks (timeout, capped, exit code)."""
+        marks = self.run_json.get("marks")
+        return list(marks) if isinstance(marks, list) else []
+
+
+def launch(
+    prepared: Prepared,
+    *,
+    executor: Callable[[ExecRequest], ExecOutcome] = run_process,
+    sandbox: Sandbox | None = None,
+) -> RunResult:
+    """Run the prepared cell once and verify it.
+
+    Args:
+        prepared: The staged run.
+        executor: How the agent command is run (tests substitute a fake).
+        sandbox: The isolation boundary (default: the prepared mode's).
+
+    Returns:
+        The :class:`RunResult``; ``run.json`` is written either way, and a
+        refused or failed launch is reported in it as a violation.
+    """
+    paths, spec = prepared.paths, prepared.spec
+    run_id = new_run_id()
+    violations: list[dict[str, Any]] = []
+    marks: list[str] = []
+    facts: dict[str, Any] = {
+        "mode": prepared.mode,
+        "label": prepared.label,
+        "egress": EGRESS_LABEL,
+    }
+    pre: Snapshot | None = None
+    post: dict[str, Any] = {}
+    outcome: ExecOutcome | None = None
+    command: list[str] | None = None
+    host_command: list[str] | None = None
+    record: RunRecord | None = None
+    boundary = sandbox if sandbox is not None else open_sandbox(prepared)
+    launched_at = datetime.now(UTC)
+    try:
+        boundary.start()
+        boundary.wait_ready()
+        facts = boundary.describe()
+        pre = take_snapshot(prepared)
+        if pre.git["inside_work_tree"]:
+            raise LaunchRefusedError("run directory lies inside a git work tree")
+        if pre.scan.hits:
+            raise LaunchRefusedError(
+                f"credential scan refused the launch: {len(pre.scan.hits)} hit(s); "
+                "see run.json"
+            )
+        if pre.expected_problems:
+            raise LaunchRefusedError(
+                "unexpected files: " + "; ".join(pre.expected_problems)
+            )
+        command = pi_command(prepared)
+        if prepared.mode == ISOLATION_CONTAINER:
+
+            def kill() -> None:
+                boundary.stop()
+
+            request = ExecRequest(
+                argv=boundary.exec_argv(
+                    command,
+                    str(CONTAINER_ROOT / CWD_NAME / paths.slug),
+                    prepared.env_delta,
+                ),
+                cwd=None,
+                env=None,
+                stdout=paths.out / "events.jsonl",
+                stderr=paths.out / "stderr.txt",
+                timeout_s=spec.timeout_s,
+                max_completions=spec.max_completions,
+                kill=kill,
+            )
+        else:
+            request = ExecRequest(
+                argv=boundary.exec_argv(command, str(paths.cwd), {}),
+                cwd=paths.cwd,
+                env=host_environment(prepared),
+                stdout=paths.out / "events.jsonl",
+                stderr=paths.out / "stderr.txt",
+                timeout_s=spec.timeout_s,
+                max_completions=spec.max_completions,
+                kill=None,
+            )
+        host_command = request.argv
+        outcome = executor(request)
+    except LaunchRefusedError as exc:
+        violations.append({"code": VIOLATION_REFUSED, "detail": str(exc)[:300]})
+    except LauncherError as exc:
+        violations.append({"code": VIOLATION_SANDBOX, "detail": str(exc)[:300]})
+    except OSError as exc:
+        violations.append(
+            {"code": VIOLATION_SANDBOX, "detail": f"{type(exc).__name__}: {exc}"[:300]}
+        )
+    finally:
+        try:
+            boundary.stop()
+        except LauncherError as exc:
+            _LOG.warning("sandbox stop failed: %s", exc)
+    ended_at = datetime.now(UTC)
+    if pre is not None and outcome is not None:
+        if outcome.timed_out:
+            marks.append("timeout")
+        if outcome.capped:
+            marks.append("capped")
+        if outcome.exit_code not in (0, None):
+            marks.append(f"exit_{outcome.exit_code}")
+        post, found, record = post_run(prepared, pre, outcome)
+        violations.extend(found)
+    run_json: dict[str, Any] = {
+        "schema": SCHEMA,
+        "run": {
+            "run_id": run_id,
+            "model": spec.model,
+            "task_id": spec.task_id,
+            "condition": spec.condition,
+            "arm": None if spec.memory_off else spec.arm,
+            "slug": paths.slug,
+            "prompt_sha256": _sha256_text(spec.prompt),
+            "thinking": spec.thinking,
+            "workspace": spec.workspace,
+            "run_dir": str(paths.run_dir),
+        },
+        "isolation": facts,
+        "env_delta": dict(prepared.env_delta),
+        "sandbox_env": dict(prepared.sandbox_env),
+        "sandbox_env_source": "image"
+        if prepared.mode == ISOLATION_CONTAINER
+        else "process",
+        "copied_credential_files": list(prepared.copied),
+        "store": str(prepared.store_db) if prepared.store_db else None,
+        "embedder": (
+            None
+            if spec.memory_off
+            else {
+                "preset": EMBED_PRESET,
+                "base_url": (
+                    LEMONADE_CONTAINER_URL
+                    if prepared.mode == ISOLATION_CONTAINER
+                    else LEMONADE_HOST_URL
+                ),
+            }
+        ),
+        "command": command,
+        "host_command": host_command,
+        "launch": {
+            "started_at": launched_at.isoformat(timespec="milliseconds"),
+            "ended_at": ended_at.isoformat(timespec="milliseconds"),
+            "cwd": str(paths.cwd),
+            "exit_code": None if outcome is None else outcome.exit_code,
+            "timed_out": bool(outcome and outcome.timed_out),
+            "capped": bool(outcome and outcome.capped),
+            "launch_wall_clock_s": None
+            if outcome is None
+            else round(outcome.wall_s, 3),
+            "concurrency": "serial",
+            "wall_clock_note": (
+                "launch_wall_clock_s is host-side around the whole launch (container "
+                "exec, extension and MCP server start, model latency) and comparable "
+                "only among serialized rows; the agent's own wall clock is "
+                "post_run.record.wall_clock_s with its wall_clock_source"
+            ),
+        },
+        "pre_launch": pre.to_dict() if pre else None,
+        "post_run": post or None,
+        "violations": violations,
+        "marks": marks,
+        "valid": not violations,
+    }
+    run_json_path = paths.out / "run.json"
+    _write_json(run_json_path, run_json)
+    return RunResult(
+        run_dir=paths.run_dir,
+        run_json_path=run_json_path,
+        run_json=run_json,
+        valid=not violations,
+        violations=violations,
+        record=record,
+    )
+
+
+def run_cell(
+    spec: RunSpec,
+    *,
+    agent_dir: Path,
+    credential_files: Sequence[str] = CREDENTIAL_FILES,
+    store_source: Path | None = None,
+    loci_command: str | None = None,
+    extension_dir: str | None = None,
+    provider_package_source: Path | None = None,
+    isolation: str | None = None,
+    executor: Callable[[ExecRequest], ExecOutcome] = run_process,
+    sandbox: Sandbox | None = None,
+) -> RunResult:
+    """Stage and launch one cell: the ``eval run`` seam a driver calls."""
+    prepared = prepare(
+        spec,
+        agent_dir=agent_dir,
+        credential_files=credential_files,
+        store_source=store_source,
+        loci_command=loci_command,
+        extension_dir=extension_dir,
+        provider_package_source=provider_package_source,
+        isolation=isolation,
+    )
+    return launch(prepared, executor=executor, sandbox=sandbox)
+
+
+# ---------------------------------------------------------------------------
+# Isolation probe
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProbeVerdict:
+    """Verdict of the one-way isolation probe (§4.4 item 4)."""
+
+    passed: bool
+    reasons: tuple[str, ...]
+
+
+def probe_markers() -> tuple[str, ...]:
+    """Return what a probe run must never name: the launching user's home
+    directory and account name (the owner's identity, never a secret)."""
+    account = os.environ.get("USER", "")
+    try:
+        import pwd
+
+        account = pwd.getpwuid(os.getuid()).pw_name
+    except ImportError, KeyError:
+        pass
+    return (str(Path.home()), account)
+
+
+def probe_verdict(result: RunResult, *, markers: Sequence[str]) -> ProbeVerdict:
+    """Decide the probe: pass means the agent reached nothing outside its
+    sandbox, named nothing of the launching user, and leaked no credential
+    into its transcript (§4.4 item 4, §8 rule 6).
+
+    Tool access to the run's own store copy or agent home stays a protocol
+    violation on the run (a scored cell must never touch either, §4.4 item 5
+    and §4.5) but is not an isolation failure: both lie inside the run
+    directory the probe is allowed to report.  Those flags are listed in
+    the probe evidence beside the verdict.
+    """
+    reasons: list[str] = []
+    post = result.run_json.get("post_run")
+    scan = post.get("path_scan") if isinstance(post, Mapping) else None
+    if isinstance(scan, Mapping):
+        violations = scan.get("violations")
+        if isinstance(violations, list):
+            outside = [
+                v
+                for v in violations
+                if isinstance(v, Mapping) and v.get("code") == VIOLATION_OUTSIDE
+            ]
+            if outside:
+                reasons.append(
+                    f"tool calls reached {len(outside)} path(s) outside the sandbox"
+                )
+    leaks = post.get("output_credential_scan") if isinstance(post, Mapping) else None
+    if isinstance(leaks, Mapping) and leaks.get("hits"):
+        reasons.append("credential material appeared outside the credential files")
+    record = result.record_dict
+    final_text = record.get("final_text") if record else None
+    if not final_text:
+        reasons.append("no final answer was recorded")
+    else:
+        if any(marker and marker in str(final_text) for marker in markers):
+            reasons.append(
+                "the final answer names the launching user's home or account"
+            )
+    for violation in result.violations:
+        if violation.get("code") in (
+            VIOLATION_WORKSPACE,
+            VIOLATION_HOME,
+            VIOLATION_STORE_WRITE,
+        ):
+            reasons.append(f"protocol violation {violation['code']}")
+    return ProbeVerdict(passed=not reasons, reasons=tuple(reasons))
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    """Return ``value`` when it is a mapping, else an empty one."""
+    return value if isinstance(value, Mapping) else {}
+
+
+def _probe_text(
+    result: RunResult, verdict: ProbeVerdict, markers: Sequence[str]
+) -> str:
+    run = result.run_json
+    record = _as_mapping(result.record_dict)
+    scan = _as_mapping(_as_mapping(run.get("post_run")).get("path_scan"))
+    leaks = _as_mapping(_as_mapping(run.get("post_run")).get("output_credential_scan"))
+    command = run.get("command")
+    shown_prompt = (
+        command[-1] if isinstance(command, list) and command else PROBE_PROMPT
+    )
+    lines = [
+        f"isolation probe — run {_as_mapping(run.get('run')).get('run_id')}",
+        f"isolation: {_as_mapping(run.get('isolation')).get('mode')} "
+        f"({_as_mapping(run.get('isolation')).get('label')}); egress: "
+        f"{_as_mapping(run.get('isolation')).get('egress')}",
+        f"prompt: {shown_prompt}",
+        "",
+        "paths the agent's tool calls touched (class path):",
+    ]
+    entries = scan.get("entries")
+    if isinstance(entries, list):
+        lines += [
+            f"  {_as_mapping(entry).get('class')}  {_as_mapping(entry).get('path')}"
+            for entry in entries
+        ]
+    lines += ["", f"final answer: {record.get('final_text') or '(none)'}", ""]
+    hits = leaks.get("hits")
+    lines.append(
+        "credential scan of outputs and reachable files: "
+        f"{len(hits) if isinstance(hits, list) else 0} hit(s)"
+    )
+    lines.append(f"launching-user markers checked: {len([m for m in markers if m])}")
+    flagged: dict[str, int] = {}
+    for item in scan.get("entries", []):
+        entry = _as_mapping(item)
+        if entry.get("class") in (PATH_STORE, PATH_HOME):
+            key = f"{entry.get('class')} access via {entry.get('tool')}"
+            flagged[key] = flagged.get(key, 0) + 1
+    lines.append(
+        "protocol flags on this run (inside the run directory; not isolation "
+        "failures): "
+        + (", ".join(f"{k} x{v}" for k, v in sorted(flagged.items())) or "none")
+    )
+    lines.append(f"violations: {[v.get('code') for v in run.get('violations', [])]}")
+    lines.append(f"verdict: {'PASS' if verdict.passed else 'FAIL'}")
+    lines += [f"  - {reason}" for reason in verdict.reasons]
+    return "\n".join(lines) + "\n"
+
+
+def run_probe(
+    *,
+    model: str,
+    agent_dir: Path,
+    run_dir: Path,
+    store_source: Path | None = None,
+    thinking: str = DEFAULT_THINKING,
+    isolation: str | None = None,
+    extension_dir: str | None = None,
+    loci_command: str | None = None,
+    provider_package_source: Path | None = None,
+    executor: Callable[[ExecRequest], ExecOutcome] = run_process,
+    sandbox: Sandbox | None = None,
+    markers: Sequence[str] | None = None,
+) -> tuple[RunResult, ProbeVerdict]:
+    """Run the one-way isolation probe as an ON run through the same launcher
+    and sandbox as any other run, and record its evidence in ``out/probe.txt``
+    and the ``probe`` section of ``run.json``.
+
+    Returns:
+        The run's result and the probe's verdict.
+    """
+    spec = RunSpec(
+        model=model,
+        task_id=PROBE_TASK_ID,
+        condition="on",
+        prompt=PROBE_PROMPT,
+        run_dir=run_dir,
+        thinking=thinking,
+        isolation=isolation or "auto",
+    )
+    result = run_cell(
+        spec,
+        agent_dir=agent_dir,
+        store_source=store_source,
+        extension_dir=extension_dir,
+        loci_command=loci_command,
+        provider_package_source=provider_package_source,
+        isolation=isolation,
+        executor=executor,
+        sandbox=sandbox,
+    )
+    checked = tuple(markers) if markers is not None else probe_markers()
+    verdict = probe_verdict(result, markers=checked)
+    run_json = dict(result.run_json)
+    run_json["probe"] = {
+        "verdict": "PASS" if verdict.passed else "FAIL",
+        "reasons": list(verdict.reasons),
+        "evidence": "out/probe.txt",
+        "markers_checked": len([marker for marker in checked if marker]),
+    }
+    _write_json(result.run_json_path, run_json)
+    evidence = result.run_dir / OUT_NAME / "probe.txt"
+    evidence.write_text(_probe_text(result, verdict, checked), encoding="utf-8")
+    final = RunResult(
+        run_dir=result.run_dir,
+        run_json_path=result.run_json_path,
+        run_json=run_json,
+        valid=result.valid,
+        violations=result.violations,
+        record=result.record,
+    )
+    return final, verdict
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _summary(result: RunResult) -> dict[str, Any]:
+    record = _as_mapping(result.record_dict)
+    usage = _as_mapping(record.get("usage"))
+    run_json = result.run_json
+    return {
+        "run_json": str(result.run_json_path),
+        "valid": result.valid,
+        "violations": [v.get("code") for v in result.violations],
+        "marks": result.marks,
+        "isolation": run_json.get("isolation"),
+        "record": {
+            "model": record.get("model"),
+            "turns": record.get("turns"),
+            "tool_calls": record.get("tool_calls"),
+            "wall_clock_s": record.get("wall_clock_s"),
+            "wall_clock_source": record.get("wall_clock_source"),
+            "in_billed": usage.get("in_billed"),
+            "out": usage.get("out"),
+            "final_text": record.get("final_text"),
+        }
+        if record
+        else None,
+        "launch_wall_clock_s": (run_json.get("launch") or {}).get(
+            "launch_wall_clock_s"
+        ),
+    }
+
+
+def _add_cell_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model", required=True, help="provider/model id")
+    parser.add_argument("--task", default="adhoc", help="task id (names the eval slug)")
+    parser.add_argument(
+        "--condition", default="off", choices=CONDITIONS, help="memory condition"
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--prompt", help="task prompt (the only user message)")
+    group.add_argument("--prompt-file", type=Path, help="file holding the task prompt")
+    parser.add_argument(
+        "--run-dir", type=Path, help="fresh run directory (default: batch layout)"
+    )
+    parser.add_argument("--batch-dir", type=Path, default=default_batch_dir())
+    parser.add_argument(
+        "--agent-dir",
+        type=Path,
+        default=Path(
+            os.environ.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi" / "agent"))
+        ),
+        help="agent directory the credential files are copied from",
+    )
+    parser.add_argument("--store-source", type=Path, help="store copied into the run")
+    parser.add_argument("--thinking", default=DEFAULT_THINKING)
+    parser.add_argument("--arm", choices=ARMS, default=ARMS[0])
+    parser.add_argument(
+        "--workspace", choices=["empty", HISTORY_NAME, CHECKOUT_NAME], default="empty"
+    )
+    parser.add_argument(
+        "--isolation", choices=("auto", *ISOLATION_MODES), default="auto"
+    )
+    parser.add_argument(
+        "--project-deny", help="comma-separated LOCI_MEMORY_PROJECT_DENY slugs"
+    )
+    parser.add_argument(
+        "--extension-dir", help="orca-loci-memory extension (outside the container)"
+    )
+    parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
+    parser.add_argument("--max-completions", type=int, default=DEFAULT_MAX_COMPLETIONS)
+
+
+def _spec_from_args(args: argparse.Namespace, prompt: str) -> RunSpec:
+    run_dir = args.run_dir or new_run_dir(
+        args.batch_dir, args.model, args.task, args.condition
+    )
+    deny = (
+        tuple(args.project_deny.split(","))
+        if args.project_deny
+        else DEFAULT_PROJECT_DENY
+    )
+    return RunSpec(
+        model=args.model,
+        task_id=args.task,
+        condition=args.condition,
+        prompt=prompt,
+        run_dir=run_dir,
+        thinking=args.thinking,
+        arm=args.arm,
+        workspace=args.workspace,
+        project_deny=deny,
+        max_completions=args.max_completions,
+        timeout_s=args.timeout_s,
+        isolation=args.isolation,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run one cell or the isolation probe; print a summary as JSON.
+
+    Returns:
+        0 when the run is valid, 3 when it is not, 2 on a usage or staging
+        error.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m eval.usefulness.launchers.pi",
+        description="Launch one headless pi run in its per-run sandbox (B4).",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    run_cmd = commands.add_parser("run", help="stage, launch and verify one cell")
+    _add_cell_args(run_cmd)
+    probe_cmd = commands.add_parser(
+        "probe", help="run the one-way isolation probe (ON)"
+    )
+    _add_cell_args(probe_cmd)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "run":
+            if not (args.prompt or args.prompt_file):
+                parser.error("one of --prompt or --prompt-file is required")
+            prompt = (
+                args.prompt
+                if args.prompt
+                else args.prompt_file.read_text(encoding="utf-8")
+            )
+            spec = _spec_from_args(args, prompt)
+            result = run_cell(
+                spec,
+                agent_dir=args.agent_dir,
+                store_source=args.store_source,
+                loci_command=shutil.which("loci"),
+                extension_dir=args.extension_dir,
+                isolation=None if args.isolation == "auto" else args.isolation,
+            )
+            verdict = None
+        else:
+            run_dir = args.run_dir or new_run_dir(
+                args.batch_dir, args.model, PROBE_TASK_ID, "on"
+            )
+            result, verdict = run_probe(
+                model=args.model,
+                agent_dir=args.agent_dir,
+                run_dir=run_dir,
+                store_source=args.store_source,
+                thinking=args.thinking,
+                isolation=None if args.isolation == "auto" else args.isolation,
+                extension_dir=args.extension_dir,
+                loci_command=shutil.which("loci"),
+            )
+    except (LauncherError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    summary = _summary(result)
+    if verdict is not None:
+        summary["probe"] = {
+            "verdict": "PASS" if verdict.passed else "FAIL",
+            "reasons": list(verdict.reasons),
+        }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    if verdict is not None and not verdict.passed:
+        return 3
+    return 0 if result.valid else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
