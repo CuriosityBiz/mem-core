@@ -286,6 +286,8 @@ def _fake_runner(
                     "thinking": spec.thinking,
                     "prompt": spec.prompt,
                     "isolation": spec.isolation,
+                    "workspace": spec.workspace,
+                    "history_source": spec.history_source,
                 }
             )
         return CellOutcome(
@@ -985,6 +987,151 @@ class TestRunSuite:
                 store_source=source_store,
                 subset="c",
             )
+
+
+class TestPilotCore:
+    """The §9 Stage 1 reduced core: M as OFF/FILES/ON, C as OFF/ON."""
+
+    def _mixed_corpus(self, tmp_path: Path) -> TasksFile:
+        """A corpus with one M and one C task."""
+        path = tmp_path / "mixed.json"
+        digest = _write_tasks(
+            path, records=[_task_record(1, "m"), _task_record(2, "c")]
+        )
+        return load_tasks_file(path, expected_sha256=digest)
+
+    def test_plan_gives_m_three_arms_and_c_two(self, tmp_path: Path) -> None:
+        """C carries no FILES arm: its facts are in the checkout OFF reads."""
+        corpus = self._mixed_corpus(tmp_path)
+        plans = plan_cells(
+            corpus,
+            layout=BatchLayout.at(tmp_path / "batch"),
+            model="ollama-cloud/glm-5.4",
+            seed=DEFAULT_SEED,
+            tasks=corpus.tasks,
+            conditions=run_module.PILOT_CONDITIONS["m"],
+            conditions_by_subset=run_module.PILOT_CONDITIONS,
+        )
+
+        by_task: dict[str, list[str]] = {}
+        for plan in plans:
+            by_task.setdefault(plan.task.task_id, []).append(plan.condition)
+        assert sorted(by_task["m-01-fixture"]) == ["files", "off", "on"]
+        assert sorted(by_task["c-02-fixture"]) == ["off", "on"]
+        assert len(plans) == 5
+
+    def test_files_cell_is_staged_from_the_arm(
+        self, tmp_path: Path, source_store: Path
+    ) -> None:
+        """The suite generates the history outside the run and stages it in."""
+        corpus = self._mixed_corpus(tmp_path)
+        seen: list[dict[str, Any]] = []
+        arm_calls: list[tuple[str, str, Path, Path]] = []
+
+        def files_arm(
+            task: Task, prompt: str, staging_dir: Path, store: Path
+        ) -> tuple[dict[str, Any], Path]:
+            arm_calls.append((task.task_id, prompt, staging_dir, store))
+            history = staging_dir / "history"
+            history.mkdir(parents=True, exist_ok=True)
+            (history / "mem-1.txt").write_text("memory_id: mem-1\n")
+            return {"ok": True, "ids": ["mem-1"]}, history
+
+        result = run_suite(
+            tasks_file=corpus,
+            layout=BatchLayout.at(tmp_path / "batch"),
+            model="ollama-cloud/glm-5.4",
+            runner=_fake_runner(seen=seen),
+            store_source=source_store,
+            subsets=("m", "c"),
+            limit=None,
+            conditions=run_module.PILOT_CONDITIONS["m"],
+            conditions_by_subset=run_module.PILOT_CONDITIONS,
+            files_arm=files_arm,
+        )
+
+        files_cells = [cell for cell in result.cells if cell.condition == "files"]
+        assert len(files_cells) == 1
+        assert files_cells[0].files == {"ok": True, "ids": ["mem-1"]}
+        staged = [entry for entry in seen if entry["condition"] == "files"]
+        assert len(staged) == 1
+        assert staged[0]["store"] is None
+        assert staged[0]["workspace"] == "history"
+        assert Path(str(staged[0]["history_source"])).name == "history"
+        on_cells = [entry for entry in seen if entry["condition"] == "on"]
+        assert all(entry["store"] is not None for entry in on_cells)
+        assert all(entry["history_source"] is None for entry in on_cells)
+        assert len(arm_calls) == 1
+        assert arm_calls[0][0] == "m-01-fixture"
+        assert arm_calls[0][2].name == "files"
+
+    def test_files_cell_without_the_arm_is_refused(
+        self, tmp_path: Path, source_store: Path
+    ) -> None:
+        """A files cell without the generator is a wiring error, not a bare run."""
+        corpus = self._mixed_corpus(tmp_path)
+        with pytest.raises(BatchError, match="FILES arm generator"):
+            run_suite(
+                tasks_file=corpus,
+                layout=BatchLayout.at(tmp_path / "batch"),
+                model="ollama-cloud/glm-5.4",
+                runner=_fake_runner(),
+                store_source=source_store,
+                subset="m",
+                conditions=run_module.PILOT_CONDITIONS["m"],
+            )
+
+    def test_cli_pilot_core_uses_the_reduced_shape(
+        self,
+        tmp_path: Path,
+        source_store: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``suite --pilot-core`` plans M x three arms and C x two, then runs."""
+        seen: list[dict[str, Any]] = []
+        fake = _fake_runner(seen=seen)
+        _relax_pin(monkeypatch)
+        monkeypatch.setattr(
+            run_module, "launch_cell", lambda spec, store, **kw: fake(spec, store)
+        )
+        monkeypatch.setattr(
+            run_module,
+            "make_files_arm",
+            lambda: (
+                lambda task, prompt, staging, store: (
+                    {"ok": True, "ids": ["mem-1"]},
+                    staging,
+                )
+            ),
+        )
+        corpus = self._mixed_corpus(tmp_path)
+        code = main(
+            [
+                "suite",
+                "--model",
+                "ollama-cloud/glm-5.4",
+                "--tasks-file",
+                str(corpus.path),
+                "--batch-dir",
+                str(tmp_path / "batch"),
+                "--source-store",
+                str(source_store),
+                "--artifacts-dir",
+                str(tmp_path / "artifacts"),
+                "--pilot-core",
+            ]
+        )
+
+        assert code == 0
+        assert len(seen) == 5
+        assert sorted(entry["condition"] for entry in seen) == [
+            "files",
+            "off",
+            "off",
+            "on",
+            "on",
+        ]
 
 
 class TestPairedRows:

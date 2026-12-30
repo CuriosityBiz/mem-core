@@ -416,6 +416,48 @@ def test_prepare_without_store_leaves_no_store_directory(tmp_path: Path) -> None
     assert expected_problems(prepared) == []
 
 
+def test_prepare_files_stages_a_read_only_history(tmp_path: Path) -> None:
+    """The FILES arm's generated history is copied in read-only (§4.2, §4.4)."""
+    staging = tmp_path / "arm" / "history"
+    staging.mkdir(parents=True)
+    (staging / "mem-1.txt").write_text("memory_id: mem-1\n", encoding="utf-8")
+    prepared = staged(
+        tmp_path,
+        "files",
+        with_store=False,
+        workspace="history",
+        history_source=str(staging),
+    )
+    target = prepared.paths.cwd / "history" / "mem-1.txt"
+
+    assert target.is_file()
+    assert target.stat().st_mode & 0o777 == 0o444
+    assert prepared.store_db is None
+    assert expected_problems(prepared) == []
+
+
+def test_prepare_refuses_an_empty_history_source(tmp_path: Path) -> None:
+    """A FILES run with nothing to read is refused, not launched bare."""
+    staging = tmp_path / "arm" / "history"
+    staging.mkdir(parents=True)
+    with pytest.raises(launcher.LaunchRefusedError, match="history source is empty"):
+        staged(
+            tmp_path,
+            "files",
+            with_store=False,
+            workspace="history",
+            history_source=str(staging),
+        )
+
+
+def test_spec_refuses_a_history_source_without_the_history_workspace(
+    tmp_path: Path,
+) -> None:
+    """A history source on an empty workspace is a wiring error."""
+    with pytest.raises(ValueError, match="history workspace"):
+        make_spec(tmp_path, "files", workspace="empty", history_source=str(tmp_path))
+
+
 def test_prepare_on_writes_one_loci_server_and_the_brief_knobs(tmp_path: Path) -> None:
     prepared = staged(tmp_path, "on")
     mcp = json.loads((prepared.paths.home / "mcp.json").read_text(encoding="utf-8"))

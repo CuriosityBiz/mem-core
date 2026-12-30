@@ -1643,3 +1643,118 @@ def test_dataclass_helpers_to_dict_round_trip() -> None:
     assert McNemar(b=1, c=0, pass_score=1.0, p_value=1.0).discordant == 1
     assert ReportError("x")
     assert DEVIATIONS
+
+
+# ---------------------------------------------------------------------------
+# The FILES comparator (§1: memory versus the same facts as dated text files)
+# ---------------------------------------------------------------------------
+
+
+def _files_batch(tmp_path: Path) -> tuple[Path, Path]:
+    """Build a two-task batch with all three arms of the reduced core."""
+    cells: list[dict[str, Any]] = []
+    grades: list[dict[str, Any]] = []
+    plan = {
+        # task: (off score, files score, on score)
+        "m-01": (0.0, 1.0, 1.0),
+        "m-02": (0.0, 0.0, 1.0),
+    }
+    for task_id, (off_score, files_score, on_score) in plan.items():
+        for order_index, condition in enumerate(("off", "files", "on")):
+            run_json = tmp_path / "runs" / task_id / condition / "out" / "run.json"
+            _write_run_json(run_json, briefed=("gold",) if condition == "on" else ())
+            cells.append(
+                _summary_cell(
+                    task_id,
+                    condition,
+                    run_json=run_json,
+                    metrics=_metrics(
+                        turns={"off": 6, "files": 5, "on": 3}[condition],
+                        tool_calls=4,
+                        in_uncached=1000 if condition != "on" else 400,
+                        cached_in=0,
+                        out=100,
+                        wall_clock_s=5.0,
+                        briefed_ids=1 if condition == "on" else 0,
+                    ),
+                    order_index=order_index,
+                )
+            )
+            grades.append(
+                _grade_cell(
+                    task_id,
+                    condition,
+                    score={"off": off_score, "files": files_score, "on": on_score}[
+                        condition
+                    ],
+                )
+            )
+    return _write_artifacts(tmp_path, cells, grades, suite="pilot-core")
+
+
+class TestFilesComparator:
+    """The ON - FILES arm the §1 thresholds ask for."""
+
+    def test_pairs_are_built_against_each_comparator(self, tmp_path: Path) -> None:
+        """OFF pairs and FILES pairs are separate, from the same three arms."""
+        summary, grades = _files_batch(tmp_path)
+        report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+
+        off_accuracy = _stat(report.stats, "score")
+        files_accuracy = _stat(report.stats_files, "score")
+        assert off_accuracy is not None and files_accuracy is not None
+        assert (off_accuracy.off_median, off_accuracy.on_median) == (0.0, 1.0)
+        assert (files_accuracy.off_median, files_accuracy.on_median) == (0.5, 1.0)
+        assert report.pairs == 2
+        assert report.pairs_files == 2
+
+    def test_mcnemar_files_counts_discordant_files_pairs(self, tmp_path: Path) -> None:
+        """One FILES fail turned into an ON pass, one tie: b=1, c=0."""
+        summary, grades = _files_batch(tmp_path)
+        report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+
+        assert report.mcnemar_files is not None
+        assert (report.mcnemar_files.b, report.mcnemar_files.c) == (1, 0)
+
+    def test_threshold_rows_are_measured_against_files(self, tmp_path: Path) -> None:
+        """The two ON - FILES rows report a verdict, not 'not applicable'."""
+        summary, grades = _files_batch(tmp_path)
+        report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+        rows = {row.name: row for row in report.thresholds}
+
+        accuracy = rows["M accuracy ON - FILES"]
+        assert accuracy.verdict in {"pass", "fail"}
+        assert "pairs" in accuracy.measured
+        cost = rows["M turns, tokens against FILES"]
+        assert cost.verdict in {"pass", "fail"}
+        assert "median FILES" in cost.measured
+
+    def test_report_markdown_carries_the_files_section(self, tmp_path: Path) -> None:
+        """The rendered report shows the comparator arm and both McNemar counts."""
+        summary, grades = _files_batch(tmp_path)
+        report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+        markdown = render_report(report)
+
+        assert "## Memory versus files (ON - FILES" in markdown
+        assert "b (FILES fail, ON pass) 1" in markdown
+        assert "FILES score" in markdown
+        payload = report.to_dict()
+        assert payload["pairs_files"] == 2
+        assert payload["mcnemar_files"] is not None
+
+    def test_files_arm_labels_the_reach_split(self, tmp_path: Path) -> None:
+        """The FILES cells are labelled for what they are, not as OFF."""
+        summary, grades = _files_batch(tmp_path)
+        report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+        groups = {row.group: row.cells for row in report.reach}
+
+        assert groups["files (the same facts as text files)"] == 2
+
+    def test_render_console_names_both_comparators(self, tmp_path: Path) -> None:
+        """The console line carries the ON - OFF and the ON - FILES interval."""
+        summary, grades = _files_batch(tmp_path)
+        report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+        console = render_console(report)
+
+        assert "accuracy ON - OFF" in console
+        assert "accuracy ON - FILES" in console

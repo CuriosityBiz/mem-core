@@ -94,6 +94,14 @@ BILLED_MAX_FACTOR = 1.10
 #: (the two instruments are reported side by side, never merged).
 MCNEMAR_PASS_SCORE = 1.0
 
+#: The arm ON is measured against (§1): ``off`` is memory-versus-nothing,
+#: ``files`` is memory-versus-the-same-facts-as-dated-text-files.
+COMPARATOR_OFF = "off"
+COMPARATOR_FILES = "files"
+
+#: §1 threshold that only the FILES comparator can speak to.
+ACCURACY_MIN_DELTA_FILES = 0.15
+
 #: §2 price snapshot of ``models.dev`` (provider ``ollama-cloud``), USD per
 #: 1M tokens: input, cache-read, output.  Pulled 2026-12-29 by the design;
 #: embedded here because B7's file budget carries no separate ``pricing.json``
@@ -575,16 +583,21 @@ def _metric_value(cell: CellFacts, metric: str) -> float | None:
 
 
 def _pair_tasks(
-    cells: Sequence[CellFacts],
+    cells: Sequence[CellFacts], comparator: str = COMPARATOR_OFF
 ) -> tuple[tuple[str, CellFacts | None, CellFacts | None], ...]:
-    """Group cells into sorted ``(task, off, on)`` triples."""
+    """Group cells into sorted ``(task, comparator, on)`` triples.
+
+    The comparator is the arm the ON arm is measured against: ``off`` for the
+    memory-versus-nothing question and ``files`` for the
+    memory-versus-the-same-facts-as-text-files question of §1.
+    """
     tasks = sorted({cell.task_id for cell in cells})
     pairs: list[tuple[str, CellFacts | None, CellFacts | None]] = []
     for task_id in tasks:
         group = [cell for cell in cells if cell.task_id == task_id]
-        off = next((cell for cell in group if cell.condition == "off"), None)
+        base = next((cell for cell in group if cell.condition == comparator), None)
         on = next((cell for cell in group if cell.condition == "on"), None)
-        pairs.append((task_id, off, on))
+        pairs.append((task_id, base, on))
     return tuple(pairs)
 
 
@@ -616,10 +629,11 @@ class PairedStat:
 def paired_stats(
     cells: Sequence[CellFacts],
     *,
+    comparator: str = COMPARATOR_OFF,
     samples: int = BOOTSTRAP_SAMPLES,
     seed: int = BOOTSTRAP_SEED,
 ) -> tuple[PairedStat, ...]:
-    """Return the paired ON - OFF statistic of every §7 metric.
+    """Return the paired ON - comparator statistic of every §7 metric.
 
     A metric with fewer than one complete pair is omitted: a row of dashes
     would read like a measured zero.
@@ -629,7 +643,7 @@ def paired_stats(
         offs: list[float] = []
         ons: list[float] = []
         differences: list[float] = []
-        for _task_id, off, on in _pair_tasks(cells):
+        for _task_id, off, on in _pair_tasks(cells, comparator):
             if off is None or on is None:
                 continue
             off_value = _metric_value(off, metric)
@@ -661,12 +675,15 @@ def cell_accuracy(cell: CellFacts | None) -> float | None:
 
 
 def mcnemar_for(
-    cells: Sequence[CellFacts], *, pass_score: float = MCNEMAR_PASS_SCORE
+    cells: Sequence[CellFacts],
+    *,
+    comparator: str = COMPARATOR_OFF,
+    pass_score: float = MCNEMAR_PASS_SCORE,
 ) -> McNemar:
     """Return the McNemar counts of the graded pairs of one batch."""
     b = 0
     c = 0
-    for _task_id, off, on in _pair_tasks(cells):
+    for _task_id, off, on in _pair_tasks(cells, comparator):
         off_score = cell_accuracy(off)
         on_score = cell_accuracy(on)
         if off_score is None or on_score is None:
@@ -882,7 +899,9 @@ def memory_reach(cells: Sequence[CellFacts]) -> tuple[MemoryReachRow, ...]:
     """
     buckets: dict[str, list[CellFacts]] = {}
     for cell in cells:
-        if cell.condition != "on":
+        if cell.condition == COMPARATOR_FILES:
+            group = "files (the same facts as text files)"
+        elif cell.condition != "on":
             group = "off (no memory by design)"
         elif not cell.memory_recorded:
             group = "unrecorded"
@@ -960,10 +979,105 @@ def _stat(stats: Sequence[PairedStat], metric: str) -> PairedStat | None:
     return next((stat for stat in stats if stat.metric == metric), None)
 
 
+def _subset_cells(cells: Sequence[CellFacts], subset: str) -> list[CellFacts]:
+    """Return the cells of one task subset (``m`` or ``c``)."""
+    return [cell for cell in cells if (cell.subset or "").lower() == subset]
+
+
+def _m_rows(
+    name: str,
+    rule: str,
+    measured: str,
+    verdict: str,
+    subset: str,
+) -> ThresholdRow:
+    """Return one threshold row."""
+    return ThresholdRow(
+        name=name, subset=subset, rule=rule, measured=measured, verdict=verdict
+    )
+
+
+def _files_accuracy_row(
+    stats_files: Sequence[PairedStat], *, subset: str
+) -> ThresholdRow:
+    """Build the §1 ON - FILES accuracy row from the FILES pairs."""
+    accuracy = _stat(stats_files, "score")
+    rule = (
+        f">= +{ACCURACY_MIN_DELTA_FILES:.2f} absolute and the paired bootstrap "
+        "95% CI excludes 0"
+    )
+    if accuracy is None:
+        return _m_rows(
+            "M accuracy ON - FILES",
+            rule,
+            "not measured in this batch (no graded FILES pair)",
+            "not applicable",
+            subset,
+        )
+    band = accuracy.bootstrap
+    return _m_rows(
+        "M accuracy ON - FILES",
+        rule,
+        (
+            f"mean {band.mean:+.2f}, 95% CI "
+            f"[{band.mean_ci.low:+.2f}, {band.mean_ci.high:+.2f}], "
+            f"{band.pairs} pairs"
+        ),
+        _verdict(band.mean >= ACCURACY_MIN_DELTA_FILES and band.mean_ci.low > 0.0),
+        subset,
+    )
+
+
+def _files_cost_row(stats_files: Sequence[PairedStat], *, subset: str) -> ThresholdRow:
+    """Build the §1 ON - FILES turns and tokens row."""
+    rule = (
+        "median ON <= median FILES - 1 or >= 25% fewer completions, and "
+        "in_billed ON <= FILES x 1.10"
+    )
+    turns = _stat(stats_files, "turns")
+    billed = _stat(stats_files, "in_billed")
+    if turns is None or turns.off_median is None or turns.on_median is None:
+        return _m_rows(
+            "M turns, tokens against FILES",
+            rule,
+            "not measured in this batch (no graded FILES pair)",
+            "not applicable",
+            subset,
+        )
+    base_median = turns.off_median
+    on_median = turns.on_median
+    reduction = (base_median - on_median) / base_median if base_median else 0.0
+    turns_ok = (
+        on_median <= base_median - TURNS_MIN_MARGIN or reduction >= TURNS_MIN_FRACTION
+    )
+    factor: float | None = None
+    if (
+        billed is not None
+        and billed.off_mean
+        and billed.on_mean is not None
+        and billed.off_mean > 0
+    ):
+        factor = billed.on_mean / billed.off_mean
+    tokens_ok = factor is not None and factor <= BILLED_MAX_FACTOR
+    measured = (
+        f"median FILES {base_median:.0f} -> ON {on_median:.0f} "
+        f"(reduction {reduction:.1%}); in_billed x"
+        + (f"{factor:.2f}" if factor is not None else "-")
+    )
+    return _m_rows(
+        "M turns, tokens against FILES",
+        rule,
+        measured,
+        _verdict(turns_ok and tokens_ok),
+        subset,
+    )
+
+
 def _threshold_rows(
     cells: Sequence[CellFacts],
     stats: Sequence[PairedStat],
     *,
+    stats_files: Sequence[PairedStat] = (),
     subset: str,
 ) -> tuple[ThresholdRow, ...]:
     """Build the §1 threshold table for the rows this batch can speak to."""
@@ -1063,18 +1177,86 @@ def _threshold_rows(
             )
         )
 
+    rows.append(_files_accuracy_row(stats_files, subset=subset))
+    rows.append(_files_cost_row(stats_files, subset=subset))
+
+    m_cells = _subset_cells(cells, "m")
+    c_cells = _subset_cells(cells, "c")
+    if m_cells:
+        invalid_m = sum(1 for cell in m_cells if not cell.valid)
+        rows.append(
+            _m_rows(
+                "M cells valid (§4.4)",
+                "zero protocol violations on the M subset",
+                f"{invalid_m} of {len(m_cells)} M cells carry a violation code",
+                _verdict(invalid_m == 0),
+                subset,
+            )
+        )
+    if c_cells:
+        c_stats = paired_stats(c_cells, samples=BOOTSTRAP_SAMPLES, seed=BOOTSTRAP_SEED)
+        c_accuracy = _stat(c_stats, "score")
+        c_rule = ">= -0.05 (one-sided 90% lower bound > -0.10)"
+        if c_accuracy is None:
+            rows.append(
+                _m_rows(
+                    "C accuracy ON - OFF",
+                    c_rule,
+                    "no graded C pair",
+                    "not applicable",
+                    subset,
+                )
+            )
+        else:
+            band = c_accuracy.bootstrap
+            rows.append(
+                _m_rows(
+                    "C accuracy ON - OFF",
+                    c_rule,
+                    (
+                        f"mean {band.mean:+.2f}, 95% CI "
+                        f"[{band.mean_ci.low:+.2f}, {band.mean_ci.high:+.2f}], "
+                        f"{band.pairs} pairs"
+                    ),
+                    _verdict(band.mean >= -0.05 and band.mean_ci.low > -0.10),
+                    subset,
+                )
+            )
+        c_turns = _stat(c_stats, "turns")
+        c_billed = _stat(c_stats, "in_billed")
+        c_cost_rule = "delta turns <= +0.5 mean, delta tokens <= +15% mean"
+        if c_turns is None:
+            rows.append(
+                _m_rows(
+                    "C turns, tokens",
+                    c_cost_rule,
+                    "no paired turn count",
+                    "not applicable",
+                    subset,
+                )
+            )
+        else:
+            d_turns = (c_turns.on_mean or 0.0) - (c_turns.off_mean or 0.0)
+            c_factor = (
+                (c_billed.on_mean or 0.0) / c_billed.off_mean
+                if c_billed is not None and c_billed.off_mean
+                else None
+            )
+            rows.append(
+                _m_rows(
+                    "C turns, tokens",
+                    c_cost_rule,
+                    (
+                        f"mean d turns {d_turns:+.2f}; tokens x"
+                        + (f"{c_factor:.2f}" if c_factor is not None else "-")
+                    ),
+                    _verdict(
+                        d_turns <= 0.5 and (c_factor is not None and c_factor <= 1.15)
+                    ),
+                    subset,
+                )
+            )
     for name, rule, measured in (
-        (
-            "M accuracy ON - FILES",
-            ">= +0.15 absolute and the paired bootstrap 95% CI excludes 0",
-            "not measured in this batch (no FILES arm)",
-        ),
-        (
-            "M turns, tokens against FILES",
-            "median ON <= median FILES - 1 or >= 25% fewer, and in_billed "
-            "ON <= FILES x 1.10",
-            "not measured in this batch (no FILES arm)",
-        ),
         (
             "C accuracy ON - OFF",
             ">= -0.05 (one-sided 90% lower bound > -0.10)",
@@ -1150,7 +1332,9 @@ class BatchReport:
     grades_path: Path
     cells: tuple[CellFacts, ...]
     stats: tuple[PairedStat, ...]
+    stats_files: tuple[PairedStat, ...]
     mcnemar: McNemar
+    mcnemar_files: McNemar | None
     thresholds: tuple[ThresholdRow, ...]
     costs: tuple[ArmCost, ...]
     grader_costs: tuple[GraderCost, ...]
@@ -1174,6 +1358,18 @@ class BatchReport:
         """Return the total number of protocol violations."""
         return sum(count for _code, count in self.violation_codes)
 
+    @property
+    def pairs_files(self) -> int:
+        """Return the number of graded ON - FILES pairs (0 without the arm)."""
+        return sum(
+            1
+            for _task, base, on in _pair_tasks(self.cells, COMPARATOR_FILES)
+            if base is not None
+            and on is not None
+            and base.score is not None
+            and on.score is not None
+        )
+
     def to_dict(self) -> dict[str, Any]:
         """Return the report as the JSON document written beside the tables."""
         return {
@@ -1189,10 +1385,15 @@ class BatchReport:
             },
             "caveat": smoke_caveat(self.pairs),
             "pairs": self.pairs,
+            "pairs_files": self.pairs_files,
             "unpaired": self.unpaired,
             "cells": [cell.to_dict() for cell in self.cells],
             "paired": [stat.to_dict() for stat in self.stats],
+            "paired_files": [stat.to_dict() for stat in self.stats_files],
             "mcnemar": self.mcnemar.to_dict(),
+            "mcnemar_files": (
+                self.mcnemar_files.to_dict() if self.mcnemar_files else None
+            ),
             "thresholds": [row.to_dict() for row in self.thresholds],
             "costs": [row.to_dict() for row in self.costs],
             "grader_costs": [row.to_dict() for row in self.grader_costs],
@@ -1417,8 +1618,23 @@ def load_batch(
             "their tokens as zero"
         )
     pairs = _pair_tasks(ordered)
-    stats = paired_stats(ordered, samples=samples, seed=seed)
-    mcnemar = mcnemar_for(ordered)
+    # The M subset is the subset the §1 thresholds are written for; a batch with
+    # C tasks reports its ON - OFF summary on M alone and scores C in its own rows.
+    m_cells = [cell for cell in ordered if (cell.subset or "").lower() == "m"]
+    base_cells: Sequence[CellFacts] = m_cells or ordered
+    stats = paired_stats(base_cells, samples=samples, seed=seed)
+    mcnemar = mcnemar_for(base_cells)
+    has_files = any(cell.condition == COMPARATOR_FILES for cell in base_cells)
+    stats_files = (
+        paired_stats(
+            base_cells, comparator=COMPARATOR_FILES, samples=samples, seed=seed
+        )
+        if has_files
+        else ()
+    )
+    mcnemar_files = (
+        mcnemar_for(base_cells, comparator=COMPARATOR_FILES) if has_files else None
+    )
     subset = str(summary.get("subset") or (ordered[0].subset if ordered else "m"))
     marks = Counter(mark for cell in ordered for mark in cell.marks)
     capped = marks.get("capped", 0) + marks.get("timeout", 0)
@@ -1448,7 +1664,9 @@ def load_batch(
         grades_path=grades_file,
         cells=ordered,
         stats=stats,
+        stats_files=stats_files,
         mcnemar=mcnemar,
+        mcnemar_files=mcnemar_files,
         thresholds=(),
         costs=arm_costs(ordered, model),
         grader_costs=grader_costs,
@@ -1481,7 +1699,9 @@ def load_batch(
     )
     return replace(
         report,
-        thresholds=_threshold_rows(ordered, stats, subset=subset),
+        thresholds=_threshold_rows(
+            ordered, stats, stats_files=stats_files, subset=subset
+        ),
     )
 
 
@@ -1543,22 +1763,23 @@ def _cost_cell(value: float | None) -> str:
     return f"${value:.4f}"
 
 
-def render_paired_table(report: BatchReport) -> str:
-    """Render the per-task ON - OFF table of every §7 metric."""
+def render_paired_table(report: BatchReport, comparator: str = COMPARATOR_OFF) -> str:
+    """Render the per-task ON - comparator table of every §7 metric."""
+    base = comparator.upper()
     headers = [
         "task",
-        "OFF score",
+        f"{base} score",
         "d_score",
-        "T off->on",
-        "K off->on",
-        "in_billed off->on",
+        f"T {comparator}->on",
+        f"K {comparator}->on",
+        f"in_billed {comparator}->on",
         "d_in_billed",
-        "cached-in off->on",
-        "out off->on",
-        "wall s off->on",
+        f"cached-in {comparator}->on",
+        f"out {comparator}->on",
+        f"wall s {comparator}->on",
     ]
     rows: list[list[str]] = []
-    for task_id, off, on in _pair_tasks(report.cells):
+    for task_id, off, on in _pair_tasks(report.cells, comparator):
         if off is None or on is None:
             rows.append(
                 [
@@ -1609,7 +1830,9 @@ def _pct(value: float | None) -> str:
     return f"{value:.0%}"
 
 
-def render_paired_summary(report: BatchReport) -> str:
+def render_paired_summary(
+    report: BatchReport, stats: Sequence[PairedStat] | None = None
+) -> str:
     """Render the median/mean table with the paired bootstrap intervals."""
     headers = [
         "metric",
@@ -1621,7 +1844,7 @@ def render_paired_summary(report: BatchReport) -> str:
         "P(d <= 0)",
     ]
     rows: list[list[str]] = []
-    for stat in report.stats:
+    for stat in report.stats if stats is None else stats:
         band = stat.bootstrap
         digits = 2 if stat.metric in {"score", "cached_in_fraction"} else 0
         rows.append(
@@ -1802,8 +2025,8 @@ def render_report(report: BatchReport) -> str:
             render_paired_table(report),
             "```",
             "",
-            "## Paired summary — median and mean with 10,000-sample paired "
-            "bootstrap 95 % CIs",
+            "## Paired summary (M subset) — median and mean with 10,000-sample "
+            "paired bootstrap 95 % CIs",
             "",
             "```",
             render_paired_summary(report),
@@ -1817,6 +2040,34 @@ def render_report(report: BatchReport) -> str:
             f"discordant {report.mcnemar.discordant} · "
             f"exact two-sided p {report.mcnemar.p_value:.4f}",
             "```",
+            "",
+            *(
+                [
+                    "## Memory versus files (ON - FILES, the §1 comparator arm)",
+                    "",
+                    "```",
+                    render_paired_table(report, COMPARATOR_FILES),
+                    "```",
+                    "",
+                    "```",
+                    render_paired_summary(report, report.stats_files),
+                    "```",
+                    "",
+                    "```",
+                    (
+                        f"b (FILES fail, ON pass) {report.mcnemar_files.b} · "
+                        f"c (FILES pass, ON fail) {report.mcnemar_files.c} · "
+                        f"discordant {report.mcnemar_files.discordant} · "
+                        f"exact two-sided p {report.mcnemar_files.p_value:.4f}"
+                        if report.mcnemar_files
+                        else "no FILES arm in this batch"
+                    ),
+                    "```",
+                    "",
+                ]
+                if report.mcnemar_files is not None
+                else []
+            ),
             "",
             "## Threshold table (§1 rows this batch can speak to)",
             "",
@@ -1878,9 +2129,18 @@ def render_console(report: BatchReport) -> str:
             f"accuracy ON - OFF {band.mean:+.2f} "
             f"[{band.mean_ci.low:+.2f}, {band.mean_ci.high:+.2f}]"
         )
+    files_accuracy = _stat(report.stats_files, "score")
+    files_line = (
+        f"accuracy ON - FILES {files_accuracy.bootstrap.mean:+.2f} "
+        f"[{files_accuracy.bootstrap.mean_ci.low:+.2f}, "
+        f"{files_accuracy.bootstrap.mean_ci.high:+.2f}]"
+        if files_accuracy is not None
+        else "no FILES arm"
+    )
     return "\n".join(
         (
             f"{report.suite} · {report.model} · {report.pairs} pairs · {accuracy_line}",
+            files_line,
             f"McNemar b/c {report.mcnemar.b}/{report.mcnemar.c} "
             f"p {report.mcnemar.p_value:.4f} · "
             f"violations {report.violations} · capped {report.capped}",

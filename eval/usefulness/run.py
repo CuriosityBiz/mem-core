@@ -82,6 +82,7 @@ from eval.usefulness.launchers.pi import (
     RunSpec,
     default_batch_dir,
     run_cell,
+    slug_for,
 )
 
 #: Schema of ``tasks.json`` (B2, plan §5.5) and of this module's batch manifest.
@@ -106,6 +107,16 @@ DEFAULT_SEED = 42813
 SMOKE_SUBSET = "m"
 SMOKE_TASKS = 5
 SMOKE_CONDITIONS = ("off", "on")
+
+#: §9 Stage 1 reduced core: every M task as OFF / FILES / ON, every C task as
+#: OFF / ON — C has no FILES arm, because the facts live in the pinned checkout
+#: that OFF already reads (§1 "Arms", issue #30's third condition).
+PILOT_SUITE = "pilot-core"
+PILOT_SUBSETS: tuple[str, ...] = ("m", "c")
+PILOT_CONDITIONS: dict[str, tuple[str, ...]] = {
+    "m": ("off", "files", "on"),
+    "c": ("off", "on"),
+}
 
 #: §7 step 6 caps, identical for every cell of a batch.
 CAP_MAX_COMPLETIONS = 20
@@ -356,6 +367,10 @@ class BatchLayout:
         return (
             self.runs_dir / model.replace("/", "_") / task_id / condition / str(index)
         )
+
+    def files_dir(self, model: str, task_id: str, condition: str) -> Path:
+        """Return the FILES arm's staging directory, beside the run directory."""
+        return self.root / "files" / model.replace("/", "_") / task_id / condition
 
     def next_run_dir(self, model: str, task_id: str, condition: str) -> Path:
         """Return the first free run directory of one cell (resume-safe)."""
@@ -624,6 +639,15 @@ class CellOutcome:
 CellRunner = Callable[[RunSpec, "Path | None"], CellOutcome]
 """How the suite launches one cell: ``(spec, store) -> CellOutcome``."""
 
+FilesArm = Callable[[Task, str, Path, Path], "tuple[Mapping[str, Any], Path]"]
+"""Generate the FILES arm of one cell.
+
+    ``(task, prompt, staging_dir, store) -> (record, history_dir)``: the record
+is the §4.4 item 6 parity document kept in the cell, the directory is what the
+launcher stages as ``cwd/<slug>/history/``.  It writes outside the run
+directory because the launcher refuses a run directory that is not fresh.
+"""
+
 
 def launch_cell(
     spec: RunSpec,
@@ -685,14 +709,23 @@ def plan_cells(
     seed: int,
     tasks: Sequence[Task],
     conditions: Sequence[str] = SMOKE_CONDITIONS,
+    conditions_by_subset: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[CellPlan, ...]:
-    """Return the seeded cell plan of a suite (§7 step 3)."""
+    """Return the seeded cell plan of a suite (§7 step 3).
+
+    ``conditions_by_subset`` gives each subset its own arm list — the reduced
+    core runs M as OFF / FILES / ON and C as OFF / ON — while the seed still
+    decides each task's order on its own.
+    """
     plans: list[CellPlan] = []
     for task in tasks:
         prompt = tasks_file.prompt(task)
-        for order_index, condition in enumerate(
-            seeded_order(seed, task.task_id, conditions)
-        ):
+        arms = (
+            tuple(conditions_by_subset.get(task.subset, conditions))
+            if conditions_by_subset is not None
+            else tuple(conditions)
+        )
+        for order_index, condition in enumerate(seeded_order(seed, task.task_id, arms)):
             plans.append(
                 CellPlan(
                     task=task,
@@ -774,6 +807,8 @@ class CellRow:
     violations: tuple[str, ...]
     store: Mapping[str, Any]
     prompt_sha256: str
+    files: Mapping[str, Any] = field(default_factory=dict)
+    """The FILES arm's record (§4.4 item 6): ids, brief text and parity."""
 
     def to_dict(self) -> dict[str, Any]:
         """Return the cell as the manifest stores it."""
@@ -791,6 +826,7 @@ class CellRow:
             "violations": list(self.violations),
             "store": dict(self.store),
             "prompt_sha256": self.prompt_sha256,
+            "files": dict(self.files),
         }
 
     @classmethod
@@ -810,6 +846,7 @@ class CellRow:
             violations=tuple(str(code) for code in payload.get("violations") or ()),
             store=dict(_as_mapping(payload.get("store"))),
             prompt_sha256=str(payload.get("prompt_sha256") or ""),
+            files=dict(_as_mapping(payload.get("files"))),
         )
 
 
@@ -925,8 +962,11 @@ def run_suite(
     suite: str = SMOKE_SUITE,
     seed: int = DEFAULT_SEED,
     subset: str = SMOKE_SUBSET,
-    limit: int = SMOKE_TASKS,
+    limit: int | None = SMOKE_TASKS,
     conditions: Sequence[str] = SMOKE_CONDITIONS,
+    conditions_by_subset: Mapping[str, Sequence[str]] | None = None,
+    subsets: Sequence[str] | None = None,
+    files_arm: FilesArm | None = None,
     thinking: str = DEFAULT_THINKING,
     max_completions: int = CAP_MAX_COMPLETIONS,
     timeout_s: float = CAP_TIMEOUT_S,
@@ -945,9 +985,15 @@ def run_suite(
             batch that needs no store.
         suite: Suite name (``smoke`` in this segment).
         seed: Schedule seed; recorded, and alone reproduces the order.
-        subset: Task subset to draw from.
-        limit: How many tasks of the subset to run.
+        subset: Task subset to draw from (ignored when ``subsets`` is given).
+        limit: How many tasks of each subset to run.
         conditions: Conditions per task, ordered by the seeded coin.
+        conditions_by_subset: Per-subset arm lists (the reduced core's M and C
+            differ); ``conditions`` is the fallback for a subset it omits.
+        subsets: Draw several subsets into one suite (``("m", "c")``).
+        files_arm: FILES arm generator; required as soon as a plan holds a
+            ``files`` cell.  It writes the history outside the fresh run
+            directory and returns ``(record, history_dir)``.
         thinking: One thinking level per model (§7 step 1).
         max_completions: Completion cap (§7 step 6).
         timeout_s: Wall-clock cap in seconds (§7 step 6).
@@ -957,9 +1003,18 @@ def run_suite(
     Returns:
         The :class:`SuiteResult`.
     """
-    tasks = tasks_file.subset(subset, limit=limit)
-    if not tasks:
-        raise BatchError(f"no {subset} tasks in {tasks_file.path}")
+    if subsets is None:
+        tasks = tasks_file.subset(subset, limit=limit)
+        if not tasks:
+            raise BatchError(f"no {subset} tasks in {tasks_file.path}")
+    else:
+        picked: list[Task] = []
+        for name in subsets:
+            group = tasks_file.subset(name, limit=limit)
+            if not group:
+                raise BatchError(f"no {name} tasks in {tasks_file.path}")
+            picked.extend(group)
+        tasks = tuple(picked)
     layout.root.mkdir(parents=True, exist_ok=True)
     manifest = _read_json_mapping(layout.manifest_path) or {"schema": BATCH_SCHEMA}
     if manifest.get("schema") != BATCH_SCHEMA:
@@ -988,8 +1043,14 @@ def run_suite(
             "thinking": thinking,
             "seed": seed,
             "subset": subset,
+            "subsets": list(subsets) if subsets is not None else [subset],
             "limit": limit,
             "conditions": list(conditions),
+            "conditions_by_subset": (
+                {name: list(arms) for name, arms in conditions_by_subset.items()}
+                if conditions_by_subset is not None
+                else None
+            ),
             "caps": {
                 "max_completions": max_completions,
                 "timeout_s": timeout_s,
@@ -1011,6 +1072,7 @@ def run_suite(
         seed=seed,
         tasks=tasks,
         conditions=conditions,
+        conditions_by_subset=conditions_by_subset,
     ):
         existing = (
             _reusable_cell(section, plan.task.task_id, plan.condition)
@@ -1032,10 +1094,26 @@ def run_suite(
                 violations=existing.violations,
                 store=existing.store,
                 prompt_sha256=existing.prompt_sha256,
+                files=existing.files,
             )
             cells.append(existing)
             cells_reused += 1
             continue
+        files_record: Mapping[str, Any] = {}
+        history_source: Path | None = None
+        if plan.condition == "files":
+            if files_arm is None:
+                raise BatchError(
+                    "a files cell needs the FILES arm generator (--pilot-core)"
+                )
+            if run_store is None:
+                raise BatchError("a files cell needs the batch store to render from")
+            files_record, history_source = files_arm(
+                plan.task,
+                plan.prompt,
+                layout.files_dir(model, plan.task.task_id, plan.condition),
+                run_store,
+            )
         spec = RunSpec(
             model=model,
             task_id=plan.task.task_id,
@@ -1043,16 +1121,34 @@ def run_suite(
             prompt=plan.prompt,
             run_dir=plan.run_dir,
             thinking=thinking,
-            workspace="empty",
+            workspace="history" if plan.condition == "files" else "empty",
+            history_source=str(history_source) if history_source else None,
             max_completions=max_completions,
             timeout_s=timeout_s,
             isolation=isolation,
         )
-        store = run_store if plan.condition != "off" else None
+        store = run_store if plan.condition == "on" else None
         outcome = runner(spec, store)
         row = _row_from_outcome(
             plan, outcome, prompt_sha256=_sha256_bytes(plan.prompt.encode())
         )
+        if files_record:
+            row = CellRow(
+                task_id=row.task_id,
+                subset=row.subset,
+                condition=row.condition,
+                order_index=row.order_index,
+                run_dir=row.run_dir,
+                run_json=row.run_json,
+                valid=row.valid,
+                reused=row.reused,
+                metrics=row.metrics,
+                marks=row.marks,
+                violations=row.violations,
+                store=row.store,
+                prompt_sha256=row.prompt_sha256,
+                files=dict(files_record),
+            )
         cells.append(row)
         cells_new += 1
         recorded = section.get("cells")
@@ -1082,6 +1178,36 @@ def run_suite(
         cells_reused=cells_reused,
         store_record=_as_mapping(manifest.get("store")),
     )
+
+
+def make_files_arm() -> FilesArm:
+    """Return the FILES arm generator the suite calls for its ``files`` cells.
+
+    The generator (:mod:`eval.usefulness.files_arm`) reads the batch's minimal
+    store — never a run's copy — computes the briefing the ON arm would deliver
+    for the same prompt, renders one dated file per delivered memory and
+    returns its parity record beside the staged history directory.
+    """
+
+    def arm(
+        task: Task, prompt: str, staging_dir: Path, store: Path
+    ) -> tuple[Mapping[str, Any], Path]:
+        from eval.usefulness import files_arm
+
+        history = staging_dir / "history"
+        if history.exists():
+            shutil.rmtree(history)
+        record = asyncio.run(
+            files_arm.generate(
+                store_db=store,
+                prompt=prompt,
+                project=slug_for(task.task_id),
+                cwd=staging_dir,
+            )
+        )
+        return record, history
+
+    return arm
 
 
 def _suite_fingerprints(
@@ -1388,6 +1514,11 @@ def _build_parser() -> argparse.ArgumentParser:
     suite_cmd.add_argument(
         "--smoke", action="store_true", help="§9 Stage 0: 5 M tasks x {off,on}"
     )
+    suite_cmd.add_argument(
+        "--pilot-core",
+        action="store_true",
+        help="§9 Stage 1 reduced core: 24 M x {off,files,on} + 10 C x {off,on}",
+    )
     suite_cmd.add_argument("--seed", type=int, default=DEFAULT_SEED)
     suite_cmd.add_argument("--limit", type=int, default=SMOKE_TASKS)
     suite_cmd.add_argument("--subset", default=SMOKE_SUBSET)
@@ -1459,10 +1590,10 @@ def _run_one(args: argparse.Namespace) -> int:
 
 
 def _run_suite(args: argparse.Namespace) -> int:
-    """Run the smoke suite of the ``suite`` command."""
-    if not args.smoke:
+    """Run the ``suite`` command: the Stage 0 smoke or the reduced core."""
+    if not (args.smoke or args.pilot_core):
         print(
-            "error: B5 implements the Stage 0 smoke only; pass --smoke",
+            "error: pass --smoke (Stage 0) or --pilot-core (Stage 1 reduced core)",
             file=sys.stderr,
         )
         return 2
@@ -1470,6 +1601,22 @@ def _run_suite(args: argparse.Namespace) -> int:
     layout = _batch_layout(args)
     artifacts_dir = args.artifacts_dir or DEFAULT_ARTIFACTS_DIR
     source = args.source_store or default_source_store()
+    options: dict[str, Any] = (
+        {
+            "suite": PILOT_SUITE,
+            "subsets": PILOT_SUBSETS,
+            "limit": None,
+            "conditions": PILOT_CONDITIONS["m"],
+            "conditions_by_subset": PILOT_CONDITIONS,
+            "files_arm": make_files_arm(),
+        }
+        if args.pilot_core
+        else {
+            "suite": SMOKE_SUITE,
+            "subset": args.subset,
+            "limit": args.limit,
+        }
+    )
     result = run_suite(
         tasks_file=tasks_file,
         layout=layout,
@@ -1477,13 +1624,12 @@ def _run_suite(args: argparse.Namespace) -> int:
         runner=_runner_for(args),
         store_source=source,
         seed=args.seed,
-        subset=args.subset,
-        limit=args.limit,
         thinking=args.thinking,
         max_completions=args.max_completions,
         timeout_s=args.timeout_s,
         isolation=args.isolation,
         resume=not args.no_resume,
+        **options,
     )
     artifacts = write_artifacts(result, artifacts_dir)
     result = SuiteResult(

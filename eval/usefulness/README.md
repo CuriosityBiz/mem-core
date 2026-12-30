@@ -61,6 +61,29 @@ seed alone reproduces the schedule), resumes recorded cells unless
 prints the summary. One model and one thinking level per suite: mixing them
 across arms confounds the token counts.
 
+## 2b. Run the reduced core (Stage 1: M x {OFF, FILES, ON}, C x {OFF, ON})
+
+```sh
+uv run python -m eval.usefulness.run suite \
+  --model ollama-cloud/glm-5.4 --pilot-core \
+  --seed 42813 --thinking medium --isolation container \
+  --batch-id pilot-core \
+  --artifacts-dir eval/data/usefulness/pilot-core
+```
+
+92 cells on the audited corpus (24 M tasks x three arms, 10 C tasks x two:
+C has no FILES arm, because its facts live in the pinned checkout that OFF
+already reads). Serial, capped at 20 completions / 10 minutes per cell, one
+seeded coin per task for the arm order, resume-safe manifest after every cell.
+
+`files` cells get the FILES arm (`files_arm.py`): the driver recomputes the
+briefing the ON arm would deliver — the extension's query, depth and
+selection rules, with the loci server's excerpt rule — renders one dated file
+per delivered memory under `cwd/<slug>/history/` and checks parity (same ids,
+same item line, excerpt present in the body) before the cell launches. The
+run itself reads files only: no `mcp.json`, no hooks, no store copy. A parity
+failure refuses the cell rather than measuring a different comparator.
+
 ## 3. Grade the suite (blind, one batch, after the run)
 
 ```sh
@@ -95,8 +118,11 @@ Joins the two artifacts per `(task, condition)` and writes `report.json` and
   convention) and the share of resamples at or below zero;
 - McNemar `b`/`c` discordant counts and the exact two-sided p-value;
 - the §1 threshold table: every row this batch can measure is `PASS`/`FAIL`;
-  every row it cannot (FILES arm, C subset, frozen families, handoff, public
-  evidence rows) is `NOT APPLICABLE`, never `PASS`;
+  every row it cannot (frozen families, handoff, public evidence rows) is
+  `NOT APPLICABLE`, never `PASS`, and so is a row whose arm did not run;
+- the ON − FILES arm beside ON − OFF when the batch ran the FILES condition:
+  its own paired table, its own bootstrap intervals and its own McNemar
+  counts (M tasks only — C carries no FILES arm);
 - per-model/per-arm token and cost rows priced from the §2 `models.dev`
   snapshot, with grader and agreement cost in their own rows (a model absent
   from the table is `unpriced`, never `$0`);
