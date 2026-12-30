@@ -28,7 +28,14 @@ them per ``(task_id, condition)`` cell and renders §7 step 9's report shape:
   the recall-usage counts;
 * timeout, cap, protocol-violation and isolation-label counts, because §4.4
   marks a violating cell invalid and §7 step 9 keeps invalid and timed-out
-  cells visible with their reasons.
+  cells visible with their reasons;
+* the R0 hard exclusion (strategy review 2026-12-31, G1/G3): a cell carrying a
+  hard code (``store_access``, ``store_written``, ``workspace_changed``,
+  ``credential_in_output``) leaves every paired statistic, McNemar count, arm
+  mean and cost row and is counted in the ``excluded`` row of its arm, while a
+  soft code (an image path, the run's own agent home) only labels it.  The old
+  as-scored numbers stay printed beside the new ones, so the delta the
+  exclusion makes is visible rather than asserted.
 
 The report always states its own size: this batch is five M pairs, so the
 intervals are wide by construction and no row is a product verdict.
@@ -63,6 +70,10 @@ from pathlib import Path
 from typing import Any
 
 from eval.usefulness.grader import GRADER_SCHEMA
+from eval.usefulness.launchers.pi import (
+    HARD_VIOLATION_CODES,
+    SOFT_VIOLATION_CODES,
+)
 from eval.usefulness.run import (
     BATCH_SCHEMA,
     DEFAULT_ARTIFACTS_DIR,
@@ -98,6 +109,24 @@ MCNEMAR_PASS_SCORE = 1.0
 #: ``files`` is memory-versus-the-same-facts-as-dated-text-files.
 COMPARATOR_OFF = "off"
 COMPARATOR_FILES = "files"
+COMPARATOR_ON = "on"
+
+#: The C (control) caveat carried by every C row until R2 stages the pinned
+#: checkout: ``run.py`` forces ``workspace="empty"``, so no C cell ever saw the
+#: checkout the C tasks are written against.
+C_CAVEAT = (
+    "C remains an invalid control: the driver forces workspace=empty, so no "
+    "C cell got the pinned checkout and the row measures guessing or "
+    "pretraining, not recall harm (R2 stages the read-only checkout)."
+)
+
+#: The R0 caveat carried by the as-scored columns.
+HARD_EXCLUSION_CAVEAT = (
+    "as-scored keeps every graded cell (the old, unsupported headline); "
+    "hard-exclusion drops each cell carrying a hard code — store_access, "
+    "store_written, workspace_changed, credential_in_output — from every "
+    "paired statistic, McNemar count, arm mean and cost row (G1/G3)."
+)
 
 #: §1 threshold that only the FILES comparator can speak to.
 ACCURACY_MIN_DELTA_FILES = 0.15
@@ -531,6 +560,21 @@ class CellFacts:
     store_written: bool
     memory_recorded: bool
 
+    @property
+    def hard_violations(self) -> tuple[str, ...]:
+        """Return the cell's hard violation codes (they exclude it, G1/G3)."""
+        return tuple(code for code in self.violations if code in HARD_VIOLATION_CODES)
+
+    @property
+    def soft_violations(self) -> tuple[str, ...]:
+        """Return the cell's soft violation codes (they label it, never exclude)."""
+        return tuple(code for code in self.violations if code in SOFT_VIOLATION_CODES)
+
+    @property
+    def excluded(self) -> bool:
+        """Return whether a hard code removes the cell from every statistic."""
+        return bool(self.hard_violations)
+
     def to_dict(self) -> dict[str, Any]:
         """Return the cell as a JSON mapping (aggregates and flags only)."""
         return {
@@ -559,7 +603,30 @@ class CellFacts:
             "violations": list(self.violations),
             "store_written": self.store_written,
             "memory_recorded": self.memory_recorded,
+            "hard_violations": list(self.hard_violations),
+            "soft_violations": list(self.soft_violations),
+            "excluded": self.excluded,
         }
+
+
+def _scored_cells(
+    cells: Sequence[CellFacts], *, hard_exclusion: bool
+) -> list[CellFacts]:
+    """Return the cells that stay in the statistics under the chosen rule.
+
+    ``hard_exclusion`` is the R0 rule: a cell carrying any hard code (store
+    access, store write, workspace change, credential echo) leaves every
+    paired statistic, McNemar count, arm mean and cost row.  ``False`` keeps
+    the as-scored batch so the old numbers can be printed beside the new ones.
+    """
+    if not hard_exclusion:
+        return list(cells)
+    return [cell for cell in cells if not cell.excluded]
+
+
+def hard_excluded(cells: Sequence[CellFacts]) -> list[CellFacts]:
+    """Return the cells a hard code removes from the statistics."""
+    return [cell for cell in cells if cell.excluded]
 
 
 #: The paired metrics of §7 step 9, in table order.
@@ -583,21 +650,29 @@ def _metric_value(cell: CellFacts, metric: str) -> float | None:
 
 
 def _pair_tasks(
-    cells: Sequence[CellFacts], comparator: str = COMPARATOR_OFF
+    cells: Sequence[CellFacts],
+    comparator: str = COMPARATOR_OFF,
+    arm: str = COMPARATOR_ON,
+    *,
+    hard_exclusion: bool = True,
 ) -> tuple[tuple[str, CellFacts | None, CellFacts | None], ...]:
-    """Group cells into sorted ``(task, comparator, on)`` triples.
+    """Group cells into sorted ``(task, comparator, arm)`` triples.
 
-    The comparator is the arm the ON arm is measured against: ``off`` for the
-    memory-versus-nothing question and ``files`` for the
-    memory-versus-the-same-facts-as-text-files question of §1.
+    The comparator is the arm the other arm is measured against: ``off`` for
+    the memory-versus-nothing question, ``files`` for the
+    memory-versus-the-same-facts-as-text-files question of §1, and ``off``
+    again with ``arm="files"`` for the FILES - OFF read.  Under the default
+    ``hard_exclusion`` every cell carrying a hard violation code leaves the
+    group, so it is absent from every paired statistic and McNemar count.
     """
-    tasks = sorted({cell.task_id for cell in cells})
+    kept = _scored_cells(cells, hard_exclusion=hard_exclusion)
+    tasks = sorted({cell.task_id for cell in kept})
     pairs: list[tuple[str, CellFacts | None, CellFacts | None]] = []
     for task_id in tasks:
-        group = [cell for cell in cells if cell.task_id == task_id]
+        group = [cell for cell in kept if cell.task_id == task_id]
         base = next((cell for cell in group if cell.condition == comparator), None)
-        on = next((cell for cell in group if cell.condition == "on"), None)
-        pairs.append((task_id, base, on))
+        other = next((cell for cell in group if cell.condition == arm), None)
+        pairs.append((task_id, base, other))
     return tuple(pairs)
 
 
@@ -630,20 +705,26 @@ def paired_stats(
     cells: Sequence[CellFacts],
     *,
     comparator: str = COMPARATOR_OFF,
+    arm: str = COMPARATOR_ON,
+    hard_exclusion: bool = True,
     samples: int = BOOTSTRAP_SAMPLES,
     seed: int = BOOTSTRAP_SEED,
 ) -> tuple[PairedStat, ...]:
-    """Return the paired ON - comparator statistic of every §7 metric.
+    """Return the paired arm - comparator statistic of every §7 metric.
 
     A metric with fewer than one complete pair is omitted: a row of dashes
-    would read like a measured zero.
+    would read like a measured zero.  Under ``hard_exclusion`` (the default)
+    a cell with a hard violation code is in no pair at all, so it can move
+    neither the medians, nor the means, nor the bootstrap interval.
     """
     stats: list[PairedStat] = []
     for metric, label in PAIRED_METRICS:
         offs: list[float] = []
         ons: list[float] = []
         differences: list[float] = []
-        for _task_id, off, on in _pair_tasks(cells, comparator):
+        for _task_id, off, on in _pair_tasks(
+            cells, comparator, arm, hard_exclusion=hard_exclusion
+        ):
             if off is None or on is None:
                 continue
             off_value = _metric_value(off, metric)
@@ -678,12 +759,20 @@ def mcnemar_for(
     cells: Sequence[CellFacts],
     *,
     comparator: str = COMPARATOR_OFF,
+    arm: str = COMPARATOR_ON,
+    hard_exclusion: bool = True,
     pass_score: float = MCNEMAR_PASS_SCORE,
 ) -> McNemar:
-    """Return the McNemar counts of the graded pairs of one batch."""
+    """Return the McNemar counts of the graded pairs of one batch.
+
+    ``b`` counts a comparator fail with the other arm passing, ``c`` the
+    reverse.  A hard-violation cell is in no pair, so it can add neither.
+    """
     b = 0
     c = 0
-    for _task_id, off, on in _pair_tasks(cells, comparator):
+    for _task_id, off, on in _pair_tasks(
+        cells, comparator, arm, hard_exclusion=hard_exclusion
+    ):
         off_score = cell_accuracy(off)
         on_score = cell_accuracy(on)
         if off_score is None or on_score is None:
@@ -717,6 +806,7 @@ class ArmCost:
     out: int
     cache_read_fraction: float
     cost_usd: float | None
+    excluded: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return the row as a JSON mapping."""
@@ -724,6 +814,7 @@ class ArmCost:
             "model": self.model,
             "arm": self.arm,
             "cells": self.cells,
+            "excluded": self.excluded,
             "in_uncached": self.in_uncached,
             "cached_in": self.cached_in,
             "in_billed": self.in_billed,
@@ -733,12 +824,25 @@ class ArmCost:
         }
 
 
-def arm_costs(cells: Sequence[CellFacts], model: str) -> tuple[ArmCost, ...]:
-    """Return the per-arm token and cost rows of one model (§7 step 9)."""
+def arm_costs(
+    cells: Sequence[CellFacts], model: str, *, hard_exclusion: bool = True
+) -> tuple[ArmCost, ...]:
+    """Return the per-arm token and cost rows of one model (§7 step 9).
+
+    A hard-violation cell is left out of the sums and counted in the row's
+    ``excluded`` field, so an arm's cost is the cost of the cells that could
+    be scored (G1: the 24 store-touching ON cells must not price the arm).
+    """
+    kept = _scored_cells(cells, hard_exclusion=hard_exclusion)
     arms = sorted({cell.condition for cell in cells})
     rows: list[ArmCost] = []
     for arm in arms:
-        group = [cell for cell in cells if cell.condition == arm]
+        group = [cell for cell in kept if cell.condition == arm]
+        excluded = (
+            sum(1 for cell in cells if cell.condition == arm and cell.excluded)
+            if hard_exclusion
+            else 0
+        )
         in_uncached = sum(cell.in_uncached or 0 for cell in group)
         cached_in = sum(cell.cached_in or 0 for cell in group)
         in_billed = sum(cell.in_billed or 0 for cell in group)
@@ -759,6 +863,7 @@ def arm_costs(cells: Sequence[CellFacts], model: str) -> tuple[ArmCost, ...]:
                     cached_in=cached_in,
                     out=out,
                 ),
+                excluded=excluded,
             )
         )
     return tuple(rows)
@@ -827,6 +932,7 @@ class ArmFlags:
     abstained: int
     hallucinated: int
     id_hits: int
+    excluded: int = 0
 
     @property
     def abstained_rate(self) -> float:
@@ -843,6 +949,7 @@ class ArmFlags:
         return {
             "arm": self.arm,
             "cells": self.cells,
+            "excluded": self.excluded,
             "abstained": self.abstained,
             "abstained_rate": self.abstained_rate,
             "hallucinated": self.hallucinated,
@@ -851,11 +958,19 @@ class ArmFlags:
         }
 
 
-def arm_flags(cells: Sequence[CellFacts]) -> tuple[ArmFlags, ...]:
+def arm_flags(
+    cells: Sequence[CellFacts], *, hard_exclusion: bool = True
+) -> tuple[ArmFlags, ...]:
     """Return the verdict-flag counts per arm (§2 accuracy instruments)."""
+    kept = _scored_cells(cells, hard_exclusion=hard_exclusion)
     rows: list[ArmFlags] = []
     for arm in sorted({cell.condition for cell in cells}):
-        group = [cell for cell in cells if cell.condition == arm]
+        group = [cell for cell in kept if cell.condition == arm]
+        excluded = (
+            sum(1 for cell in cells if cell.condition == arm and cell.excluded)
+            if hard_exclusion
+            else 0
+        )
         rows.append(
             ArmFlags(
                 arm=arm,
@@ -863,6 +978,7 @@ def arm_flags(cells: Sequence[CellFacts]) -> tuple[ArmFlags, ...]:
                 abstained=sum(1 for cell in group if cell.abstained is True),
                 hallucinated=sum(1 for cell in group if cell.hallucinated is True),
                 id_hits=sum(1 for cell in group if cell.id_hit is True),
+                excluded=excluded,
             )
         )
     return tuple(rows)
@@ -887,7 +1003,9 @@ class MemoryReachRow:
         }
 
 
-def memory_reach(cells: Sequence[CellFacts]) -> tuple[MemoryReachRow, ...]:
+def memory_reach(
+    cells: Sequence[CellFacts], *, hard_exclusion: bool = True
+) -> tuple[MemoryReachRow, ...]:
     """Split the batch by whether memory reached the agent (§2).
 
     ``briefed`` is a cell whose session briefing carried at least one memory
@@ -898,7 +1016,7 @@ def memory_reach(cells: Sequence[CellFacts]) -> tuple[MemoryReachRow, ...]:
     retrieval failure and a usage failure.
     """
     buckets: dict[str, list[CellFacts]] = {}
-    for cell in cells:
+    for cell in _scored_cells(cells, hard_exclusion=hard_exclusion):
         if cell.condition == COMPARATOR_FILES:
             group = "files (the same facts as text files)"
         elif cell.condition != "on":
@@ -927,9 +1045,15 @@ def memory_reach(cells: Sequence[CellFacts]) -> tuple[MemoryReachRow, ...]:
     return tuple(rows)
 
 
-def recall_usage(cells: Sequence[CellFacts]) -> dict[str, int]:
+def recall_usage(
+    cells: Sequence[CellFacts], *, hard_exclusion: bool = True
+) -> dict[str, int]:
     """Return the recall-usage counts of §2 for the memory arm."""
-    on_cells = [cell for cell in cells if cell.condition == "on"]
+    on_cells = [
+        cell
+        for cell in _scored_cells(cells, hard_exclusion=hard_exclusion)
+        if cell.condition == "on"
+    ]
     return {
         "on_cells": len(on_cells),
         "recall_calls": sum(cell.recall_calls for cell in on_cells),
@@ -941,6 +1065,212 @@ def recall_usage(cells: Sequence[CellFacts]) -> dict[str, int]:
             1 for cell in on_cells if cell.gold_delivered is not None
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Hard exclusion (R0, G1/G3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ExclusionRow:
+    """One arm's excluded-cell count: the ``excluded`` row of the report."""
+
+    arm: str
+    cells: int
+    scored: int
+    excluded: int
+    hard_codes: tuple[tuple[str, int], ...]
+    soft_codes: tuple[tuple[str, int], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the row as a JSON mapping."""
+        return {
+            "arm": self.arm,
+            "cells": self.cells,
+            "scored": self.scored,
+            "excluded": self.excluded,
+            "hard_codes": dict(self.hard_codes),
+            "soft_codes": dict(self.soft_codes),
+        }
+
+
+def exclusion_rows(cells: Sequence[CellFacts]) -> tuple[ExclusionRow, ...]:
+    """Return the per-arm excluded counts and the codes behind them.
+
+    A cell is counted once under ``excluded`` when it carries at least one
+    hard code; the hard and soft code columns show every code the arm hit, so
+    a soft label (`/`, `/home`, the run's own agent home) is never read as a
+    reason for exclusion.
+    """
+    rows: list[ExclusionRow] = []
+    for arm in sorted({cell.condition for cell in cells}):
+        group = [cell for cell in cells if cell.condition == arm]
+        removed = [cell for cell in group if cell.excluded]
+        rows.append(
+            ExclusionRow(
+                arm=arm,
+                cells=len(group),
+                scored=len(group) - len(removed),
+                excluded=len(removed),
+                hard_codes=tuple(
+                    sorted(
+                        Counter(
+                            code for cell in removed for code in cell.hard_violations
+                        ).items()
+                    )
+                ),
+                soft_codes=tuple(
+                    sorted(
+                        Counter(
+                            code for cell in group for code in cell.soft_violations
+                        ).items()
+                    )
+                ),
+            )
+        )
+    return tuple(rows)
+
+
+@dataclass(frozen=True, slots=True)
+class Comparison:
+    """One arm - comparator comparison, as scored and hard-excluded."""
+
+    label: str
+    subset: str
+    base: str
+    arm: str
+    pairs: int
+    pairs_as_scored: int
+    accuracy: PairedStat | None
+    accuracy_as_scored: PairedStat | None
+    mcnemar: McNemar
+    mcnemar_as_scored: McNemar
+
+    @property
+    def excluded_pairs(self) -> int:
+        """Return how many graded pairs the hard exclusion removed."""
+        return self.pairs_as_scored - self.pairs
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the comparison as a JSON mapping."""
+        return {
+            "label": self.label,
+            "subset": self.subset,
+            "base": self.base,
+            "arm": self.arm,
+            "pairs": self.pairs,
+            "pairs_as_scored": self.pairs_as_scored,
+            "excluded_pairs": self.excluded_pairs,
+            "accuracy": self.accuracy.to_dict() if self.accuracy else None,
+            "accuracy_as_scored": (
+                self.accuracy_as_scored.to_dict() if self.accuracy_as_scored else None
+            ),
+            "mcnemar": self.mcnemar.to_dict(),
+            "mcnemar_as_scored": self.mcnemar_as_scored.to_dict(),
+        }
+
+
+def _graded_pairs(
+    cells: Sequence[CellFacts],
+    comparator: str,
+    arm: str,
+    *,
+    hard_exclusion: bool,
+) -> int:
+    """Return the number of pairs with a grade on both sides."""
+    return sum(
+        1
+        for _task, base, other in _pair_tasks(
+            cells, comparator, arm, hard_exclusion=hard_exclusion
+        )
+        if base is not None
+        and other is not None
+        and base.score is not None
+        and other.score is not None
+    )
+
+
+def compare(
+    cells: Sequence[CellFacts],
+    *,
+    label: str,
+    subset: str,
+    base: str,
+    arm: str,
+    samples: int = BOOTSTRAP_SAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> Comparison:
+    """Return one comparison with its as-scored and hard-excluded numbers."""
+    return Comparison(
+        label=label,
+        subset=subset,
+        base=base,
+        arm=arm,
+        pairs=_graded_pairs(cells, base, arm, hard_exclusion=True),
+        pairs_as_scored=_graded_pairs(cells, base, arm, hard_exclusion=False),
+        accuracy=_stat(
+            paired_stats(
+                cells,
+                comparator=base,
+                arm=arm,
+                hard_exclusion=True,
+                samples=samples,
+                seed=seed,
+            ),
+            "score",
+        ),
+        accuracy_as_scored=_stat(
+            paired_stats(
+                cells,
+                comparator=base,
+                arm=arm,
+                hard_exclusion=False,
+                samples=samples,
+                seed=seed,
+            ),
+            "score",
+        ),
+        mcnemar=mcnemar_for(cells, comparator=base, arm=arm, hard_exclusion=True),
+        mcnemar_as_scored=mcnemar_for(
+            cells, comparator=base, arm=arm, hard_exclusion=False
+        ),
+    )
+
+
+def batch_comparisons(
+    cells: Sequence[CellFacts],
+    *,
+    subset: str = "m",
+    samples: int = BOOTSTRAP_SAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> tuple[Comparison, ...]:
+    """Return the M comparisons (ON - OFF, ON - FILES, FILES - OFF) and C.
+
+    The C comparison is ON - OFF over the C tasks and carries the
+    invalid-control caveat in every render until R2 stages the checkout.
+    """
+    m_cells = _subset_cells(cells, "m") or list(cells)
+    c_cells = _subset_cells(cells, "c")
+    plan: list[tuple[str, str, str, str, Sequence[CellFacts]]] = [
+        ("ON - OFF", "m", COMPARATOR_OFF, COMPARATOR_ON, m_cells),
+        ("ON - FILES", "m", COMPARATOR_FILES, COMPARATOR_ON, m_cells),
+        ("FILES - OFF", "m", COMPARATOR_OFF, COMPARATOR_FILES, m_cells),
+    ]
+    if c_cells:
+        plan.append(("ON - OFF", "c", COMPARATOR_OFF, COMPARATOR_ON, c_cells))
+    return tuple(
+        compare(
+            group_slice,
+            label=label,
+            subset=group,
+            base=base,
+            arm=arm,
+            samples=samples,
+            seed=seed,
+        )
+        for label, group, base, arm, group_slice in plan
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1356,11 +1686,26 @@ class BatchReport:
     bootstrap_seed: int
     deviations: tuple[str, ...] = DEVIATIONS
     notes: tuple[str, ...] = ()
+    excluded: int = 0
+    pairs_as_scored: int = 0
+    exclusions: tuple[ExclusionRow, ...] = ()
+    comparisons: tuple[Comparison, ...] = ()
+    stats_as_scored: tuple[PairedStat, ...] = ()
+    mcnemar_as_scored: McNemar | None = None
+    stats_files_as_scored: tuple[PairedStat, ...] = ()
+    mcnemar_files_as_scored: McNemar | None = None
+    costs_as_scored: tuple[ArmCost, ...] = ()
 
     @property
     def violations(self) -> int:
         """Return the total number of protocol violations."""
         return sum(count for _code, count in self.violation_codes)
+
+    @property
+    def hard_codes(self) -> tuple[tuple[str, int], ...]:
+        """Return the hard violation codes of the batch, counted by cell."""
+        hard = Counter(code for cell in self.cells for code in cell.hard_violations)
+        return tuple(sorted(hard.items()))
 
     @property
     def pairs_c(self) -> int:
@@ -1402,19 +1747,39 @@ class BatchReport:
                 "grades": str(self.grades_path),
             },
             "caveat": smoke_caveat(self.pairs),
+            "caveat_c": C_CAVEAT,
+            "caveat_hard_exclusion": HARD_EXCLUSION_CAVEAT,
             "pairs": self.pairs,
+            "pairs_as_scored": self.pairs_as_scored,
             "pairs_c": self.pairs_c,
             "pairs_files": self.pairs_files,
+            "excluded": self.excluded,
+            "hard_codes": dict(self.hard_codes),
+            "exclusions": [row.to_dict() for row in self.exclusions],
+            "comparisons": [row.to_dict() for row in self.comparisons],
             "unpaired": self.unpaired,
             "cells": [cell.to_dict() for cell in self.cells],
             "paired": [stat.to_dict() for stat in self.stats],
+            "paired_as_scored": [stat.to_dict() for stat in self.stats_as_scored],
             "paired_files": [stat.to_dict() for stat in self.stats_files],
+            "paired_files_as_scored": [
+                stat.to_dict() for stat in self.stats_files_as_scored
+            ],
             "mcnemar": self.mcnemar.to_dict(),
+            "mcnemar_as_scored": (
+                self.mcnemar_as_scored.to_dict() if self.mcnemar_as_scored else None
+            ),
             "mcnemar_files": (
                 self.mcnemar_files.to_dict() if self.mcnemar_files else None
             ),
+            "mcnemar_files_as_scored": (
+                self.mcnemar_files_as_scored.to_dict()
+                if self.mcnemar_files_as_scored
+                else None
+            ),
             "thresholds": [row.to_dict() for row in self.thresholds],
             "costs": [row.to_dict() for row in self.costs],
+            "costs_as_scored": [row.to_dict() for row in self.costs_as_scored],
             "grader_costs": [row.to_dict() for row in self.grader_costs],
             "flags": [row.to_dict() for row in self.flags],
             "memory_reach": [row.to_dict() for row in self.reach],
@@ -1654,6 +2019,30 @@ def load_batch(
     mcnemar_files = (
         mcnemar_for(base_cells, comparator=COMPARATOR_FILES) if has_files else None
     )
+    # The R0 rescan keeps both readings of the same grades: the old as-scored
+    # pair (every graded cell) and the hard-exclusion pair (no cell with a hard
+    # code), so the delta the exclusion makes is visible instead of asserted.
+    stats_as_scored = paired_stats(
+        base_cells, hard_exclusion=False, samples=samples, seed=seed
+    )
+    mcnemar_as_scored = mcnemar_for(base_cells, hard_exclusion=False)
+    stats_files_as_scored = (
+        paired_stats(
+            base_cells,
+            comparator=COMPARATOR_FILES,
+            hard_exclusion=False,
+            samples=samples,
+            seed=seed,
+        )
+        if has_files
+        else ()
+    )
+    mcnemar_files_as_scored = (
+        mcnemar_for(base_cells, comparator=COMPARATOR_FILES, hard_exclusion=False)
+        if has_files
+        else None
+    )
+    exclusions = exclusion_rows(ordered)
     subset = str(summary.get("subset") or (ordered[0].subset if ordered else "m"))
     marks = Counter(mark for cell in ordered for mark in cell.marks)
     capped = marks.get("capped", 0) + marks.get("timeout", 0)
@@ -1715,6 +2104,24 @@ def load_batch(
         samples=samples,
         bootstrap_seed=seed,
         notes=tuple(notes),
+        excluded=sum(1 for cell in ordered if cell.excluded),
+        pairs_as_scored=sum(
+            1
+            for _task, off, on in _pair_tasks(base_cells, hard_exclusion=False)
+            if off is not None
+            and on is not None
+            and off.score is not None
+            and on.score is not None
+        ),
+        exclusions=exclusions,
+        comparisons=batch_comparisons(
+            ordered, subset=subset, samples=samples, seed=seed
+        ),
+        stats_as_scored=stats_as_scored,
+        mcnemar_as_scored=mcnemar_as_scored,
+        stats_files_as_scored=stats_files_as_scored,
+        mcnemar_files_as_scored=mcnemar_files_as_scored,
+        costs_as_scored=arm_costs(ordered, model, hard_exclusion=False),
     )
     return replace(
         report,
@@ -1780,6 +2187,119 @@ def _cost_cell(value: float | None) -> str:
     if value is None:
         return "unpriced"
     return f"${value:.4f}"
+
+
+def render_exclusion_table(report: BatchReport) -> str:
+    """Render the ``excluded`` row per arm with the codes behind it."""
+    headers = [
+        "arm",
+        "cells",
+        "scored",
+        "excluded",
+        "hard codes",
+        "soft labels",
+    ]
+    rows = [
+        [
+            row.arm,
+            str(row.cells),
+            str(row.scored),
+            str(row.excluded),
+            ", ".join(f"{code} x{count}" for code, count in row.hard_codes) or "-",
+            ", ".join(f"{code} x{count}" for code, count in row.soft_codes) or "-",
+        ]
+        for row in report.exclusions
+    ]
+    return _table(headers, rows)
+
+
+def _band(stat: PairedStat | None) -> str:
+    """Render one accuracy statistic as ``mean [low, high]``, ``-`` if absent."""
+    if stat is None:
+        return "-"
+    band = stat.bootstrap
+    return (
+        f"{_signed(band.mean, 2)} "
+        f"[{_signed(band.mean_ci.low, 2)}, {_signed(band.mean_ci.high, 2)}]"
+    )
+
+
+def _mcnemar_cell(stat: McNemar | None) -> str:
+    """Render McNemar as ``b/c p``, ``-`` when the comparison never ran."""
+    if stat is None:
+        return "-"
+    return f"{stat.b} / {stat.c}  p={stat.p_value:.4f}"
+
+
+def render_comparison_table(report: BatchReport) -> str:
+    """Render accuracy and McNemar as-scored beside the hard-exclusion read."""
+    headers = [
+        "comparison",
+        "pairs as-scored -> new",
+        "accuracy as-scored [95% CI]",
+        "accuracy hard-exclusion [95% CI]",
+        "d accuracy",
+        "McNemar as-scored b/c p",
+        "McNemar hard-exclusion b/c p",
+    ]
+    rows: list[list[str]] = []
+    for row in report.comparisons:
+        old = row.accuracy_as_scored.bootstrap.mean if row.accuracy_as_scored else None
+        new = row.accuracy.bootstrap.mean if row.accuracy else None
+        rows.append(
+            [
+                f"{row.label} ({row.subset.upper()})",
+                f"{row.pairs_as_scored} -> {row.pairs}",
+                _band(row.accuracy_as_scored),
+                _band(row.accuracy),
+                _signed(None if old is None or new is None else new - old, 2),
+                _mcnemar_cell(row.mcnemar_as_scored),
+                _mcnemar_cell(row.mcnemar),
+            ]
+        )
+    return _table(headers, rows)
+
+
+def render_cost_comparison(report: BatchReport) -> str:
+    """Render each arm's cost as-scored beside its hard-exclusion cost."""
+    scored = {row.arm: row for row in report.costs_as_scored}
+    kept = {row.arm: row for row in report.costs}
+    headers = [
+        "arm",
+        "cells as-scored",
+        "excluded",
+        "cells scored",
+        "cost as-scored",
+        "cost hard-exclusion",
+        "delta",
+    ]
+    rows: list[list[str]] = []
+    for arm in sorted(scored):
+        before = scored[arm]
+        after = kept.get(arm)
+        delta: float | None = None
+        if (
+            before.cost_usd is not None
+            and after is not None
+            and after.cost_usd is not None
+        ):
+            delta = after.cost_usd - before.cost_usd
+        rows.append(
+            [
+                arm,
+                str(before.cells),
+                str(after.excluded if after is not None else 0),
+                str(after.cells if after is not None else 0),
+                _cost_cell(before.cost_usd),
+                _cost_cell(after.cost_usd if after is not None else None),
+                (
+                    "-"
+                    if delta is None
+                    else f"{'+' if delta >= 0 else '-'}${abs(delta):.2f}"
+                ),
+            ]
+        )
+    return _table(headers, rows)
 
 
 def render_paired_table(report: BatchReport, comparator: str = COMPARATOR_OFF) -> str:
@@ -1904,6 +2424,7 @@ def render_cost_table(report: BatchReport) -> str:
         "model",
         "arm",
         "cells",
+        "excluded",
         "in_uncached",
         "cached_in",
         "in_billed",
@@ -1916,6 +2437,7 @@ def render_cost_table(report: BatchReport) -> str:
             row.model,
             row.arm,
             str(row.cells),
+            str(row.excluded),
             _number(row.in_uncached),
             _number(row.cached_in),
             _number(row.in_billed),
@@ -2090,6 +2612,33 @@ def render_report(report: BatchReport) -> str:
                 else []
             ),
             "",
+            "## Hard exclusion (R0, G1/G3) — as-scored versus hard-exclusion",
+            "",
+            f"> {HARD_EXCLUSION_CAVEAT}",
+            "",
+            "```",
+            render_comparison_table(report),
+            "```",
+            "",
+            "Excluded cells per arm (a hard code removes the cell; a soft code "
+            "labels it):",
+            "",
+            "```",
+            render_exclusion_table(report),
+            "```",
+            "",
+            "Cost per arm, as-scored versus hard-exclusion (agent tokens only; "
+            "the grader stays outside):",
+            "",
+            "```",
+            render_cost_comparison(report),
+            "```",
+            "",
+            *(
+                [f"> {C_CAVEAT}", ""]
+                if any(row.subset == "c" for row in report.comparisons)
+                else []
+            ),
             "## Threshold table (§1 rows this batch can speak to)",
             "",
             "```",
@@ -2160,11 +2709,14 @@ def render_console(report: BatchReport) -> str:
     )
     return "\n".join(
         (
-            f"{report.suite} · {report.model} · {report.pairs} pairs · {accuracy_line}",
+            f"{report.suite} · {report.model} · {report.pairs} pairs "
+            f"({report.pairs_as_scored} as scored) · {accuracy_line}",
             files_line,
             f"McNemar b/c {report.mcnemar.b}/{report.mcnemar.c} "
-            f"p {report.mcnemar.p_value:.4f} · "
-            f"violations {report.violations} · capped {report.capped}",
+            f"p {report.mcnemar.p_value:.4f} (as scored "
+            f"{_mcnemar_cell(report.mcnemar_as_scored)}) · "
+            f"violations {report.violations} · excluded {report.excluded} · "
+            f"capped {report.capped}",
             smoke_caveat(report.pairs),
         )
     )

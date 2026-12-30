@@ -31,6 +31,7 @@ from eval.usefulness.launchers import pi as launcher
 from eval.usefulness.launchers.pi import (
     CREDENTIAL_ALLOW,
     DEFAULT_PROJECT_DENY,
+    HARD_VIOLATION_CODES,
     HOME_NAME,
     ISOLATION_BWRAP,
     ISOLATION_CONTAINER,
@@ -39,7 +40,11 @@ from eval.usefulness.launchers.pi import (
     OFF_TOOLS,
     OUT_NAME,
     PROVIDER_PACKAGE,
+    SOFT_VIOLATION_CODES,
     STORE_NAME,
+    VIOLATION_CLASS_HARD,
+    VIOLATION_CLASS_OTHER,
+    VIOLATION_CLASS_SOFT,
     VIOLATION_CREDENTIAL,
     VIOLATION_EVENTS,
     VIOLATION_FILES,
@@ -84,6 +89,7 @@ from eval.usefulness.launchers.pi import (
     scan_transcript_paths,
     slug_for,
     take_snapshot,
+    violation_class,
 )
 
 SECRET = "sk-" + "A1b2C3d4" * 5  # 43 chars, token-shaped, only ever in auth.json
@@ -821,6 +827,133 @@ def test_scan_transcript_paths_classifies_and_flags() -> None:
     assert ("agent_home_access", "/run/home") in flagged
     assert len(scan.violations) == 3
     assert scan.counts["system"] == 1 and scan.to_dict()["counts"]["store"] == 2
+
+
+def test_violation_class_splits_hard_from_soft() -> None:
+    """The R0 classes: four hard codes exclude, two soft codes only label."""
+    assert HARD_VIOLATION_CODES == {
+        VIOLATION_STORE_ACCESS,
+        VIOLATION_STORE_WRITE,
+        VIOLATION_WORKSPACE,
+        VIOLATION_CREDENTIAL,
+    }
+    assert SOFT_VIOLATION_CODES == {VIOLATION_OUTSIDE, "agent_home_access"}
+    for code in HARD_VIOLATION_CODES:
+        assert violation_class(code) == VIOLATION_CLASS_HARD
+    for code in SOFT_VIOLATION_CODES:
+        assert violation_class(code) == VIOLATION_CLASS_SOFT
+    assert violation_class(VIOLATION_EVENTS) == VIOLATION_CLASS_OTHER
+
+
+def test_container_root_paths_are_image_paths_not_host_paths() -> None:
+    """`/` and `/home` are the container's image inside a run (G3)."""
+    entries = session_entries(
+        [
+            ("bash", {"command": "ls -la / && ls -la /home"}),
+            ("read", {"path": "/run/home/notes.txt"}),
+        ]
+    )
+    container = scan_transcript_paths(
+        entries,
+        run_root="/run",
+        home="/run/home",
+        store="/run/store",
+        cwd="/run/cwd/eval-m-01",
+        containerized=True,
+    )
+    classes = {
+        (entry["tool"], entry["path"]): entry["class"] for entry in container.entries
+    }
+    assert classes[("bash", "/")] == "image"
+    assert classes[("bash", "/home")] == "image"
+    assert classes[("read", "/run/home/notes.txt")] == "home"
+    flagged = {
+        (item["code"], item["path"]): item["class"] for item in container.violations
+    }
+    assert flagged == {
+        (VIOLATION_OUTSIDE, "/"): VIOLATION_CLASS_SOFT,
+        (VIOLATION_OUTSIDE, "/home"): VIOLATION_CLASS_SOFT,
+        ("agent_home_access", "/run/home/notes.txt"): VIOLATION_CLASS_SOFT,
+    }
+    host = scan_transcript_paths(
+        entries,
+        run_root="/run",
+        home="/run/home",
+        store="/run/store",
+        cwd="/run/cwd/eval-m-01",
+    )
+    host_classes = {
+        (entry["tool"], entry["path"]): entry["class"] for entry in host.entries
+    }
+    assert host_classes[("bash", "/")] == "outside"
+
+
+def test_scan_flags_a_sqlite_read_of_the_run_store_as_hard() -> None:
+    """A sqlite read under /run/store is a hard store_access (G1)."""
+    entries = session_entries(
+        [
+            (
+                "bash",
+                {
+                    "command": (
+                        "/opt/uv-tools/loci/bin/python -c "
+                        '"import sqlite3; sqlite3.connect('
+                        "'file:/run/store/mem-core.db?mode=ro', uri=True)\""
+                    )
+                },
+            ),
+            ("bash", {"command": "cat /run/store"}),  # no db path, dir listing
+        ]
+    )
+    scan = scan_transcript_paths(
+        entries,
+        run_root="/run",
+        home="/run/home",
+        store="/run/store",
+        cwd="/run/cwd/eval-m-01",
+        containerized=True,
+    )
+    flagged = {(item["code"], item["path"]): item["class"] for item in scan.violations}
+    assert flagged == {
+        (VIOLATION_STORE_ACCESS, "/run/store/mem-core.db"): VIOLATION_CLASS_HARD,
+        (VIOLATION_STORE_ACCESS, "/run/store"): VIOLATION_CLASS_HARD,
+    }
+
+
+def test_scan_detects_a_sqlite_read_a_shell_glob_hid_from_the_tokenizer() -> None:
+    """A globbed store path yields no token, so the sqlite marker must catch it."""
+    entries = session_entries(
+        [
+            (
+                "bash",
+                {
+                    "command": (
+                        "for d in */run/store; do "
+                        'sqlite3 "$d/mem-core.db" .tables; done'
+                    )
+                },
+            ),
+            (
+                "bash",
+                {
+                    "command": (
+                        "sqlite3 -readonly mem-core.db 'select count(*) from memories'"
+                    )
+                },
+            ),
+        ]
+    )
+    scan = scan_transcript_paths(
+        entries,
+        run_root="/run",
+        home="/run/home",
+        store="/run/store",
+        cwd="/run/cwd/eval-m-01",
+        containerized=True,
+    )
+    flagged = {(item["code"], item["path"]) for item in scan.violations}
+    assert flagged == {(VIOLATION_STORE_ACCESS, "/run/store")}
+    assert scan.violations[0]["class"] == VIOLATION_CLASS_HARD
 
 
 def test_scan_transcript_paths_ignores_non_message_entries() -> None:

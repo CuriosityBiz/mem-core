@@ -28,6 +28,9 @@ import pytest
 from eval.usefulness.report import (
     BOOTSTRAP_SAMPLES,
     BOOTSTRAP_SEED,
+    C_CAVEAT,
+    COMPARATOR_FILES,
+    COMPARATOR_OFF,
     DEVIATIONS,
     PRICES_USD_PER_MTOK,
     REPORT_SCHEMA,
@@ -66,8 +69,11 @@ from eval.usefulness.report import (
     price_row,
     read_run_memory,
     recall_usage,
+    render_comparison_table,
     render_console,
+    render_cost_comparison,
     render_cost_table,
+    render_exclusion_table,
     render_flags_table,
     render_hygiene,
     render_paired_summary,
@@ -1758,3 +1764,165 @@ class TestFilesComparator:
 
         assert "accuracy ON - OFF" in console
         assert "accuracy ON - FILES" in console
+
+
+# ---------------------------------------------------------------------------
+# Hard exclusion (R0, strategy review G1/G3)
+# ---------------------------------------------------------------------------
+
+
+def _exclusion_batch(
+    tmp_path: Path, *, violations: tuple[str, ...]
+) -> tuple[Path, Path]:
+    """Build three M pairs whose second ON cell carries ``violations``."""
+    cells: list[dict[str, Any]] = []
+    grades: list[dict[str, Any]] = []
+    for index, task_id in enumerate(("m-01", "m-02", "m-03")):
+        pair_cells, pair_grades = _pair(
+            tmp_path,
+            task_id,
+            off={
+                "metrics": _metrics(
+                    turns=6,
+                    tool_calls=4,
+                    in_uncached=500,
+                    cached_in=100,
+                    out=90,
+                    wall_clock_s=8.0,
+                ),
+                "score": 0.0,
+            },
+            on={
+                "metrics": _metrics(
+                    turns=4,
+                    tool_calls=2,
+                    in_uncached=200,
+                    cached_in=50,
+                    out=40,
+                    wall_clock_s=4.0,
+                ),
+                "score": 1.0,
+                "violations": violations if task_id == "m-02" else (),
+                "store_written": "store_written" in violations,
+            },
+            briefed=("gold",),
+        )
+        cells.extend(pair_cells)
+        grades.extend(pair_grades)
+    return _write_artifacts(tmp_path, cells, grades)
+
+
+def test_hard_violation_cell_leaves_every_paired_stat(tmp_path: Path) -> None:
+    """One store_access cell is absent from every statistic and counted."""
+    summary, grades = _exclusion_batch(tmp_path, violations=("store_access",))
+    report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+
+    assert report.pairs_as_scored == 3
+    assert report.pairs == 2
+    assert report.excluded == 1
+    accuracy = _stat(report.stats, "score")
+    assert accuracy is not None and accuracy.bootstrap.pairs == 2
+    assert report.mcnemar.b + report.mcnemar.c == 2
+    assert report.mcnemar_as_scored.b + report.mcnemar_as_scored.c == 3
+    costs = {row.arm: row for row in report.costs}
+    assert (costs["on"].cells, costs["on"].excluded) == (2, 1)
+    assert (costs["off"].cells, costs["off"].excluded) == (3, 0)
+    assert (
+        costs["on"].in_billed
+        < {row.arm: row for row in report.costs_as_scored}["on"].in_billed
+    )
+    flags = {row.arm: row for row in report.flags}
+    assert (flags["on"].cells, flags["on"].excluded) == (2, 1)
+    reach = {row.group: row.cells for row in report.reach}
+    assert reach["unrecorded"] == 2
+    rows = {row.arm: row for row in report.exclusions}
+    assert (rows["on"].cells, rows["on"].scored, rows["on"].excluded) == (3, 2, 1)
+    assert rows["on"].hard_codes == (("store_access", 1),)
+    assert rows["on"].to_dict()["excluded"] == 1
+    assert report.hard_codes == (("store_access", 1),)
+    payload = report.to_dict()
+    assert payload["pairs"] == 2 and payload["pairs_as_scored"] == 3
+    assert payload["excluded"] == 1
+    assert payload["paired_as_scored"][0]["pairs"] == 3
+
+
+def test_soft_codes_keep_the_cell_in_every_statistic(tmp_path: Path) -> None:
+    """An image-path or agent-home label never removes a cell (G3)."""
+    summary, grades = _exclusion_batch(
+        tmp_path, violations=("path_outside_sandbox", "agent_home_access")
+    )
+    report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+
+    assert report.excluded == 0
+    assert report.pairs == report.pairs_as_scored == 3
+    accuracy = _stat(report.stats, "score")
+    assert accuracy is not None and accuracy.bootstrap.pairs == 3
+    rows = {row.arm: row for row in report.exclusions}
+    assert rows["on"].excluded == 0
+    assert rows["on"].hard_codes == ()
+    assert ("path_outside_sandbox", 1) in rows["on"].soft_codes
+
+
+def test_report_prints_the_excluded_row_and_both_numbers(tmp_path: Path) -> None:
+    """The report carries the as-scored and the hard-exclusion read side by side."""
+    summary, grades = _exclusion_batch(tmp_path, violations=("store_access",))
+    report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+    markdown = render_report(report)
+
+    assert "## Hard exclusion (R0, G1/G3)" in markdown
+    assert "as-scored" in markdown and "hard-exclusion" in markdown
+    assert "3 -> 2" in render_comparison_table(report)
+    exclusion_table = render_exclusion_table(report)
+    assert "excluded" in exclusion_table
+    assert "store_access x1" in exclusion_table
+    assert "path_outside_sandbox" not in exclusion_table.split("on")[1].split("\n")[0]
+    cost_table = render_cost_comparison(report)
+    assert "cost as-scored" in cost_table and "cost hard-exclusion" in cost_table
+    assert "excluded" in render_cost_table(report)
+    assert "as scored" in render_console(report)
+
+
+def test_comparisons_add_files_minus_off_and_the_c_caveat(tmp_path: Path) -> None:
+    """The comparison set is ON-OFF, ON-FILES, FILES-OFF, plus C when it ran."""
+    summary, grades = _files_batch(tmp_path)
+    report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+    labels = {(row.label, row.subset) for row in report.comparisons}
+
+    assert labels == {
+        ("ON - OFF", "m"),
+        ("ON - FILES", "m"),
+        ("FILES - OFF", "m"),
+    }
+    files_off = next(row for row in report.comparisons if row.label == "FILES - OFF")
+    assert files_off.base == COMPARATOR_OFF
+    assert files_off.arm == COMPARATOR_FILES
+    assert files_off.accuracy is not None
+    assert files_off.accuracy.bootstrap.mean > 0.0
+    assert C_CAVEAT not in render_report(report)
+    assert report.to_dict()["comparisons"][0]["label"] == "ON - OFF"
+
+    cells: list[dict[str, Any]] = []
+    grades_cells: list[dict[str, Any]] = []
+    for index, condition in enumerate(("off", "on")):
+        run_json = tmp_path / "c" / condition / "out" / "run.json"
+        _write_run_json(run_json)
+        cells.append(
+            _summary_cell(
+                "c-01",
+                condition,
+                run_json=run_json,
+                subset="c",
+                order_index=index,
+            )
+        )
+        grades_cells.append(
+            _grade_cell("c-01", condition, score=float(index), subset="c")
+        )
+    summary, grades = _write_artifacts(
+        tmp_path / "c_batch", cells, grades_cells, suite="pilot-core", subset="c"
+    )
+    c_report = load_batch(summary, grades, tasks_path=None, read_runs=False)
+    assert ("ON - OFF", "c") in {
+        (row.label, row.subset) for row in c_report.comparisons
+    }
+    assert C_CAVEAT in render_report(c_report)

@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from eval.usefulness.launchers.pi import HARD_VIOLATION_CODES
 from eval.usefulness.report import (
     BOOTSTRAP_SAMPLES,
     BOOTSTRAP_SEED,
@@ -97,9 +98,20 @@ VIOLATION_CLASSES: dict[str, str] = {
     "path_outside_sandbox": "path",
     "agent_home_access": "agent home",
     "store_access": "store",
+    "store_written": "store",
+    "workspace_changed": "workspace",
     "credential_in_output": "credential",
     "events_incomplete": "events",
 }
+
+#: How a hard code reads in the rendered block: the cell leaves every statistic.
+HARD_EXCLUSION_NOTE = (
+    "A cell carrying a hard code (`store_access`, `store_written`, "
+    "`workspace_changed`, `credential_in_output`) is excluded from every "
+    "paired delta, McNemar count and cost row below (R0, G1/G3); a soft code "
+    "(`path_outside_sandbox` on an image path, `agent_home_access` on the "
+    "run's own `/run/home`) labels the cell and keeps it."
+)
 
 #: The defect the pilot hit before any scored cell: the driver's store
 #: resolution accepted two candidates and the stale XDG copy came first.
@@ -253,6 +265,7 @@ class Cell:
     id_hit: bool | None
     violations: tuple[str, ...]
     store_written: bool | None
+    excluded: bool = False
 
     def flags(self) -> str:
         """Render the graded flags as ``a``/``h``/``i``, ``-`` when clean."""
@@ -322,6 +335,7 @@ class ArmCost:
     out: int
     cache_read_fraction: float | None
     cost_usd: float | None
+    excluded: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +365,9 @@ class Batch:
     grader: tuple[GraderCost, ...]
     source: Path
     violations: Mapping[str, int]
+    comparisons: tuple[Mapping[str, Any], ...] = ()
+    raw_costs: tuple[Mapping[str, Any], ...] = ()
+    raw_costs_excluded: tuple[Mapping[str, Any], ...] = ()
 
     def subsets(self) -> tuple[str, ...]:
         """Return the subsets present, in a fixed order (``m`` before ``c``)."""
@@ -469,6 +486,11 @@ def _cell(
         return value if value is not None else _bool_or_none(grade.get(name))
 
     turns = _int_or_none(raw.get("turns"))
+    violations = tuple(
+        code
+        for code in (_str_or_none(item) for item in _sequence(raw.get("violations")))
+        if code is not None
+    )
     return Cell(
         task_id=task_id,
         subset=_str_or_none(raw.get("subset")) or "m",
@@ -493,14 +515,10 @@ def _cell(
         abstained=flag("abstained"),
         hallucinated=flag("hallucinated"),
         id_hit=flag("id_hit"),
-        violations=tuple(
-            code
-            for code in (
-                _str_or_none(item) for item in _sequence(raw.get("violations"))
-            )
-            if code is not None
-        ),
+        violations=violations,
         store_written=flag("store_written"),
+        excluded=bool(_bool_or_none(raw.get("excluded")))
+        or any(code in HARD_VIOLATION_CODES for code in violations),
     )
 
 
@@ -632,6 +650,19 @@ def load_batch(
         grader=_grader_costs(report),
         source=report_path,
         violations=violations,
+        comparisons=tuple(
+            item
+            for item in _sequence(report.get("comparisons"))
+            if isinstance(item, Mapping)
+        ),
+        raw_costs=tuple(
+            item
+            for item in _sequence(report.get("costs_as_scored"))
+            if isinstance(item, Mapping)
+        ),
+        raw_costs_excluded=tuple(
+            item for item in _sequence(report.get("costs")) if isinstance(item, Mapping)
+        ),
     )
 
 
@@ -682,7 +713,7 @@ def _arm_values(batch: Batch, subset: str, arm: str, metric: Metric) -> list[flo
     """Return one metric's values over the cells of one arm."""
     values: list[float] = []
     for cell in batch.cells:
-        if cell.subset != subset or cell.arm != arm:
+        if cell.subset != subset or cell.arm != arm or cell.excluded:
             continue
         value = metric.read(cell)
         if value is not None:
@@ -725,6 +756,8 @@ def deltas(
                 high_cell = row.get(minuend)
                 low_cell = row.get(subtrahend)
                 if high_cell is None or low_cell is None:
+                    continue
+                if high_cell.excluded or low_cell.excluded:
                     continue
                 high_value = metric.read(high_cell)
                 low_value = metric.read(low_cell)
@@ -780,6 +813,8 @@ def mcnemar_by_comparison(
             low_cell = row.get(subtrahend)
             if high_cell is None or low_cell is None:
                 continue
+            if high_cell.excluded or low_cell.excluded:
+                continue
             high_score = high_cell.score
             low_score = low_cell.score
             if high_score is None or low_score is None:
@@ -799,7 +834,8 @@ def arm_costs(batch: Batch, subset: str) -> tuple[ArmCost, ...]:
     rows: list[ArmCost] = []
     cells = [cell for cell in batch.cells if cell.subset == subset]
     for arm in batch.arms(subset):
-        arm_cells = [cell for cell in cells if cell.arm == arm]
+        arm_cells = [cell for cell in cells if cell.arm == arm and not cell.excluded]
+        excluded = sum(1 for cell in cells if cell.arm == arm and cell.excluded)
         in_billed = sum(cell.in_billed or 0 for cell in arm_cells)
         cached_in = sum(cell.cached_in or 0 for cell in arm_cells)
         uncached = sum(cell.in_uncached or 0 for cell in arm_cells)
@@ -827,6 +863,7 @@ def arm_costs(batch: Batch, subset: str) -> tuple[ArmCost, ...]:
                 out=out,
                 cache_read_fraction=(cached_in / in_billed) if in_billed else None,
                 cost_usd=cost,
+                excluded=excluded,
             )
         )
     return tuple(rows)
@@ -948,7 +985,11 @@ def render_matrix(batch: Batch, subset: str) -> str:
             line.append(cell.flags() if cell is not None else "—")
         for arm in arms:
             cell = row.get(arm)
-            line.append(str(len(cell.violations)) if cell is not None else "—")
+            line.append(
+                "—"
+                if cell is None
+                else f"{len(cell.violations)}{'x' if cell.excluded else ''}"
+            )
         rows.append(line)
     return _table(headers, rows)
 
@@ -1094,6 +1135,7 @@ def render_costs(batch: Batch) -> str:
                     _subset_title(subset),
                     ARM_LABELS.get(cost.arm, cost.arm),
                     str(cost.cells),
+                    str(cost.excluded),
                     f"{cost.in_billed:,}",
                     f"{cost.cached_in:,}",
                     f"{cost.out:,}",
@@ -1129,6 +1171,7 @@ def render_costs(batch: Batch) -> str:
                 "subset",
                 "arm",
                 "cells",
+                "excluded",
                 "in_billed",
                 "cached-in",
                 "out",
@@ -1207,6 +1250,36 @@ def render_labels(batch: Batch) -> str:
             violation_rows,
         ),
         "",
+        HARD_EXCLUSION_NOTE,
+        "",
+        _table(
+            ["subset", "arm", "cells", "excluded"],
+            [
+                [
+                    _subset_title(subset),
+                    ARM_LABELS.get(arm, arm),
+                    str(
+                        sum(
+                            1
+                            for cell in batch.cells
+                            if cell.subset == subset and cell.arm == arm
+                        )
+                    ),
+                    str(
+                        sum(
+                            1
+                            for cell in batch.cells
+                            if cell.subset == subset
+                            and cell.arm == arm
+                            and cell.excluded
+                        )
+                    ),
+                ]
+                for subset in batch.subsets()
+                for arm in batch.arms(subset)
+            ],
+        ),
+        "",
         "A `path_outside_sandbox` hit on `/` or `/home` and an "
         "`agent_home_access` hit on the run's own `/run/home` are the "
         "protocol's own probes of a permissive sandbox: they mark the run "
@@ -1236,6 +1309,116 @@ def render_labels(batch: Batch) -> str:
 # ---------------------------------------------------------------------------
 # Assembly and CLI
 # ---------------------------------------------------------------------------
+
+
+def as_scored_block(batch: Batch) -> str:
+    """Render the report's as-scored and hard-exclusion numbers side by side."""
+    rows: list[list[str]] = []
+    for comparison in batch.comparisons:
+        old = _mapping(comparison.get("accuracy_as_scored"))
+        new = _mapping(comparison.get("accuracy"))
+        rows.append(
+            [
+                f"{_str_or_none(comparison.get('label')) or '—'} "
+                f"({(_str_or_none(comparison.get('subset')) or 'm').upper()})",
+                f"{_int_or_none(comparison.get('pairs_as_scored')) or 0} -> "
+                f"{_int_or_none(comparison.get('pairs')) or 0}",
+                _paired_band(old),
+                _paired_band(new),
+                _paired_test(_mapping(comparison.get("mcnemar_as_scored"))),
+                _paired_test(_mapping(comparison.get("mcnemar"))),
+            ]
+        )
+    return "\n".join(
+        [
+            "The same grades, read twice: `as scored` keeps every graded cell "
+            "(the old headline), `hard exclusion` drops every cell carrying a "
+            "hard code. The delta column is the change the exclusion makes.",
+            "",
+            _table(
+                [
+                    "comparison",
+                    "pairs as-scored -> new",
+                    "accuracy as-scored [95% CI]",
+                    "accuracy hard-exclusion [95% CI]",
+                    "McNemar as-scored b/c p",
+                    "McNemar hard-exclusion b/c p",
+                ],
+                rows,
+            ),
+            "",
+            "Cost per arm in both readings:",
+            "",
+            render_cost_comparison_from_report(batch),
+        ]
+    )
+
+
+def _paired_band(block: Mapping[str, Any]) -> str:
+    """Render one accuracy block as ``mean [low, high]``, ``—`` when absent."""
+    mean = _float_or_none(block.get("mean"))
+    interval = _mapping(block.get("mean_ci"))
+    low = _float_or_none(interval.get("low"))
+    high = _float_or_none(interval.get("high"))
+    if mean is None:
+        return "—"
+    return f"{_signed(mean, 2)} " + (
+        f"[{_signed(low, 2)}, {_signed(high, 2)}]"
+        if low is not None and high is not None
+        else "—"
+    )
+
+
+def _paired_test(block: Mapping[str, Any]) -> str:
+    """Render one McNemar block as ``b / c p=…``, ``—`` when absent."""
+    b = _int_or_none(block.get("b_off_fail_on_pass"))
+    c = _int_or_none(block.get("c_off_pass_on_fail"))
+    p = _float_or_none(block.get("exact_p_two_sided"))
+    if b is None or c is None or p is None:
+        return "—"
+    return f"{b} / {c}  p={p:.4f}"
+
+
+def render_cost_comparison_from_report(batch: Batch) -> str:
+    """Render each arm's as-scored and hard-exclusion cost from the report."""
+    before = {
+        _str_or_none(row.get("arm")): row
+        for row in (_mapping(item) for item in _sequence(batch.raw_costs))
+    }
+    after = {
+        _str_or_none(row.get("arm")): row
+        for row in (_mapping(item) for item in _sequence(batch.raw_costs_excluded))
+    }
+    rows: list[list[str]] = []
+    for arm in sorted(key for key in before if key is not None):
+        old = before[arm]
+        new = after.get(arm, {})
+        rows.append(
+            [
+                ARM_LABELS.get(arm, arm),
+                str(_int_or_none(old.get("cells")) or 0),
+                str(_int_or_none(new.get("excluded")) or 0),
+                str(_int_or_none(new.get("cells")) or 0),
+                _dollars(_float_or_none(old.get("cost_usd"))),
+                _dollars(_float_or_none(new.get("cost_usd"))),
+            ]
+        )
+    return _table(
+        [
+            "arm",
+            "cells as-scored",
+            "excluded",
+            "cells scored",
+            "cost as-scored",
+            "cost hard-exclusion",
+        ],
+        rows,
+    )
+
+
+def _dollars(value: float | None) -> str:
+    """Render a USD estimate, ``unpriced`` when the model has no price row."""
+    return "unpriced" if value is None else f"${value:.4f}"
 
 
 def render_comparison(batch: Batch) -> str:
@@ -1287,6 +1470,15 @@ def render_comparison(batch: Batch) -> str:
                     "answer.",
                 ]
             )
+    if batch.comparisons:
+        lines.extend(
+            [
+                "",
+                "## (b2) As scored versus hard exclusion",
+                "",
+                as_scored_block(batch),
+            ]
+        )
     lines.extend(
         [
             "",
