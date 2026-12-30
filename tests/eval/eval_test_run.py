@@ -1424,6 +1424,44 @@ class TestDefaults:
         with pytest.raises(BatchError, match="no source store found"):
             default_source_store()
 
+    def test_one_store_on_disk_is_used(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A single candidate is unambiguous and needs no flag."""
+        monkeypatch.delenv("LOCI_EVAL_SOURCE_STORE", raising=False)
+        monkeypatch.delenv("LOCI_DB", raising=False)
+        home = tmp_path / "home"
+        store = home / "workspace" / "loci" / "mem-core.db"
+        store.parent.mkdir(parents=True)
+        store.write_bytes(b"")
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+        assert default_source_store() == store
+
+    def test_two_stores_are_refused_by_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two stores are an ambiguity the driver refuses to guess about.
+
+        The smoke batch once snapshotted a stale 37-row XDG copy because it
+        sorted before the workspace store the design pins (§5); the batch
+        manifest recorded the wrong file, so the run measured the wrong store.
+        """
+        monkeypatch.delenv("LOCI_EVAL_SOURCE_STORE", raising=False)
+        monkeypatch.delenv("LOCI_DB", raising=False)
+        home = tmp_path / "home"
+        for relative in (
+            ".local/share/loci/mem-core.db",
+            "workspace/loci/mem-core.db",
+        ):
+            path = home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"")
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+        with pytest.raises(BatchError, match="more than one source store"):
+            default_source_store()
+
 
 class TestTaskRecord:
     """The task record keeps the audited fields and the gold answer."""

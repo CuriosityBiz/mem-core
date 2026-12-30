@@ -1419,18 +1419,34 @@ def write_artifacts(result: SuiteResult, artifacts_dir: str | Path) -> dict[str,
 
 
 def default_source_store() -> Path:
-    """Return the store to snapshot: env override, else the loci default.
+    """Return the store to snapshot: env override, else the one store on disk.
+
+    Two stores can exist on this host — the loci CLI's XDG default and the
+    workspace store the design pins (§5: ``/home/trooteye/workspace/loci/``) —
+    and they are not the same database.  Rather than snapshot whichever one
+    sorts first (a stale XDG copy once produced a 24-row "live store"), the
+    driver refuses the ambiguity and makes the caller name the store, so every
+    batch manifest records the file it actually read (§7 step 1).
 
     Raises:
-        BatchError: When no store is found.
+        BatchError: When no store is found, or when more than one is and no
+            ``LOCI_EVAL_SOURCE_STORE`` / ``LOCI_DB`` names the one to use.
     """
     env_override = os.environ.get("LOCI_EVAL_SOURCE_STORE") or os.environ.get("LOCI_DB")
-    candidates = [Path(env_override)] if env_override else []
-    candidates.append(Path.home() / ".local" / "share" / "loci" / "mem-core.db")
-    candidates.append(Path.home() / "workspace" / "loci" / "mem-core.db")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    if env_override:
+        return Path(env_override)
+    candidates = (
+        Path.home() / ".local" / "share" / "loci" / "mem-core.db",
+        Path.home() / "workspace" / "loci" / "mem-core.db",
+    )
+    found = [path for path in candidates if path.is_file()]
+    if len(found) > 1:
+        raise BatchError(
+            "more than one source store found; pass --source-store "
+            "(candidates: " + ", ".join(str(path) for path in found) + ")"
+        )
+    if found:
+        return found[0]
     raise BatchError(
         "no source store found; pass --source-store "
         "(searched: " + ", ".join(str(path) for path in candidates) + ")"

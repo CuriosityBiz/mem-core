@@ -441,6 +441,8 @@ def write_history(cwd: str | Path, plan: BriefPlan) -> tuple[Path, ...]:
         if row is None:
             raise FilesArmError(f"delivered memory {memory_id} has no store row")
         path = target / file_name(memory_id)
+        if path.exists():
+            path.chmod(0o644)
         path.write_text(render_memory_file(row, item), encoding="utf-8")
         path.chmod(HISTORY_FILE_MODE)
         paths.append(path)
@@ -579,6 +581,7 @@ async def recall_hits(
     *,
     k: int = BRIEF_RECALL_K,
     provider: str = "config",
+    project: str = "",
 ) -> tuple[Hit, ...]:
     """Return the hits ``loci_recall`` would return, excerpts included.
 
@@ -607,7 +610,11 @@ async def recall_hits(
         topic_names = {
             topic_id: name for topic_id, name, *_ in await store.list_topics()
         }
-        hits, _explanation = await search.search(query, k=k, scope=Scope(project=""))
+        # An empty project means global: the extension calls the tool with
+        # ``project: ""``, and a ``Scope(project="")`` would filter every row
+        # out instead of filtering nothing.
+        scope = Scope(project=project) if project else None
+        hits, _explanation = await search.search(query, k=k, scope=scope)
         out: list[Hit] = []
         for hit in hits:
             memory = await store.find_memory(hit.memory_id)
