@@ -118,6 +118,12 @@ SOURCE_PROMPTS: Final = 7
 SOURCE_STEPS: Final = SOURCE_PROMPTS
 SOURCE_MESSAGE_TARGET: Final = 2 * SOURCE_PROMPTS
 
+#: Extra prompts a source session may add when its replies carried too little
+#: text to cross the gate: a model that answers a step with a bare tool call
+#: contributes no text message, so the script tops up until the gate is beaten
+#: (the first live source session reached 9 and 10 messages this way).
+SOURCE_TOPUP_MAX: Final = 5
+
 #: ``LOCI_MEMORY_*`` values a source cell pins on top of the launcher's own.
 #: ``INTERVAL_S=0`` removes the throttle that would swallow the second window;
 #: ``INPUT_CHARS`` is the product default, so the material the prompt carries is
@@ -403,6 +409,21 @@ def source_prompts(
             )
         )
     return tuple(script)
+
+
+def topup_prompt(index: int, block: str) -> str:
+    """Return an extra prompt that keeps a session working past its script.
+
+    Used when the session has not yet crossed the extraction gate: one more
+    note file, one more exchange, the same material.
+    """
+    return "\n".join(
+        [
+            f"Continue the same working session: step {index}.",
+            "",
+            _step_instruction(index, index, block),
+        ]
+    )
 
 
 def _step_instruction(index: int, prompts: int, block: str) -> str:
@@ -1405,7 +1426,12 @@ def run_source(
     outcome: CellOutcome | None = None
     valid = True
     violations: list[Mapping[str, Any]] = []
-    for index, prompt in enumerate(case.source_prompts, start=1):
+    blocks = _split_material(case.material, SOURCE_PROMPTS) or ("(empty)",)
+    script = list(case.source_prompts)
+    index = 0
+    while index < len(script):
+        index += 1
+        prompt = script[index - 1]
         run_dir = batch.source_run_dir(case, index)
         if run_dir.exists():
             raise WritePhaseError(f"run directory already exists: {run_dir}")
@@ -1434,6 +1460,12 @@ def run_source(
             staged = outcome.run_dir / launcher.SESSIONS_NAME / session.name
             if staged.is_file():
                 session = staged
+        seen = session_text_messages(session) if session is not None else 0
+        topups = len(script) - len(case.source_prompts)
+        if seen <= EXTRACT_MIN_MSGS and topups < SOURCE_TOPUP_MAX:
+            script.append(
+                topup_prompt(len(script) + 1, blocks[len(script) % len(blocks)])
+            )
     if outcome is None:
         raise WritePhaseError(f"{case.case_id}: a source session needs prompts")
     written_db = store_path_for_run(outcome.run_dir)

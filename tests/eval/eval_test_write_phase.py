@@ -487,6 +487,14 @@ def test_usage_usd_prices_the_extractor_separately() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_topup_prompt_keeps_the_session_working() -> None:
+    """A top-up prompt is one more step over the same material."""
+    prompt = wp.topup_prompt(8, "block text")
+    assert "step 8" in prompt
+    assert "notes/08.md" in prompt
+    assert "block text" in prompt
+
+
 def test_capture_counts_present_and_missing_facts() -> None:
     """A fact in one row is captured; a fact split across rows is not."""
     case = pilot_case()
