@@ -1186,6 +1186,14 @@ def test_parallel_map_bounds_concurrency_and_keeps_order() -> None:
         wp.parallel_map(0, [1], work)
 
 
+def test_budget_guard_stops_the_phase_that_would_cross_the_cap() -> None:
+    """The cap is checked before a phase, never inside one."""
+    assert wp._budget_guard(None, 25.0) is True
+    assert wp._budget_guard(24.9, 25.0) is True
+    assert wp._budget_guard(25.0, 25.0) is False
+    assert wp._budget_guard(30.0, 25.0) is False
+
+
 def test_batch_directories_and_store_path() -> None:
     """The batch lays sources, written stores and readers out predictably."""
     batch = wp.Batch(root=Path("/tmp/b"), model="ollama-cloud/glm-5.4", workers=4)

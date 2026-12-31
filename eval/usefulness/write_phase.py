@@ -70,7 +70,7 @@ import shutil
 import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -652,7 +652,11 @@ def beam_case(
 
 
 def beam_cases(
-    beam_dir: str | Path, *, chats: Sequence[int], panel_path: str | Path | None = None
+    beam_dir: str | Path,
+    *,
+    chats: Sequence[int],
+    panel_path: str | Path | None = None,
+    reader_chats: Sequence[int] | None = None,
 ) -> tuple[WriteCase, ...]:
     """Return the write-phase cases of the named BEAM chats.
 
@@ -660,7 +664,12 @@ def beam_cases(
     artifact it wrote) so the questions, golds and rubrics are the bridge's own
     — the written-store answers are comparable with the mined-store ones only
     if the question set is the same one.
+
+    ``reader_chats`` narrows which chats get reader cells: a source session can
+    run for a chat whose questions are never read (its capture rate is still
+    measured from the same panel facts).
     """
+    reading = set(chats) if reader_chats is None else set(reader_chats)
     from eval.bridge import corpus as bridge_corpus
     from eval.usefulness.qa_build import PROMPT_TEMPLATE
 
@@ -680,14 +689,15 @@ def beam_cases(
         questions = by_chat.get(chat)
         if not questions:
             raise WritePhaseError(f"no panel questions for BEAM chat {chat}")
-        cases.append(
-            beam_case(
-                chat,
-                payload,
-                questions,
-                lambda question: PROMPT_TEMPLATE.replace("{question}", question),
-            )
+        case = beam_case(
+            chat,
+            payload,
+            questions,
+            lambda question: PROMPT_TEMPLATE.replace("{question}", question),
         )
+        if chat not in reading:
+            case = replace(case, questions=())
+        cases.append(case)
     return tuple(cases)
 
 
@@ -1990,6 +2000,7 @@ def _build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan", help="list the cases and their gold facts")
     plan.add_argument("--beam-dir", type=Path)
     plan.add_argument("--beam-chats", default="1,2")
+    plan.add_argument("--beam-reader-chats", default="")
     plan.add_argument("--panel", type=Path)
     plan.add_argument("--tasks-file", type=Path)
     plan.add_argument("--tasks-sha256", default="pinned")
@@ -2003,6 +2014,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     run.add_argument("--beam-dir", type=Path)
     run.add_argument("--beam-chats", default="1,2")
+    run.add_argument("--beam-reader-chats", default="")
     run.add_argument("--panel", type=Path)
     run.add_argument("--tasks-file", type=Path)
     run.add_argument("--tasks-sha256", default="pinned")
@@ -2013,6 +2025,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--isolation", default="auto")
     run.add_argument("--conditions", default="off,files,on")
     run.add_argument("--mined-summary", type=Path)
+    run.add_argument("--budget-usd", type=float, default=25.0)
     run.add_argument("--no-grade", action="store_true")
     return parser
 
@@ -2029,9 +2042,15 @@ def build_cases(args: argparse.Namespace) -> tuple[WriteCase, ...]:
     """Return the batch's cases from the parsed options."""
     cases: list[WriteCase] = []
     if args.beam_dir is not None:
+        reader_chats = (
+            _chats(args.beam_reader_chats) if args.beam_reader_chats else None
+        )
         cases.extend(
             beam_cases(
-                args.beam_dir, chats=_chats(args.beam_chats), panel_path=args.panel
+                args.beam_dir,
+                chats=_chats(args.beam_chats),
+                panel_path=args.panel,
+                reader_chats=reader_chats,
             )
         )
     if args.tasks_file is not None:
@@ -2066,10 +2085,10 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
     seed_store = empty_seed_store(seed_db, seed_dir)
     runner = default_runner(agent_dir=args.agent_dir, extension_dir=args.extension_dir)
     conditions = tuple(part for part in args.conditions.split(",") if part.strip())
-    sources = parallel_map(
-        batch.workers,
-        cases,
-        lambda case: run_source(
+
+    def one_source(case: WriteCase) -> SourceResult:
+        """Run one source session and report it as it lands."""
+        result = run_source(
             case,
             batch=batch,
             seed_store=seed_store,
@@ -2077,7 +2096,20 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
             extractor=args.extractor,
             thinking=args.thinking,
             isolation=args.isolation,
-        ),
+        )
+        cost = cell_cost(result.model, result.metrics) or 0.0
+        print(
+            f"source {case.case_id}: rows {len(result.diff.added)} "
+            f"capture {len(result.capture.present)}/{result.capture.facts_total} "
+            f"gate {result.text_messages} msg ${cost:.4f}",
+            flush=True,
+        )
+        return result
+
+    sources = parallel_map(
+        batch.workers,
+        cases,
+        one_source,
     )
     reader_jobs = [
         (case, question, condition)
@@ -2085,10 +2117,16 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         for question in case.questions
         for condition in conditions
     ]
-    readers = parallel_map(
-        batch.workers,
-        reader_jobs,
-        lambda job: run_reader(
+    spent_sources = _total(
+        cell_cost(source.model, source.metrics) for source in sources
+    )
+    guard = _budget_guard(spent_sources, args.budget_usd)
+
+    def one_reader(
+        job: tuple[WriteCase, ReaderQuestion, str],
+    ) -> ReaderCell:
+        """Run one reader cell and report it as it lands."""
+        cell = run_reader(
             job[0],
             job[1],
             job[2],
@@ -2096,8 +2134,16 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
             runner=runner,
             thinking=args.thinking,
             isolation=args.isolation,
-        ),
-    )
+        )
+        cost = cell_cost(batch.model, cell.metrics) or 0.0
+        print(
+            f"reader {cell.case_id}/{cell.question_id}/{cell.condition}: "
+            f"valid {cell.valid} turns {cell.metrics.get('turns')} ${cost:.4f}",
+            flush=True,
+        )
+        return cell
+
+    readers = parallel_map(batch.workers, reader_jobs, one_reader) if guard else []
     graded: list[ReaderCell] = readers
     if not args.no_grade:
         from eval.bridge.judge import OllamaJudge
@@ -2130,11 +2176,27 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         "arm_table": render_arm_table(graded),
         "reader_table": render_reader_table(graded, cases),
         "deviations": deviations_payload(),
+        "spend_guard_usd": args.budget_usd,
+        "spend_sources_usd": spent_sources,
+        "spend_readers_usd": _total(
+            cell_cost(batch.model, cell.metrics) for cell in readers
+        ),
     }
     if args.mined_summary is not None:
         payload["mined"] = mined_comparison(graded, args.mined_summary)
     _write_json(batch.manifest_path, payload)
     return payload
+
+
+def _budget_guard(spent: float | None, cap: float) -> bool:
+    """Return whether the batch may continue to its next phase.
+
+    The cap is the owner's, so it is checked before a phase rather than inside
+    one: a phase already in flight is allowed to finish (a killed container
+    would leave an unusable store) and the phase that would cross the cap is
+    skipped, with the numbers recorded in the manifest.
+    """
+    return (spent or 0.0) < cap
 
 
 def deviations_payload() -> list[str]:
