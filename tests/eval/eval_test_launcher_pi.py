@@ -64,6 +64,7 @@ from eval.usefulness.launchers.pi import (
     HostSandbox,
     RunSpec,
     StreamTally,
+    checkout_allow,
     collect_secrets,
     credential_scan,
     env_delta,
@@ -2565,3 +2566,41 @@ def test_the_ledger_shortfall_is_class_other_and_never_hard() -> None:
     assert "endpoint_ledger_unavailable" in launcher.OTHER_VIOLATION_CODES
     assert "endpoint_ledger_unavailable" not in HARD_VIOLATION_CODES
     assert "endpoint_ledger_unavailable" not in SOFT_VIOLATION_CODES
+
+
+def test_the_pinned_checkout_is_allow_listed_for_the_scan(tmp_path: Path) -> None:
+    """G2/R4: the C workspace is launcher-staged public code, not agent output.
+
+    The pinned export carries identifiers such as ``api_key`` and a sample
+    ``AKIA`` string; without the allow-list the pre-launch scan refused every C
+    cell (R4 seam).  The same bytes outside the checkout are still a hit.
+    """
+    checkout = tmp_path / "export"
+    (checkout / "src").mkdir(parents=True)
+    (checkout / "src" / "config.py").write_text(
+        "api_key = 'AKIAABCDEFGHIJKLMNOP'\n", encoding="utf-8"
+    )
+    prepared = prepare(
+        make_spec(
+            tmp_path,
+            workspace="checkout",
+            checkout_source=str(checkout),
+        ),
+        agent_dir=agent_dir(tmp_path),
+    )
+    snapshot = take_snapshot(prepared)
+    assert snapshot.scan.hits == ()
+    assert checkout_allow(prepared)
+    # the same content in the agent's own workspace is a hit
+    planted = prepared.paths.cwd / "notes.py"
+    planted.write_text("api_key = 'AKIAABCDEFGHIJKLMNOP'\n", encoding="utf-8")
+    assert {hit["path"] for hit in take_snapshot(prepared).scan.hits} == {
+        "cwd/notes.py"
+    }
+    assert (
+        checkout_allow(prepared)
+        == frozenset(
+            path for path in checkout_allow(prepared) if path.endswith("config.py")
+        )
+        or checkout_allow(prepared) == frozenset()
+    )

@@ -2879,6 +2879,32 @@ def expected_problems(prepared: Prepared) -> list[str]:
     return problems
 
 
+def checkout_allow(prepared: Prepared) -> frozenset[str]:
+    """Return the run-relative paths of the pinned checkout (G2, R4).
+
+    The C subset's workspace is ``cwd/<slug>/checkout/``: a read-only export of
+    a pinned public commit, staged by the launcher (0444 files, 0555
+    directories) and fingerprinted by the workspace-drift guard.  Nothing in it
+    is agent-authored, so a credential *shape* there (``api_key`` identifiers,
+    the sample ``AKIA`` string in a guard test) is repository content, not a
+    leak: every file is allow-listed for the scan, exactly as the image seeds of
+    :data:`KEY_NAME_ALLOW_PREFIXES` are.  Without this the pinned checkout
+    refused every C launch (R4 seam: 39 hits in ``cwd/checkout/``).
+    """
+    if prepared.spec.workspace != CHECKOUT_NAME:
+        return frozenset()
+    root = prepared.paths.cwd / CHECKOUT_NAME
+    if not root.is_dir():
+        return frozenset()
+    # the scan names a path relative to its root, and the working directory is
+    # the root ``cwd``; so the key of a checkout file is ``cwd/checkout/...``
+    return frozenset(
+        f"{CWD_NAME}/{path.relative_to(prepared.paths.cwd).as_posix()}"
+        for path in root.rglob("*")
+        if path.is_file()
+    )
+
+
 def take_snapshot(prepared: Prepared) -> Snapshot:
     """Return the pre- or post-run snapshot of the run directory."""
     paths = prepared.paths
@@ -2898,7 +2924,7 @@ def take_snapshot(prepared: Prepared) -> Snapshot:
     scan = credential_scan(
         _roots(prepared),
         secrets=secrets,
-        allow=CREDENTIAL_ALLOW,
+        allow=(*CREDENTIAL_ALLOW, *checkout_allow(prepared)),
         key_name_allow=key_name_allow,
     )
     store_fp = fingerprint(prepared.store_db) if prepared.store_db else None
@@ -3312,7 +3338,7 @@ def post_run(
     leaks = credential_scan(
         {**_roots(prepared), OUT_NAME: paths.out, SESSIONS_NAME: paths.sessions},
         secrets=secrets,
-        allow=CREDENTIAL_ALLOW,
+        allow=(*CREDENTIAL_ALLOW, *checkout_allow(prepared)),
         key_name_allow=KEY_NAME_ALLOW_ZONES,
     )
     if leaks.hits:
