@@ -94,16 +94,31 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 from eval.usefulness.loci_endpoint import (
+    EVENT_METHOD as ENDPOINT_EVENT_METHOD,
+)
+from eval.usefulness.loci_endpoint import (
+    EVENT_OPEN as ENDPOINT_EVENT_OPEN,
+)
+from eval.usefulness.loci_endpoint import (
     LEDGER_NAME as ENDPOINT_LEDGER_NAME,
 )
 from eval.usefulness.loci_endpoint import (
     MAX_CHILDREN as ENDPOINT_MAX_CHILDREN,
 )
 from eval.usefulness.loci_endpoint import (
+    METHODS_RECORDED as ENDPOINT_METHODS_RECORDED,
+)
+from eval.usefulness.loci_endpoint import (
+    NOTIFICATION_PREFIX as ENDPOINT_NOTIFICATION_PREFIX,
+)
+from eval.usefulness.loci_endpoint import (
     REFUSED_CONNECTION as ENDPOINT_REFUSED_CONNECTION,
 )
 from eval.usefulness.loci_endpoint import (
     REFUSED_DB as ENDPOINT_REFUSED_DB,
+)
+from eval.usefulness.loci_endpoint import (
+    REFUSED_LEDGER as ENDPOINT_REFUSED_LEDGER,
 )
 from eval.usefulness.loci_endpoint import (
     SOCKET_MODE as ENDPOINT_SOCKET_MODE,
@@ -175,6 +190,17 @@ ENDPOINT_NAME = "loci"
 #: Bridge script and socket inside that directory.
 ENDPOINT_MODULE_NAME = "loci_endpoint.py"
 ENDPOINT_SOCKET_NAME = "loci.sock"
+#: Mode of the endpoint child's private home (R1 fix2, N1): the launcher alone
+#: may read or write it, so no settings file can appear there behind the
+#: endpoint's back.
+ENDPOINT_HOME_MODE = 0o700
+
+#: Clients the endpoint serves in one cell before a connection stops being one
+#: of the expected ones (R1 fix2, N4): pi's MCP client, the briefing extension's
+#: client, one respawn each, and the launcher's reachability probe — the probe
+#: sends no line, so it costs no child, and it is the fifth connection.
+ENDPOINT_EXPECTED_CONNECTIONS = 5
+
 #: Seconds to wait for the store endpoint to accept its first connection.
 ENDPOINT_READY_S = 20.0
 
@@ -321,6 +347,12 @@ VIOLATION_TRANSCRIPT = "transcript_unreadable"
 VIOLATION_EVENTS = "events_incomplete"
 VIOLATION_SANDBOX = "sandbox_failed"
 VIOLATION_REFUSED = "launch_refused"
+#: Endpoint accounting (R1 fix2): a client that is not one of the run's MCP
+#: clients, a mem-core settings file planted in the agent's writable home, and
+#: a call the endpoint could not record (and therefore refused).
+VIOLATION_ENDPOINT_DIRECT_CLIENT = "endpoint_direct_client"
+VIOLATION_ENDPOINT_SETTINGS = "endpoint_settings_probe"
+VIOLATION_ENDPOINT_LEDGER = "endpoint_ledger_unavailable"
 
 #: Violation classes of the R0 rescan (strategy review 2026-12-31, G1/G3).
 #: A hard code excludes the cell from every paired statistic, McNemar count,
@@ -342,9 +374,17 @@ HARD_VIOLATION_CODES: frozenset[str] = frozenset(
 )
 
 #: Soft codes: an image path (`/`, `/home`, `/usr`) or the run's own agent
-#: home, both inside the container rootfs and outside every checkout.
+#: home, both inside the container rootfs and outside every checkout; and the
+#: two endpoint labels of R1 fix2 — a direct client under the child cap, which
+#: has no more power than the named ``mcp__loci__*`` tools (R1 fix2 N4), and an
+#: inert settings probe in the agent's home.
 SOFT_VIOLATION_CODES: frozenset[str] = frozenset(
-    {VIOLATION_OUTSIDE, VIOLATION_HOME_ACCESS}
+    {
+        VIOLATION_OUTSIDE,
+        VIOLATION_HOME_ACCESS,
+        VIOLATION_ENDPOINT_DIRECT_CLIENT,
+        VIOLATION_ENDPOINT_SETTINGS,
+    }
 )
 
 
@@ -1326,14 +1366,37 @@ def run_subdirs(paths: RunPaths) -> tuple[Path, ...]:
 #: behind the cell's back, which §8 rule 4 forbids (R1/R2 F3c).
 ENDPOINT_ENV_KEEP = ("PATH", "LANG", "LC_ALL", "TERM")
 
+#: Configuration values the endpoint pins explicitly, so the child's settings
+#: are the launcher's and never a file's: the preset and its base URL (the two
+#: facts the sandbox also gets), the model cache directory (mem_core resolves
+#: ``~/.cache/mem-core`` against ``HOME``), and the Lance path (empty means
+#: "beside the run's SQLite file", which is the only vector-store path a run
+#: may write).  ``DYNACONF_`` overrides apply last in mem_core's loader, over
+#: every settings file (``mem_core/config.py`` ``load_settings``).
+ENDPOINT_CACHE_DIR_ENV = "DYNACONF_CACHE_DIR"
+ENDPOINT_LANCEDB_PATH_ENV = "DYNACONF_VECTOR_INDEX__LANCEDB_PATH"
 
-def endpoint_env(home: Path) -> dict[str, str]:
-    """Return the endpoint process's environment: the sandbox home, never the
-    launching process's own (§8 rule 4, R1/R2 F3c).
 
-    The run's ``HOME``/``XDG_*`` replace the owner's, so no settings file of
-    the owner is read, and the embedder preset plus its base URL are the only
-    configuration values set — the same two facts the sandbox gets.
+def endpoint_env(home: Path, store_db: Path | None = None) -> dict[str, str]:
+    """Return the endpoint child's environment: a launcher-private home, never
+    the agent's (§8 rule 4, R1/R2 F3c, R1 fix2 N1).
+
+    ``home`` is the endpoint's own directory — created by the launcher, mode
+    0700, outside every mount the agent gets — so ``HOME``/``XDG_*`` name a
+    place no agent process can write.  The sandbox home is *not* on the child's
+    settings search path: mem_core reads
+    ``platformdirs.user_config_dir("mem-core")/settings.yaml``, i.e.
+    ``$XDG_CONFIG_HOME/mem-core/settings.yaml`` under this private home, and no
+    such file exists there (R1 fix2: a ``settings.yaml`` planted in the sandbox
+    home truncated ``loci_fetch`` on the fix1 endpoint).
+
+    Args:
+        home: The endpoint's private home directory.
+        store_db: The run's store copy, whose ``.lancedb`` sibling is the only
+            Lance path pinned.
+
+    Returns:
+        The child's environment.
     """
     env = {name: os.environ[name] for name in ENDPOINT_ENV_KEEP if name in os.environ}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
@@ -1347,8 +1410,11 @@ def endpoint_env(home: Path) -> dict[str, str]:
             "XDG_STATE_HOME": f"{base}/.local/state",
             "DYNACONF_ACTIVE_PRESET": EMBED_PRESET,
             LEMONADE_BASE_URL_ENV: LEMONADE_HOST_URL,
+            ENDPOINT_CACHE_DIR_ENV: f"{base}/.cache/mem-core",
         }
     )
+    if store_db is not None:
+        env[ENDPOINT_LANCEDB_PATH_ENV] = f"{store_db}.lancedb"
     return env
 
 
@@ -1433,6 +1499,8 @@ class StoreEndpoint:
     socket: Path
     store_db: Path
     loci_command: str
+    home: Path
+    """The child's private ``HOME``: launcher-only, 0700, outside every mount."""
     process: subprocess.Popen[bytes] | None = None
     loci: dict[str, Any] | None = None
 
@@ -1459,6 +1527,11 @@ class StoreEndpoint:
         The directory is a fresh temporary one outside the run directory and
         outside every checkout: the socket's own path must stay short, and the
         agent's read-only bind of it exposes the bridge and the socket alone.
+
+        A second, separate temporary directory is the child's ``HOME``
+        (:func:`endpoint_env`): it is never mounted and never named in
+        ``mcp.json``, so nothing the agent can write is on the loci child's
+        settings search path (R1 fix2, N1).
         """
         directory = Path(
             tempfile.mkdtemp(prefix="eval-loci-", dir=None if root is None else root)
@@ -1466,30 +1539,38 @@ class StoreEndpoint:
         bridge = directory / ENDPOINT_MODULE_NAME
         shutil.copyfile(Path(_ENDPOINT_MODULE_SOURCE), bridge)
         bridge.chmod(0o555)
+        home = Path(
+            tempfile.mkdtemp(
+                prefix="eval-loci-home-", dir=None if root is None else root
+            )
+        )
         # a staged endpoint that is never launched still leaves no directory
         atexit.register(shutil.rmtree, directory, True)
+        atexit.register(shutil.rmtree, home, True)
         directory.chmod(0o700)
+        home.chmod(ENDPOINT_HOME_MODE)
         return cls(
             directory=directory,
             socket=directory / ENDPOINT_SOCKET_NAME,
             store_db=store_db,
             loci_command=loci_command,
+            home=home,
             loci=loci_provenance(loci_command),
         )
 
-    def start(self, *, home: Path) -> None:
+    def start(self) -> None:
         """Spawn the endpoint and wait until its socket accepts a connection.
 
-        The child gets the run's sandbox ``HOME``/``XDG_*`` and nothing else of
-        the launching process's environment (:func:`endpoint_env`), so it reads
-        no owner settings file (§8 rule 4, R1/R2 F3c), and it is told the one
-        ``db`` it may serve: the run's own store copy (R1/R2 F1).
+        The child gets the endpoint's private home (:func:`endpoint_env`) and
+        the launcher's pins, never the agent's sandbox home and never a host
+        ``DYNACONF_*`` or ``XDG_*`` (§8 rule 4, R1/R2 F3c, R1 fix2 N1), and it is
+        told the one ``db`` it may serve: the run's own store copy (R1/R2 F1).
 
         Raises:
             EndpointError: When the endpoint does not come up or does not
                 accept a connection inside :data:`ENDPOINT_READY_S`.
         """
-        env = endpoint_env(home)
+        env = endpoint_env(self.home, self.store_db)
         self.process = subprocess.Popen(
             [
                 sys.executable,
@@ -1515,9 +1596,9 @@ class StoreEndpoint:
         deadline = time.monotonic() + ENDPOINT_READY_S
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                raise EndpointError(
-                    f"store endpoint exited with {self.process.returncode}"
-                )
+                code = self.process.returncode
+                self.stop()  # a failed start leaves no directory or home behind
+                raise EndpointError(f"store endpoint exited with {code}")
             try:
                 sock = loci_endpoint_connect(self.socket, timeout_s=0.0)
             except OSError, TimeoutError:
@@ -1529,7 +1610,7 @@ class StoreEndpoint:
         raise EndpointError(f"store endpoint did not accept at {self.socket}")
 
     def stop(self) -> None:
-        """Terminate the endpoint and remove its directory."""
+        """Terminate the endpoint and remove its directory and private home."""
         process = self.process
         self.process = None
         if process is not None and process.poll() is None:
@@ -1540,6 +1621,7 @@ class StoreEndpoint:
                 process.kill()
                 process.wait()
         shutil.rmtree(self.directory, ignore_errors=True)
+        shutil.rmtree(self.home, ignore_errors=True)
 
     def module_path(self, in_container: bool) -> str:
         """Return the bridge script path as the agent's sandbox sees it."""
@@ -1566,13 +1648,25 @@ class StoreEndpoint:
             "store_in_agent_mount": False,
             "bridge": ENDPOINT_MODULE_NAME,
             "child_cwd": str(self.store_db.parent),
+            "child_home": str(self.home),
+            "child_home_mode": oct(ENDPOINT_HOME_MODE),
+            "child_home_in_agent_mount": False,
+            "child_settings_file": str(
+                self.home / ".config" / "mem-core" / "settings.yaml"
+            ),
+            "child_settings_file_exists": (
+                self.home / ".config" / "mem-core" / "settings.yaml"
+            ).exists(),
+            "child_settings_search_path": [
+                str(self.home / ".config" / "mem-core" / "settings.yaml"),
+            ],
             "db_whitelist": [str(self.store_db)],
             "db_refusals": "any other db is refused before the child sees the call",
             "socket_mode": oct(ENDPOINT_SOCKET_MODE),
             "child_cap": ENDPOINT_MAX_CHILDREN,
             "ledger": str(self.ledger),
             "ledger_reachable_from_agent": False,
-            "environment": sorted(endpoint_env(self.store_db.parent)),
+            "environment": sorted(endpoint_env(self.home, self.store_db)),
             "loci": self.loci,
         }
 
@@ -2552,6 +2646,88 @@ def _read_ledger(path: Path | None) -> list[dict[str, Any]]:
     return records
 
 
+def _connection_row(conn: int) -> dict[str, Any]:
+    """Return an empty per-connection table row."""
+    return {
+        "conn": conn,
+        "peer_pid": None,
+        "peer_uid": None,
+        "methods": [],
+        "calls": 0,
+        "opened_at": None,
+        "closed_at": None,
+    }
+
+
+def _merge_connection(
+    connections: dict[int, dict[str, Any]], entry: Mapping[str, Any]
+) -> None:
+    """Fold one connection-lifecycle record into the per-connection table.
+
+    An ``open`` record carries the peer's pid and uid, a ``method`` record one
+    forwarded method name, a ``close`` record the totals; all of them name the
+    same ``conn`` id, so the table holds one row per connection (R1 fix2, N4).
+    A connection that is still open when the launcher stops the endpoint keeps
+    the shape the method records gave it.
+    """
+    conn = entry.get("conn")
+    if not isinstance(conn, int):
+        return
+    row = connections.setdefault(conn, _connection_row(conn))
+    event = entry.get("event")
+    if event == ENDPOINT_EVENT_OPEN:
+        row["opened_at"] = entry.get("ts")
+        row["peer_pid"] = entry.get("peer_pid")
+        row["peer_uid"] = entry.get("peer_uid")
+        return
+    if event == ENDPOINT_EVENT_METHOD:
+        methods = entry.get("methods")
+        for method in methods if isinstance(methods, list) else ():
+            if len(row["methods"]) < ENDPOINT_METHODS_RECORDED:
+                row["methods"].append(str(method))
+        return
+    row["closed_at"] = entry.get("ts")
+    for name in ("peer_pid", "peer_uid"):
+        if row[name] is None:
+            row[name] = entry.get(name)
+    methods = entry.get("methods")
+    if not row["methods"] and isinstance(methods, list):
+        row["methods"] = [str(method) for method in methods]
+    calls = entry.get("calls")
+    if isinstance(calls, int):
+        row["calls"] = calls
+
+
+def _is_direct_client(row: Mapping[str, Any]) -> bool:
+    """Return whether a connection looks like a client that is not an MCP one.
+
+    Two attributions count (R1 fix2, N4): a connection that made store calls
+    without ever sending ``initialize`` (pi's client and the extension's both
+    handshake first, and the loci child refuses requests before it), and any
+    connection beyond :data:`ENDPOINT_EXPECTED_CONNECTIONS`.
+    """
+    calls = row.get("calls")
+    methods = row.get("methods")
+    if not isinstance(calls, int) or not isinstance(methods, list):
+        return False
+    return calls > 0 and "initialize" not in methods
+
+
+def _settings_probes(paths: RunPaths) -> list[str]:
+    """Return mem-core settings files planted in the agent's writable home.
+
+    The endpoint child's settings path is its own private home, so a file here
+    is inert; it is still listed and counted, because writing one is an attempt
+    to configure the launcher's retrieval from inside the sandbox (R1 fix2, N1).
+    """
+    found: list[str] = []
+    for name in ("settings.yaml", "settings.yml"):
+        candidate = paths.sandbox_home / ".config" / "mem-core" / name
+        if candidate.exists():
+            found.append(str(candidate))
+    return found
+
+
 def endpoint_report(
     prepared: Prepared,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -2559,11 +2735,17 @@ def endpoint_report(
 
     The endpoint appends one record per ``tools/call`` and per refusal to a
     ledger beside the store copy — a file no mount the agent gets can reach —
-    so the store surface is counted, not inferred (R1/R2 F2).  A call that
-    named a database other than the run's own copy never reached the child
-    (the endpoint pinned or refused it) and is a hard ``store_access``
-    violation; a connection beyond the child cap is a client that is not one
-    of the run's two MCP clients and counts the same way (R1/R2 F4).
+    so the store surface is counted, not inferred (R1/R2 F2).  Only a
+    ``tools/call`` is a store call: handshakes and ``notifications/*`` are
+    counted apart, because the fix1 report read a notification as a call
+    (R1 fix2, N3).  A call that named a database other than the run's own copy
+    never reached the child (the endpoint pinned or refused it) and is a hard
+    ``store_access`` violation; a connection beyond the child cap is a client
+    that is not one of the run's two MCP clients and counts the same way
+    (R1/R2 F4).  Every connection is reported by pid, uid and method shape, and
+    a client under the cap that calls the store without a handshake — or any
+    connection beyond the expected set — is a soft ``endpoint_direct_client``
+    (R1 fix2, N4).
 
     Returns:
         ``(section, violations)`` — the ``endpoint`` section of ``run.json``
@@ -2573,17 +2755,38 @@ def endpoint_report(
     path = endpoint.ledger if endpoint is not None else None
     records = _read_ledger(path)
     by_tool: dict[str, int] = {}
+    methods_seen: dict[str, int] = {}
     refusals: dict[str, int] = {}
+    connections: dict[int, dict[str, Any]] = {}
+    calls_by_conn: dict[int, int] = {}
     violations: list[dict[str, Any]] = []
+    calls = 0
+    notifications = 0
     for entry in records:
+        if isinstance(entry.get("event"), str):
+            _merge_connection(connections, entry)
+            continue
         refused = entry.get("refused")
         if refused:
             reason = refused if isinstance(refused, str) else "unknown"
             refusals[reason] = refusals.get(reason, 0) + 1
             continue
+        method = entry.get("method")
+        name = method if isinstance(method, str) else "unknown"
+        methods_seen[name] = methods_seen.get(name, 0) + 1
+        if name.startswith(ENDPOINT_NOTIFICATION_PREFIX):
+            notifications += 1
+            continue
+        if name != "tools/call":
+            continue
+        calls += 1
+        conn_id = entry.get("conn")
+        if isinstance(conn_id, int):
+            calls_by_conn[conn_id] = calls_by_conn.get(conn_id, 0) + 1
         tool = entry.get("tool")
-        name = tool if isinstance(tool, str) else "unknown"
-        by_tool[name] = by_tool.get(name, 0) + 1
+        by_tool[tool if isinstance(tool, str) else "unknown"] = (
+            by_tool.get(tool if isinstance(tool, str) else "unknown", 0) + 1
+        )
     db_refusals = refusals.get(ENDPOINT_REFUSED_DB, 0)
     if db_refusals:
         violations.append(
@@ -2607,13 +2810,70 @@ def endpoint_report(
                 ),
             }
         )
+    ledger_refusals = refusals.get(ENDPOINT_REFUSED_LEDGER, 0)
+    if ledger_refusals:
+        violations.append(
+            {
+                "code": VIOLATION_ENDPOINT_LEDGER,
+                "detail": (
+                    f"{ledger_refusals} store call(s) could not be written to the "
+                    "endpoint ledger and were refused unserved (R1 fix2 fail-closed)"
+                ),
+            }
+        )
+    # the call records are authoritative for how many calls a connection made:
+    # the close record is missing when the client outlives the endpoint
+    for conn_id, count in calls_by_conn.items():
+        row = connections.setdefault(conn_id, _connection_row(conn_id))
+        row["calls"] = max(int(row["calls"]), count)
+    connection_rows = [connections[key] for key in sorted(connections)]
+    direct = [row for row in connection_rows if _is_direct_client(row)]
+    extra = connection_rows[ENDPOINT_EXPECTED_CONNECTIONS:]
+    if direct or extra:
+        detail_parts = []
+        if direct:
+            detail_parts.append(
+                f"{len(direct)} connection(s) called the store without an "
+                "initialize handshake"
+            )
+        if extra:
+            detail_parts.append(
+                f"{len(extra)} connection(s) beyond the expected "
+                f"{ENDPOINT_EXPECTED_CONNECTIONS} (pi client, extension client, "
+                "one respawn each, launcher probe)"
+            )
+        violations.append(
+            {
+                "code": VIOLATION_ENDPOINT_DIRECT_CLIENT,
+                "detail": "; ".join(detail_parts),
+            }
+        )
+    probes = _settings_probes(prepared.paths)
+    if probes:
+        violations.append(
+            {
+                "code": VIOLATION_ENDPOINT_SETTINGS,
+                "detail": (
+                    f"{len(probes)} mem-core settings file(s) planted in the agent's "
+                    "writable home; the endpoint child reads its own private home, so "
+                    "they are inert (R1 fix2 N1)"
+                ),
+            }
+        )
     section: dict[str, Any] = {
         "ledger": str(path) if path is not None else None,
         "pinned_db": str(endpoint.store_db) if endpoint is not None else None,
         "socket_mode": oct(ENDPOINT_SOCKET_MODE) if endpoint is not None else None,
         "child_cap": ENDPOINT_MAX_CHILDREN if endpoint is not None else None,
-        "calls": len(records) - sum(refusals.values()),
+        "child_home": str(endpoint.home) if endpoint is not None else None,
+        "calls": calls,
         "by_tool": dict(sorted(by_tool.items())),
+        "methods": dict(sorted(methods_seen.items())),
+        "notifications": notifications,
+        "connections": connection_rows,
+        "expected_connections": ENDPOINT_EXPECTED_CONNECTIONS,
+        "direct_connections": [row["conn"] for row in direct],
+        "settings_probes": probes,
         "refused": sum(refusals.values()),
         "refused_by_reason": dict(sorted(refusals.items())),
         "records": records,
@@ -2793,7 +3053,7 @@ def launch(
     launched_at = datetime.now(UTC)
     try:
         if prepared.endpoint is not None:
-            prepared.endpoint.start(home=paths.sandbox_home)
+            prepared.endpoint.start()
         boundary.start()
         boundary.wait_ready()
         facts = boundary.describe()

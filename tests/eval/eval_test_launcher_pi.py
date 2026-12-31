@@ -870,14 +870,19 @@ def test_scan_transcript_paths_classifies_and_flags() -> None:
 
 
 def test_violation_class_splits_hard_from_soft() -> None:
-    """The R0 classes: four hard codes exclude, two soft codes only label."""
+    """The R0 classes: four hard codes exclude, four soft codes only label."""
     assert HARD_VIOLATION_CODES == {
         VIOLATION_STORE_ACCESS,
         VIOLATION_STORE_WRITE,
         VIOLATION_WORKSPACE,
         VIOLATION_CREDENTIAL,
     }
-    assert SOFT_VIOLATION_CODES == {VIOLATION_OUTSIDE, "agent_home_access"}
+    assert SOFT_VIOLATION_CODES == {
+        VIOLATION_OUTSIDE,
+        "agent_home_access",
+        "endpoint_direct_client",
+        "endpoint_settings_probe",
+    }
     for code in HARD_VIOLATION_CODES:
         assert violation_class(code) == VIOLATION_CLASS_HARD
     for code in SOFT_VIOLATION_CODES:
@@ -2163,8 +2168,9 @@ def test_the_endpoint_child_gets_no_host_environment(tmp_path: Path) -> None:
     os.environ[sentinel] = monkeypatch_value
     os.environ["DYNACONF_RETRIEVAL__K"] = "99"
     os.environ["XDG_DATA_HOME"] = str(tmp_path / "owner-xdg")
+    store_db = tmp_path / "run-store" / "mem-core.db"
     try:
-        env = launcher.endpoint_env(home)
+        env = launcher.endpoint_env(home, store_db)
     finally:
         for name, value in (
             (sentinel, old),
@@ -2189,7 +2195,13 @@ def test_the_endpoint_child_gets_no_host_environment(tmp_path: Path) -> None:
         "XDG_STATE_HOME",
         "DYNACONF_ACTIVE_PRESET",
         launcher.LEMONADE_BASE_URL_ENV,
+        launcher.ENDPOINT_CACHE_DIR_ENV,
+        launcher.ENDPOINT_LANCEDB_PATH_ENV,
     }
+    # R1 fix2 N1: the child's settings and cache stay inside the private home
+    assert env["XDG_CONFIG_HOME"] == f"{home}/.config"
+    assert env[launcher.ENDPOINT_CACHE_DIR_ENV] == f"{home}/.cache/mem-core"
+    assert env[launcher.ENDPOINT_LANCEDB_PATH_ENV] == f"{store_db}.lancedb"
 
 
 def test_run_json_records_the_loci_tool_provenance(tmp_path: Path) -> None:
@@ -2279,7 +2291,8 @@ def test_a_call_naming_another_db_is_a_hard_store_access_violation(
     assert section["calls"] == 0
     assert section["refused"] == 1
     assert section["refused_by_reason"] == {loci_endpoint.REFUSED_DB: 1}
-    assert section["records"][0]["db"] == owner_store
+    refusal = next(entry for entry in section["records"] if "event" not in entry)
+    assert refusal["db"] == owner_store
     # the pinned path is the run's own copy, never the owner's live store
     assert section["pinned_db"] == str(prepared.store_db)
     # and the cell is excluded from every statistic (hard class)
@@ -2287,7 +2300,13 @@ def test_a_call_naming_another_db_is_a_hard_store_access_violation(
 
 
 def test_an_accepted_call_is_counted_in_run_json(tmp_path: Path) -> None:
-    """F2: every store call through the socket is reported per cell."""
+    """F2: every store call through the socket is reported per cell.
+
+    The probe speaks the MCP handshake first, the way pi's client and the
+    extension's do, so the cell's counts carry one call, one notification, and
+    one attributable connection (R1 fix2: calls and notifications are counted
+    apart, and a connection that would otherwise be anonymous is not).
+    """
     prepared = prepare(
         make_spec(tmp_path, "on"),
         agent_dir=agent_dir(tmp_path),
@@ -2301,9 +2320,23 @@ def test_an_accepted_call_is_counted_in_run_json(tmp_path: Path) -> None:
     def probe(request: ExecRequest) -> ExecOutcome:
         sock = loci_endpoint.connect(endpoint.socket, timeout_s=10.0)
         try:
+            replies = sock.makefile("rb")
             sock.sendall(
                 (
                     json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 0,
+                            "method": "initialize",
+                            "params": {"protocolVersion": "2025-06-18"},
+                        }
+                    )
+                    + "\n"
+                    + json.dumps(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    )
+                    + "\n"
+                    + json.dumps(
                         {
                             "jsonrpc": "2.0",
                             "id": 1,
@@ -2317,7 +2350,9 @@ def test_an_accepted_call_is_counted_in_run_json(tmp_path: Path) -> None:
                     + "\n"
                 ).encode()
             )
-            forwarded = json.loads(sock.makefile("rb").readline())
+            # the stub answers the notification too; the call's answer is last
+            answered = [json.loads(replies.readline()) for _ in range(3)]
+            forwarded = answered[-1]
         finally:
             sock.close()
         assert forwarded["result"]["call"]["params"]["arguments"]["db"] == str(
@@ -2329,7 +2364,24 @@ def test_an_accepted_call_is_counted_in_run_json(tmp_path: Path) -> None:
     assert result.valid, result.violations
     section = result.run_json["post_run"]["endpoint"]
     assert section["calls"] == 1 and section["by_tool"] == {"loci_status": 1}
+    assert section["notifications"] == 1
     assert section["refused"] == 0
+    assert section["methods"] == {"notifications/initialized": 1, "tools/call": 1}
+    # the launcher's readiness probe is one of the recorded connections too,
+    # and it costs no call and no method shape
+    probe_row, connection = section["connections"]
+    assert probe_row["calls"] == 0 and probe_row["methods"] == []
+    assert probe_row["peer_pid"] == os.getpid()
+    assert connection["calls"] == 1
+    assert connection["methods"] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+    ]
+    assert connection["peer_pid"] == os.getpid()
+    assert connection["peer_uid"] == os.getuid()
+    assert section["expected_connections"] == launcher.ENDPOINT_EXPECTED_CONNECTIONS
+    assert section["direct_connections"] == []
 
 
 def test_endpoint_directory_tokens_are_counted_as_their_own_class() -> None:
@@ -2413,7 +2465,7 @@ def test_the_mcp_entry_command_is_runnable(tmp_path: Path) -> None:
     entry = json.loads((prepared.paths.home / "mcp.json").read_text(encoding="utf-8"))[
         "mcpServers"
     ]["loci"]
-    prepared.endpoint.start(home=prepared.paths.sandbox_home)  # type: ignore[union-attr]
+    prepared.endpoint.start()  # type: ignore[union-attr]
     try:
         proc = subprocess.run(
             [entry["command"], *entry["args"]],

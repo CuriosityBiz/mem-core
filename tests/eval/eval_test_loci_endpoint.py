@@ -9,6 +9,7 @@ seam is proven without an image, a container, or an embedder.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -97,6 +98,16 @@ def _ledger(store_db: Path) -> list[dict[str, object]]:
     """Return the endpoint's records beside ``store_db``."""
     path = store_db.parent / loci_endpoint.LEDGER_NAME
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _calls(store_db: Path) -> list[dict[str, object]]:
+    """Return the ledger's call and refusal records, without connection events."""
+    return [entry for entry in _ledger(store_db) if "event" not in entry]
+
+
+def _connections(store_db: Path) -> list[dict[str, object]]:
+    """Return the ledger's connection-lifecycle records."""
+    return [entry for entry in _ledger(store_db) if "event" in entry]
 
 
 def test_bridge_round_trips_stdio_over_the_socket(tmp_path: Path) -> None:
@@ -260,7 +271,7 @@ def test_a_call_without_db_reaches_the_child_with_the_pinned_store(
     finally:
         stop.set()
         thread.join(timeout=5.0)
-    records = _ledger(db)
+    records = _calls(db)
     assert records[-1]["tool"] == "loci_recall"
     assert records[-1]["refused"] is None
     assert records[-1]["args_sha256"] and "x" not in json.dumps(records[-1])
@@ -321,7 +332,7 @@ def test_another_db_is_refused_and_the_call_never_reaches_the_child(
     finally:
         stop.set()
         thread.join(timeout=5.0)
-    records = _ledger(db)
+    records = _calls(db)
     assert records[-1]["refused"] == loci_endpoint.REFUSED_DB
     assert records[-1]["db"] == host_store
     assert records[-1]["tool"] == "loci_recall"
@@ -357,7 +368,7 @@ def test_every_store_call_is_recorded_launcher_side_without_its_text(
     assert ledger.stat().st_mode & 0o777 == 0o600
     text = ledger.read_text()
     assert "first query" not in text
-    records = _ledger(db)
+    records = _calls(db)
     assert [entry["tool"] for entry in records] == ["loci_fetch", "loci_fetch"]
     assert len({entry["args_sha256"] for entry in records}) == 2
 
@@ -397,7 +408,7 @@ def test_a_method_outside_the_allow_list_is_refused(tmp_path: Path) -> None:
     finally:
         stop.set()
         thread.join(timeout=5.0)
-    assert _ledger(db)[-1]["refused"] == loci_endpoint.REFUSED_METHOD
+    assert _calls(db)[-1]["refused"] == loci_endpoint.REFUSED_METHOD
 
 
 def test_a_line_that_is_not_mcp_json_closes_the_connection(tmp_path: Path) -> None:
@@ -416,7 +427,7 @@ def test_a_line_that_is_not_mcp_json_closes_the_connection(tmp_path: Path) -> No
     finally:
         stop.set()
         thread.join(timeout=5.0)
-    assert _ledger(db)[-1]["refused"] == loci_endpoint.REFUSED_MALFORMED
+    assert _calls(db)[-1]["refused"] == loci_endpoint.REFUSED_MALFORMED
 
 
 def test_a_connection_beyond_the_child_cap_is_closed_and_counted(
@@ -452,7 +463,7 @@ def test_a_connection_beyond_the_child_cap_is_closed_and_counted(
     finally:
         stop.set()
         thread.join(timeout=5.0)
-    assert _ledger(db)[-1]["refused"] == loci_endpoint.REFUSED_CONNECTION
+    assert _calls(db)[-1]["refused"] == loci_endpoint.REFUSED_CONNECTION
 
 
 def test_serve_refuses_to_start_without_a_store(tmp_path: Path) -> None:
@@ -468,3 +479,138 @@ def test_cli_serve_requires_the_store_db(tmp_path: Path) -> None:
     )
     assert code == 2
     assert not (tmp_path / "x.sock").exists()
+
+
+# ---------------------------------------------------------------------------
+# Accounting and attribution (R1 fix2): notifications are not calls, every
+# connection is attributable, a line has a bound and a broken ledger refuses.
+# ---------------------------------------------------------------------------
+
+
+def test_a_notification_is_recorded_but_is_not_a_call(tmp_path: Path) -> None:
+    """N3: the handshake notification is counted apart from ``tools/call``."""
+    db = _store(tmp_path)
+    socket_path = tmp_path / "loci.sock"
+    stop = threading.Event()
+    thread = _serve(socket_path, stop, store_db=db, server=ECHO_SERVER)
+    try:
+        sock = loci_endpoint.connect(socket_path)
+        try:
+            replies = sock.makefile("rb")
+            for payload in (
+                {"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "loci_status", "arguments": {}},
+                },
+            ):
+                sock.sendall((json.dumps(payload) + "\n").encode())
+            for _ in range(2):  # the stub answers the notification too
+                replies.readline()
+        finally:
+            sock.close()
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+    ledger = _ledger(db)
+    methods = [entry.get("method") for entry in ledger if "event" not in entry]
+    assert methods == ["notifications/initialized", "tools/call"]
+    assert [entry.get("refused") for entry in ledger if "event" not in entry] == [
+        None,
+        None,
+    ]
+
+
+def test_a_connection_is_recorded_with_its_peer_and_its_method_shape(
+    tmp_path: Path,
+) -> None:
+    """N4: a raw client under the cap is attributable, not anonymous."""
+    db = _store(tmp_path)
+    socket_path = tmp_path / "loci.sock"
+    stop = threading.Event()
+    thread = _serve(socket_path, stop, store_db=db, server=ECHO_SERVER)
+    try:
+        sock = loci_endpoint.connect(socket_path)
+        try:
+            sock.sendall(
+                (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": "loci_recall", "arguments": {}},
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            sock.makefile("rb").readline()
+        finally:
+            sock.close()
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+    opened, method, closed = _connections(db)
+    assert opened["event"] == loci_endpoint.EVENT_OPEN
+    assert opened["peer_pid"] == os.getpid()
+    assert opened["peer_uid"] == os.getuid()
+    assert method["event"] == loci_endpoint.EVENT_METHOD
+    assert method["methods"] == ["tools/call"]  # no initialize: a raw client
+    assert closed["event"] == loci_endpoint.EVENT_CLOSE
+    assert closed["calls"] == 1
+    assert closed["methods"] == ["tools/call"]
+
+
+def test_an_unbounded_line_is_refused_unread(tmp_path: Path) -> None:
+    """N5: the endpoint never buffers a line past its cap."""
+    db = _store(tmp_path)
+    socket_path = tmp_path / "loci.sock"
+    stop = threading.Event()
+    thread = _serve(socket_path, stop, store_db=db, server=ECHO_CALL_SERVER)
+    try:
+        sock = loci_endpoint.connect(socket_path)
+        try:
+            sock.sendall(b"{" + b" " * (loci_endpoint.MAX_LINE_BYTES + 64))
+            answer = sock.makefile("rb").readline()
+            assert b"line_too_long" in answer
+            assert sock.makefile("rb").readline() == b""  # the connection ends
+        finally:
+            sock.close()
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+    assert _calls(db)[-1]["refused"] == loci_endpoint.REFUSED_LINE
+    assert loci_endpoint.MAX_LINE_BYTES == 1 << 20
+
+
+def test_a_broken_ledger_refuses_the_call_it_could_not_count(tmp_path: Path) -> None:
+    """N5: fail closed — a call with no ledger record is never forwarded."""
+    db = _store(tmp_path)
+    socket_path = tmp_path / "loci.sock"
+    stop = threading.Event()
+    # a directory where the ledger file should be: every write fails
+    ledger = tmp_path / "unwritable"
+    ledger.mkdir()
+    thread = _serve(
+        socket_path, stop, store_db=db, server=ECHO_CALL_SERVER, ledger=ledger
+    )
+    try:
+        refused = _call(
+            socket_path,
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "loci_status", "arguments": {}},
+            },
+            stop,
+        )
+        assert refused["error"]["message"].endswith(loci_endpoint.REFUSED_LEDGER)  # type: ignore[index]
+        assert "result" not in refused
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)

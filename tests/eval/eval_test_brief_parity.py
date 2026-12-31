@@ -18,11 +18,20 @@ its token filter or its frame changes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 from eval.usefulness import files_arm
+
+#: sha256 of the ``arguments`` object the live extension's briefing recall
+#: carried, as the launcher-side endpoint records it (``args_sha256``).  Every
+#: live ON ledger since R1 fix1's ``live3`` holds this digest for m-01, and the
+#: digest covers the query, the pinned ``db``, ``k`` and ``project`` — so the
+#: parity test no longer rests on a fixture the port itself produced (R1 fix2,
+#: reviewer item 5).
+BRIEF_CALL_DIGEST = "2c26058709c6282c6792915829d175637118ef0f17cf504664a475c0dc8826c2"
 
 FIXTURE = (
     Path(__file__).resolve().parents[2]
@@ -59,6 +68,25 @@ def test_the_query_is_the_one_the_extension_sent() -> None:
         files_arm.brief_query(fixture["prompt"], fixture["project"]) == fixture["query"]
     )
     assert fixture["k"] == files_arm.BRIEF_RECALL_K
+
+
+def test_the_live_call_digest_is_reproduced_from_the_port() -> None:
+    """The recorded endpoint ledger digest follows from the port's own query.
+
+    The fixture's query was produced by the port, so comparing the two is
+    circular on its own; the endpoint's ``args_sha256`` is not, because it was
+    written by the launcher from the bytes the extension actually sent.
+    """
+    fixture = load_fixture()
+    arguments = {
+        "query": files_arm.brief_query(fixture["prompt"], fixture["project"]),
+        "db": "mem-core.db",
+        "k": files_arm.BRIEF_RECALL_K,
+        "project": "",
+    }
+    blob = json.dumps(arguments, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(blob).hexdigest() == BRIEF_CALL_DIGEST
+    assert arguments["query"] == fixture["query"]
 
 
 def test_the_port_reproduces_the_live_brief_byte_for_byte() -> None:

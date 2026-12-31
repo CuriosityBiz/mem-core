@@ -37,6 +37,12 @@ and confines them before they reach the child:
   ledger (:data:`LEDGER_NAME`, mode 0600) inside the store directory, which
   no mount reaches, so the launcher can count the store surface per cell and
   turn a refused ``db`` into a hard ``store_access`` violation;
+* every connection is recorded too — its peer credentials (``SO_PEERCRED``),
+  the first method names it sent and how many calls it made — so a client
+  that is not pi's MCP client or the extension's is attributable rather than
+  anonymous (R1 fix2, F2);
+* a line longer than :data:`MAX_LINE_BYTES` is refused unread, and a ledger
+  write that fails refuses the call it could not count (fail closed);
 * at most :data:`MAX_CHILDREN` children run at once, so a connect loop cannot
   spend the launcher's processes or the run's wall clock.
 
@@ -63,6 +69,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -105,6 +112,25 @@ MAX_CHILDREN = 4
 #: agent can neither read nor rewrite the count (R1/R2 F2).
 LEDGER_NAME = "endpoint.jsonl"
 
+#: Longest client line the endpoint buffers (R1 fix2).  MCP stdio is
+#: newline-delimited JSON and no real request comes near a mebibyte; the cap
+#: keeps four connections from exhausting launcher memory with one endless
+#: line.  A longer line is refused and its connection closed.
+MAX_LINE_BYTES = 1 << 20
+
+#: How many method names of a connection are recorded as its shape (R1 fix2):
+#: enough to tell an MCP handshake (``initialize`` first) from a raw client
+#: that goes straight to ``tools/call``.
+METHODS_RECORDED = 8
+
+#: Connection-lifecycle events in the ledger (R1 fix2, F2 visibility).
+#: A method event is written as soon as a forwarded line names a method, so a
+#: connection's shape survives a client that is still connected when the
+#: launcher stops the endpoint; the close event adds the totals.
+EVENT_OPEN = "open"
+EVENT_METHOD = "method"
+EVENT_CLOSE = "close"
+
 #: MCP methods the endpoint forwards.  Every one of them is store-free; the
 #: only method that names a database is ``tools/call``, and that one is
 #: confined below.  A notification is always forwarded (a client's handshake
@@ -131,6 +157,10 @@ REFUSED_DB = "db_not_the_run_store"
 REFUSED_METHOD = "method_not_allowed"
 REFUSED_MALFORMED = "malformed_line"
 REFUSED_CONNECTION = "too_many_children"
+REFUSED_LINE = "line_too_long"
+#: A call this endpoint could not record is not forwarded: the count is the
+#: contract, so a broken ledger fails closed (R1 fix2, F2).
+REFUSED_LEDGER = "ledger_unavailable"
 
 #: JSON-RPC error code of a refused call (MCP: invalid params).
 REFUSAL_CODE = -32602
@@ -251,6 +281,30 @@ class _RefusedError(Exception):
     """The client sent a line the endpoint must not forward."""
 
 
+class LedgerError(RuntimeError):
+    """The ledger could not be written, so the call must not be served."""
+
+
+def peer_credentials(conn: socket.socket) -> tuple[int | None, int | None]:
+    """Return the ``(pid, uid)`` of the process on the other end, if known.
+
+    ``SO_PEERCRED`` is the one identity a Unix socket carries: with it a
+    connection record names the process on the host (the sandbox shares the
+    launcher's uid, so the pid is what tells the clients apart).  Platforms
+    without the option report ``(None, None)`` and keep the method shape as
+    the only identity (R1 fix2, F2).
+    """
+    option = getattr(socket, "SO_PEERCRED", None)
+    if option is None:  # pragma: no cover - non-Linux host
+        return None, None
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, option, struct.calcsize("3i"))
+    except OSError:  # pragma: no cover - a socket already closed
+        return None, None
+    pid, uid, _gid = struct.unpack("3i", raw)
+    return pid, uid
+
+
 class Guard:
     """Confine the client's MCP lines to the run's own store copy.
 
@@ -302,6 +356,36 @@ class Guard:
 
     # -- the ledger --------------------------------------------------------
 
+    def _append(self, entry: Mapping[str, Any]) -> None:
+        """Append one entry to the ledger, or raise :class:`LedgerError`.
+
+        The write is the endpoint's only proof that a call happened, so a
+        failure is reported to the caller instead of being printed and
+        swallowed: a call that cannot be counted is not served (R1 fix2).
+        """
+        line = (json.dumps(entry, sort_keys=True) + "\n").encode()
+        with self._lock:
+            try:
+                fd = os.open(
+                    self.ledger,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    0o600,
+                )
+            except OSError as exc:
+                raise LedgerError(
+                    f"loci endpoint: no ledger at {self.ledger}: {exc}"
+                ) from exc
+            try:
+                os.write(fd, line)
+            except OSError as exc:
+                raise LedgerError(
+                    f"loci endpoint: cannot write the ledger at {self.ledger}: {exc}"
+                ) from exc
+            finally:
+                os.close(fd)
+            if len(self._records) < self.max_records:
+                self._records.append(dict(entry))
+
     def record(
         self,
         *,
@@ -312,7 +396,12 @@ class Guard:
         args: Mapping[str, Any] | None = None,
         refused: str | None = None,
     ) -> dict[str, Any]:
-        """Append one call or refusal to the ledger and return the record."""
+        """Append one call or refusal to the ledger and return the record.
+
+        Raises:
+            LedgerError: When the ledger cannot be written; the caller then
+                refuses the call it could not count.
+        """
         digest = hashlib.sha256(
             json.dumps(args, sort_keys=True, separators=(",", ":")).encode()
             if args is not None
@@ -327,25 +416,39 @@ class Guard:
             "args_sha256": digest,
             "refused": refused,
         }
-        line = (json.dumps(entry, sort_keys=True) + "\n").encode()
-        with self._lock:
-            if len(self._records) < self.max_records:
-                self._records.append(entry)
-            try:
-                fd = os.open(
-                    self.ledger,
-                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                    0o600,
-                )
-            except OSError as exc:  # pragma: no cover - unwritable store dir
-                print(
-                    f"loci endpoint: no ledger at {self.ledger}: {exc}", file=sys.stderr
-                )
-            else:
-                try:
-                    os.write(fd, line)
-                finally:
-                    os.close(fd)
+        self._append(entry)
+        return entry
+
+    def record_connection(
+        self,
+        *,
+        conn: int,
+        event: str,
+        peer_pid: int | None = None,
+        peer_uid: int | None = None,
+        methods: Sequence[str] | None = None,
+        calls: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Append one connection-lifecycle record, ``None`` when unrecorded.
+
+        This is attribution, not accounting: a connection whose record cannot
+        be written does not stop the connection, because any call it makes
+        still has to pass (and be recorded by) :meth:`confine`.
+        """
+        entry: dict[str, Any] = {
+            "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "conn": conn,
+            "event": event,
+            "peer_pid": peer_pid,
+            "peer_uid": peer_uid,
+            "methods": list(methods) if methods is not None else None,
+            "calls": calls,
+        }
+        try:
+            self._append(entry)
+        except LedgerError as exc:
+            print(f"loci endpoint: {exc}", file=sys.stderr)
+            return None
         return entry
 
     def records(self) -> list[dict[str, Any]]:
@@ -365,6 +468,8 @@ class Guard:
         Raises:
             _RefusedError: When the line is not MCP JSON at all — the connection
                 is closed rather than guessed at.
+            LedgerError: When the call or refusal cannot be counted; the
+                connection is closed instead of serving an uncounted call.
         """
         text = raw.strip()
         if not text:
@@ -391,41 +496,56 @@ class Guard:
             return self._confine_call(message, conn)
         if method in ALLOWED_METHODS or method.startswith(NOTIFICATION_PREFIX):
             if method not in ALLOWED_METHODS:
-                self.record(conn=conn, method=method)
+                # a notification is forwarded even when it cannot be recorded:
+                # it carries no store argument, so nothing is uncounted
+                with contextlib.suppress(LedgerError):
+                    self.record(conn=conn, method=method)
             return raw, None
-        self.record(conn=conn, method=method, refused=REFUSED_METHOD)
+        with contextlib.suppress(LedgerError):
+            self.record(conn=conn, method=method, refused=REFUSED_METHOD)
         return None, _error(message, REFUSED_METHOD, method)
 
     def _confine_call(
         self, message: dict[str, Any], conn: int
     ) -> tuple[bytes | None, bytes | None]:
-        """Pin ``arguments.db`` or refuse the call."""
+        """Pin ``arguments.db`` or refuse the call.
+
+        Both branches are fail closed: a call is forwarded only after its
+        ledger record landed, so a broken ledger can never leave a store
+        access uncounted (R1 fix2, F2).
+        """
         params = message.get("params")
         if not isinstance(params, dict):
-            self.record(conn=conn, method="tools/call", refused=REFUSED_MALFORMED)
+            with contextlib.suppress(LedgerError):
+                self.record(conn=conn, method="tools/call", refused=REFUSED_MALFORMED)
             return None, _error(message, REFUSED_MALFORMED, "tools/call")
         name = params.get("name")
         tool = name if isinstance(name, str) else None
         arguments = params.get("arguments")
         args: dict[str, Any] = dict(arguments) if isinstance(arguments, dict) else {}
         if "db" in args and not self.is_run_store(args["db"]):
+            with contextlib.suppress(LedgerError):
+                self.record(
+                    conn=conn,
+                    method="tools/call",
+                    tool=tool,
+                    db=args["db"],
+                    args=args,
+                    refused=REFUSED_DB,
+                )
+            return None, _error(message, REFUSED_DB, tool or "tools/call")
+        pinned = {**args, "db": str(self.store_db)}
+        try:
             self.record(
                 conn=conn,
                 method="tools/call",
                 tool=tool,
-                db=args["db"],
+                db=str(self.store_db),
                 args=args,
-                refused=REFUSED_DB,
             )
-            return None, _error(message, REFUSED_DB, tool or "tools/call")
-        pinned = {**args, "db": str(self.store_db)}
-        self.record(
-            conn=conn,
-            method="tools/call",
-            tool=tool,
-            db=str(self.store_db),
-            args=args,
-        )
+        except LedgerError as exc:
+            print(f"loci endpoint: {exc}", file=sys.stderr)
+            return None, _error(message, REFUSED_LEDGER, tool or "tools/call")
         rewritten = {**message, "params": {**params, "arguments": pinned}}
         return (json.dumps(rewritten, separators=(",", ":")) + "\n").encode(), None
 
@@ -443,6 +563,22 @@ def _error(message: Mapping[str, Any], reason: str, what: str) -> bytes:
     return (json.dumps(reply, separators=(",", ":")) + "\n").encode()
 
 
+def _method_of(raw: bytes) -> str | None:
+    """Return the JSON-RPC method of one client line, ``None`` when unreadable.
+
+    Used for the connection's recorded shape only; :meth:`Guard.confine` makes
+    the decision, so a parse failure here changes no forwarding.
+    """
+    try:
+        message: Any = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(message, dict):
+        return None
+    method = message.get("method")
+    return method if isinstance(method, str) else None
+
+
 def _handle(
     conn: socket.socket,
     command: Sequence[str],
@@ -457,12 +593,26 @@ def _handle(
     launcher's own probe would otherwise hold a child slot while it boots and
     could refuse a real client (R1 fix1: the second live cell showed exactly
     that, and the brief was skipped with ``client_unavailable``).
+
+    The connection itself is recorded twice, open and close, with the peer's
+    pid and uid and the first method names it sent: an MCP client opens with
+    ``initialize``, so a connection that goes straight to ``tools/call`` is
+    attributable even when it is under the child cap (R1 fix2, F2).
     """
     children: list[subprocess.Popen[bytes]] = []
     pumps: list[threading.Thread] = []
+    peer_pid, peer_uid = peer_credentials(conn)
+    shape: list[str] = []
+    calls = 0
     with contextlib.closing(conn):
         sending = threading.Lock()
         writer = _LockedWriter(conn.makefile("wb"), sending)
+        guard.record_connection(
+            conn=conn_id,
+            event=EVENT_OPEN,
+            peer_pid=peer_pid,
+            peer_uid=peer_uid,
+        )
 
         def start() -> subprocess.Popen[bytes] | None:
             """Start the child and its output pump, once."""
@@ -494,11 +644,39 @@ def _handle(
             return child
 
         try:
-            for raw in conn.makefile("rb"):
+            reader = conn.makefile("rb")
+            while True:
+                raw = reader.readline(MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_LINE_BYTES:
+                    # never buffer an unbounded line in launcher memory
+                    with contextlib.suppress(LedgerError):
+                        guard.record(conn=conn_id, method=None, refused=REFUSED_LINE)
+                    with contextlib.suppress(OSError):
+                        writer.write(_error({}, REFUSED_LINE, "line"))
+                        writer.flush()
+                    break
+                method = _method_of(raw)
                 try:
                     to_child, to_client = guard.confine(raw, conn_id)
                 except _RefusedError:
                     break
+                except LedgerError as exc:
+                    print(f"loci endpoint: {exc}", file=sys.stderr)
+                    break
+                if method is not None and to_child is not None:
+                    if len(shape) < METHODS_RECORDED:
+                        shape.append(method)
+                        guard.record_connection(
+                            conn=conn_id,
+                            event=EVENT_METHOD,
+                            peer_pid=peer_pid,
+                            peer_uid=peer_uid,
+                            methods=[method],
+                        )
+                if method == "tools/call" and to_child is not None:
+                    calls += 1
                 if to_client is not None:
                     with contextlib.suppress(OSError):
                         writer.write(to_client)
@@ -513,6 +691,14 @@ def _handle(
         except OSError, ValueError:
             pass
         finally:
+            guard.record_connection(
+                conn=conn_id,
+                event=EVENT_CLOSE,
+                peer_pid=peer_pid,
+                peer_uid=peer_uid,
+                methods=shape,
+                calls=calls,
+            )
             if children:
                 child = children[0]
                 # a stdio MCP server exits when its stdin reaches end of file
@@ -598,7 +784,8 @@ def serve(
             next_conn += 1
             conn_id = next_conn
             if not permits.acquire(blocking=False):
-                guard.record(conn=conn_id, method=None, refused=REFUSED_CONNECTION)
+                with contextlib.suppress(LedgerError):
+                    guard.record(conn=conn_id, method=None, refused=REFUSED_CONNECTION)
                 with contextlib.suppress(OSError):
                     conn.close()
                 continue
