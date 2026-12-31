@@ -2583,6 +2583,8 @@ def _compound(args: argparse.Namespace) -> int:
         raise WritePhaseError(f"no pilot case {args.case!r} in {args.tasks_file}")
     register_cases([case])
     batch = Batch(root=args.batch_dir, model=args.model, workers=1)
+    second = second_generation(case, extra_fact=args.extra_fact)
+    register_cases([case, second])
     runner = default_runner(agent_dir=args.agent_dir, extension_dir=args.extension_dir)
     payload = run_compound(
         case,
@@ -2595,12 +2597,7 @@ def _compound(args: argparse.Namespace) -> int:
     graded = [
         cell
         for cell in (
-            read_reader_cell(
-                batch,
-                second_generation(case, extra_fact=args.extra_fact),
-                case.questions[0],
-                condition,
-            )
+            read_reader_cell(batch, second, case.questions[0], condition)
             for condition in READER_CONDITIONS
         )
         if cell is not None
