@@ -215,7 +215,7 @@ def join(
         if isinstance(row, Mapping):
             graded[(str(row["task_id"]), str(row["condition"]))] = row
     model = str(summary.get("model", ""))
-    price_row = bridge_judge.PRICES_USD_PER_MTOK.get(model.rsplit("/", 1)[-1])
+    price_row = bridge_judge.price_for(model)
     cells: list[CellFacts] = []
     for cell in summary.get("cells", []):
         if not isinstance(cell, Mapping):

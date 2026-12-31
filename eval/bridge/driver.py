@@ -6,8 +6,14 @@ else about the runner:
 
 * **Schedule.**  One seeded coin per question decides the arm order
   (:func:`seeded_order`, the pilot's own rule), so a seed reproduces the
-  schedule and the arms are not systematically ordered.  Serial, resume-safe:
+  schedule and the arms are not systematically ordered.  Resume-safe:
   ``cells.json`` is rewritten after every cell.
+* **Pool.**  ``concurrency`` cells run at once (default 1, the serial slice's
+  setting).  Every cell owns its run directory, its arm store, its workspace
+  and its container name, and the launcher reaps that container in the cell's
+  own ``finally``, so the pool needs no shared teardown; the summary records
+  the width it ran at, because a parallel wall clock is not comparable with a
+  serial batch's.
 * **ON.**  The mined store is copied and pruned to the question's chat
   (:func:`eval.bridge.arms.chat_store`), the copy lives *beside* the run
   directory (the run directory is the sandbox's writable mount), and the
@@ -36,7 +42,9 @@ import hashlib
 import json
 import shutil
 import sys
+import threading
 from collections.abc import Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -78,6 +86,9 @@ TIMEOUT_S: Final = DEFAULT_TIMEOUT_S
 DEFAULT_BUDGET_USD: Final = 12.0
 ARM_SHARE: Final = 3.0
 COST_STOP_FACTOR: Final = 2.0
+
+#: Cells of one batch in flight at once (§7 step 6: one container per cell).
+DEFAULT_CONCURRENCY: Final = 1
 
 #: Batch artifacts.
 SUMMARY_NAME: Final = "summary.json"
@@ -184,8 +195,7 @@ def plan_cells(
 
 def _priced(model: str, metrics: Mapping[str, Any]) -> float | None:
     """Estimate one cell's cost from its billed tokens (never a bill)."""
-    model_id = model.rsplit("/", 1)[-1]
-    row = bridge_judge.PRICES_USD_PER_MTOK.get(model_id)
+    row = bridge_judge.price_for(model)
     if row is None:
         return None
     price_in, price_out = row
@@ -211,6 +221,7 @@ class BatchConfig:
     isolation: str = "auto"
     limit: int | None = None
     conditions: tuple[str, ...] = CONDITIONS
+    concurrency: int = DEFAULT_CONCURRENCY
 
     @property
     def arm_budget(self) -> float:
@@ -353,9 +364,25 @@ def _briefed_ids(run_json: Mapping[str, Any]) -> tuple[str, ...]:
 def run_batch(config: BatchConfig) -> dict[str, Any]:
     """Run (or resume) every cell of one bridge batch and write its artifacts.
 
+    The cells run through a bounded pool of ``config.concurrency`` workers
+    (one when the plan calls for the serial slice), each cell in its own run
+    directory and container.  A result is recorded and the summary rewritten
+    as soon as its cell settles, under a lock, so a killed batch resumes from
+    the last settled cell at either width.
+
     Returns:
         The batch summary that is also written to ``summary.json``.
+
+    Raises:
+        BridgeError: The pool width is impossible, or the reader model has no
+            §9 price row (an unpriced arm could never trip the cost stop).
     """
+    if config.concurrency < 1:
+        raise BridgeError(f"concurrency must be at least 1, not {config.concurrency}")
+    try:
+        bridge_judge.require_price(config.model)
+    except bridge_judge.JudgeError as error:
+        raise BridgeError(str(error)) from error
     panel = bridge_corpus.load_panel(config.panel_path)
     manifest = bridge_arms.load_manifest(config.mine_store.parent / "manifest.json")
     questions = (
@@ -380,34 +407,69 @@ def run_batch(config: BatchConfig) -> dict[str, Any]:
         questions, batch_dir=config.batch_dir, model=config.model, seed=config.seed
     )
     plans = tuple(plan for plan in plans if plan.condition in config.conditions)
-    for plan in plans:
-        key = f"{plan.question_id}|{plan.condition}"
-        if key in cells:
-            continue
-        question = panel.by_id(plan.question_id)
-        arm = plan.condition
-        if arm in stopped:
-            continue
-        if spend.get(arm, 0.0) > config.arm_budget * COST_STOP_FACTOR:
-            stopped.add(arm)
-            continue
-        rows = bridge_arms.mined_rows(manifest, plan.chat)
-        record, answer = run_one(plan, question, config=config, mined_rows=rows)
-        cells[key] = {**record.to_dict(), "key": key}
-        if answer is not None:
-            answers[key] = answer
-        cost = _priced(config.model, record.metrics)
-        if cost is not None:
-            spend[arm] = spend.get(arm, 0.0) + cost
-        summary = _summary(
-            config,
-            panel,
-            list(cells.values()),
-            spend,
-            sorted(stopped),
+    queue = [
+        plan for plan in plans if f"{plan.question_id}|{plan.condition}" not in cells
+    ]
+    lock = threading.Lock()
+
+    def save(record: CellRecord, answer: str | None) -> None:
+        """Record one settled cell and rewrite the summary under the lock."""
+        with lock:
+            key = f"{record.question_id}|{record.condition}"
+            cells[key] = {**record.to_dict(), "key": key}
+            if answer is not None:
+                answers[key] = answer
+            cost = _priced(config.model, record.metrics)
+            if cost is not None:
+                spend[record.condition] = spend.get(record.condition, 0.0) + cost
+            summary = _summary(
+                config, panel, list(cells.values()), spend, sorted(stopped)
+            )
+            summary["answers"] = answers
+            _write_json(summary_path, summary)
+
+    def launch(plan: CellPlan) -> tuple[CellRecord, str | None]:
+        """Launch one planned cell (each worker calls this once)."""
+        return run_one(
+            plan,
+            panel.by_id(plan.question_id),
+            config=config,
+            mined_rows=bridge_arms.mined_rows(manifest, plan.chat),
         )
-        summary["answers"] = answers
-        _write_json(summary_path, summary)
+
+    def admissible(plan: CellPlan) -> bool:
+        """Return whether a cell may start: its arm is neither stopped nor over."""
+        with lock:
+            if plan.condition in stopped:
+                return False
+            if spend.get(plan.condition, 0.0) <= (config.arm_budget * COST_STOP_FACTOR):
+                return True
+            stopped.add(plan.condition)
+            return False
+
+    workers = min(config.concurrency, len(queue)) or 1
+    if workers == 1:
+        for plan in queue:
+            if admissible(plan):
+                save(*launch(plan))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            running: dict[Future[tuple[CellRecord, str | None]], CellPlan] = {}
+            while queue or running:
+                while queue and len(running) < workers:
+                    plan = queue.pop(0)
+                    if admissible(plan):
+                        running[pool.submit(launch, plan)] = plan
+                if not running:
+                    break
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    running.pop(future)
+                    save(*future.result())
+    summary = _summary(config, panel, list(cells.values()), spend, sorted(stopped))
+    summary["answers"] = answers
+    _write_json(summary_path, summary)
+    return summary
     summary = _summary(config, panel, list(cells.values()), spend, sorted(stopped))
     summary["answers"] = answers
     _write_json(summary_path, summary)
@@ -437,6 +499,11 @@ def _summary(
         "timeout_s": config.timeout_s,
         "budget_usd": config.budget_usd,
         "arm_budget_usd": config.arm_budget,
+        "concurrency": config.concurrency,
+        "wall_clock_note": (
+            "cells run through a bounded pool of the recorded width; wall-clock"
+            " figures are not comparable with a serial batch's"
+        ),
         "cost_stopped": list(stopped),
         "spend_usd_by_arm": {key: round(value, 4) for key, value in spend.items()},
         "cells": [dict(cell) for cell in cells],
@@ -574,6 +641,7 @@ def _config_from_args(args: argparse.Namespace) -> BatchConfig:
         budget_usd=args.budget_usd,
         isolation=args.isolation,
         limit=args.limit,
+        concurrency=args.concurrency,
     )
 
 
@@ -597,6 +665,12 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--timeout-s", type=float, default=TIMEOUT_S)
     run.add_argument("--budget-usd", type=float, default=DEFAULT_BUDGET_USD)
     run.add_argument("--isolation", default="auto")
+    run.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help="cells in flight at once (default 1: the serial slice)",
+    )
     grade = sub.add_parser("grade", help="grade a finished batch blind")
     grade.add_argument("--summary", required=True)
     grade.add_argument("--panel", default=str(bridge_corpus.DEFAULT_PANEL_PATH))

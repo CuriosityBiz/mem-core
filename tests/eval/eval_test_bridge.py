@@ -29,6 +29,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -766,6 +768,125 @@ def test_run_batch_resumes_and_stops_an_arm_over_cost(
     stopped = driver.run_batch(cheap)
     assert stopped["cost_stopped"]
     assert len(stopped["cells"]) < 6
+
+
+def _stub_batch(
+    panel: corpus.Panel,
+    tmp_path: Path,
+    *,
+    model: str = "ollama-cloud/deepseek-v4.1-flash",
+    **kwargs: Any,
+) -> driver.BatchConfig:
+    """A two-question panel, an empty mining manifest and a batch config."""
+    panel_path = tmp_path / "panel.json"
+    corpus.write_panel(panel.questions[:2], panel_path)
+    mine_dir = tmp_path / "mine" / "store"
+    mine_dir.mkdir(parents=True, exist_ok=True)
+    (mine_dir / mining.MANIFEST_NAME).write_text(
+        json.dumps(
+            {
+                "schema": mining.MANIFEST_SCHEMA,
+                "chats": [{"chat": chat, "memory_rows": []} for chat in _CHATS],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return driver.BatchConfig(
+        batch_dir=tmp_path / "batch",
+        beam_dir=tmp_path / "beam",
+        panel_path=panel_path,
+        mine_store=mine_dir / "mem-core.db",
+        model=model,
+        **kwargs,
+    )
+
+
+def _fake_cell(plan: Any) -> tuple[Any, str]:
+    """A settled cell with tokens the §9 meter can price."""
+    record = driver.CellRecord(
+        question_id=plan.question_id,
+        chat=plan.chat,
+        ability=plan.ability,
+        condition=plan.condition,
+        valid=True,
+        metrics={
+            "turns": 3,
+            "in_billed": 100_000,
+            "out": 1_000,
+            "final_text": "Answer: x",
+        },
+        violations=(),
+        hard=(),
+        soft=(),
+        gold_delivered=plan.condition != "off",
+        store_audit={},
+    )
+    return record, "Answer: x"
+
+
+def test_reader_model_is_priced_and_a_batch_refuses_an_unpriced_one(
+    panel: corpus.Panel, tmp_path: Path
+) -> None:
+    """The reader's §9 row drives the meter; an unpriced reader is refused.
+
+    Before this check a model outside the price table produced ``cost=None``:
+    the arm's spend stayed at zero and the 2x cost stop could never fire.
+    """
+    assert judge.price_for("ollama-cloud/deepseek-v4.1-flash") == (0.15, 0.60)
+    assert judge.require_price("deepseek-v4.1-flash") == (0.15, 0.60)
+    with pytest.raises(judge.JudgeError, match="no §9 price row"):
+        judge.require_price("ollama-cloud/nonesuch:1b")
+    priced = driver._priced(
+        "ollama-cloud/deepseek-v4.1-flash", {"in_billed": 100_000, "out": 1_000}
+    )
+    assert priced == pytest.approx(0.0156)
+    assert driver._priced("ollama-cloud/nonesuch:1b", {"in_billed": 1}) is None
+    with pytest.raises(driver.BridgeError, match="no §9 price row"):
+        driver.run_batch(_stub_batch(panel, tmp_path, model="ollama-cloud/nonesuch"))
+
+
+def test_parallel_batch_runs_a_bounded_pool(
+    panel: corpus.Panel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A batch keeps every cell at width 3, never exceeding the pool."""
+    calls: list[str] = []
+    in_flight = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def fake_run_one(plan: Any, question: Any, **kwargs: Any) -> tuple[Any, str]:
+        nonlocal in_flight, peak
+        with lock:
+            in_flight += 1
+            peak = max(peak, in_flight)
+            calls.append(f"{plan.question_id}|{plan.condition}")
+        time.sleep(0.05)
+        with lock:
+            in_flight -= 1
+        return _fake_cell(plan)
+
+    monkeypatch.setattr(driver, "run_one", fake_run_one)
+    config = _stub_batch(panel, tmp_path, concurrency=3)
+    summary = driver.run_batch(config)
+    assert len(summary["cells"]) == 6
+    assert len({cell["key"] for cell in summary["cells"]}) == 6
+    assert len(calls) == 6
+    assert 2 <= peak <= 3
+    assert summary["concurrency"] == 3
+    assert summary["spend_usd_by_arm"]["on"] == pytest.approx(2 * 0.0156)
+    assert "not comparable" in summary["wall_clock_note"]
+
+    again = driver.run_batch(config)
+    assert len(again["cells"]) == 6
+    assert len(calls) == 6
+
+
+def test_a_batch_refuses_an_impossible_pool_width(
+    panel: corpus.Panel, tmp_path: Path
+) -> None:
+    """A pool of zero cells is a planning error, not a serial batch."""
+    with pytest.raises(driver.BridgeError, match="concurrency must be at least 1"):
+        driver.run_batch(_stub_batch(panel, tmp_path, concurrency=0))
 
 
 def test_grade_batch_grades_every_answer_blind(

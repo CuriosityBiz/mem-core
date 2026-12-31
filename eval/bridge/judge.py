@@ -73,10 +73,45 @@ DEFAULT_AGREEMENT_SEED: Final = 42813
 ALLOWED_SCORES: Final = (0.0, 0.5, 1.0)
 
 #: §9 price rows, USD per 1M tokens (input, output); estimates, not a bill.
+#: The reader rows live here too, because both the driver's cost meter and the
+#: report price a cell from this one table.
 PRICES_USD_PER_MTOK: Final[dict[str, tuple[float, float]]] = {
     JUDGE_MODEL_ID: (1.40, 4.40),
     AGREEMENT_MODEL_ID: (0.14, 0.40),
+    "deepseek-v4.1-flash": (0.15, 0.60),
 }
+
+
+def price_for(model: str) -> tuple[float, float] | None:
+    """Return ``model``'s (input, output) §9 price row, ``None`` if unpriced."""
+    return PRICES_USD_PER_MTOK.get(model.rsplit("/", 1)[-1].strip())
+
+
+def require_price(model: str) -> tuple[float, float]:
+    """Return ``model``'s price row, refusing a reader the meter cannot price.
+
+    An unpriced reader is not a reporting detail: the driver's spend counter
+    would stay at zero and the §7 step 6 cost stop could never fire, so a
+    batch is refused before its first cell instead of running unpriced.
+
+    Args:
+        model: ``provider/model`` or a bare model id.
+
+    Returns:
+        The (input, output) row in USD per 1M tokens.
+
+    Raises:
+        JudgeError: The §9 snapshot has no row for this model.
+    """
+    row = price_for(model)
+    if row is None:
+        known = ", ".join(sorted(PRICES_USD_PER_MTOK))
+        raise JudgeError(
+            f"{model!r} has no §9 price row, so a cell on it cannot be costed"
+            f" (priced: {known})"
+        )
+    return row
+
 
 #: The frozen rubric.  Never edited in place: a change needs a new hash below.
 JUDGE_PROMPT_TEMPLATE: Final = """\
