@@ -2118,17 +2118,31 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
     runner = default_runner(agent_dir=args.agent_dir, extension_dir=args.extension_dir)
     conditions = tuple(part for part in args.conditions.split(",") if part.strip())
 
-    def one_source(case: WriteCase) -> SourceResult:
-        """Run one source session and report it as it lands."""
-        result = run_source(
-            case,
-            batch=batch,
-            seed_store=seed_store,
-            runner=runner,
-            extractor=args.extractor,
-            thinking=args.thinking,
-            isolation=args.isolation,
-        )
+    failures: list[dict[str, str]] = []
+
+    def one_source(case: WriteCase) -> SourceResult | None:
+        """Run one source session and report it as it lands.
+
+        A cell that raises a harness error is recorded as a failure and never
+        takes the rest of the batch with it: a twenty-minute run whose last
+        cell hits a transient must still report the cells that finished.
+        """
+        try:
+            result = run_source(
+                case,
+                batch=batch,
+                seed_store=seed_store,
+                runner=runner,
+                extractor=args.extractor,
+                thinking=args.thinking,
+                isolation=args.isolation,
+            )
+        except Exception as error:
+            failures.append(
+                {"case": case.case_id, "phase": "source", "error": str(error)}
+            )
+            print(f"source {case.case_id}: FAILED {error}", flush=True)
+            return None
         cost = cell_cost(result.model, result.metrics) or 0.0
         print(
             f"source {case.case_id}: rows {len(result.diff.added)} "
@@ -2138,14 +2152,16 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         )
         return result
 
-    sources = parallel_map(
-        batch.workers,
-        cases,
-        one_source,
-    )
+    sources = [
+        source
+        for source in parallel_map(batch.workers, cases, one_source)
+        if source is not None
+    ]
+    written_cases = {source.case.case_id for source in sources}
     reader_jobs = [
         (case, question, condition)
         for case in cases
+        if case.case_id in written_cases
         for question in case.questions
         for condition in conditions
     ]
@@ -2156,17 +2172,34 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
 
     def one_reader(
         job: tuple[WriteCase, ReaderQuestion, str],
-    ) -> ReaderCell:
+    ) -> ReaderCell | None:
         """Run one reader cell and report it as it lands."""
-        cell = run_reader(
-            job[0],
-            job[1],
-            job[2],
-            batch=batch,
-            runner=runner,
-            thinking=args.thinking,
-            isolation=args.isolation,
-        )
+        try:
+            cell = run_reader(
+                job[0],
+                job[1],
+                job[2],
+                batch=batch,
+                runner=runner,
+                thinking=args.thinking,
+                isolation=args.isolation,
+            )
+        except Exception as error:
+            failures.append(
+                {
+                    "case": job[0].case_id,
+                    "question": job[1].question_id,
+                    "condition": job[2],
+                    "phase": "reader",
+                    "error": str(error),
+                }
+            )
+            print(
+                f"reader {job[0].case_id}/{job[1].question_id}/{job[2]}: "
+                f"FAILED {error}",
+                flush=True,
+            )
+            return None
         cost = cell_cost(batch.model, cell.metrics) or 0.0
         print(
             f"reader {cell.case_id}/{cell.question_id}/{cell.condition}: "
@@ -2175,7 +2208,15 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         )
         return cell
 
-    readers = parallel_map(batch.workers, reader_jobs, one_reader) if guard else []
+    readers: list[ReaderCell] = (
+        [
+            cell
+            for cell in parallel_map(batch.workers, reader_jobs, one_reader)
+            if cell is not None
+        ]
+        if guard
+        else []
+    )
     graded: list[ReaderCell] = readers
     if not args.no_grade:
         from eval.bridge.judge import OllamaJudge
@@ -2208,6 +2249,7 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         "arm_table": render_arm_table(graded),
         "reader_table": render_reader_table(graded, cases),
         "deviations": deviations_payload(),
+        "failures": failures,
         "spend_guard_usd": args.budget_usd,
         "spend_sources_usd": spent_sources,
         "spend_readers_usd": _total(

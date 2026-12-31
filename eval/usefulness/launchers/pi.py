@@ -3099,7 +3099,7 @@ def take_snapshot(prepared: Prepared) -> Snapshot:
         allow=(*CREDENTIAL_ALLOW, *checkout_allow(prepared)),
         key_name_allow=_key_name_allow(prepared),
     )
-    store_fp = fingerprint(prepared.store_db) if prepared.store_db else None
+    store_fp = _fingerprint_settled(prepared.store_db) if prepared.store_db else None
     return Snapshot(
         manifest=file_manifest(_roots(prepared)),
         scan=scan,
@@ -3108,6 +3108,25 @@ def take_snapshot(prepared: Prepared) -> Snapshot:
         settings=_read_settings(paths.home / "settings.json"),
         git=git_state(paths.run_dir),
     )
+
+
+def _fingerprint_settled(db: Path, attempts: int = 5) -> Fingerprint | None:
+    """Return the store's fingerprint, waiting out a file that is briefly gone.
+
+    A store file can be missing for a moment while another process holds or
+    replaces it — the write phase's chained invocations copy one store into the
+    next — and a snapshot that raised on that window aborted a live batch
+    twice.  A store that is still missing after the wait is recorded as ``None``
+    and the audit fails closed: an unproven store never passes as clean.
+    """
+    for attempt in range(attempts):
+        try:
+            return fingerprint(db)
+        except FileNotFoundError:
+            if attempt == attempts - 1:
+                return None
+            time.sleep(0.2)
+    return None
 
 
 def _settings_equal(
