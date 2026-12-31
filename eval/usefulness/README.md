@@ -97,6 +97,37 @@ the sandbox holds a path into the store. OFF and FILES cells stage no store at
 all, and the path scan still treats any `/run/store` access as a hard
 `store_access` exclusion. `--store-source` alone does not stage anything.
 
+The endpoint confines what a sandboxed client can ask for (review R1/R2 F1/F2/F4):
+
+* every `tools/call` has `arguments.db` **pinned** to the run's own copy; a
+  call naming any other path (the owner's live store, `../..`, a symlink) is
+  answered with a JSON-RPC error, never forwarded to the `loci` child, and
+  recorded as a hard `store_access` violation of the cell;
+* the socket is owner-only (`0600`) inside an owner-only directory, a child
+  starts on a connection's first line (so the launcher's reachability probe
+  costs nothing), at most four children run at once, and a client beyond that
+  cap is counted as a direct one (hard);
+* every `tools/call` and every refusal is appended to `<run>-store/endpoint.jsonl`,
+  mode `0600`, beside the copy — no mount reaches it, so the count is the
+  launcher's, not the scan's — and `run.json` reports it per cell under
+  `post_run.endpoint` (`by_tool`, `refused_by_reason`, the records);
+* a path token into the endpoint's directory is scanned as its own class
+  (`endpoint`, counted, never a violation), so the one surface the agent can
+  reach is visible in the path scan;
+* the endpoint process gets no host environment — the run's `HOME`/`XDG_*`,
+  the embedder preset and its base URL only (§8 rule 4) — and `run.json`
+  records the `loci` bytes behind it (`loci`: path, sha256, package version,
+  source commit).
+
+`tests/eval/eval_test_brief_parity.py` pins one live on-brief cell's brief
+against the FILES arm's port: the delivered ids, the 1200-character cap and the
+>=2-shared-token filter, reproduced byte for byte from the recall hits the
+endpoint returned for the same prompt
+(`eval/usefulness/fixtures/brief_parity_on_brief_m01.json`). The fixture also
+records one deliberate drift: the eval image's extension sends a 400-character
+save rule while the port's frame says 1000, so the port is asked for the
+delivered frame.
+
 C tasks are not empty: each C cell gets `git archive --checkout-rev` (default
 the §5.2 pin `8bfe6f6`, `--checkout-repo` to name the clone) exported read-only
 into `cwd/<slug>/checkout/` with no `.git`, and the task is refused when the

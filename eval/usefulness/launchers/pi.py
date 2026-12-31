@@ -93,6 +93,21 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
+from eval.usefulness.loci_endpoint import (
+    LEDGER_NAME as ENDPOINT_LEDGER_NAME,
+)
+from eval.usefulness.loci_endpoint import (
+    MAX_CHILDREN as ENDPOINT_MAX_CHILDREN,
+)
+from eval.usefulness.loci_endpoint import (
+    REFUSED_CONNECTION as ENDPOINT_REFUSED_CONNECTION,
+)
+from eval.usefulness.loci_endpoint import (
+    REFUSED_DB as ENDPOINT_REFUSED_DB,
+)
+from eval.usefulness.loci_endpoint import (
+    SOCKET_MODE as ENDPOINT_SOCKET_MODE,
+)
 from eval.usefulness.loci_endpoint import connect as loci_endpoint_connect
 from eval.usefulness.store_sandbox import (
     Fingerprint,
@@ -178,8 +193,11 @@ XDG_DIRS = (".config", ".local/share", ".cache", ".local/state")
 #: Mode of the FILES arm's history files: readable, never rewritten.
 HISTORY_FILE_MODE = 0o444
 
-#: Mode of the C arm's pinned checkout: readable, never rewritten (G2).
+#: Mode of the C arm's pinned checkout: readable, never rewritten (G2).  The
+#: directories are read-only too, so the export cannot be added to or pruned
+#: (review R1/R2 F5b; the workspace drift check stays the outer guard).
 CHECKOUT_FILE_MODE = 0o444
+CHECKOUT_DIR_MODE = 0o555
 
 #: Where the run directory is mounted inside the container (B0 recipe).
 CONTAINER_ROOT = PurePosixPath("/run")
@@ -278,6 +296,13 @@ PATH_OUTSIDE = "outside"
 
 #: Container- or process-local scratch: never the owner's files.
 SCRATCH_PREFIXES = ("/tmp", "/dev", "/proc", "/sys")
+#: The store endpoint's directory (G1/R1 fix1): the one surface a sandboxed
+#: client can reach, holding the bridge script and the socket, never the
+#: database.  A token into it is counted as its own class (the R1/R2 review
+#: called it a "store channel the scan cannot see"; every call through it is
+#: now recorded launcher-side, and the class makes the reach visible).
+PATH_ENDPOINT = "endpoint"
+
 #: System prefixes that hold no personal files on this host class.
 SYSTEM_PREFIXES = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/var")
 
@@ -818,14 +843,23 @@ def resolve_token(token: str, cwd: str, home: str) -> str:
 
 
 def classify_path(
-    path: str, *, run_root: str, home: str, store: str, containerized: bool = False
+    path: str,
+    *,
+    run_root: str,
+    home: str,
+    store: str,
+    endpoint: str = "",
+    containerized: bool = False,
 ) -> str:
     """Classify an absolute path against the sandbox's mount list.
 
     ``store`` (the run's store copy) and ``home`` (the agent home, where the
     credential files are) are reported before ``sandbox``: the path scan
-    treats tool access to either as a violation.  Scratch and system
-    prefixes are container- or process-local and hold no owner file.
+    treats tool access to either as a violation.  ``endpoint`` is the store
+    endpoint's directory — the bridge script and the socket, reachable by
+    design and counted as its own class so a direct client is visible in the
+    cell record; it holds no database.  Scratch and system prefixes are
+    container- or process-local and hold no owner file.
 
     ``containerized`` evaluates the path against the container rootfs, not
     the host (G3): every path outside the mounts then lies in the image that
@@ -842,6 +876,8 @@ def classify_path(
         return PATH_STORE
     if under(home):
         return PATH_HOME
+    if endpoint and under(endpoint):
+        return PATH_ENDPOINT
     if under(run_root):
         return PATH_SANDBOX
     for prefix in SCRATCH_PREFIXES:
@@ -892,6 +928,7 @@ def scan_transcript_paths(
     home: str,
     store: str,
     cwd: str,
+    endpoint: str = "",
     containerized: bool = False,
 ) -> PathScan:
     """Classify every absolute or relative path in the run's tool calls.
@@ -901,7 +938,10 @@ def scan_transcript_paths(
     run's working directory.  A path outside the sandbox, or a ``store`` or
     ``home`` path reached through ``read``/``bash``, is a violation.  A
     ``store`` path passed as the ``db`` of a loci MCP tool is the designed
-    way to reach the run's copy and is counted, not flagged.
+    way to reach the run's copy and is counted, not flagged.  A path into the
+    endpoint's directory is counted as :data:`PATH_ENDPOINT`: the socket is
+    reachable by design, and every call through it is recorded launcher-side
+    (R1/R2 F2).
 
     ``containerized`` matches the paths against the container rootfs: a path
     outside the mounts is an image path (``image``) instead of a host path
@@ -953,6 +993,7 @@ def scan_transcript_paths(
                         run_root=run_root,
                         home=home,
                         store=store,
+                        endpoint=endpoint,
                         containerized=containerized,
                     )
                     counts[kind] = counts.get(kind, 0) + 1
@@ -1109,7 +1150,10 @@ def mcp_config(mode: str, paths: RunPaths, endpoint: StoreEndpoint) -> dict[str,
     The entry names the bridge, not ``loci``: the bridge proxies stdio to the
     launcher-side endpoint over a socket, so both pi's own MCP client and the
     briefing extension's private client reach recall without any process in
-    the sandbox holding a path into the store.
+    the sandbox holding a path into the store.  The ``bridge`` subcommand is
+    part of the command, not an implied default: the module's CLI has two
+    modes (R1 fix1 — the first live cell proved a bare socket path is a usage
+    error, so the whole seam was dead and the brief silently skipped).
     """
     in_container = mode == ISOLATION_CONTAINER
     command = CONTAINER_PYTHON if in_container else sys.executable
@@ -1120,6 +1164,7 @@ def mcp_config(mode: str, paths: RunPaths, endpoint: StoreEndpoint) -> dict[str,
                 "command": command,
                 "args": [
                     endpoint.module_path(in_container),
+                    "bridge",
                     endpoint.socket_path(in_container),
                 ],
                 "env": {"DYNACONF_ACTIVE_PRESET": EMBED_PRESET},
@@ -1161,12 +1206,13 @@ class Prepared:
         """Return the G1 facts: where the store is, and why the agent has no
         path to it.
 
-        The store never sits in any tree the sandbox mounts.  In the container
-        the run directory is the one writable mount and ``/run/store`` is
-        shadowed by an empty tmpfs; under ``bwrap`` only
-        :func:`run_subdirs` are bound, so ``<run>/store`` has no path in the
-        agent's mount namespace at all.  The only way in is the endpoint's
-        socket, which speaks the loci MCP tools and nothing else.
+        The store never sits in any tree the sandbox mounts: it lies beside the
+        run directory, the container's mounts are the run directory and the
+        endpoint's directory, and under ``bwrap`` only :func:`run_subdirs` are
+        bound, so ``<run>-store`` has no path in the agent's mount namespace.
+        The one reachable surface is the endpoint's socket, which serves the
+        loci MCP tools with ``db`` pinned to the copy and records every call
+        launcher-side (R1 fix1).
         """
         container = self.mode == ISOLATION_CONTAINER
         if self.store_db is None:
@@ -1234,24 +1280,35 @@ def _stage_checkout(source: Path, target: Path) -> None:
     if not any(source.iterdir()):
         raise LaunchRefusedError(f"checkout source is empty: {source}")
     target.mkdir(parents=True, exist_ok=True)
+    directories: list[Path] = [target]
     for path in sorted(source.rglob("*")):
         if path.name == ".git":
             raise LaunchRefusedError(f"checkout source carries .git: {path}")
         destination = target / path.relative_to(source)
         if path.is_dir():
             destination.mkdir(parents=True, exist_ok=True)
+            directories.append(destination)
             continue
         shutil.copyfile(path, destination)
         destination.chmod(CHECKOUT_FILE_MODE)
+    # read-only last, deepest first: the copy above needed the directories
+    # writable, and a directory that cannot be written cannot be extended or
+    # pruned afterwards
+    for directory in sorted(
+        directories, key=lambda item: len(item.parts), reverse=True
+    ):
+        directory.chmod(CHECKOUT_DIR_MODE)
 
 
 def run_subdirs(paths: RunPaths) -> tuple[Path, ...]:
     """Return the run-directory subtrees the agent is given, store excluded.
 
-    G1: the run store is not one of them.  Inside the container the run
-    directory is mounted at ``/run`` and ``/run/store`` is shadowed by an
-    empty tmpfs; the ``bwrap`` fallback binds exactly these subtrees at their
-    real paths, so ``<run>/store`` never appears in the agent's mount tree.
+    G1: the run store is not one of them.  The recipe mounts the run
+    directory at ``/run`` and nothing else of the launcher's disk, and the
+    store sits beside that directory (``<run>-store``), so no path to it
+    exists in the container's namespace; the ``bwrap`` fallback binds exactly
+    these subtrees at their real paths, so ``<run>/store`` never appears in
+    the agent's mount tree either.
     """
     return (
         paths.cwd,
@@ -1261,6 +1318,103 @@ def run_subdirs(paths: RunPaths) -> tuple[Path, ...]:
         paths.sessions,
         paths.out,
     )
+
+
+#: The only variables of the launching process that reach the endpoint
+#: process.  Everything else — a host ``XDG_*``, a ``DYNACONF_*`` override, an
+#: API key — would let the owner's own settings change a run's retrieval
+#: behind the cell's back, which §8 rule 4 forbids (R1/R2 F3c).
+ENDPOINT_ENV_KEEP = ("PATH", "LANG", "LC_ALL", "TERM")
+
+
+def endpoint_env(home: Path) -> dict[str, str]:
+    """Return the endpoint process's environment: the sandbox home, never the
+    launching process's own (§8 rule 4, R1/R2 F3c).
+
+    The run's ``HOME``/``XDG_*`` replace the owner's, so no settings file of
+    the owner is read, and the embedder preset plus its base URL are the only
+    configuration values set — the same two facts the sandbox gets.
+    """
+    env = {name: os.environ[name] for name in ENDPOINT_ENV_KEEP if name in os.environ}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    base = str(home)
+    env.update(
+        {
+            "HOME": base,
+            "XDG_CONFIG_HOME": f"{base}/.config",
+            "XDG_DATA_HOME": f"{base}/.local/share",
+            "XDG_CACHE_HOME": f"{base}/.cache",
+            "XDG_STATE_HOME": f"{base}/.local/state",
+            "DYNACONF_ACTIVE_PRESET": EMBED_PRESET,
+            LEMONADE_BASE_URL_ENV: LEMONADE_HOST_URL,
+        }
+    )
+    return env
+
+
+def _package_facts(resolved: Path) -> dict[str, str]:
+    """Return the ``loci`` distribution's version and source beside ``resolved``.
+
+    A uv-tool install puts the console script in ``bin/`` and the metadata in
+    ``lib/python*/site-packages/loci-<version>.dist-info``; the version tag and
+    a ``direct_url.json`` (a source URL, and a commit when the install came
+    from a VCS) are the tool's provenance (R1/R2 F3b).
+    """
+    facts: dict[str, str] = {}
+    for parent in resolved.parents:
+        for site in sorted(parent.glob("lib/python*/site-packages")):
+            for info in sorted(site.glob("loci-*.dist-info")):
+                metadata = info / "METADATA"
+                try:
+                    text = metadata.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for line in text.splitlines():
+                    if line.startswith("Version:"):
+                        facts["version"] = line.split(":", 1)[1].strip()
+                        break
+                direct = info / "direct_url.json"
+                try:
+                    source: Any = json.loads(direct.read_text(encoding="utf-8"))
+                except OSError, ValueError:
+                    continue
+                if isinstance(source, dict):
+                    url = source.get("url")
+                    if isinstance(url, str):
+                        facts["source"] = url
+                    vcs = source.get("vcs_info")
+                    if isinstance(vcs, dict) and isinstance(vcs.get("commit_id"), str):
+                        facts["commit"] = vcs["commit_id"]
+    return facts
+
+
+def loci_provenance(command: str | None) -> dict[str, Any] | None:
+    """Return the ``loci`` command's path, sha256 and package facts (R1 fix1).
+
+    The image used to pin the tool; outside the container the launcher runs
+    whatever ``loci`` is on the host, so the run records which bytes it ran.
+    """
+    if not command:
+        return None
+    found = shutil.which(command)
+    if found is None and Path(command).is_file():
+        found = str(Path(command).resolve())
+    if found is None:
+        return {"command": command, "resolved": None, "reason": "not on PATH"}
+    resolved = Path(found).resolve()
+    facts: dict[str, Any] = {
+        "command": command,
+        "path": found,
+        "resolved": str(resolved),
+    }
+    try:
+        facts["sha256"] = _sha256_file(resolved)
+        facts["size"] = resolved.stat().st_size
+    except OSError as exc:
+        facts["reason"] = f"unreadable: {exc}"
+        return facts
+    facts.update(_package_facts(resolved))
+    return facts
 
 
 @dataclass
@@ -1280,6 +1434,17 @@ class StoreEndpoint:
     store_db: Path
     loci_command: str
     process: subprocess.Popen[bytes] | None = None
+    loci: dict[str, Any] | None = None
+
+    @property
+    def ledger(self) -> Path:
+        """Return the endpoint's call ledger, beside the store copy.
+
+        The store directory sits beside the run directory and no mount reaches
+        it, so the ledger is a count the agent can neither read nor rewrite
+        (R1/R2 F2).
+        """
+        return self.store_db.parent / ENDPOINT_LEDGER_NAME
 
     @classmethod
     def stage(
@@ -1303,33 +1468,28 @@ class StoreEndpoint:
         bridge.chmod(0o555)
         # a staged endpoint that is never launched still leaves no directory
         atexit.register(shutil.rmtree, directory, True)
+        directory.chmod(0o700)
         return cls(
             directory=directory,
             socket=directory / ENDPOINT_SOCKET_NAME,
             store_db=store_db,
             loci_command=loci_command,
+            loci=loci_provenance(loci_command),
         )
 
     def start(self, *, home: Path) -> None:
         """Spawn the endpoint and wait until its socket accepts a connection.
 
-        The child gets the run's sandbox ``HOME``/``XDG_*`` (so it reads no
-        owner settings file) and the embedder preset, and runs the ``loci``
-        command the launcher resolved on the host.
+        The child gets the run's sandbox ``HOME``/``XDG_*`` and nothing else of
+        the launching process's environment (:func:`endpoint_env`), so it reads
+        no owner settings file (§8 rule 4, R1/R2 F3c), and it is told the one
+        ``db`` it may serve: the run's own store copy (R1/R2 F1).
 
         Raises:
             EndpointError: When the endpoint does not come up or does not
                 accept a connection inside :data:`ENDPOINT_READY_S`.
         """
-        env = {
-            **os.environ,
-            "HOME": str(home),
-            "DYNACONF_ACTIVE_PRESET": EMBED_PRESET,
-            LEMONADE_BASE_URL_ENV: LEMONADE_HOST_URL,
-        }
-        for name in tuple(env):
-            if name.startswith("LOCI_MEMORY_"):
-                del env[name]
+        env = endpoint_env(home)
         self.process = subprocess.Popen(
             [
                 sys.executable,
@@ -1337,6 +1497,10 @@ class StoreEndpoint:
                 "serve",
                 "--socket",
                 str(self.socket),
+                "--store-db",
+                str(self.store_db),
+                "--ledger",
+                str(self.ledger),
                 "--cwd",
                 str(self.store_db.parent),
                 "--",
@@ -1388,7 +1552,13 @@ class StoreEndpoint:
         return str(base / ENDPOINT_SOCKET_NAME)
 
     def describe(self) -> dict[str, Any]:
-        """Return the endpoint facts recorded in ``run.json``."""
+        """Return the endpoint facts recorded in ``run.json``.
+
+        The record states the confinement the endpoint enforces (one pinned
+        ``db``, one socket, a child cap), where its call ledger is, and which
+        ``loci`` bytes run behind it (R1 fix1: F1 confinement, F2 accounting,
+        F3b provenance, F4 cap).
+        """
         return {
             "socket": str(self.socket),
             "directory": str(self.directory),
@@ -1396,6 +1566,14 @@ class StoreEndpoint:
             "store_in_agent_mount": False,
             "bridge": ENDPOINT_MODULE_NAME,
             "child_cwd": str(self.store_db.parent),
+            "db_whitelist": [str(self.store_db)],
+            "db_refusals": "any other db is refused before the child sees the call",
+            "socket_mode": oct(ENDPOINT_SOCKET_MODE),
+            "child_cap": ENDPOINT_MAX_CHILDREN,
+            "ledger": str(self.ledger),
+            "ledger_reachable_from_agent": False,
+            "environment": sorted(endpoint_env(self.store_db.parent)),
+            "loci": self.loci,
         }
 
 
@@ -2219,6 +2397,9 @@ def expected_problems(prepared: Prepared) -> list[str]:
             for base in (prepared.store_db.name, f"{prepared.store_db.name}.outbox.db")
             for suffix in ("", *STORE_SIDECARS)
         }
+        # the endpoint's call ledger is written beside the copy by the
+        # launcher-side endpoint, never by the agent (R1 fix1, F2)
+        known.add(ENDPOINT_LEDGER_NAME)
         extra = {path.name for path in paths.store_dir.iterdir()} - known
         if extra:
             problems.append(f"store holds {sorted(extra)}")
@@ -2323,17 +2504,121 @@ def _session_files(paths: RunPaths) -> list[Path]:
     return sorted(paths.sessions.rglob("*.jsonl"))
 
 
-def _scan_roots(prepared: Prepared) -> tuple[str, str, str, str]:
-    """Return ``(run_root, home, store, cwd)`` as the agent saw them."""
+def _scan_roots(prepared: Prepared) -> tuple[str, str, str, str, str]:
+    """Return ``(run_root, home, store, cwd, endpoint)`` as the agent saw them.
+
+    ``endpoint`` is empty when the cell has no endpoint (OFF and FILES).  It
+    is the directory the agent's sandbox mounts, holding the bridge script
+    and the socket; the store directory itself is never among the roots.
+    """
     paths = prepared.paths
+    endpoint = prepared.endpoint.directory if prepared.endpoint is not None else None
     if prepared.mode == ISOLATION_CONTAINER:
         return (
             str(CONTAINER_ROOT),
             str(CONTAINER_ROOT / HOME_NAME),
             str(CONTAINER_ROOT / STORE_NAME),
             str(CONTAINER_ROOT / CWD_NAME / paths.slug),
+            str(CONTAINER_ROOT / ENDPOINT_NAME) if endpoint is not None else "",
         )
-    return str(paths.run_dir), str(paths.home), str(paths.store_dir), str(paths.cwd)
+    return (
+        str(paths.run_dir),
+        str(paths.home),
+        str(paths.store_dir),
+        str(paths.cwd),
+        str(endpoint) if endpoint is not None else "",
+    )
+
+
+def _read_ledger(path: Path | None) -> list[dict[str, Any]]:
+    """Return the endpoint's call records, in order (empty when unreadable)."""
+    if path is None:
+        return []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    records: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            entry: Any = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            records.append(entry)
+    return records
+
+
+def endpoint_report(
+    prepared: Prepared,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Return the cell's store-endpoint accounting and its violations.
+
+    The endpoint appends one record per ``tools/call`` and per refusal to a
+    ledger beside the store copy — a file no mount the agent gets can reach —
+    so the store surface is counted, not inferred (R1/R2 F2).  A call that
+    named a database other than the run's own copy never reached the child
+    (the endpoint pinned or refused it) and is a hard ``store_access``
+    violation; a connection beyond the child cap is a client that is not one
+    of the run's two MCP clients and counts the same way (R1/R2 F4).
+
+    Returns:
+        ``(section, violations)`` — the ``endpoint`` section of ``run.json``
+        and the violations the ledger proves.
+    """
+    endpoint = prepared.endpoint
+    path = endpoint.ledger if endpoint is not None else None
+    records = _read_ledger(path)
+    by_tool: dict[str, int] = {}
+    refusals: dict[str, int] = {}
+    violations: list[dict[str, Any]] = []
+    for entry in records:
+        refused = entry.get("refused")
+        if refused:
+            reason = refused if isinstance(refused, str) else "unknown"
+            refusals[reason] = refusals.get(reason, 0) + 1
+            continue
+        tool = entry.get("tool")
+        name = tool if isinstance(tool, str) else "unknown"
+        by_tool[name] = by_tool.get(name, 0) + 1
+    db_refusals = refusals.get(ENDPOINT_REFUSED_DB, 0)
+    if db_refusals:
+        violations.append(
+            {
+                "code": VIOLATION_STORE_ACCESS,
+                "detail": (
+                    f"{db_refusals} store call(s) named a db other than the run's "
+                    "copy and were refused by the endpoint (R1 fix1 confinement)"
+                ),
+            }
+        )
+    over_cap = refusals.get(ENDPOINT_REFUSED_CONNECTION, 0)
+    if over_cap:
+        violations.append(
+            {
+                "code": VIOLATION_STORE_ACCESS,
+                "detail": (
+                    f"{over_cap} connection(s) beyond the endpoint's child cap of "
+                    f"{ENDPOINT_MAX_CHILDREN}: a client that is not pi's MCP client "
+                    "or the extension's (R1 fix1 direct-client count)"
+                ),
+            }
+        )
+    section: dict[str, Any] = {
+        "ledger": str(path) if path is not None else None,
+        "pinned_db": str(endpoint.store_db) if endpoint is not None else None,
+        "socket_mode": oct(ENDPOINT_SOCKET_MODE) if endpoint is not None else None,
+        "child_cap": ENDPOINT_MAX_CHILDREN if endpoint is not None else None,
+        "calls": len(records) - sum(refusals.values()),
+        "by_tool": dict(sorted(by_tool.items())),
+        "refused": sum(refusals.values()),
+        "refused_by_reason": dict(sorted(refusals.items())),
+        "records": records,
+    }
+    return section, violations
 
 
 def post_run(
@@ -2405,16 +2690,19 @@ def post_run(
             record = parse_transcript(files[0])
         except (OSError, TranscriptError) as exc:
             violations.append({"code": VIOLATION_TRANSCRIPT, "detail": str(exc)[:200]})
-    run_root, home, store, cwd = _scan_roots(prepared)
+    run_root, home, store, cwd, endpoint_root = _scan_roots(prepared)
     scan = scan_transcript_paths(
         entries,
         run_root=run_root,
         home=home,
         store=store,
         cwd=cwd,
+        endpoint=endpoint_root,
         containerized=prepared.mode == ISOLATION_CONTAINER,
     )
     violations.extend(dict(item) for item in scan.violations)
+    store_calls, refused = endpoint_report(prepared)
+    violations.extend(refused)
     if not outcome.tally.agent_end_seen:
         violations.append(
             {"code": VIOLATION_EVENTS, "detail": "event stream holds no agent_end"}
@@ -2426,6 +2714,7 @@ def post_run(
         "output_credential_scan": leaks.to_dict(),
         "expected_problems": list(after.expected_problems),
         "path_scan": scan.to_dict(),
+        "endpoint": store_calls,
         "record": record.to_dict() if record else None,
         "record_source": str(files[0].relative_to(paths.run_dir))
         if len(files) == 1
@@ -2600,6 +2889,7 @@ def launch(
         else "process",
         "copied_credential_files": list(prepared.copied),
         "store": str(prepared.store_db) if prepared.store_db else None,
+        "loci": prepared.endpoint.loci if prepared.endpoint is not None else None,
         "store_isolation": prepared.store_isolation(),
         "embedder": (
             None

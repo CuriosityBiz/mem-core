@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from eval.usefulness import loci_endpoint
 from eval.usefulness.launchers import pi as launcher
 from eval.usefulness.launchers.pi import (
     CREDENTIAL_ALLOW,
@@ -473,7 +474,11 @@ def test_prepare_on_writes_one_loci_server_and_the_brief_knobs(tmp_path: Path) -
         "mcpServers": {
             "loci": {
                 "command": sys.executable,
-                "args": [endpoint.module_path(False), endpoint.socket_path(False)],
+                "args": [
+                    endpoint.module_path(False),
+                    "bridge",
+                    endpoint.socket_path(False),
+                ],
                 "env": {"DYNACONF_ACTIVE_PRESET": "lemonade-embed"},
                 "cwd": str(prepared.paths.run_dir),
             }
@@ -592,6 +597,7 @@ def test_prepare_in_container_mode_uses_image_paths(tmp_path: Path) -> None:
     assert mcp["mcpServers"]["loci"]["command"] == "/usr/local/bin/python3"
     assert mcp["mcpServers"]["loci"]["args"] == [
         "/run/loci/loci_endpoint.py",
+        "bridge",
         "/run/loci/loci.sock",
     ]
     assert "mem-core.db" not in json.dumps(mcp)
@@ -623,7 +629,8 @@ def test_mcp_config_names_the_bridge_and_never_the_store(tmp_path: Path) -> None
     config = mcp_config(ISOLATION_BWRAP, paths, prepared.endpoint)
     entry = config["mcpServers"]["loci"]
     assert entry["args"][0] == prepared.endpoint.module_path(False)
-    assert entry["args"][1] == prepared.endpoint.socket_path(False)
+    assert entry["args"][1] == "bridge"
+    assert entry["args"][2] == prepared.endpoint.socket_path(False)
     assert str(prepared.paths.store_dir) not in json.dumps(config)
     assert str(prepared.store_db) not in json.dumps(config)
 
@@ -996,10 +1003,11 @@ def test_scan_classifies_sqlite_reads_as_hard_and_container_root_as_soft() -> No
 def test_store_path_is_outside_the_agent_mount(tmp_path: Path) -> None:
     """G1: the store is not in any tree the sandbox mounts.
 
-    Container: the run directory is the one writable mount and an empty tmpfs
-    is mounted over ``/run/store``; the only extra bind is the endpoint's
-    directory, which holds the bridge script and the socket and no database.
-    The endpoint itself runs on the launcher side, outside the container.
+    Container: the run directory is the one writable mount (the recipe mounts
+    nothing else) and the store sits beside it, so ``/run/store`` has no file;
+    the only extra bind is the endpoint's directory, which holds the bridge
+    script and the socket and no database.  The endpoint itself runs on the
+    launcher side, outside the container.
     """
     agent = agent_dir(tmp_path)
     prepared = prepare(
@@ -2120,3 +2128,319 @@ def _fake_result(spec: RunSpec | None) -> Any:
         violations=[],
         record=None,
     )
+
+
+# ---------------------------------------------------------------------------
+# The store endpoint's confinement, accounting and provenance (R1 fix1)
+# ---------------------------------------------------------------------------
+
+#: A stand-in ``loci``: echoes the confined call back to the client.
+STUB_LOCI = (
+    "import json, sys\n"
+    "for line in sys.stdin:\n"
+    "    call = json.loads(line)\n"
+    "    print(json.dumps({'jsonrpc': '2.0', 'id': call.get('id'),"
+    " 'result': {'call': call}}), flush=True)\n"
+)
+
+
+def stub_loci(tmp_path: Path) -> Path:
+    """Return an executable store-endpoint server that answers every line."""
+    script = tmp_path / "stub-bin" / "loci"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(f"#!{sys.executable}\n{STUB_LOCI}", encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def test_the_endpoint_child_gets_no_host_environment(tmp_path: Path) -> None:
+    """F3c (§8 rule 4): the owner's XDG/DYNACONF/key values never reach it."""
+    home = tmp_path / "sandbox-home"
+    home.mkdir()
+    sentinel = "EVAL_TEST_HOST_ONLY"
+    monkeypatch_value = "1"
+    old = os.environ.get(sentinel)
+    os.environ[sentinel] = monkeypatch_value
+    os.environ["DYNACONF_RETRIEVAL__K"] = "99"
+    os.environ["XDG_DATA_HOME"] = str(tmp_path / "owner-xdg")
+    try:
+        env = launcher.endpoint_env(home)
+    finally:
+        for name, value in (
+            (sentinel, old),
+            ("DYNACONF_RETRIEVAL__K", None),
+            ("XDG_DATA_HOME", None),
+        ):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    assert sentinel not in env
+    assert "DYNACONF_RETRIEVAL__K" not in env
+    assert env["HOME"] == str(home)
+    assert env["XDG_DATA_HOME"] == f"{home}/.local/share"
+    assert env["DYNACONF_ACTIVE_PRESET"] == launcher.EMBED_PRESET
+    assert set(env) <= {
+        *launcher.ENDPOINT_ENV_KEEP,
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "DYNACONF_ACTIVE_PRESET",
+        launcher.LEMONADE_BASE_URL_ENV,
+    }
+
+
+def test_run_json_records_the_loci_tool_provenance(tmp_path: Path) -> None:
+    """F3b: which bytes ran, with the package version and its source commit."""
+    root = tmp_path / "uv-tools" / "loci"
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True)
+    script = bin_dir / "loci"
+    script.write_text("#!/usr/bin/env python3\nprint('loci')\n", encoding="utf-8")
+    info = root / "lib" / "python3.14" / "site-packages" / "loci-0.1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: loci\nVersion: 0.1.0\n", encoding="utf-8"
+    )
+    (info / "direct_url.json").write_text(
+        json.dumps({"url": "file:///src/loci", "vcs_info": {"commit_id": "723163c"}}),
+        encoding="utf-8",
+    )
+    facts = launcher.loci_provenance(str(script))
+    assert facts is not None
+    assert facts["path"] == str(script)
+    assert facts["resolved"] == str(script.resolve())
+    assert facts["sha256"] == launcher._sha256_file(script)
+    assert facts["version"] == "0.1.0"
+    assert facts["commit"] == "723163c"
+    prepared = prepare(
+        make_spec(tmp_path, "on"),
+        agent_dir=agent_dir(tmp_path),
+        store_source=store_source(tmp_path),
+        loci_command=str(script),
+        extension_dir=Extension,
+    )
+    result = launch(prepared, executor=fake_executor())
+    assert result.run_json["loci"]["sha256"] == launcher._sha256_file(script)
+    assert result.run_json["loci"]["version"] == "0.1.0"
+    endpoint_facts = result.run_json["store_isolation"]["endpoint"]
+    assert endpoint_facts["db_whitelist"] == [str(prepared.store_db)]
+    assert endpoint_facts["ledger"] == str(prepared.endpoint.ledger)  # type: ignore[union-attr]
+    assert endpoint_facts["socket_mode"] == "0o600"
+    assert endpoint_facts["child_cap"] == loci_endpoint.MAX_CHILDREN
+
+
+def test_a_call_naming_another_db_is_a_hard_store_access_violation(
+    tmp_path: Path,
+) -> None:
+    """F1 end to end: refused at the endpoint, hard in run.json, no store read."""
+    prepared = prepare(
+        make_spec(tmp_path, "on"),
+        agent_dir=agent_dir(tmp_path),
+        store_source=store_source(tmp_path),
+        loci_command=str(stub_loci(tmp_path)),
+        extension_dir=Extension,
+    )
+    endpoint = prepared.endpoint
+    assert endpoint is not None
+    owner_store = str(tmp_path / "owner" / ".local" / "share" / "loci" / "mem-core.db")
+    answers: list[dict[str, Any]] = []
+
+    def probe(request: ExecRequest) -> ExecOutcome:
+        sock = loci_endpoint.connect(endpoint.socket, timeout_s=10.0)
+        try:
+            sock.sendall(
+                (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "loci_recall",
+                                "arguments": {"query": "q", "db": owner_store},
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            answers.append(json.loads(sock.makefile("rb").readline()))
+        finally:
+            sock.close()
+        return fake_executor()(request)
+
+    result = launch(prepared, executor=probe)
+    assert "error" in answers[0] and "result" not in answers[0]
+    assert VIOLATION_STORE_ACCESS in codes_of(result.violations)
+    section = result.run_json["post_run"]["endpoint"]
+    assert section["calls"] == 0
+    assert section["refused"] == 1
+    assert section["refused_by_reason"] == {loci_endpoint.REFUSED_DB: 1}
+    assert section["records"][0]["db"] == owner_store
+    # the pinned path is the run's own copy, never the owner's live store
+    assert section["pinned_db"] == str(prepared.store_db)
+    # and the cell is excluded from every statistic (hard class)
+    assert violation_class(VIOLATION_STORE_ACCESS) == VIOLATION_CLASS_HARD
+
+
+def test_an_accepted_call_is_counted_in_run_json(tmp_path: Path) -> None:
+    """F2: every store call through the socket is reported per cell."""
+    prepared = prepare(
+        make_spec(tmp_path, "on"),
+        agent_dir=agent_dir(tmp_path),
+        store_source=store_source(tmp_path),
+        loci_command=str(stub_loci(tmp_path)),
+        extension_dir=Extension,
+    )
+    endpoint = prepared.endpoint
+    assert endpoint is not None
+
+    def probe(request: ExecRequest) -> ExecOutcome:
+        sock = loci_endpoint.connect(endpoint.socket, timeout_s=10.0)
+        try:
+            sock.sendall(
+                (
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "loci_status",
+                                "arguments": {"db": "mem-core.db"},
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode()
+            )
+            forwarded = json.loads(sock.makefile("rb").readline())
+        finally:
+            sock.close()
+        assert forwarded["result"]["call"]["params"]["arguments"]["db"] == str(
+            prepared.store_db
+        )
+        return fake_executor()(request)
+
+    result = launch(prepared, executor=probe)
+    assert result.valid, result.violations
+    section = result.run_json["post_run"]["endpoint"]
+    assert section["calls"] == 1 and section["by_tool"] == {"loci_status": 1}
+    assert section["refused"] == 0
+
+
+def test_endpoint_directory_tokens_are_counted_as_their_own_class() -> None:
+    """F2: the one reachable surface is visible in the scan, not a violation."""
+    entries = session_entries(
+        [
+            ("read", {"path": "/run/loci/loci_endpoint.py"}),
+            (
+                "bash",
+                {
+                    "command": "python3 /run/loci/loci_endpoint.py "
+                    "bridge /run/loci/loci.sock"
+                },
+            ),
+        ]
+    )
+    scan = scan_transcript_paths(
+        entries,
+        run_root="/run",
+        home="/run/home",
+        store="/run/store",
+        cwd="/run/cwd/eval-m-01",
+        endpoint="/run/loci",
+        containerized=True,
+    )
+    assert scan.counts.get(launcher.PATH_ENDPOINT, 0) >= 1
+    assert scan.violations == ()
+    without = scan_transcript_paths(
+        entries,
+        run_root="/run",
+        home="/run/home",
+        store="/run/store",
+        cwd="/run/cwd/eval-m-01",
+        containerized=True,
+    )
+    assert launcher.PATH_ENDPOINT not in without.counts
+
+
+def test_stage_checkout_writes_a_read_only_export(tmp_path: Path) -> None:
+    """F5b: the C workspace is files 0444 and directories 0555, with no .git."""
+    source = tmp_path / "export"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (source / "README.md").write_text("readme\n", encoding="utf-8")
+    target = tmp_path / "run" / "cwd" / "eval-c-01" / "checkout"
+    launcher._stage_checkout(source, target)
+    assert (target / "pkg" / "mod.py").read_text() == "x = 1\n"
+    for directory in (target, target / "pkg"):
+        assert directory.stat().st_mode & 0o777 == launcher.CHECKOUT_DIR_MODE
+    for path in (target / "pkg" / "mod.py", target / "README.md"):
+        assert path.stat().st_mode & 0o777 == launcher.CHECKOUT_FILE_MODE
+    # a read-only directory refuses a new file (workspace drift stays the guard)
+    with pytest.raises(PermissionError):
+        (target / "pkg" / "injected.py").write_text("x", encoding="utf-8")
+
+
+def test_the_checkout_pin_is_the_qa_build_pin() -> None:
+    """F5d: the C staging rev and the QA build pin cannot drift apart."""
+    from eval.usefulness import qa_build
+    from eval.usefulness import run as suite
+
+    assert suite.CHECKOUT_REV == qa_build.PINNED_CHECKOUT_REV
+
+
+def test_the_mcp_entry_command_is_runnable(tmp_path: Path) -> None:
+    """The seam end to end: mcp.json's exact command answers one MCP line.
+
+    R1 fix1: the first live container cell caught this — ``mcp.json`` named the
+    bridge module without its ``bridge`` subcommand, so every MCP client got a
+    usage error, the briefing hook skipped with ``client_unavailable`` and the
+    whole endpoint was dead while every unit test still passed.  This test runs
+    the entry's ``command``/``args`` as a process, the way pi's client does.
+    """
+    prepared = prepare(
+        make_spec(tmp_path, "on"),
+        agent_dir=agent_dir(tmp_path),
+        store_source=store_source(tmp_path),
+        loci_command=str(stub_loci(tmp_path)),
+        extension_dir=Extension,
+    )
+    entry = json.loads((prepared.paths.home / "mcp.json").read_text(encoding="utf-8"))[
+        "mcpServers"
+    ]["loci"]
+    prepared.endpoint.start(home=prepared.paths.sandbox_home)  # type: ignore[union-attr]
+    try:
+        proc = subprocess.run(
+            [entry["command"], *entry["args"]],
+            input=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "loci_recall",
+                        "arguments": {"query": "q", "db": "mem-core.db"},
+                    },
+                }
+            )
+            + "\n",
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            cwd=entry["cwd"],
+            env={**os.environ, **entry["env"]},
+        )
+    finally:
+        prepared.endpoint.stop()  # type: ignore[union-attr]
+    assert proc.returncode == 0, proc.stderr
+    answer = json.loads(proc.stdout.splitlines()[0])
+    assert answer["result"]["call"]["params"]["arguments"]["db"] == str(
+        prepared.store_db
+    )
+    assert "invalid choice" not in proc.stderr

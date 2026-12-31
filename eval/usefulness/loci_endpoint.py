@@ -22,11 +22,35 @@ The bridge speaks the same stdio MCP the extension already expects, which is
 why no extension change is needed: the sandboxed process only ever holds a
 socket to the endpoint, never a path into the store directory.
 
+Confinement (review R1/R2, F1/F2/F4).  A raw pump made the endpoint a
+host-filesystem primitive: every loci tool takes a ``db`` argument
+(``loci/server.py``), the child used to receive it verbatim, and a sandboxed
+caller could name the owner's live store or any launcher-writable path.  The
+endpoint now reads the client's lines (MCP stdio is newline-delimited JSON)
+and confines them before they reach the child:
+
+* only store-free MCP methods are forwarded (:data:`ALLOWED_METHODS`);
+* every ``tools/call`` has its ``arguments.db`` **pinned** to the run's own
+  store copy — a call naming any other path is refused with a JSON-RPC error
+  and never reaches the child (fail closed, one whitelisted path);
+* every ``tools/call`` and every refusal is appended to a launcher-side
+  ledger (:data:`LEDGER_NAME`, mode 0600) inside the store directory, which
+  no mount reaches, so the launcher can count the store surface per cell and
+  turn a refused ``db`` into a hard ``store_access`` violation;
+* at most :data:`MAX_CHILDREN` children run at once, so a connect loop cannot
+  spend the launcher's processes or the run's wall clock.
+
+The socket itself is the only surface a sandboxed client can reach (mode
+:data:`SOCKET_MODE`, inside the endpoint directory that the launcher creates
+0600/0700 and mounts read-only): the store directory, the database file and
+the ledger stay outside every namespace the agent can name.
+
 The module is standalone (standard library only) because it is copied into
 the agent's sandbox verbatim; :mod:`eval.usefulness.launchers.pi` stages the
 copy and starts the endpoint.  It is import-safe and runs as::
 
-    python -m eval.usefulness.loci_endpoint serve --socket S --cwd DIR -- loci
+    python -m eval.usefulness.loci_endpoint serve --socket S \
+        --store-db DB [--cwd DIR] [--ledger L] -- loci
     python -m eval.usefulness.loci_endpoint bridge S
 """
 
@@ -34,6 +58,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
+import json
 import os
 import shutil
 import socket
@@ -41,8 +67,10 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 #: Bytes moved per pump step (a tool result can be larger than a pipe buffer).
 CHUNK_BYTES = 65536
@@ -56,8 +84,58 @@ CONNECT_TIMEOUT_S = 15.0
 #: How long :func:`connect` sleeps between attempts.
 CONNECT_POLL_S = 0.05
 
-#: Mode of the endpoint socket: the sandboxed uid must be able to connect.
-SOCKET_MODE = 0o666
+#: Mode of the endpoint socket: owner only.  The sandboxed uid is the
+#: launcher's uid (``--userns=keep-id`` inside the container, the same process
+#: owner under ``bwrap``), so no group or other access is needed.
+SOCKET_MODE = 0o600
+
+#: Mode of the endpoint directory: the launcher alone creates and lists it.
+DIRECTORY_MODE = 0o700
+
+#: Children served at once.  ``BACKLOG`` bounds the accept queue; this bounds
+#: the host processes a connect loop can spawn (R1/R2 F4).  A child starts on
+#: the first line of a connection, so the launcher's reachability probe (a
+#: bare connect and close) spends no child and no slot.  A run's legitimate
+#: clients are pi's MCP client and the extension's, plus a respawn; a client
+#: beyond the cap is refused and counted as a direct one.
+MAX_CHILDREN = 4
+
+#: Ledger of every store call, written next to the store copy.  The store
+#: directory sits beside the run directory and no mount reaches it, so the
+#: agent can neither read nor rewrite the count (R1/R2 F2).
+LEDGER_NAME = "endpoint.jsonl"
+
+#: MCP methods the endpoint forwards.  Every one of them is store-free; the
+#: only method that names a database is ``tools/call``, and that one is
+#: confined below.  A notification is always forwarded (a client's handshake
+#: must not break) and recorded when it is not one of the known ones.
+ALLOWED_METHODS = frozenset(
+    {
+        "initialize",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/templates/list",
+        "prompts/list",
+        "logging/setLevel",
+        "completion/complete",
+    }
+)
+NOTIFICATION_PREFIX = "notifications/"
+
+#: Refusal reasons recorded in the ledger;
+#: :data:`REFUSED_DB` is the one the launcher classifies as a hard
+#: ``store_access`` violation.
+REFUSED_DB = "db_not_the_run_store"
+REFUSED_METHOD = "method_not_allowed"
+REFUSED_MALFORMED = "malformed_line"
+REFUSED_CONNECTION = "too_many_children"
+
+#: JSON-RPC error code of a refused call (MCP: invalid params).
+REFUSAL_CODE = -32602
+
+_MISSING = object()
 
 
 def _pump(source: object, sink: object) -> None:
@@ -152,79 +230,359 @@ def bridge(socket_path: str | Path, *, timeout_s: float = CONNECT_TIMEOUT_S) -> 
     return 0
 
 
-def _handle(conn: socket.socket, command: Sequence[str], cwd: Path | None) -> None:
-    """Run one ``loci`` child for ``conn`` and pump both directions."""
-    with contextlib.closing(conn):
+class _LockedWriter:
+    """Write to one socket without interleaving two threads' chunks."""
+
+    def __init__(self, writer: Any, lock: threading.Lock) -> None:
+        self.writer = writer
+        self.lock = lock
+
+    def write(self, chunk: bytes) -> int:
+        with self.lock:
+            written: int = self.writer.write(chunk)
+            return written
+
+    def flush(self) -> None:
+        with self.lock:
+            self.writer.flush()
+
+
+class _RefusedError(Exception):
+    """The client sent a line the endpoint must not forward."""
+
+
+class Guard:
+    """Confine the client's MCP lines to the run's own store copy.
+
+    One instance per endpoint (one per served socket), shared by every
+    connection thread: the ledger is appended under a lock and the pinned
+    path is fixed at construction, so no client can move it.
+    """
+
+    def __init__(
+        self,
+        store_db: str | Path,
+        ledger: str | Path | None = None,
+        *,
+        max_records: int = 4096,
+    ) -> None:
+        """Pin ``store_db`` and open (create mode 0600) its ledger.
+
+        Args:
+            store_db: The run's store copy — the only ``db`` any call may name.
+            ledger: Where to append the call records (default:
+                ``<store db's directory>/endpoint.jsonl``).
+            max_records: How many records this process keeps in memory.
+        """
+        self.store_db = Path(store_db)
+        self.store_path = os.path.normpath(str(self.store_db))
+        self.ledger = (
+            Path(ledger) if ledger is not None else (self.store_db.parent / LEDGER_NAME)
+        )
+        self.max_records = max_records
+        self._lock = threading.Lock()
+        self._records: list[dict[str, Any]] = []
+
+    # -- the whitelist -----------------------------------------------------
+
+    def is_run_store(self, value: object) -> bool:
+        """Return whether ``value`` names the run's store copy and nothing else.
+
+        Exactly two spellings are accepted: the bare file name, which the
+        child resolves against its own working directory (the store
+        directory), and the copy's absolute path.  Everything else — the
+        owner's live store, ``../..``, a symlink, a URL, a non-string — is
+        refused.
+        """
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if value == self.store_db.name:
+            return True
+        return os.path.normpath(value) == self.store_path
+
+    # -- the ledger --------------------------------------------------------
+
+    def record(
+        self,
+        *,
+        conn: int,
+        method: str | None,
+        tool: str | None = None,
+        db: object = None,
+        args: Mapping[str, Any] | None = None,
+        refused: str | None = None,
+    ) -> dict[str, Any]:
+        """Append one call or refusal to the ledger and return the record."""
+        digest = hashlib.sha256(
+            json.dumps(args, sort_keys=True, separators=(",", ":")).encode()
+            if args is not None
+            else b""
+        ).hexdigest()
+        entry: dict[str, Any] = {
+            "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "conn": conn,
+            "method": method,
+            "tool": tool,
+            "db": db if isinstance(db, str) else None,
+            "args_sha256": digest,
+            "refused": refused,
+        }
+        line = (json.dumps(entry, sort_keys=True) + "\n").encode()
+        with self._lock:
+            if len(self._records) < self.max_records:
+                self._records.append(entry)
+            try:
+                fd = os.open(
+                    self.ledger,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    0o600,
+                )
+            except OSError as exc:  # pragma: no cover - unwritable store dir
+                print(
+                    f"loci endpoint: no ledger at {self.ledger}: {exc}", file=sys.stderr
+                )
+            else:
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+        return entry
+
+    def records(self) -> list[dict[str, Any]]:
+        """Return the records this process wrote, in order."""
+        with self._lock:
+            return [dict(entry) for entry in self._records]
+
+    # -- confinement -------------------------------------------------------
+
+    def confine(self, raw: bytes, conn: int) -> tuple[bytes | None, bytes | None]:
+        """Return ``(to_child, to_client)`` for one client line.
+
+        ``to_child`` is ``None`` when the line is refused (the child never
+        sees it) and ``to_client`` carries the JSON-RPC error; a forwarded
+        call returns the rewritten line and ``None``.
+
+        Raises:
+            _RefusedError: When the line is not MCP JSON at all — the connection
+                is closed rather than guessed at.
+        """
+        text = raw.strip()
+        if not text:
+            return raw, None
         try:
-            child = subprocess.Popen(
-                list(command),
-                cwd=None if cwd is None else str(cwd),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=dict(os.environ),
+            message: Any = json.loads(text)
+        except ValueError as exc:
+            self.record(
+                conn=conn,
+                method=None,
+                refused=REFUSED_MALFORMED,
             )
-        except OSError as exc:
-            print(f"loci endpoint: cannot start {command[0]}: {exc}", file=sys.stderr)
-            return
-        if child.stdin is None or child.stdout is None:  # pragma: no cover - pipes
-            child.kill()
-            return
+            raise _RefusedError(str(exc)) from exc
+        if not isinstance(message, dict):
+            self.record(conn=conn, method=None, refused=REFUSED_MALFORMED)
+            raise _RefusedError("message is not an object")
+        method = message.get("method")
+        if not isinstance(method, str):
+            # A response or a bare notification without a method is not a
+            # client request; the child must not see it.
+            self.record(conn=conn, method=None, refused=REFUSED_MALFORMED)
+            raise _RefusedError("no method")
+        if method == "tools/call":
+            return self._confine_call(message, conn)
+        if method in ALLOWED_METHODS or method.startswith(NOTIFICATION_PREFIX):
+            if method not in ALLOWED_METHODS:
+                self.record(conn=conn, method=method)
+            return raw, None
+        self.record(conn=conn, method=method, refused=REFUSED_METHOD)
+        return None, _error(message, REFUSED_METHOD, method)
 
-        def upstream() -> None:
-            """Copy the client's bytes into the child, then end its stdin.
+    def _confine_call(
+        self, message: dict[str, Any], conn: int
+    ) -> tuple[bytes | None, bytes | None]:
+        """Pin ``arguments.db`` or refuse the call."""
+        params = message.get("params")
+        if not isinstance(params, dict):
+            self.record(conn=conn, method="tools/call", refused=REFUSED_MALFORMED)
+            return None, _error(message, REFUSED_MALFORMED, "tools/call")
+        name = params.get("name")
+        tool = name if isinstance(name, str) else None
+        arguments = params.get("arguments")
+        args: dict[str, Any] = dict(arguments) if isinstance(arguments, dict) else {}
+        if "db" in args and not self.is_run_store(args["db"]):
+            self.record(
+                conn=conn,
+                method="tools/call",
+                tool=tool,
+                db=args["db"],
+                args=args,
+                refused=REFUSED_DB,
+            )
+            return None, _error(message, REFUSED_DB, tool or "tools/call")
+        pinned = {**args, "db": str(self.store_db)}
+        self.record(
+            conn=conn,
+            method="tools/call",
+            tool=tool,
+            db=str(self.store_db),
+            args=args,
+        )
+        rewritten = {**message, "params": {**params, "arguments": pinned}}
+        return (json.dumps(rewritten, separators=(",", ":")) + "\n").encode(), None
 
-            A stdio MCP server exits when its stdin reaches end of file, so
-            the EOF of the client's side has to travel as a close of the
-            child's stdin — otherwise a well-behaved server waits forever.
-            """
-            _pump(conn.makefile("rb"), child.stdin)
-            with contextlib.suppress(OSError, ValueError):
-                child.stdin.close()  # type: ignore[union-attr]
 
-        thread = threading.Thread(target=upstream, daemon=True)
-        thread.start()
-        _pump(child.stdout, conn.makefile("wb"))
-        with contextlib.suppress(OSError, ValueError):
-            child.stdin.close()
-        with contextlib.suppress(OSError):
-            conn.shutdown(socket.SHUT_RDWR)
-        thread.join(timeout=5.0)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            child.wait(timeout=10.0)
-        if child.poll() is None:  # pragma: no cover - a hung child
-            child.kill()
-            child.wait()
+def _error(message: Mapping[str, Any], reason: str, what: str) -> bytes:
+    """Return the JSON-RPC error that answers a refused ``message``."""
+    reply = {
+        "jsonrpc": "2.0",
+        "id": message.get("id"),
+        "error": {
+            "code": REFUSAL_CODE,
+            "message": f"loci endpoint refused {what}: {reason}",
+        },
+    }
+    return (json.dumps(reply, separators=(",", ":")) + "\n").encode()
+
+
+def _handle(
+    conn: socket.socket,
+    command: Sequence[str],
+    cwd: Path | None,
+    guard: Guard,
+    conn_id: int,
+) -> None:
+    """Serve one connection: confine the client's lines into one ``loci`` child.
+
+    The child starts on the connection's first forwarded line, not on accept,
+    so a reachability probe (connect and close) costs no process — the
+    launcher's own probe would otherwise hold a child slot while it boots and
+    could refuse a real client (R1 fix1: the second live cell showed exactly
+    that, and the brief was skipped with ``client_unavailable``).
+    """
+    children: list[subprocess.Popen[bytes]] = []
+    pumps: list[threading.Thread] = []
+    with contextlib.closing(conn):
+        sending = threading.Lock()
+        writer = _LockedWriter(conn.makefile("wb"), sending)
+
+        def start() -> subprocess.Popen[bytes] | None:
+            """Start the child and its output pump, once."""
+            if children:
+                return children[0]
+            try:
+                child = subprocess.Popen(
+                    list(command),
+                    cwd=None if cwd is None else str(cwd),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=dict(os.environ),
+                )
+            except OSError as exc:
+                print(
+                    f"loci endpoint: cannot start {command[0]}: {exc}", file=sys.stderr
+                )
+                return None
+            if child.stdin is None or child.stdout is None:  # pragma: no cover
+                child.kill()
+                return None
+            children.append(child)
+            pump = threading.Thread(
+                target=_pump, args=(child.stdout, writer), daemon=True
+            )
+            pumps.append(pump)
+            pump.start()
+            return child
+
+        try:
+            for raw in conn.makefile("rb"):
+                try:
+                    to_child, to_client = guard.confine(raw, conn_id)
+                except _RefusedError:
+                    break
+                if to_client is not None:
+                    with contextlib.suppress(OSError):
+                        writer.write(to_client)
+                        writer.flush()
+                if to_child is None:
+                    continue
+                child = start()
+                if child is None or child.stdin is None:  # pragma: no cover
+                    break
+                child.stdin.write(to_child)
+                child.stdin.flush()
+        except OSError, ValueError:
+            pass
+        finally:
+            if children:
+                child = children[0]
+                # a stdio MCP server exits when its stdin reaches end of file
+                with contextlib.suppress(OSError, ValueError):
+                    if child.stdin is not None:
+                        child.stdin.close()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=10.0)
+                if child.poll() is None:  # pragma: no cover - a hung child
+                    child.kill()
+                    child.wait()
+                # the answer can still be in the child's pipe when it exits:
+                # let the pump drain it before the socket goes away, or the
+                # last reply of a closing client is lost
+                for pump in pumps:
+                    pump.join(timeout=10.0)
+                with contextlib.suppress(OSError):
+                    conn.shutdown(socket.SHUT_RDWR)
 
 
 def serve(
     socket_path: str | Path,
     command: Sequence[str],
     *,
+    store_db: str | Path | None = None,
+    ledger: str | Path | None = None,
     cwd: str | Path | None = None,
     ready: Callable[[], None] | None = None,
     stop: threading.Event | None = None,
+    max_children: int = MAX_CHILDREN,
 ) -> None:
     """Serve ``command``'s stdio MCP on the Unix socket at ``socket_path``.
 
     One child per accepted connection, so a dropped client (pi reconnecting,
     the extension's one respawn) always gets a fresh server without touching
-    the store.  The socket file is created with :data:`SOCKET_MODE` so the
-    sandboxed uid can connect through the read-only bind the launcher mounts.
+    the store, up to ``max_children`` at once: a client beyond the cap is
+    closed at once and recorded, never served.  The socket file is created
+    with :data:`SOCKET_MODE` (owner only) inside a directory made
+    :data:`DIRECTORY_MODE`, so only the launcher and the uid the sandbox
+    shares with it can connect.
 
     Args:
         socket_path: Socket file to create (a stale one is removed first).
         command: The MCP server command (``loci``).
+        store_db: The run's store copy — the only ``db`` a call may name.
+        ledger: Where the call records are appended (default: beside the
+            store copy).
         cwd: Working directory of each child — the store directory, so the
             tool's default ``db="mem-core.db"`` names the run's copy.
         ready: Called once the socket accepts, before the accept loop.
         stop: Set to leave the accept loop (the launcher stops it on cleanup).
+        max_children: Children served at once; extras are closed and counted.
+
+    Raises:
+        ValueError: When ``store_db`` is missing — without it the endpoint
+            would be an unconfined bridge, which is the defect it exists to
+            close (R1/R2 F1).
     """
+    if store_db is None:
+        raise ValueError("the store endpoint needs the run's store db to confine")
+    guard = Guard(store_db, ledger)
+    child_cwd = Path(cwd) if cwd is not None else Path(store_db).parent
     path = Path(socket_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(DIRECTORY_MODE)
     if path.exists() or path.is_symlink():
         path.unlink()
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    permits = threading.Semaphore(max_children)
+    next_conn = 0
     with contextlib.closing(server):
         server.bind(str(path))
         path.chmod(SOCKET_MODE)
@@ -237,11 +595,33 @@ def serve(
                 conn, _ = server.accept()
             except TimeoutError:
                 continue
+            next_conn += 1
+            conn_id = next_conn
+            if not permits.acquire(blocking=False):
+                guard.record(conn=conn_id, method=None, refused=REFUSED_CONNECTION)
+                with contextlib.suppress(OSError):
+                    conn.close()
+                continue
             threading.Thread(
-                target=_handle,
-                args=(conn, tuple(command), None if cwd is None else Path(cwd)),
+                target=_serve_connection,
+                args=(conn, tuple(command), child_cwd, guard, conn_id, permits),
                 daemon=True,
             ).start()
+
+
+def _serve_connection(
+    conn: socket.socket,
+    command: Sequence[str],
+    cwd: Path,
+    guard: Guard,
+    conn_id: int,
+    permits: threading.Semaphore,
+) -> None:
+    """Handle one connection and release its child slot, whatever happens."""
+    try:
+        _handle(conn, command, cwd, guard, conn_id)
+    finally:
+        permits.release()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -252,7 +632,13 @@ def _build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     serve_cmd = commands.add_parser("serve", help="serve a stdio MCP on a Unix socket")
     serve_cmd.add_argument("--socket", required=True, type=Path)
+    serve_cmd.add_argument(
+        "--store-db", type=Path, help="the run's store copy; the only db allowed"
+    )
     serve_cmd.add_argument("--cwd", type=Path, help="working directory of each child")
+    serve_cmd.add_argument(
+        "--ledger", type=Path, help="call ledger (default: store dir)"
+    )
     serve_cmd.add_argument(
         "server", nargs=argparse.REMAINDER, help="server command, after --"
     )
@@ -282,9 +668,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not command:
         print("loci endpoint: no server command given", file=sys.stderr)
         return 2
+    if args.store_db is None:
+        print("loci endpoint: --store-db is required (confinement)", file=sys.stderr)
+        return 2
     try:
-        serve(args.socket, command, cwd=args.cwd)
-    except OSError, KeyboardInterrupt:
+        serve(
+            args.socket,
+            command,
+            store_db=args.store_db,
+            ledger=args.ledger,
+            cwd=args.cwd,
+        )
+    except (OSError, KeyboardInterrupt, ValueError) as exc:
+        print(f"loci endpoint: {exc}", file=sys.stderr)
         return 2
     return 0
 

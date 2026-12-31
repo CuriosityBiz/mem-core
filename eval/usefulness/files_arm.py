@@ -331,12 +331,18 @@ def compose_brief(
     *,
     items_max: int = BRIEF_ITEMS,
     chars_max: int = BRIEF_CHARS,
+    frame_close: str = BRIEF_FRAME_CLOSE,
 ) -> str | None:
     """Return the briefing text of ``hits``, ``None`` when nothing survives.
 
     The port keeps the extension's quirks on purpose: the budget is checked
     against the frame's length, the first ``[preference]`` item is kept even
     without shared tokens, and the text is hard-cut at ``chars_max``.
+
+    ``frame_close`` is the closing frame the *installed* extension sends.  The
+    eval image's extension predates the 1000-character save rule (it says 400),
+    so a live parity check names the frame it recorded instead of assuming the
+    vendored one (R1 fix1, F3).
     """
     lines: list[str] = [BRIEF_FRAME_OPEN]
     used = len(lines[0])
@@ -355,14 +361,14 @@ def compose_brief(
             preference_used = True
         item_line = brief_line(hit, excerpt)
         projected = used + len(item_line) + (1 if taken > 0 else 0)
-        if projected + len(BRIEF_FRAME_CLOSE) > chars_max and taken > 0:
+        if projected + len(frame_close) > chars_max and taken > 0:
             break
         lines.append(item_line)
         used += len(item_line) + 1
         taken += 1
     if taken == 0:
         return None
-    lines.append(BRIEF_FRAME_CLOSE)
+    lines.append(frame_close)
     text = "\n".join(lines)
     return text[:chars_max] if len(text) > chars_max else text
 
@@ -589,6 +595,13 @@ async def recall_hits(
     same three steps B2's retrievability pre-check runs), so this is the same
     retrieval without an MCP client; the parity of the two paths is §9 B9's
     test and the cell record names this one.
+
+    ``provider="config"`` is the *ambient* preset (``active_preset`` in
+    ``settings.yaml``, overridable by ``DYNACONF_ACTIVE_PRESET``), while a
+    container ON cell's endpoint pins ``lemonade-embed``.  With the ambient
+    preset at its shipped default (``mxbai``) the two arms query the same index
+    with different embedders and rank differently; a batch that compares briefs
+    must pin the preset for this arm too (R1 fix1 finding, verified live).
     """
     from mem_core.fusion.rrf_fusion import RRFFusionPolicy
     from mem_core.search import LocalSearch
