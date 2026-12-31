@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import hashlib
 import json
 import logging
@@ -1619,6 +1620,12 @@ class Prepared:
 def _stage_history(source: Path, target: Path) -> None:
     """Copy the generated FILES arm into ``cwd/<slug>/history/`` (§4.2).
 
+    The copy is recursive: the R5 ladder shards a large tier as
+    ``history/<id[:2]>/<id>.txt`` so that a 100k-directory listing does not
+    become a context bomb (review §2), and a flat-only staging would see an
+    empty tree.  Relative paths are preserved, so a file's shard is the same
+    inside the run as in the source.
+
     The files are the run's memory comparator, so they are staged read-only: the
     §4.4 post-run invariance check compares the run directory's manifest byte for
     byte, and a history the agent could rewrite would make that check mute about
@@ -1626,13 +1633,16 @@ def _stage_history(source: Path, target: Path) -> None:
     """
     if not source.is_dir():
         raise LaunchRefusedError(f"history source is not a directory: {source}")
-    files = sorted(path for path in source.iterdir() if path.is_file())
+    files = sorted(
+        path.relative_to(source) for path in source.rglob("*") if path.is_file()
+    )
     if not files:
         raise LaunchRefusedError(f"history source is empty: {source}")
     target.mkdir(parents=True, exist_ok=True)
-    for path in files:
-        copied = target / path.name
-        shutil.copyfile(path, copied)
+    for relative in files:
+        copied = target / relative
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / relative, copied)
         copied.chmod(HISTORY_FILE_MODE)
 
 
@@ -2281,6 +2291,36 @@ class ContainerSandbox:
         self.image = image if image is not None else recipe_digest() or ""
         self.container_id: str | None = None
 
+    def _prefix(self) -> str:
+        """Return this cell's container name prefix (``eval-<ts>``)."""
+        head, _sep, _tail = self.name.rpartition("-")
+        return head or self.name
+
+    def _reap(self) -> None:
+        """Remove containers this cell started, so none outlives the cell (R5).
+
+        ``stop`` runs in the cell's ``finally``, which covers a settled cell, a
+        timeout and a ``KeyboardInterrupt``.  It does not cover a driver that is
+        killed outright, and an orphaned eval container then holds the image and
+        the run mount for hours (one sat 4 h on 2026-12-31).  The sweep is
+        limited to this cell's own prefix — ``eval-<timestamp>`` is unique per
+        launch — so it can never touch a sibling suite's container.
+        """
+        prefix = self._prefix()
+        listing = _podman(
+            "ps",
+            "-a",
+            "--filter",
+            f"name={prefix}",
+            "--format",
+            "{{.Names}}",
+            check=False,
+        )
+        for name in listing.stdout.split():
+            if name != prefix and not name.startswith(f"{prefix}-"):
+                continue
+            _podman("rm", "-f", name, check=False)
+
     def start(self) -> None:
         """Start the container detached with the run's env delta."""
         bash = shutil.which("bash")
@@ -2311,6 +2351,10 @@ class ContainerSandbox:
         self.container_id = (
             proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
         )
+        # A driver killed outright (SIGTERM, a dead harness) never reaches the
+        # cell's ``finally``; the interpreter still runs atexit handlers, so the
+        # container is reaped then.
+        atexit.register(self.stop)
 
     def _store_args(self) -> list[str]:
         """Return the podman arguments the store endpoint needs (G1).
@@ -2370,8 +2414,11 @@ class ContainerSandbox:
         return ["podman", "exec", "-w", cwd, *_flat_env(env, "-e"), self.name, *argv]
 
     def stop(self) -> None:
-        """Remove the container (it was started with ``--rm``)."""
+        """Remove this cell's container and any stray of its own prefix."""
         _podman("rm", "-f", self.name, check=False)
+        self._reap()
+        with contextlib.suppress(ValueError):
+            atexit.unregister(self.stop)
 
     def describe(self) -> dict[str, Any]:
         """Return the image and mount facts of the started container."""
@@ -2905,6 +2952,27 @@ def checkout_allow(prepared: Prepared) -> frozenset[str]:
     )
 
 
+def _key_name_allow(prepared: Prepared) -> tuple[str, ...]:
+    """Return the zones whose credential *key names* are material (§4.4 item 2).
+
+    A FILES run's history tree is memory text, and a memory may well discuss a
+    config key (the pilot's own corpus does, twice); the corpus is rendered from
+    the store the ON arm queries, so refusing those key names would refuse every
+    scaled cell while telling the reader nothing about a leak.  The credential
+    *value* and every token-shaped string stay hard, in that tree and everywhere
+    else.  The tree sits at ``cwd/history/`` (one pile for the tier, not one per
+    project slug), and the older ``cwd/<slug>/history/`` form is allowed too so a
+    per-task tree keeps the same rule.
+    """
+    if prepared.spec.workspace != HISTORY_NAME:
+        return KEY_NAME_ALLOW_ZONES
+    return (
+        *KEY_NAME_ALLOW_ZONES,
+        f"{CWD_NAME}/{HISTORY_NAME}/",
+        f"{CWD_NAME}/{prepared.paths.slug}/{HISTORY_NAME}/",
+    )
+
+
 def take_snapshot(prepared: Prepared) -> Snapshot:
     """Return the pre- or post-run snapshot of the run directory."""
     paths = prepared.paths
@@ -2912,20 +2980,11 @@ def take_snapshot(prepared: Prepared) -> Snapshot:
         *prepared.credential_secrets,
         *collect_secrets(paths.home / name for name in prepared.copied),
     ]
-    paths, spec = prepared.paths, prepared.spec
-    key_name_allow: tuple[str, ...] = KEY_NAME_ALLOW_ZONES
-    if spec.workspace == HISTORY_NAME:
-        # The history files carry memory text, which may well discuss a config
-        # key; the store copy is allowed the same key names for the same reason.
-        key_name_allow = (
-            *KEY_NAME_ALLOW_ZONES,
-            f"{CWD_NAME}/{paths.slug}/{HISTORY_NAME}/",
-        )
     scan = credential_scan(
         _roots(prepared),
         secrets=secrets,
         allow=(*CREDENTIAL_ALLOW, *checkout_allow(prepared)),
-        key_name_allow=key_name_allow,
+        key_name_allow=_key_name_allow(prepared),
     )
     store_fp = fingerprint(prepared.store_db) if prepared.store_db else None
     return Snapshot(
@@ -3339,7 +3398,7 @@ def post_run(
         {**_roots(prepared), OUT_NAME: paths.out, SESSIONS_NAME: paths.sessions},
         secrets=secrets,
         allow=(*CREDENTIAL_ALLOW, *checkout_allow(prepared)),
-        key_name_allow=KEY_NAME_ALLOW_ZONES,
+        key_name_allow=_key_name_allow(prepared),
     )
     if leaks.hits:
         violations.append(

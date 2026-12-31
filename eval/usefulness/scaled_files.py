@@ -833,11 +833,14 @@ def build_tier_store(
             )
 
         async def run() -> str:
-            await sqlite_store.upsert_topic(
-                corpus.rows[0].topic or "uncategorized",
-                corpus.rows[0].project,
-                f"scaled-files-{size}",
+            # A row's topic_id is a foreign key, so every topic the corpus names
+            # must exist in the copied store — including the ones the live cut
+            # carries under a project they do not belong to.
+            topics = sorted(
+                {(row.topic or row.project, row.project) for row in corpus.rows}
             )
+            for topic_id, project in topics:
+                await sqlite_store.upsert_topic(topic_id, project, topic_id)
             model_id = str(await provider.model_id())
             for offset in range(0, len(negatives), batch_size):
                 batch = negatives[offset : offset + batch_size]
@@ -1192,8 +1195,9 @@ def render_paired_table(payload: Mapping[str, Any]) -> str:
             f"{caps.get('timeout_s')} s"
         )
     detail.append(
-        f"pairs {payload.get('pairs')}, unpaired {payload.get('unpaired')}, "
-        f"capped {payload.get('capped')}, timeouts {payload.get('timeouts')}"
+        f"capped {payload.get('capped')}, timeouts {payload.get('timeouts')} "
+        f"(the ON-OFF pair count is not this table's unit: the paired coverage "
+        "column is)"
     )
     violations = payload.get("violation_codes")
     if isinstance(violations, dict) and violations:

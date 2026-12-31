@@ -817,3 +817,61 @@ def test_cli_skips_the_agreement_sample_on_request(
     grades = json.loads((tmp_path / "grades.json").read_text(encoding="utf-8"))
     assert grades["agreement"]["sampled"] == 0
     assert grades["agreement"]["checks"] == []
+
+
+def test_a_contradictory_verdict_is_reasked_then_scored_zero() -> None:
+    """An unusable verdict is re-asked once, then scored 0 with a note (R5).
+
+    The parse stays strict — a pass score beside a hallucination flag is never
+    coerced silently.  But one grader completion that contradicts itself must
+    not abort a 48-cell batch: the answer is re-asked once at temperature 0, and
+    if the verdict is unusable again it scores 0, because under the rubric the
+    flag vetoes the score and an ungradeable cell may never read as a pass.  A
+    transport failure is *not* coerced: it still propagates.
+    """
+    import asyncio
+
+    from eval.usefulness import grader as grader_module
+    from eval.usefulness.grader import (
+        UNUSABLE_VERDICT_NOTE,
+        GraderError,
+        GradeVerdict,
+    )
+
+    class Scripted:
+        model = "ollama-cloud/glm-5.4"
+
+        def __init__(self, script: list[object]) -> None:
+            self.script = script
+            self.calls = 0
+
+        async def grade(self, question: str, gold: str, candidate: str) -> GradeVerdict:
+            value = self.script[min(self.calls, len(self.script) - 1)]
+            self.calls += 1
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+    good = GradeVerdict(
+        score=1.0, abstained=False, hallucinated=False, raw="SCORE: 1.0", model="m"
+    )
+    bad = GraderError("contradictory verdict: hallucinated with SCORE 1.0")
+
+    stale = Scripted([bad, good])
+    verdict, note = asyncio.run(grader_module._grade_once(stale, "q", "g", "candidate"))
+    assert verdict.score == 1.0 and note == "" and stale.calls == 2
+
+    stuck = Scripted([bad, GraderError("contradictory verdict: again")])
+    verdict, note = asyncio.run(grader_module._grade_once(stuck, "q", "g", "candidate"))
+    assert verdict.score == 0.0 and verdict.hallucinated is False
+    assert note == UNUSABLE_VERDICT_NOTE and stuck.calls == 2
+
+    unreachable = Scripted([GraderError("transport error: ConnectError")])
+    with pytest.raises(GraderError, match="transport"):
+        asyncio.run(grader_module._grade_once(unreachable, "q", "g", "candidate"))
+    assert unreachable.calls == 1
+
+    # the parse itself is still strict: nothing coerces it
+    for raw in ("SCORE: 1.0\nHALLUCINATED: yes\n", "no verdict here"):
+        with pytest.raises(GraderError):
+            grader_module.parse_grade(raw)

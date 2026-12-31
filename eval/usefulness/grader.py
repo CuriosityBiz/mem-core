@@ -66,7 +66,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
 
 import httpx
 
@@ -93,6 +93,16 @@ AGREEMENT_MODEL_ID = "gemma4:31b"
 
 #: Frozen sampling temperature for both graders.
 GRADER_TEMPERATURE = 0.0
+
+#: Errors that mean the grader's *verdict* is unusable (as opposed to a
+#: transport failure): a contradictory rubric block, or a completion with no
+#: SCORE line.  Such an answer is re-asked once and then scored 0 with a note —
+#: under the rubric the flag is a veto over the score, and a cell that could not
+#: be graded may never read as a pass.  The parse itself stays strict.
+UNUSABLE_VERDICT_ERRORS: Final = ("contradictory verdict", "carries no SCORE line")
+
+#: The note an answer carries when its verdict had to be coerced that way.
+UNUSABLE_VERDICT_NOTE = "grader verdict unusable (contradictory or no SCORE); scored 0"
 
 #: Hosted OpenAI-compatible endpoint and the environment variable holding the key.
 DEFAULT_BASE_URL = "https://ollama.com/v1"
@@ -887,6 +897,38 @@ def agreement_keys(
     return tuple(sorted(rng.sample(eligible, size)))
 
 
+async def _grade_once(
+    grader: Grader, question: str, gold: str, candidate: str
+) -> tuple[GradeVerdict, str]:
+    """Grade one answer, re-asking once when the verdict is unusable.
+
+    A contradictory rubric block (a pass score beside a hallucination flag) or a
+    completion without a SCORE line is re-asked once at temperature 0; if the
+    second verdict is unusable too, the answer is scored 0 with
+    :data:`UNUSABLE_VERDICT_NOTE`.  A transport or key failure is *not* coerced:
+    it propagates, because "the grader was unreachable" and "the grader refused
+    this answer" are different facts about the batch.
+    """
+    for attempt in range(2):
+        try:
+            return await grader.grade(question, gold, candidate), ""
+        except GraderError as exc:
+            if not str(exc).startswith(UNUSABLE_VERDICT_ERRORS):
+                raise
+            if attempt == 1:
+                return (
+                    GradeVerdict(
+                        score=0.0,
+                        abstained=False,
+                        hallucinated=False,
+                        raw="",
+                        model=grader.model,
+                    ),
+                    UNUSABLE_VERDICT_NOTE,
+                )
+    raise GraderError("unreachable: the grading loop exited without a verdict")
+
+
 async def grade_batch(
     batch: SmokeBatch,
     tasks: TasksFile,
@@ -942,7 +984,9 @@ async def grade_batch(
                 )
             )
             continue
-        verdict = await grader.grade(task.question, task.gold_answer, candidate)
+        verdict, note = await _grade_once(
+            grader, task.question, task.gold_answer, candidate
+        )
         cells.append(
             AnswerGrade(
                 task_id=cell.task_id,
@@ -956,7 +1000,7 @@ async def grade_batch(
                 id_token=task.id_token,
                 grader=verdict.model or grader.model,
                 mechanical=False,
-                note="",
+                note=note,
             )
         )
 
@@ -976,8 +1020,8 @@ async def grade_batch(
         for key in keys:
             cell, candidate = candidates[key]
             task = tasks.by_id(cell.task_id)
-            second = await agreement_grader.grade(
-                task.question, task.gold_answer, candidate
+            second, _note = await _grade_once(
+                agreement_grader, task.question, task.gold_answer, candidate
             )
             checks.append(
                 AgreementCheck(

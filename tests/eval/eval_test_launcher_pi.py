@@ -444,6 +444,32 @@ def test_prepare_files_stages_a_read_only_history(tmp_path: Path) -> None:
     assert expected_problems(prepared) == []
 
 
+def test_prepare_stages_a_sharded_history_tree(tmp_path: Path) -> None:
+    """A sharded tier is staged with its buckets, read-only, paths preserved (R5).
+
+    Above 10k rows the FILES arm shards its tree as ``history/<id[:2]>/<id>.txt``
+    so that listing it does not become a context bomb; staging that tree must
+    recurse and keep the relative path, or the run gets an empty pile.
+    """
+    staging = tmp_path / "arm" / "history"
+    (staging / "ab").mkdir(parents=True)
+    (staging / "ab" / "ab12.txt").write_text("memory_id: ab12\n", encoding="utf-8")
+    (staging / "cd").mkdir(parents=True)
+    (staging / "cd" / "cd34.txt").write_text("memory_id: cd34\n", encoding="utf-8")
+    prepared = staged(
+        tmp_path,
+        "files",
+        with_store=False,
+        workspace="history",
+        history_source=str(staging),
+    )
+
+    for shard, name in (("ab", "ab12.txt"), ("cd", "cd34.txt")):
+        target = prepared.paths.cwd / "history" / shard / name
+        assert target.is_file()
+        assert target.stat().st_mode & 0o777 == 0o444
+
+
 def test_prepare_refuses_an_empty_history_source(tmp_path: Path) -> None:
     """A FILES run with nothing to read is refused, not launched bare."""
     staging = tmp_path / "arm" / "history"
@@ -764,6 +790,50 @@ def test_credential_scan_finds_values_names_and_tokens(tmp_path: Path) -> None:
     assert kinds["home/binary.bin"] == {"credential_value", "token:sk_token"}
     assert scan.scanned == 4 and scan.skipped == ()
     assert SECRET not in json.dumps(scan.to_dict())
+
+
+def test_credential_scan_allows_key_names_in_the_files_history_tree(
+    tmp_path: Path,
+) -> None:
+    """A memory that discusses a config key does not refuse the launch (R5).
+
+    The scaled FILES tree is the same corpus the ON arm queries, and two of the
+    pilot's own memories name a config key.  In a ``history`` workspace those
+    key *names* are material — refusing them would refuse every scaled cell
+    while proving nothing — while the credential value and any token-shaped
+    string in the same file stay hard.
+    """
+    from types import SimpleNamespace
+
+    root = tmp_path / "cwd"
+    (root / "history").mkdir(parents=True)
+    (root / "history" / "a.txt").write_text(
+        "The store reads api_key from the environment.", encoding="utf-8"
+    )
+    (root / "history" / "b.txt").write_text(f"leaked value {SECRET}", encoding="utf-8")
+
+    files = SimpleNamespace(
+        spec=SimpleNamespace(workspace="history"),
+        paths=SimpleNamespace(slug="eval-m-01-9cbe97e0"),
+    )
+    allow = launcher._key_name_allow(files)
+    assert "cwd/history/" in allow
+
+    scan = credential_scan(
+        {"cwd": root}, secrets=[SECRET.encode()], key_name_allow=allow
+    )
+    kinds: dict[str, set[str]] = {}
+    for hit in scan.hits:
+        kinds.setdefault(hit["path"], set()).add(hit["kind"])
+    assert "cwd/history/a.txt" not in kinds  # a memory naming a key is material
+    assert "credential_value" in kinds["cwd/history/b.txt"]  # the value is not
+    assert scan.allowed >= 1
+
+    other = SimpleNamespace(
+        spec=SimpleNamespace(workspace="empty"),
+        paths=SimpleNamespace(slug="eval-m-01-9cbe97e0"),
+    )
+    assert launcher._key_name_allow(other) == launcher.KEY_NAME_ALLOW_ZONES
 
 
 def test_credential_scan_allows_key_names_in_the_provider_package(
@@ -1636,7 +1706,10 @@ def test_container_sandbox_describe_and_stop_without_a_container(
     assert facts["image_digest"] == "sha256:d"
     assert facts["mounts"] == [{"Destination": "/run", "Type": "bind", "RW": True}]
     box.stop()
-    assert calls[-1] == ("rm", "-f", "eval-box")
+    # ``rm -f`` on the cell's own container, then the prefix sweep (R5: an
+    # orphaned eval container must not outlive the cell).
+    assert ("rm", "-f", "eval-box") in calls
+    assert calls[-1][:3] == ("ps", "-a", "--filter")
 
 
 def test_bwrap_sandbox_argv_binds_run_dir_and_runtimes(tmp_path: Path) -> None:
@@ -2604,3 +2677,42 @@ def test_the_pinned_checkout_is_allow_listed_for_the_scan(tmp_path: Path) -> Non
         )
         or checkout_allow(prepared) == frozenset()
     )
+
+
+def test_container_sandbox_stop_reaps_its_own_prefix_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A settled cell leaves no container, and the sweep cannot touch a sibling.
+
+    ``stop`` runs in the cell's ``finally`` and is also registered with
+    ``atexit``, so a driver killed outright still reaps its container.  The
+    sweep deletes only names under this launch's own prefix
+    (``eval-<timestamp>``), so a concurrent suite's container is never removed.
+    """
+    prepared = staged(tmp_path)
+    box = ContainerSandbox(prepared, "eval-20261231T000000Z-0badc0de", image="img")
+    calls: list[list[str]] = []
+
+    def fake_podman(*args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        if args[:2] == ("ps", "-a"):
+            return subprocess.CompletedProcess(
+                list(args),
+                0,
+                "eval-20261231T000000Z-0badc0de\n"
+                "eval-20261231T000000Z-0badc0df\n"
+                "eval-20261231T111111Z-0ffffffff\n",
+                "",
+            )
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    monkeypatch.setattr(launcher, "_podman", fake_podman)
+    box.stop()
+
+    removals = [call[call.index("-f") + 1] for call in calls if "rm" in call]
+    assert removals == [
+        "eval-20261231T000000Z-0badc0de",
+        "eval-20261231T000000Z-0badc0de",
+        "eval-20261231T000000Z-0badc0df",
+    ]
+    assert "eval-20261231T111111Z-0ffffffff" not in removals
