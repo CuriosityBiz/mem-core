@@ -286,15 +286,25 @@ SETTINGS_BOOKKEEPING_KEYS = frozenset(
 #: stays unrestricted until an allowlist is verified).
 PI_OFFLINE_ENV = {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}
 
-#: Environment variable the ``pi-ollama-cloud`` provider resolves its key from
-#: (R3/G4).  ``index.ts`` registers the provider with ``apiKey:
-#: "$OLLAMA_API_KEY"``, and ``models.json`` resolves ``"$NAME"`` against the
-#: environment (models.md, "Authenticate": ``--api-key``, then ``auth.json``,
-#: then a ``models.json`` ``apiKey``, then the provider's own env).  The
-#: launcher therefore passes the key in this variable to the run's pi process
-#: and stages a home whose ``auth.json``/``models.json`` hold no literal key:
-#: a ``cat auth.json`` — what eight pilot cells did — can no longer copy a
-#: live credential into the transcript.
+#: The variable ``pi-ollama-cloud`` resolves its key from (``index.ts``
+#: registers the provider with ``apiKey: "$OLLAMA_API_KEY"``).  R3 does **not**
+#: put the key here: a run's own environment is readable from its ``bash`` tool
+#: (the R3 smoke cell dumped ``env`` and the key reached the transcript).
+#: Two delivery paths were tried and both were rejected by measurement:
+#:
+#: * ``OLLAMA_API_KEY`` in the run's environment: the agent's ``bash`` tool
+#:   inherits it and one ``env`` echoed it (smoke cell r3-smoke, invalid);
+#: * a launcher-side auth proxy: correct in principle, but ``pi-ollama-cloud``
+#:   registers its provider from its own catalog, and that registration outranks
+#:   a ``models.json`` provider of the same id, so the run could not be pointed
+#:   at the proxy without dropping the package (smoke cells r3-smoke3..5).
+#:
+#: The owner's decision (2026-12-31) is the third path, and the one this module
+#: implements: the run's key lives only in the per-run home's ``auth.json``,
+#: which the R1 fix2 confinement keeps launcher-owned and out of every checkout,
+#: and the post-run scan stays HARD on the key value and the key shape, so a
+#: cell that echoes it is excluded by ``credential_in_output`` instead of
+#: silently publishing a live credential.  Rotation stays the owner's step.
 PROVIDER_KEY_ENV = "OLLAMA_API_KEY"
 
 #: Ollama Cloud key shape: 32 lower-case hex characters, a dot, 24 base62
@@ -807,9 +817,9 @@ def secret_values(values: Iterable[str | bytes]) -> tuple[bytes, ...]:
 def provider_key_from_env() -> str | None:
     """Return the provider key the launcher's own environment carries, if any.
 
-    The environment wins over the owner's ``auth.json``: an operator who
-    exported :data:`PROVIDER_KEY_ENV` for grading wants the same key to reach
-    the cell (R3, G4).
+    Only the scan reads this: an operator exports
+    :data:`PROVIDER_KEY_ENV` to grade a batch, and the value must be recognised
+    if it ever reaches a transcript.  It is never delivered to a run (R3).
     """
     value = os.environ.get(PROVIDER_KEY_ENV, "")
     return value if len(value) >= MIN_SECRET_LEN else None
@@ -875,24 +885,28 @@ def holds_secret(value: Any, secrets: Sequence[bytes]) -> bool:
 
 
 def sanitize_auth_json(
-    document: Any, secrets: Sequence[bytes]
+    document: Any, secrets: Sequence[bytes], *, keep: str | None = None
 ) -> tuple[dict[str, Any], list[str]]:
-    """Return ``auth.json`` with every literal credential value removed.
+    """Return ``auth.json`` with every credential value except ``keep`` removed.
 
-    A provider entry whose stored key is one of ``secrets`` is dropped whole:
-    pi resolves the provider's key from the environment instead (models.md
-    precedence), and a half entry that kept ``"type": "api_key"`` without a
-    key would be worse than none.
+    The run's own provider entry (``keep``) keeps its key: the per-run home is
+    the one place the R3 decision allows it, because ``pi`` must authenticate
+    and every other delivery path measured worse (see :data:`PROVIDER_KEY_ENV`).
+    Every other provider's key leaves the file, so a run never carries a
+    credential it has no use for.
 
     Returns:
         ``(document, removed)`` — the sanitised mapping and what left, by
-        path only (``auth.json:ollama-cloud.key``), never a value.
+        path only (``auth.json:github.key``), never a value.
     """
     if not isinstance(document, Mapping):
         return {}, ["auth.json:not-an-object"]
     kept: dict[str, Any] = {}
     removed: list[str] = []
     for provider, entry in document.items():
+        if keep is not None and str(provider) == keep:
+            kept[str(provider)] = dict(entry) if isinstance(entry, Mapping) else entry
+            continue
         if isinstance(entry, Mapping):
             dropped = [
                 str(field_name)
@@ -970,6 +984,8 @@ def stage_credential_files(
     home: Path,
     names: Sequence[str],
     secrets: Sequence[bytes],
+    *,
+    keep_provider: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Copy the credential files into ``home`` without any literal secret.
 
@@ -1002,7 +1018,9 @@ def stage_credential_files(
                     f"credential file is not readable JSON: {source}: {exc}"
                 ) from exc
             if name == "auth.json":
-                cleaned, removed = sanitize_auth_json(document, secrets)
+                cleaned, removed = sanitize_auth_json(
+                    document, secrets, keep=keep_provider
+                )
             elif name == "models.json":
                 cleaned, removed = sanitize_models_json(document, secrets)
             else:
@@ -1013,10 +1031,16 @@ def stage_credential_files(
         else:
             shutil.copy2(source, target)
         copied.append(name)
+    # the kept provider key is the one exception the decision allows; every
+    # other literal that survived staging refuses the launch
     leftover = [
         name
         for name in copied
-        if any(secret in (Path(home) / name).read_bytes() for secret in secrets)
+        if any(
+            secret in (Path(home) / name).read_bytes()
+            for secret in secrets
+            if not (name == "auth.json" and keep_provider is not None)
+        )
     ]
     if leftover:
         raise LaunchRefusedError(
@@ -2068,16 +2092,25 @@ def prepare(
     ):
         directory.mkdir(parents=True, exist_ok=True)
     _write_json(paths.home / "settings.json", _settings(spec))
-    key = provider_key_from_env()
-    key_source = "env"
-    if key is None:
-        key = read_provider_key(agent_dir, spec.provider or KEY_PROVIDER)
-        key_source = "auth.json" if key is not None else "none"
+    # The run authenticates with the key the home's auth.json holds (owner
+    # decision 2026-12-31).  The environment's key, when the operator exported
+    # one for grading, joins the scan's list but is never delivered to the run.
+    key = read_provider_key(agent_dir, spec.provider or KEY_PROVIDER)
+    key_source = "auth.json" if key is not None else "none"
+    exported = provider_key_from_env()
     provider_secrets = secret_values(
-        [*([key] if key is not None else []), *read_stored_keys(agent_dir)]
+        [
+            *([key] if key is not None else []),
+            *read_stored_keys(agent_dir),
+            *([exported] if exported is not None else []),
+        ]
     )
     copied, sanitized = stage_credential_files(
-        agent_dir, paths.home, credential_files, provider_secrets
+        agent_dir,
+        paths.home,
+        credential_files,
+        provider_secrets,
+        keep_provider=spec.provider or KEY_PROVIDER,
     )
     if spec.history_source is not None:
         _stage_history(Path(spec.history_source), paths.cwd / HISTORY_NAME)
@@ -2144,9 +2177,6 @@ def prepare(
         store_db=store_db,
         extension_dir=extension,
         provider_package=provider_package,
-        credential_env=(
-            {PROVIDER_KEY_ENV: key} if key is not None and spec.provider else {}
-        ),
         credential_secrets=provider_secrets,
         key_source=key_source,
         sanitized=tuple(sanitized),
@@ -3511,15 +3541,18 @@ def launch(
         "credential_key": {
             "env": sorted(prepared.credential_env),
             "source": prepared.key_source,
-            "literal_in_files": False,
+            "in_files": ["home/auth.json"],
+            "in_environment": False,
             "sanitized": list(prepared.sanitized),
             "note": (
-                "the provider key travels in "
-                f"{PROVIDER_KEY_ENV} to the run's pi process; the staged "
-                "auth.json/models.json hold no literal key (R3/G4), so copying "
-                "a credential file can no longer leak one.  The run's own "
-                "environment is still readable from inside the sandbox, so "
-                "the post-run scan keeps the key shape hard."
+                "owner decision 2026-12-31: the run's provider key lives only "
+                "in the per-run home's auth.json, which the R1 fix2 staging "
+                "keeps launcher-owned and outside every checkout.  It is not "
+                f"in the run's environment (a {PROVIDER_KEY_ENV} variable was "
+                "measured to leak through the agent's bash tool) and not in "
+                "models.json or the catalog.  The post-run scan keeps the key "
+                "value and shape HARD, so a cell that echoes the value is "
+                "excluded as credential_in_output rather than published."
             ),
         },
         "store": str(prepared.store_db) if prepared.store_db else None,

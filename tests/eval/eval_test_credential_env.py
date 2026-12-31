@@ -187,25 +187,35 @@ def fake_executor(
 # ---------------------------------------------------------------------------
 
 
-def test_the_per_run_home_has_no_literal_key(
+def test_the_key_lives_only_in_the_run_home_auth_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Owner decision: the key is in ``home/auth.json`` and nowhere else.
+
+    Every other delivery path was measured: an ``OLLAMA_API_KEY`` variable is
+    readable from the agent's ``bash`` tool (smoke r3-smoke leaked it), and a
+    launcher-side proxy cannot be reached while ``pi-ollama-cloud`` registers its
+    own provider (smoke r3-smoke3 got a 401 from ollama.com).  So the run's own
+    provider key stays in the home's ``auth.json``, a second provider's key is
+    stripped, and neither ``models.json`` nor the catalog nor the environment
+    carries any of them.
+    """
     monkeypatch.delenv(PROVIDER_KEY_ENV, raising=False)
     prepared = staged(tmp_path)
     home = prepared.paths.home
+    document = json.loads((home / "auth.json").read_text(encoding="utf-8"))
+    assert document["ollama-cloud"]["key"] == KEY
+    assert "github" not in document
     for name in prepared.copied:
+        if name == "auth.json":
+            continue
         data = (home / name).read_bytes()
         assert KEY.encode() not in data, name
         assert OTHER_KEY.encode() not in data, name
         assert not OLLAMA_KEY_PATTERN.search(data), name
-    # the credential file is still there (pi may read it), with no credential
-    assert json.loads((home / "auth.json").read_text(encoding="utf-8")) == {}
     assert prepared.key_source == "auth.json"
-    assert prepared.credential_env == {PROVIDER_KEY_ENV: KEY}
-    # the env delta is what run.json records: the key is not in it
     assert KEY not in json.dumps(prepared.env_delta)
     assert PROVIDER_KEY_ENV not in prepared.env_delta
-    assert any("auth.json:ollama-cloud.key" == note for note in prepared.sanitized)
     assert any(note.startswith("auth.json:github") for note in prepared.sanitized)
 
 
@@ -245,18 +255,18 @@ def test_the_model_catalog_cannot_carry_the_key(
     assert REDACTED_MARK in catalog
 
 
-def test_the_key_from_the_environment_wins_over_auth_json(
+def test_an_exported_key_is_scanned_but_never_delivered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The operator's exported key joins the scan list; the run never gets it."""
     live = "b" * 32 + "." + "Qw7" * 8
     monkeypatch.setenv(PROVIDER_KEY_ENV, live)
     prepared = staged(tmp_path)
-    assert prepared.key_source == "env"
-    assert prepared.credential_env == {PROVIDER_KEY_ENV: live}
-    home = prepared.paths.home
-    for name in prepared.copied:
-        assert live.encode() not in (home / name).read_bytes()
-        assert KEY.encode() not in (home / name).read_bytes()
+    assert prepared.key_source == "auth.json"
+    assert prepared.credential_env == {}
+    assert live.encode() in prepared.credential_secrets
+    assert live.encode() not in (prepared.paths.home / "auth.json").read_bytes()
+    assert PROVIDER_KEY_ENV not in prepared.env_delta
 
 
 def test_the_credential_staging_refuses_a_literal_key(
@@ -283,16 +293,22 @@ def test_the_run_json_never_holds_the_key(
     text = result.run_json_path.read_text(encoding="utf-8")
     assert KEY not in text
     section = result.run_json["credential_key"]
-    assert section["env"] == [PROVIDER_KEY_ENV]
+    assert section["env"] == []
     assert section["source"] == "auth.json"
-    assert section["literal_in_files"] is False
-    assert "auth.json:ollama-cloud.key" in section["sanitized"]
+    assert section["in_files"] == ["home/auth.json"]
+    assert section["in_environment"] is False
     assert result.run_json["env_delta"].get(PROVIDER_KEY_ENV) is None
 
 
-def test_the_child_process_gets_the_key_in_its_environment(
+def test_the_child_process_environment_carries_no_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The run's own environment is readable from its ``bash`` tool (R3 smoke).
+
+    The first R3 attempt put ``OLLAMA_API_KEY`` there and an agent that ran
+    ``env`` echoed the key into its transcript, so the variable is gone: the
+    key reaches ``pi`` through the home's ``auth.json`` only.
+    """
     monkeypatch.delenv(PROVIDER_KEY_ENV, raising=False)
     prepared = staged(tmp_path)
     seen: dict[str, str] = {}
@@ -303,7 +319,8 @@ def test_the_child_process_gets_the_key_in_its_environment(
         return fake_executor()(request)
 
     launch(prepared, executor=run)
-    assert seen[PROVIDER_KEY_ENV] == KEY
+    assert PROVIDER_KEY_ENV not in seen
+    assert KEY not in json.dumps(seen)
 
 
 def test_a_transcript_that_quotes_the_key_is_still_a_hard_violation(
