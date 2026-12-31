@@ -363,17 +363,17 @@ def test_source_spec_pins_the_extractor_to_the_agent_model(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_source_prompt_exceeds_the_extraction_gate() -> None:
-    """The scripted session holds one more text message than the gate needs."""
-    prompt = wp.source_prompt("eval-beam-01", "one\ntwo\nthree")
-    assert f"Step {wp.SOURCE_STEPS}:" in prompt
-    assert "Step 1:" in prompt
-    assert wp.SOURCE_MESSAGE_TARGET == wp.EXTRACT_MIN_MSGS + 1
+def test_source_prompts_exceed_the_extraction_gate() -> None:
+    """The scripted session holds more text messages than the gate needs."""
+    prompts = wp.source_prompts("eval-beam-01", "one\ntwo\nthree")
+    assert len(prompts) == wp.SOURCE_PROMPTS
+    assert "Step 1 of" in prompts[0]
+    assert f"Step {wp.SOURCE_PROMPTS} of" in prompts[-1]
+    # each prompt is a user message plus an assistant message in one session
+    assert wp.SOURCE_MESSAGE_TARGET == 2 * wp.SOURCE_PROMPTS
     assert wp.SOURCE_MESSAGE_TARGET > wp.EXTRACT_MIN_MSGS
-    # the user message plus one assistant message per step
-    assert wp.SOURCE_STEPS + 1 == wp.SOURCE_MESSAGE_TARGET
-    with pytest.raises(wp.WritePhaseError, match="cannot exceed"):
-        wp.source_prompt("eval-x", "material", steps=wp.EXTRACT_MIN_MSGS - 1)
+    with pytest.raises(wp.WritePhaseError, match="cannot"):
+        wp.source_prompts("eval-x", "material", prompts=wp.EXTRACT_MIN_MSGS // 2)
 
 
 def test_split_material_covers_every_line_within_the_step_count() -> None:
@@ -422,7 +422,7 @@ def session_file(tmp_path: Path, messages: int, *, extract: bool = True) -> Path
             {
                 "type": "custom_message",
                 "customType": "loci-memory-extract",
-                "details": {"saved": ["abc12345"], "queued": 1, "dropped": 2},
+                "data": {"saved": ["abc12345"], "queued": 1, "dropped": 2},
             }
         )
     lines.append(
@@ -458,6 +458,19 @@ def test_session_probes_read_extractions_and_usage(tmp_path: Path) -> None:
     assert wp.session_messages(path)
     assert wp.session_file(tmp_path) == path
     assert wp.session_file(tmp_path / "nothing") is None
+
+
+def test_extraction_windows_measure_what_the_extractor_read(tmp_path: Path) -> None:
+    """The extractor's spend is reconstructed from the window it was sent."""
+    path = session_file(tmp_path, 14)
+    windows = wp.extraction_windows(path)
+    assert len(windows) == 1
+    assert windows[0] > 0
+    usage = wp.extractor_usage(path)
+    assert usage["calls"] == 1
+    assert usage["in_tokens_est"] == windows[0] // wp.CHARS_PER_TOKEN
+    assert usage["out_tokens_bound"] == wp.EXTRACT_MAX_OUTPUT_TOKENS
+    assert wp.extraction_windows(tmp_path / "nothing.jsonl") == ()
 
 
 def test_usage_usd_prices_the_extractor_separately() -> None:
@@ -713,6 +726,42 @@ def test_run_reader_reports_the_store_mode_it_ran_with(tmp_path: Path) -> None:
     assert wp.readers_read_only(off) is True
 
 
+def test_reader_retries_an_invalid_cell_once(tmp_path: Path) -> None:
+    """An invalid reader cell is run again; the valid attempt is recorded."""
+    db = seed_store(tmp_path / "written" / "case" / "mem-core.db", ("[decision] x",))
+    wp.freeze_store(db)
+    case = pilot_case()
+    batch = wp.Batch(root=tmp_path / "batch", model="m", workers=1)
+    seen: list[Path] = []
+
+    def runner(spec: launcher.RunSpec, store: Path | None) -> CellOutcome:
+        """Fail the first attempt, pass the second."""
+        seen.append(spec.run_dir)
+        if len(seen) == 1:
+            return CellOutcome(
+                run_dir=spec.run_dir,
+                run_json_path=spec.run_dir / "out" / "run.json",
+                run_json={},
+                valid=False,
+                violations=({"code": "credential_in_output"},),
+                marks=(),
+            )
+        return fake_outcome(spec.run_dir)
+
+    cell = wp.run_reader(
+        case,
+        case.questions[0],
+        "off",
+        batch=batch,
+        runner=runner,
+        isolation="unenforced",
+    )
+    assert len(seen) == 2
+    assert cell.valid is True
+    assert cell.attempts == 2
+    assert cell.to_dict()["attempts"] == 2
+
+
 def test_run_source_diffs_scores_and_freezes(tmp_path: Path) -> None:
     """A source run ends with a diff, a capture report and a frozen store."""
     case = pilot_case()
@@ -792,8 +841,10 @@ def test_pilot_case_states_the_gold_facts() -> None:
     assert case.gold_facts[0].statement == pilot_task().gold_answer
     assert "qwen3-embedding-0.6b" in case.gold_facts[0].tokens
     assert "embedder" in case.gold_facts[0].tokens
+    script = "\n".join(case.source_prompts)
     for line in case.material.splitlines():
-        assert line in case.source_prompt
+        assert line in script
+    assert len(case.source_prompts) == wp.SOURCE_PROMPTS
     assert case.questions[0].prompt == PROMPT_TEMPLATE.replace(
         "{question}", pilot_task().question
     )
@@ -825,6 +876,10 @@ def test_beam_turns_flatten_the_batches() -> None:
     assert turns[0].anchor == "March-15-2024"
     assert turns[0].line().startswith("user (March-15-2024): ")
     assert wp.beam_turns({"turns": "not a list"}) == ()
+    # the file itself is a list of batch objects, not a mapping
+    nested = [{"batch_number": 1, "turns": beam_chat()["turns"]}]
+    assert len(wp.beam_turns(nested)) == 3
+    assert len(wp.beam_turns(list(beam_chat()["turns"]))) == 3
 
 
 def test_select_material_prefers_the_messages_with_the_gold_tokens() -> None:
@@ -1070,7 +1125,7 @@ def source_result(
             kind=case.kind,
             task_id=case.task_id,
             material=case.material,
-            source_prompt=case.source_prompt,
+            source_prompts=case.source_prompts,
             gold_facts=case.gold_facts,
             questions=case.questions,
         )
@@ -1091,10 +1146,9 @@ def source_result(
         extractions=({"saved": ["w-0"]},),
         extractor_usage={
             "calls": 1,
-            "input": 1000,
-            "cache_read": 0,
-            "cache_write": 0,
-            "output": 100,
+            "window_chars": 4000,
+            "in_tokens_est": 1000,
+            "out_tokens_bound": 1500,
         },
         diff=wp.StoreDiff(started_rows=0, added=tuple(rows), changed=(), removed=()),
         capture=wp.score_capture(case, rows),

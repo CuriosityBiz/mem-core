@@ -108,11 +108,15 @@ READER_CONDITIONS: Final = ("off", "files", "on")
 #: before ``agent_settled`` extracts (``index.ts`` line 741).
 EXTRACT_MIN_MSGS: Final = 12
 
-#: Steps a source prompt scripts.  One assistant message per step plus the
-#: user message gives :data:`SOURCE_MESSAGE_TARGET` text messages, which is
-#: strictly more than the gate.
-SOURCE_STEPS: Final = 12
-SOURCE_MESSAGE_TARGET: Final = SOURCE_STEPS + 1
+#: How many invocations the source session is driven in.  A one-prompt run
+#: holds two text messages and the gate is 12, so the write phase sends one
+#: prompt per step, each continuing the same session: every prompt adds a user
+#: message and an assistant message, and :data:`SOURCE_MESSAGE_TARGET` is the
+#: session's text-message count once the last one lands (strictly more than the
+#: gate).  :data:`SOURCE_STEPS` is the note per prompt, one block of material.
+SOURCE_PROMPTS: Final = 7
+SOURCE_STEPS: Final = SOURCE_PROMPTS
+SOURCE_MESSAGE_TARGET: Final = 2 * SOURCE_PROMPTS
 
 #: ``LOCI_MEMORY_*`` values a source cell pins on top of the launcher's own.
 #: ``INTERVAL_S=0`` removes the throttle that would swallow the second window;
@@ -146,6 +150,10 @@ SOURCE_MAX_COMPLETIONS: Final = 18
 
 #: Completion cap of a reader cell (§7 step 6 default).
 READER_MAX_COMPLETIONS: Final = 20
+
+#: Attempts a reader cell gets when it ends invalid: a credential the agent
+#: pasted into its transcript says something about that run, not about the arm.
+READER_ATTEMPTS: Final = 2
 
 #: Wall-clock caps: a source session replays material and writes notes, a
 #: reader answers one question.
@@ -290,7 +298,9 @@ class WriteCase:
             therefore the project the written memories get.
         material: What the source session works on — the chat transcript slice
             for BEAM, the scripted fact statement for the pilot.
-        source_prompt: The single user message of the source session.
+        source_prompts: The user messages of the source session, in order; the
+            first carries the material and each later one its next block (the
+            session continues across prompts, which is what crosses the gate).
         gold_facts: The facts the capture check looks for.
         questions: The reader questions answered from the written store.
     """
@@ -299,9 +309,14 @@ class WriteCase:
     kind: str
     task_id: str
     material: str
-    source_prompt: str
+    source_prompts: tuple[str, ...]
     gold_facts: tuple[GoldFact, ...]
     questions: tuple[ReaderQuestion, ...]
+
+    @property
+    def source_prompt(self) -> str:
+        """Return the session's first user message."""
+        return self.source_prompts[0]
 
     @property
     def slug(self) -> str:
@@ -317,80 +332,90 @@ class WriteCase:
             "slug": self.slug,
             "material_sha256": _sha256_text(self.material),
             "material_chars": len(self.material),
-            "source_prompt_sha256": _sha256_text(self.source_prompt),
+            "source_prompt_sha256": [
+                _sha256_text(prompt) for prompt in self.source_prompts
+            ],
             "gold_facts": [fact.to_dict() for fact in self.gold_facts],
             "questions": [question.to_dict() for question in self.questions],
         }
 
 
-def source_prompt(project: str, material: str, *, steps: int = SOURCE_STEPS) -> str:
-    """Return the scripted work session that makes the gate fire.
+def source_prompts(
+    project: str, material: str, *, prompts: int = SOURCE_PROMPTS
+) -> tuple[str, ...]:
+    """Return the prompts of one source session, in order.
 
-    The prompt is the session's only user message; the agent's reply per step
-    is one assistant message, so ``steps`` steps plus this message give
-    ``steps + 1`` text messages — one more than the extension's gate of
-    :data:`EXTRACT_MIN_MSGS`.  Each step asks for one bash call and one
-    sentence, which also puts the material in the session's own words, the way
-    a real working session does.
+    Each prompt is one user message in the same session and asks for one note
+    file, so the session holds two text messages per prompt: with
+    :data:`SOURCE_PROMPTS` prompts that is :data:`SOURCE_MESSAGE_TARGET`
+    messages, more than the extension's gate of :data:`EXTRACT_MIN_MSGS`.  The
+    first prompt carries the material; every later one carries the next block,
+    so the session reads the way a user working through a project log does and
+    the extractor sees the material in the session's own words.
 
     Args:
         project: The eval slug the session runs under (the workspace name).
         material: The case's material, copied into the notes verbatim.
-        steps: Steps to script; must exceed the gate minus one.
+        prompts: Prompts to script; two text messages each must beat the gate.
 
     Returns:
-        The prompt text.
+        One prompt per step, in order.
     """
-    if steps < EXTRACT_MIN_MSGS:
+    if prompts * 2 <= EXTRACT_MIN_MSGS:
         raise WritePhaseError(
-            f"{steps} steps cannot exceed the {EXTRACT_MIN_MSGS}-message "
-            "extraction gate; the session needs at least one more text message"
+            f"{prompts} prompts leave {prompts * 2} text messages, which cannot "
+            f"exceed the {EXTRACT_MIN_MSGS}-message extraction gate"
         )
-    blocks = _split_material(material, steps)
+    blocks = _split_material(material, prompts)
     if blocks:
-        # A short material yields fewer blocks than steps; the remaining steps
+        # A short material yields fewer blocks than prompts; the remaining steps
         # re-read an earlier block into a fresh note file, so the session still
-        # holds one assistant message per step (the gate counts messages, and a
-        # one-prompt session with a short material would never reach it).
-        blocks = tuple(blocks[index % len(blocks)] for index in range(steps))
-    lines = [
+        # holds one exchange per step.
+        blocks = tuple(blocks[index % len(blocks)] for index in range(prompts))
+    else:
+        blocks = tuple("(empty)" for _ in range(prompts))
+    first = [
         f"You are in a working session on the project {project}.",
         "",
         "Material to work through (it is the record of this project; do not",
         "invent anything that is not in it):",
         "",
         "------",
-        blocks[0] if blocks else "(empty)",
+        blocks[0],
         "------",
         "",
-        f"The rest of the material follows in this session: {len(blocks)} blocks.",
-        "Work each block into its own note file, even where a block repeats:",
-        "",
-        "Work in exactly the steps below, one bash call per step, and reply",
-        "after each step with one short sentence that names what you recorded.",
+        f"This session has {prompts} steps and you are on step 1. The rest of",
+        "the material follows step by step: work each block into its own note",
+        "file, even where a block repeats.",
         "Never restate a number, a date or a name loosely: copy it exactly.",
         "",
+        _step_instruction(1, prompts, blocks[0]),
     ]
-    for index, block in enumerate(blocks, start=1):
-        lines.extend(
-            [
-                f"Step {index}: write the block below, verbatim, into "
-                f"notes/{index:02d}.md with a single bash here-document, then "
-                "say what it records.",
-                "",
-                "```text",
-                block,
-                "```",
-                "",
-            ]
+    script = ["\n".join(first)]
+    for index in range(2, prompts + 1):
+        script.append(
+            "\n".join(
+                [
+                    f"Step {index} of {prompts} of the same working session.",
+                    "",
+                    _step_instruction(index, prompts, blocks[index - 1]),
+                ]
+            )
         )
-    lines.extend(
-        [
-            "Do not ask questions, do not stop early, and do not summarize the",
-            "material away: every step writes its own note file.",
-        ]
+    return tuple(script)
+
+
+def _step_instruction(index: int, prompts: int, block: str) -> str:
+    """Return the instruction of one step: one bash call, one note, one sentence."""
+    tail = (
+        f"Step {index} of {prompts}: write the block below, verbatim, into "
+        f"notes/{index:02d}.md with a single bash here-document, then reply with "
+        "one short sentence that says what it records. Do not ask questions and "
+        "do not skip the file."
     )
-    return "\n".join(lines)
+    if index < prompts:
+        tail += " The next step follows in the next message."
+    return f"{tail}\n\n```text\n{block}\n```"
 
 
 def _split_material(material: str, steps: int) -> tuple[str, ...]:
@@ -452,7 +477,7 @@ def pilot_case(task: Task, prompt_template: str) -> WriteCase:
         kind="pilot",
         task_id=task.task_id,
         material=material,
-        source_prompt=source_prompt(f"eval-{task.task_id}", material),
+        source_prompts=source_prompts(f"eval-{task.task_id}", material),
         gold_facts=(fact,),
         questions=(question,),
     )
@@ -487,16 +512,31 @@ class BeamTurn:
         return f"{self.role}{where}: {self.text.strip()}"
 
 
-def beam_turns(chat_payload: Mapping[str, Any]) -> tuple[BeamTurn, ...]:
+def beam_turns(chat_payload: Mapping[str, Any] | Sequence[Any]) -> tuple[BeamTurn, ...]:
     """Return the chat's messages in file order.
 
-    BEAM nests messages per batch (``turns: [[{role, content, ...}]]``); the
-    flattening keeps the file's order and each message's ``time_anchor``.
+    BEAM's ``chat.json`` is a list of batch objects, each holding its messages
+    (``[{"batch_number": 1, "turns": [[{role, content, ...}]]}, ...]``); a bare
+    list of message batches and a mapping carrying ``turns`` are accepted too.
+    The flattening keeps the file's order and each message's ``time_anchor``.
     """
-    batches = chat_payload.get("turns") or []
+    if isinstance(chat_payload, Mapping):
+        raw: Any = chat_payload.get("turns") or []
+    else:
+        raw = chat_payload
     turns: list[BeamTurn] = []
-    if not isinstance(batches, Sequence):
+    if not isinstance(raw, Sequence):
         return ()
+    batches: list[Any] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            inner = item.get("turns")
+            if isinstance(inner, Sequence):
+                batches.extend(inner)
+            else:
+                batches.append(item)
+        else:
+            batches.append(item)
     for batch in batches:
         if not isinstance(batch, Sequence):
             continue
@@ -551,7 +591,7 @@ def select_material(
 
 def beam_case(
     chat: int,
-    chat_payload: Mapping[str, Any],
+    chat_payload: Mapping[str, Any] | Sequence[Any],
     questions: Sequence[Any],
     prompt_question: Callable[[str], str],
 ) -> WriteCase:
@@ -605,7 +645,7 @@ def beam_case(
         kind="beam",
         task_id=task_id,
         material=material,
-        source_prompt=source_prompt(f"eval-{task_id}", material),
+        source_prompts=source_prompts(f"eval-{task_id}", material),
         gold_facts=tuple(facts),
         questions=tuple(reader_questions),
     )
@@ -920,13 +960,21 @@ def source_spec(
     max_completions: int = SOURCE_MAX_COMPLETIONS,
     timeout_s: float = SOURCE_TIMEOUT_S,
     isolation: str = "auto",
+    prompt: str | None = None,
+    resume_session: str | None = None,
 ) -> launcher.RunSpec:
-    """Return the write cell of one case (§5.8 step 1, seam S5)."""
+    """Return one write invocation of a case (§5.8 step 1, seam S5).
+
+    A source session is driven in :data:`SOURCE_PROMPTS` invocations that all
+    continue one session file; ``prompt`` and ``resume_session`` select which
+    one this is, and the default is the first.
+    """
     return launcher.RunSpec(
         model=model,
         task_id=case.task_id,
         condition=SOURCE_CONDITION,
-        prompt=case.source_prompt,
+        prompt=prompt if prompt is not None else case.source_prompt,
+        resume_session=resume_session,
         run_dir=Path(run_dir),
         thinking=thinking,
         arm=SOURCE_ARM,
@@ -1013,9 +1061,60 @@ def extraction_entries(path: str | Path) -> tuple[dict[str, Any], ...]:
     found: list[dict[str, Any]] = []
     for entry in _jsonl(path):
         if entry.get("customType") == "loci-memory-extract":
-            details = entry.get("details")
+            # pi persists a custom entry's payload under ``data``
+            details = entry.get("data") or entry.get("details")
             found.append(dict(details) if isinstance(details, Mapping) else {})
     return tuple(found)
+
+
+#: Characters-per-token estimate for the extractor's window: pi persists no
+#: usage block for an extension's nested model call (seam S1 gap, W1 finding),
+#: so the extractor's spend is reconstructed from the window it read.
+CHARS_PER_TOKEN: Final = 4
+
+#: The extractor's output bound (``LOCI_MEMORY_EXTRACT_MAX_TOKENS`` default).
+EXTRACT_MAX_OUTPUT_TOKENS: Final = 1_500
+
+
+def extraction_windows(path: str | Path) -> tuple[int, ...]:
+    """Return the character count of every extraction window a session ran.
+
+    One entry per ``loci-memory-extract`` the extension appended, measured as
+    the text of the messages the window covered (capped at the extractor's
+    input bound, which is what the extension actually sends).
+    """
+    seen = 0
+    windows: list[int] = []
+    for entry in _jsonl(path):
+        if entry.get("type") == "message":
+            message = entry.get("message")
+            if isinstance(message, Mapping) and message.get("role") in (
+                "user",
+                "assistant",
+            ):
+                seen += len(_message_text(message))
+            continue
+        if entry.get("customType") == "loci-memory-extract":
+            windows.append(seen)
+    return tuple(windows)
+
+
+def extractor_usage(path: str | Path) -> dict[str, int]:
+    """Return the extractor's spend as measured and bounded, never guessed down.
+
+    ``calls`` and ``window_chars`` are measured; the tokens are an estimate
+    (chars / :data:`CHARS_PER_TOKEN`) and the output is the extension's own
+    bound, both labelled as such in the report.
+    """
+    windows = extraction_windows(path)
+    budget = int(dict(SOURCE_GATE_ENV)["LOCI_MEMORY_EXTRACT_INPUT_CHARS"])
+    chars = sum(min(budget, window) for window in windows)
+    return {
+        "calls": len(windows),
+        "window_chars": chars,
+        "in_tokens_est": chars // CHARS_PER_TOKEN,
+        "out_tokens_bound": len(windows) * EXTRACT_MAX_OUTPUT_TOKENS,
+    }
 
 
 def usage_entries(path: str | Path) -> dict[str, int]:
@@ -1198,16 +1297,20 @@ class Batch:
         return self.written / case.case_id
 
     def reader_dir(
-        self, case: WriteCase, question: ReaderQuestion, condition: str
+        self,
+        case: WriteCase,
+        question: ReaderQuestion,
+        condition: str,
+        attempt: int = 1,
     ) -> Path:
-        """Return ``readers/<model>/<case>/<question>/<condition>/1``."""
+        """Return ``readers/<model>/<case>/<question>/<condition>/<attempt>``."""
         return (
             self.readers
             / self.model.replace("/", "_")
             / case.case_id
             / question.question_id.replace(":", "-")
             / condition
-            / "1"
+            / str(attempt)
         )
 
     def files_dir(self, case: WriteCase, question: ReaderQuestion) -> Path:
@@ -1278,40 +1381,70 @@ def run_source(
     timeout_s: float = SOURCE_TIMEOUT_S,
     isolation: str = "auto",
 ) -> SourceResult:
-    """Run one source session, then diff, score and freeze its store."""
+    """Run one source session, then diff, score and freeze its store.
+
+    The session is driven in ``len(case.source_prompts)`` invocations that all
+    continue the same session file, each one staged by the launcher with the
+    store the previous invocation left behind: that is what makes the session
+    long enough for the extraction gate without ever handing the same store to
+    two cells at once.
+    """
     seed_rows = read_store(seed_store)
-    run_dir = batch.source_run_dir(case)
-    if run_dir.exists():
-        raise WritePhaseError(f"run directory already exists: {run_dir}")
-    spec = source_spec(
-        case,
-        model=batch.model,
-        run_dir=run_dir,
-        extractor=extractor,
-        thinking=thinking,
-        max_completions=max_completions,
-        timeout_s=timeout_s,
-        isolation=isolation,
-    )
-    outcome = runner(spec, seed_store)
+    store = seed_store
+    session: Path | None = None
+    outcome: CellOutcome | None = None
+    valid = True
+    violations: list[Mapping[str, Any]] = []
+    for index, prompt in enumerate(case.source_prompts, start=1):
+        run_dir = batch.source_run_dir(case, index)
+        if run_dir.exists():
+            raise WritePhaseError(f"run directory already exists: {run_dir}")
+        spec = source_spec(
+            case,
+            model=batch.model,
+            run_dir=run_dir,
+            extractor=extractor,
+            thinking=thinking,
+            max_completions=max_completions,
+            timeout_s=timeout_s,
+            isolation=isolation,
+            prompt=prompt,
+            resume_session=str(session) if session is not None else None,
+        )
+        outcome = runner(spec, store)
+        valid = valid and outcome.valid
+        violations.extend(outcome.violations)
+        written_db = store_path_for_run(outcome.run_dir)
+        if written_db.is_file():
+            store = written_db
+        if session is None:
+            session = session_file(outcome.run_dir)
+        else:
+            # the run appended to the copy staged inside its own directory
+            staged = outcome.run_dir / launcher.SESSIONS_NAME / session.name
+            if staged.is_file():
+                session = staged
+    if outcome is None:
+        raise WritePhaseError(f"{case.case_id}: a source session needs prompts")
     written_db = store_path_for_run(outcome.run_dir)
     after = read_store(written_db) if written_db.is_file() else {}
     diff = diff_store(seed_rows, after)
-    transcript = session_file(outcome.run_dir)
-    text_messages = session_text_messages(transcript) if transcript else 0
-    extractions = extraction_entries(transcript) if transcript else ()
+    text_messages = session_text_messages(session) if session is not None else 0
+    extractions = extraction_entries(session) if session is not None else ()
+    # the session file accumulates across the invocations, so its usage entries
+    # and extraction entries are the whole session's, read once
     usage = (
-        usage_entries(transcript)
-        if transcript
-        else {"calls": 0, "input": 0, "output": 0}
+        extractor_usage(session)
+        if session is not None
+        else {"calls": 0, "window_chars": 0, "in_tokens_est": 0, "out_tokens_bound": 0}
     )
     frozen = freeze_store(written_db, batch.written_dir(case) / STORE_DB_NAME)
     return SourceResult(
         case=case,
         model=batch.model,
         run_dir=outcome.run_dir,
-        valid=outcome.valid,
-        violations=tuple(outcome.violations),
+        valid=valid,
+        violations=tuple(violations),
         text_messages=text_messages,
         gate_passed=text_messages >= EXTRACT_MIN_MSGS,
         extractions=extractions,
@@ -1412,6 +1545,7 @@ class ReaderCell:
     answer: str
     store_mode: int | None
     files_parity: Mapping[str, Any] | None = None
+    attempts: int = 1
     score: float | None = None
     abstained: bool | None = None
     hallucinated: bool | None = None
@@ -1429,6 +1563,7 @@ class ReaderCell:
             "metrics": dict(self.metrics),
             "answer": self.answer,
             "store_mode": oct(self.store_mode) if self.store_mode is not None else None,
+            "attempts": self.attempts,
             "files_parity": dict(self.files_parity) if self.files_parity else None,
             "score": self.score,
             "abstained": self.abstained,
@@ -1449,44 +1584,59 @@ def run_reader(
     timeout_s: float = READER_TIMEOUT_S,
     isolation: str = "auto",
     preset: str = files_arm.BRIEF_EMBED_PRESET,
+    attempts: int = READER_ATTEMPTS,
 ) -> ReaderCell:
-    """Run one reader cell against the case's frozen written store."""
-    run_dir = batch.reader_dir(case, question, condition)
+    """Run one reader cell against the case's frozen written store.
+
+    A cell that ends invalid — a credential pasted into its transcript, a
+    sandbox scan hit — is run again in a fresh directory, at most ``attempts``
+    times, and the first valid attempt is the one recorded: a protocol
+    violation is evidence about that run, never about the arm.
+    """
     history: Path | None = None
     parity: Mapping[str, Any] | None = None
     if condition == "files":
         history, parity = stage_files_arm(case, question, batch=batch, preset=preset)
-    spec = reader_spec(
-        model=batch.model,
-        condition=condition,
-        question=question,
-        case=case,
-        run_dir=run_dir,
-        history_source=history,
-        thinking=thinking,
-        max_completions=max_completions,
-        timeout_s=timeout_s,
-        isolation=isolation,
-    )
     frozen = batch.written_dir(case) / STORE_DB_NAME
     store = frozen if condition == "on" else None
-    outcome = runner(spec, store)
-    metrics = cell_metrics(outcome.run_json)
-    answer = str(metrics.get("final_text") or "")
-    run_store = store_path_for_run(outcome.run_dir)
-    mode = store_mode(run_store) if condition == "on" and run_store.is_file() else None
-    return ReaderCell(
-        case_id=case.case_id,
-        question_id=question.question_id,
-        condition=condition,
-        run_dir=outcome.run_dir,
-        valid=outcome.valid,
-        violations=tuple(outcome.violations),
-        metrics=metrics,
-        answer=answer,
-        store_mode=mode,
-        files_parity=parity,
-    )
+    cell: ReaderCell | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        spec = reader_spec(
+            model=batch.model,
+            condition=condition,
+            question=question,
+            case=case,
+            run_dir=batch.reader_dir(case, question, condition, attempt),
+            history_source=history,
+            thinking=thinking,
+            max_completions=max_completions,
+            timeout_s=timeout_s,
+            isolation=isolation,
+        )
+        outcome = runner(spec, store)
+        metrics = cell_metrics(outcome.run_json)
+        run_store = store_path_for_run(outcome.run_dir)
+        cell = ReaderCell(
+            case_id=case.case_id,
+            question_id=question.question_id,
+            condition=condition,
+            run_dir=outcome.run_dir,
+            valid=outcome.valid,
+            violations=tuple(outcome.violations),
+            metrics=metrics,
+            answer=str(metrics.get("final_text") or ""),
+            store_mode=(
+                store_mode(run_store)
+                if condition == "on" and run_store.is_file()
+                else None
+            ),
+            files_parity=parity,
+            attempts=attempt,
+        )
+        if outcome.valid:
+            break
+    assert cell is not None
+    return cell
 
 
 def readers_read_only(cell: ReaderCell) -> bool:
@@ -1615,14 +1765,25 @@ def summarize_sources(sources: Sequence[SourceResult]) -> dict[str, Any]:
         "extractor_calls": sum(
             int(source.extractor_usage.get("calls") or 0) for source in sources
         ),
+        "extractor_window_chars": sum(
+            int(source.extractor_usage.get("window_chars") or 0) for source in sources
+        ),
         "extractor_in": sum(
-            int(source.extractor_usage.get("input") or 0) for source in sources
+            int(source.extractor_usage.get("in_tokens_est") or 0) for source in sources
         ),
         "extractor_out": sum(
-            int(source.extractor_usage.get("output") or 0) for source in sources
+            int(source.extractor_usage.get("out_tokens_bound") or 0)
+            for source in sources
         ),
         "extractor_usd": _total(
-            usage_usd(source.model, source.extractor_usage) for source in sources
+            usage_usd(
+                source.model,
+                {
+                    "input": int(source.extractor_usage.get("in_tokens_est") or 0),
+                    "output": int(source.extractor_usage.get("out_tokens_bound") or 0),
+                },
+            )
+            for source in sources
         ),
         "source_usd": _total(
             cell_cost(source.model, source.metrics) for source in sources

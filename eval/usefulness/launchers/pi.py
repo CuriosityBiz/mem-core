@@ -619,6 +619,14 @@ class RunSpec:
     so the change is recorded, never silently allowed.
     """
 
+    resume_session: str | None = None
+    """Session file a write cell continues (§5.8: one session, many prompts).
+
+    A one-prompt run holds two text messages, and the extension extracts only
+    past a 12-message window.  The write phase therefore drives the source
+    session as several invocations, each one continuing this file, so the
+    session the extractor reads is a real work session."""
+
     write_env: tuple[tuple[str, str], ...] = ()
     """Extra ``LOCI_MEMORY_*`` values of a write cell, sorted by key.
 
@@ -669,6 +677,8 @@ class RunSpec:
             raise ValueError("the write arm is an on cell")
         if self.write_env and not self.write_store:
             raise ValueError("write_env belongs to a write cell")
+        if self.resume_session is not None and not self.write_store:
+            raise ValueError("resume_session belongs to a write cell")
         if self.workspace not in ("empty", HISTORY_NAME, CHECKOUT_NAME):
             raise ValueError(f"unknown workspace {self.workspace!r}")
         if self.condition != "files" and self.workspace == HISTORY_NAME:
@@ -1621,6 +1631,11 @@ class Prepared:
     sanitized: tuple[str, ...] = ()
     """What the credential staging removed, by path (never a value, R3)."""
 
+    resumed_session: str | None = None
+    """The session file this run continues, staged inside its own run directory
+    (W1: a source session is driven in several invocations, and only the run's
+    own tree is mounted inside the sandbox)."""
+
     @property
     def child_env(self) -> dict[str, str]:
         """Return the environment the run's pi process gets: the env delta
@@ -2205,6 +2220,9 @@ def prepare(
             # the mount target of the container's read-only endpoint bind
             (paths.run_dir / ENDPOINT_NAME).mkdir(exist_ok=True)
         _write_json(paths.home / "mcp.json", mcp_config(mode, paths, endpoint))
+    resumed: str | None = None
+    if spec.resume_session:
+        resumed = _stage_session(Path(spec.resume_session), paths)
     extension: str | None = None
     if mode == ISOLATION_CONTAINER:
         provider_package = paths.in_container(paths.home / PROVIDER_PACKAGE)
@@ -2248,7 +2266,25 @@ def prepare(
         credential_secrets=provider_secrets,
         key_source=key_source,
         sanitized=tuple(sanitized),
+        resumed_session=(paths.in_container(Path(resumed)) if resumed else None),
     )
+
+
+def _stage_session(source: Path, paths: RunPaths) -> str:
+    """Copy a continuing session into the run's own session directory.
+
+    Returns the staged host path.  The source may be another run's copy (the
+    write phase chains invocations), and a session file outside the run's tree
+    has no path inside the sandbox, so the file is copied in and the run
+    appends to the copy.
+    """
+    if not source.is_file():
+        raise LaunchRefusedError(f"cannot continue a missing session: {source}")
+    paths.sessions.mkdir(parents=True, exist_ok=True)
+    target = paths.sessions / source.name
+    if target.resolve() != source.resolve():
+        shutil.copy2(source, target)
+    return str(target)
 
 
 def pi_command(prepared: Prepared) -> list[str]:
@@ -2285,6 +2321,8 @@ def pi_command(prepared: Prepared) -> list[str]:
         "--tools",
         ",".join(tools),
     ]
+    if prepared.resumed_session:
+        command += ["--session", prepared.resumed_session]
     if spec.memory_off:
         command.append("--no-mcp")
     command.append(spec.prompt)
@@ -2955,7 +2993,7 @@ def expected_problems(prepared: Prepared) -> list[str]:
         HISTORY_NAME: {HISTORY_NAME},
         CHECKOUT_NAME: {CHECKOUT_NAME},
     }[spec.workspace]
-    if not cwd_top <= wanted:
+    if not cwd_top <= wanted and not spec.write_store:
         problems.append(f"cwd holds {sorted(cwd_top - wanted)}")
     if spec.workspace != "empty" and wanted - cwd_top:
         problems.append(f"cwd lacks {sorted(wanted - cwd_top)}")
@@ -3422,9 +3460,14 @@ def post_run(
     after = take_snapshot(prepared)
     facts = invariance(prepared, before, after)
     if facts["workspace_changed"]:
-        violations.append(
-            {"code": VIOLATION_WORKSPACE, "detail": "working directory changed"}
-        )
+        if prepared.spec.write_store:
+            # W1: the source session works in its workspace (notes it writes
+            # are the material the extractor sees); the change is recorded.
+            facts["workspace_changed_expected"] = True
+        else:
+            violations.append(
+                {"code": VIOLATION_WORKSPACE, "detail": "working directory changed"}
+            )
     if facts["agent_home_changed"]:
         violations.append(
             {
