@@ -315,6 +315,99 @@ class TestRunWindow:
 
         assert record.tool_counts == {"bash": 1, "read": 1}
 
+    def test_tool_counts_name_grep_calls(self, tmp_path: Path) -> None:
+        """``grep_calls`` counts the search baseline and names the binaries (§2).
+
+        The FILES arm at 10k and 100k is measured by how much searching the
+        agent does, so a ``bash`` command that runs ``grep``, ``rg`` or
+        ``find`` is counted once — and the binary is recorded, because ``rg``
+        is absent from the eval image and a run that tried it must show as
+        such instead of as an unmeasured tool.  The match is the word, as the
+        review specifies, so the fixture's ``echo 'grep is the baseline'``
+        counts too — a deliberate conservative bias; a ``cat`` and a ``read``
+        call do not.
+        """
+        entries: list[dict[str, Any]] = [
+            {
+                "type": "session",
+                "version": 3,
+                "id": "sess-grep",
+                "timestamp": _BASE_TIMES[0],
+                "cwd": "/tmp/run",
+            },
+            _entry(
+                "u1",
+                None,
+                _BASE_TIMES[1],
+                message={
+                    "role": "user",
+                    "content": "Task: find the fact.",
+                    "timestamp": 0,
+                },
+            ),
+            _assistant(
+                "a1",
+                "u1",
+                _BASE_TIMES[2],
+                "toolUse",
+                [
+                    {
+                        "type": "toolCall",
+                        "id": "c1",
+                        "name": "bash",
+                        "arguments": {"command": "grep -rl 'port 13305' history/"},
+                    },
+                    {
+                        "type": "toolCall",
+                        "id": "c2",
+                        "name": "bash",
+                        "arguments": {"command": "rg -n 'gate' history/ | head"},
+                    },
+                    {
+                        "type": "toolCall",
+                        "id": "c3",
+                        "name": "bash",
+                        "arguments": {"command": "find history -name '*.txt' | wc -l"},
+                    },
+                    {
+                        "type": "toolCall",
+                        "id": "c4",
+                        "name": "bash",
+                        "arguments": {"command": "cat history/ab/cd.txt"},
+                    },
+                    {
+                        "type": "toolCall",
+                        "id": "c5",
+                        "name": "read",
+                        "arguments": {"path": "history/ab/cd.txt"},
+                    },
+                    {
+                        "type": "toolCall",
+                        "id": "c6",
+                        "name": "bash",
+                        "arguments": {
+                            "command": "echo 'grep is the baseline' > note.md"
+                        },
+                    },
+                ],
+            ),
+            _assistant(
+                "a2",
+                "a1",
+                _BASE_TIMES[3],
+                "stop",
+                [{"type": "text", "text": "The port is 13305."}],
+            ),
+        ]
+
+        record = _record(tmp_path, entries)
+
+        assert record.grep_calls == 4
+        assert record.grep_binaries == {"find": 1, "grep": 2, "rg": 1}
+        assert record.tool_calls == 6
+        assert record.to_dict()["grep_calls"] == 4
+        assert record.to_dict()["grep_binaries"] == {"find": 1, "grep": 2, "rg": 1}
+
     def test_entries_before_the_task_message_are_ignored(self, tmp_path: Path) -> None:
         """A pre-prompt completion is not part of the run."""
         entries = _base_entries()

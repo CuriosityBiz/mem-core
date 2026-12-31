@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -77,6 +78,12 @@ BRIEF_CUSTOM_TYPE = "loci-memory-brief"
 
 #: Note recorded when no completion reported a cache read (§2).
 CACHE_NOT_REPORTED = "cache not reported"
+
+#: The ``read``+``bash`` protocol's search baseline (§2 "Tools"): one bash
+#: command counts as a search when it runs one of these binaries.  ``rg`` is
+#: absent from the eval image (``python:3.14-slim``), so the binary that ran is
+#: recorded beside the count rather than assumed.
+GREP_PATTERN = re.compile(r"\b(grep|rg|find)\b")
 
 #: Wall-clock source labels, so a fallback is visible in the record.
 WALL_CLOCK_SETTLED = "agent_settled"
@@ -235,6 +242,9 @@ class RunRecord:
         tool_calls: ``toolCall`` blocks in those assistant messages.
         tool_results: ``toolResult`` entries in the window.
         tool_counts: Tool results by ``toolName``.
+        grep_calls: ``bash`` tool calls whose command runs ``grep``, ``rg`` or
+            ``find`` — the search baseline of both arms (§2 "Tools").
+        grep_binaries: Which of those binaries the calls named, by count.
         stop_reasons: Terminal assistant messages by ``stopReason``.
         wall_clock_s: Task message to end-of-run, in seconds.
         wall_clock_source: Where the end of the run came from.
@@ -254,6 +264,8 @@ class RunRecord:
     tool_calls: int
     tool_results: int
     tool_counts: dict[str, int] = field(default_factory=dict)
+    grep_calls: int = 0
+    grep_binaries: dict[str, int] = field(default_factory=dict)
     stop_reasons: dict[str, int] = field(default_factory=dict)
     wall_clock_s: float | None = None
     wall_clock_source: str = WALL_CLOCK_UNAVAILABLE
@@ -274,6 +286,8 @@ class RunRecord:
             "tool_calls": self.tool_calls,
             "tool_results": self.tool_results,
             "tool_counts": dict(sorted(self.tool_counts.items())),
+            "grep_calls": self.grep_calls,
+            "grep_binaries": dict(sorted(self.grep_binaries.items())),
             "stop_reasons": dict(sorted(self.stop_reasons.items())),
             "wall_clock_s": self.wall_clock_s,
             "wall_clock_source": self.wall_clock_source,
@@ -470,6 +484,38 @@ def _tool_calls_of(message: dict[str, Any]) -> int:
     )
 
 
+def _bash_search_of(message: dict[str, Any]) -> tuple[int, Counter[str]]:
+    """Return how many search commands an assistant message issued, and which.
+
+    A ``toolCall`` counts once when it is a ``bash`` call whose ``command``
+    names ``grep``, ``rg`` or ``find`` (§2 "Tools": the search baseline of
+    both arms).  The binaries are counted from the same text, so a run that
+    tried ``rg`` in an image that ships only ``grep`` shows up as such instead
+    of as an unmeasured tool.
+    """
+    content = message.get("content")
+    if not isinstance(content, list):
+        return 0, Counter()
+    calls = 0
+    binaries: Counter[str] = Counter()
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "toolCall":
+            continue
+        if block.get("name") != "bash":
+            continue
+        arguments = block.get("arguments")
+        if not isinstance(arguments, dict):
+            continue
+        command = arguments.get("command")
+        if not isinstance(command, str):
+            continue
+        found = GREP_PATTERN.findall(command)
+        if found:
+            calls += 1
+            binaries.update(found)
+    return calls, binaries
+
+
 def _brief_ids(entries: Iterable[dict[str, Any]]) -> tuple[str, ...]:
     """Return the memory ids of the ``loci-memory-brief`` entries, in order."""
     ids: list[str] = []
@@ -534,6 +580,8 @@ def parse_entries(
     tool_calls = 0
     tool_results = 0
     tool_counts: Counter[str] = Counter()
+    grep_calls = 0
+    grep_binaries: Counter[str] = Counter()
     stop_reasons: Counter[str] = Counter()
     models: list[str] = []
     final_text: str | None = None
@@ -575,6 +623,9 @@ def parse_entries(
             completions += 1
             stop_reasons[stop_reason] += 1
             tool_calls += _tool_calls_of(message)
+            calls, binaries = _bash_search_of(message)
+            grep_calls += calls
+            grep_binaries.update(binaries)
             model = _model_of(message)
             if model is not None:
                 models.append(model)
@@ -661,6 +712,8 @@ def parse_entries(
         tool_calls=tool_calls,
         tool_results=tool_results,
         tool_counts=dict(tool_counts),
+        grep_calls=grep_calls,
+        grep_binaries=dict(grep_binaries),
         stop_reasons=dict(stop_reasons),
         wall_clock_s=wall_clock_s,
         wall_clock_source=wall_clock_source,

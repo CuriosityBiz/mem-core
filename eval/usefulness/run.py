@@ -84,7 +84,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from eval.usefulness import store_sandbox
 from eval.usefulness.launchers.pi import (
@@ -973,6 +973,8 @@ def cell_metrics(run_json: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "turns": record.get("turns"),
         "tool_calls": record.get("tool_calls"),
+        "grep_calls": record.get("grep_calls"),
+        "grep_binaries": record.get("grep_binaries"),
         "in_uncached": usage.get("in_uncached"),
         "cached_in": usage.get("cached_in"),
         "cache_write": usage.get("cache_write"),
@@ -1909,6 +1911,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "reused from the batch the manifest already records)"
         ),
     )
+    suite_cmd.add_argument(
+        "--scaled-files-tier",
+        type=int,
+        choices=(465, 10_000, 100_000),
+        help=(
+            "R5: the FILES arm is the whole tier corpus (store rows rendered as "
+            "files, flat at 465, sharded above), and the tier's caps are the "
+            "§2 ladder (20/30/40 completions, 10/15/20 min)"
+        ),
+    )
     suite_cmd.add_argument("--artifacts-dir", type=Path, help="report directory")
     suite_cmd.add_argument("--json", action="store_true", help="print the summary JSON")
     return parser
@@ -1994,6 +2006,21 @@ def _run_one(args: argparse.Namespace) -> int:
     return 0 if row.valid else 3
 
 
+def _suite_files_arm(args: argparse.Namespace) -> FilesArm:
+    """Return the FILES arm generator a pilot suite runs with.
+
+    The reduced core uses the briefing-based arm (:func:`make_files_arm`); the
+    R5 scaled ladder uses :func:`eval.usefulness.scaled_files.make_scaled_arm`,
+    whose tree is the whole tier corpus rather than loci's own selection.
+    """
+    tier = getattr(args, "scaled_files_tier", None)
+    if tier is None:
+        return make_files_arm(args.embed_preset)
+    from eval.usefulness import scaled_files
+
+    return cast("FilesArm", scaled_files.make_scaled_arm(int(tier)))
+
+
 def _run_suite(args: argparse.Namespace) -> int:
     """Run the ``suite`` command: the Stage 0 smoke or the reduced core."""
     if not (args.smoke or args.pilot_core):
@@ -2005,6 +2032,7 @@ def _run_suite(args: argparse.Namespace) -> int:
     tasks_file = load_tasks_file(args.tasks_file)
     layout = _batch_layout(args)
     artifacts_dir = args.artifacts_dir or DEFAULT_ARTIFACTS_DIR
+    _apply_tier_caps(args)
     source = args.source_store or default_source_store()
     override: dict[str, tuple[str, ...]] | None = None
     if args.conditions_by_subset:
@@ -2028,7 +2056,7 @@ def _run_suite(args: argparse.Namespace) -> int:
                 "m", PILOT_CONDITIONS["m"]
             ),
             "conditions_by_subset": override or PILOT_CONDITIONS,
-            "files_arm": make_files_arm(args.embed_preset),
+            "files_arm": _suite_files_arm(args),
         }
         if args.pilot_core
         else {
@@ -2080,6 +2108,25 @@ def _run_suite(args: argparse.Namespace) -> int:
         print()
         print(render_notes(result))
     return 0 if result.violations == 0 else 3
+
+
+def _apply_tier_caps(args: argparse.Namespace) -> None:
+    """Take the caps from the §2 ladder when a scaled tier is named.
+
+    A tier's caps are recorded in its manifest (``scaled_files.CAPS``); an
+    explicit ``--max-completions`` / ``--timeout-s`` still wins, so a re-run can
+    tighten a cap without rebuilding the ladder.
+    """
+    tier = getattr(args, "scaled_files_tier", None)
+    if tier is None:
+        return
+    from eval.usefulness import scaled_files
+
+    caps = scaled_files.CAPS[int(tier)]
+    if args.max_completions == CAP_MAX_COMPLETIONS:
+        args.max_completions = caps.max_completions
+    if args.timeout_s == CAP_TIMEOUT_S:
+        args.timeout_s = caps.timeout_s
 
 
 def main(argv: Sequence[str] | None = None) -> int:

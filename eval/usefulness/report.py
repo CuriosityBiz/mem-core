@@ -559,6 +559,8 @@ class CellFacts:
     violations: tuple[str, ...]
     store_written: bool
     memory_recorded: bool
+    grep_calls: int | None = None
+    """``bash`` commands that ran ``grep``, ``rg`` or ``find`` (R5, transcript)."""
     model: str = ""
     """The cell's model id.
 
@@ -593,6 +595,7 @@ class CellFacts:
             "isolation": self.isolation,
             "turns": self.turns,
             "tool_calls": self.tool_calls,
+            "grep_calls": self.grep_calls,
             "in_uncached": self.in_uncached,
             "cached_in": self.cached_in,
             "in_billed": self.in_billed,
@@ -641,6 +644,7 @@ PAIRED_METRICS: tuple[tuple[str, str], ...] = (
     ("score", "accuracy"),
     ("turns", "T turns"),
     ("tool_calls", "K tool calls"),
+    ("grep_calls", "grep calls"),
     ("in_billed", "in_billed"),
     ("cached_in_fraction", "cached-in fraction"),
     ("out", "out"),
@@ -2023,6 +2027,7 @@ def _cell_facts(
         violations=row.violations,
         store_written=bool(_mapping(row.store).get("written")),
         memory_recorded=memory_recorded,
+        grep_calls=_int_or_none(metrics.get("grep_calls")),
         model=model,
     )
 
