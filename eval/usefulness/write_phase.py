@@ -2011,8 +2011,10 @@ def render_reader_table(rows: Sequence[ReaderCell], cases: Sequence[WriteCase]) 
     return "\n".join(lines)
 
 
-def arm_totals(rows: Sequence[ReaderCell]) -> dict[str, dict[str, float | None]]:
-    """Return each arm's mean score, mean turns and mean billed input."""
+def arm_totals(
+    rows: Sequence[ReaderCell], model: str = "ollama-cloud/glm-5.4"
+) -> dict[str, dict[str, float | None]]:
+    """Return each arm's mean score, turns, billed input and priced cost."""
     totals: dict[str, dict[str, float | None]] = {}
     for condition in READER_CONDITIONS:
         arm = [row for row in rows if row.condition == condition]
@@ -2027,9 +2029,12 @@ def arm_totals(rows: Sequence[ReaderCell]) -> dict[str, dict[str, float | None]]
             for row in arm
             if row.metrics.get("in_billed") is not None
         ]
+        scored = [row for row in arm if row.score is not None]
+        costs = [cell_cost(model, row.metrics) for row in scored]
         totals[condition] = {
             "cells": float(len(arm)),
-            "scored": float(len([row for row in arm if row.score is not None])),
+            "scored": float(len(scored)),
+            "cost_usd": _total(cost for cost in costs),
             "accuracy": (sum(scores) / len(scores)) if scores else None,
             "turns": (sum(turns) / len(turns)) if turns else None,
             "in_billed": (sum(billed) / len(billed)) if billed else None,
@@ -2037,19 +2042,21 @@ def arm_totals(rows: Sequence[ReaderCell]) -> dict[str, dict[str, float | None]]
     return totals
 
 
-def render_arm_table(rows: Sequence[ReaderCell]) -> str:
-    """Return the arm totals table (accuracy / turns / billed input)."""
-    totals = arm_totals(rows)
+def render_arm_table(
+    rows: Sequence[ReaderCell], model: str = "ollama-cloud/glm-5.4"
+) -> str:
+    """Return the arm totals table (accuracy / turns / billed input / cost)."""
+    totals = arm_totals(rows, model)
     lines = [
-        "| arm | cells | scored | accuracy | mean turns | mean in_billed |",
-        "|---|---|---|---|---|---|",
+        "| arm | cells | scored | accuracy | mean turns | mean in_billed | cost |",
+        "|---|---|---|---|---|---|---|",
     ]
     for condition in READER_CONDITIONS:
         arm = totals[condition]
         lines.append(
             f"| {condition} | {int(arm['cells'] or 0)} | {int(arm['scored'] or 0)} | "
             f"{_format(arm['accuracy'])} | {_format(arm['turns'])} | "
-            f"{_format(arm['in_billed'], 0)} |"
+            f"{_format(arm['in_billed'], 0)} | {_format(arm['cost_usd'])} |"
         )
     return "\n".join(lines)
 
@@ -2409,7 +2416,7 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         "capture_summary": summarize_sources(sources),
         "readers": [cell.to_dict() for cell in graded],
         "capture_table": render_capture_table(sources),
-        "arm_table": render_arm_table(graded),
+        "arm_table": render_arm_table(graded, args.model),
         "reader_table": render_reader_table(graded, cases),
         "deviations": deviations_payload(),
         "failures": failures,

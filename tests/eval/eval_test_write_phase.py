@@ -1118,6 +1118,7 @@ def test_arm_and_reader_tables_report_the_three_arms() -> None:
     assert totals["off"]["in_billed"] == 900.0
     arm_table = wp.render_arm_table(rows)
     assert "| on | 1 | 1 | 1.00 | 2.00 | 800 |" in arm_table
+    assert totals["on"]["cost_usd"] is not None
     reader_table = wp.render_reader_table(rows, [case])
     assert f"| {case.case_id} | 0.00 | 0.50 | 1.00 | 1.00 |" in reader_table
     assert wp.read_readers(rows)["m-01"]["files"] == 0.5

@@ -1,81 +1,40 @@
-# W1 — write phase (extractor + `loci_save` source sessions), live 2027-01-01
-
-Batch: `~/.local/share/loci-eval/batches/w1-write-live` (`write-phase.json`, `compound.json`).
-Model `ollama-cloud/glm-5.4`, thinking medium, extractor pinned to the agent's own model, 4-way
-concurrency (wall clock recorded, not compared with the serial batches). 16 source sessions:
-8 BEAM chats (1–8) + 8 pilot M tasks; reader cells on the bridge's 16 BEAM questions (chats 1–2)
-and the 8 pilot questions, OFF / FILES / ON against the *written* store.
-
-## Capture (written rows vs the case's gold facts)
-
-| case | rows | facts | rate | gate msgs | extractor calls |
-|---|---|---|---|---|---|
-| beam-01 | 8 | 0/29 | 0.00 | 24 | 2 |
-| beam-02 | 4 | 4/30 | 0.13 | 31 | 2 |
-| beam-03 | 13 | 9/26 | 0.35 | 24 | 2 |
-| beam-04 | 4 | 7/37 | 0.19 | 24 | 2 |
-| beam-05 | 8 | 3/29 | 0.10 | 26 | 2 |
-| beam-06 | 6 | 2/24 | 0.08 | 35 | 2 |
-| beam-07 | 6 | 5/28 | 0.18 | 24 | 2 |
-| beam-08 | 8 | 4/27 | 0.15 | 32 | 2 |
-| pilot m-01…m-08 | 1–3 | 1/1 each | 1.00 | 24–32 | 2 |
-
-Batch capture 42/238 = **0.177**. Every source crossed the gate (min 24 text messages; the
-gate is `LOCI_MEMORY_EXTRACT_MIN_MSGS=12`, `index.ts` line 741). Extractor: 32 calls,
-387k window chars, ≈96.8k input tokens, ≤48k output → **$0.35 estimated** (pi persists no
-usage entry for a nested extension call).
-
-## Readers on the written store
-
-| arm | cells | scored | accuracy | mean turns | mean in_billed |
-|---|---|---|---|---|---|
-| off | 24 | 23 | 0.13 | 7.83 | 94,182 |
-| files | 21 | 20 | 0.35 | 5.90 | 21,094 |
-| on | 24 | 23 | 0.17 | 8.54 | 66,672 |
-
-Paired, by subset (scored cells only):
-
-| subset | arm | n | accuracy | turns | in_billed |
-|---|---|---|---|---|---|
-| BEAM (16 q) | off | 16 | 0.00 | 4.1 | 9,115 |
-| BEAM | files | 13 | 0.00 | 6.1 | 11,682 |
-| BEAM | on | 16 | 0.00 | 6.9 | 40,524 |
-| pilot (8 q) | off | 7 | 0.43 | 15.7 | 273,492 |
-| pilot | files | 7 | 1.00 | 4.9 | 26,455 |
-| pilot | on | 7 | 0.57 | 12.4 | 130,259 |
-
-**Written vs mined, the 16 BEAM questions (same grader, same reader model): written 0.00 vs
-mined 0.40** (45 joined arm-questions). The written stores do not hold the facts those
-questions need, so all three written arms score zero on BEAM; the pilot questions, whose
-gold answer the scripted session states outright, are answered (FILES 1.00, ON 0.57).
-
-## D2 seed (compounding, one pair)
-
-`m-02-6da0f80a` generation 2 = a second source session seeded with generation 1's store and
-one new fact ("the nightly re-embed takes 41 minutes"): the new fact is captured (row
-`3fc6440a…`), the grown store answers the generation-1 question at OFF 0.00 / FILES 1.00 /
-ON 1.00, i.e. accumulation cost the answer nothing on this pair.
-
-## Spend
-
-Agent cells $3.28 (sources) + $2.74 (readers) = **$6.02** measured for this batch, grading
-≈$0.2; all attempts including three aborted starts ≈ **$13–14**, under the owner's $25 cap.
-
-## Deviations
-
-1. Extractor pinned to the agent's own model (`ollama-cloud/glm-5.4`), not the product default
-   `Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom`, which the eval image cannot reach.
-2. `LOCI_MEMORY_EXTRACT_INTERVAL_S=0`, so the 600 s throttle cannot swallow the window a
-   scripted session has; the gate itself stays at its product default of 12.
-3. The source store starts empty (schema copied, rows deleted) so capture cannot credit the
-   extractor with rows it never wrote.
-4. The source session is driven in 7 continuing invocations (top-up to 5 more when a reply
-   carried no text): a one-prompt run holds two text messages and can never cross the gate.
-5. Reader cells: 69 of 72 ran (3 FILES arms refused — the written store delivered no memory for
-   that question); cells are scored unless a *hard* violation, per the repo's reporting rule.
-6. Extractor spend is an estimate from the windows it read; its output is bounded, not measured.
-7. 8 BEAM source sessions but reader cells only on chats 1–2, because those are the questions
-   the bridge's mined arms measured.
-8. Harness fixes the live run forced (all in this branch): a cell reaps only its own container
-   (same-second siblings were being killed), a vanished sidecar mid-snapshot is recorded not
-   fatal, a briefly missing store is waited for, and the write phase is resumable per cell.
+# W1 — write phase (extractor + `loci_save` sources), live 2027-01-01
+Batch `~/.local/share/loci-eval/batches/w1-write-live` (`write-phase.json`, `compound.json`).
+`ollama-cloud/glm-5.4`, thinking medium, extractor = the agent's own model, 4-way (wall clock
+recorded, not compared with the serial batches). 16 sources: 8 BEAM chats (1–8) + 8 pilot M
+tasks; readers on the bridge's 16 BEAM questions (chats 1–2) and the 8 pilot questions.
+**Capture** (rows/facts, gate messages; gate is 12, `index.ts:741`): beam-01 0/29 (8, 24) ·
+beam-02 4/30 (4, 31) · beam-03 9/26 (13, 24) · beam-04 7/37 (4, 24) · beam-05 3/29 (8, 26) ·
+beam-06 2/24 (6, 35) · beam-07 5/28 (6, 24) · beam-08 4/27 (8, 32) · pilot m-01…m-08 1/1 each
+(1–3 rows, 24–32). Batch **42/238 = 0.177**; all 16 sources crossed the gate; 8/8 pilot cases
+pass capture, 0/8 BEAM cases do.
+**Readers on the written store** (mean per arm; cells/scored):
+| arm | cells | scored | acc | turns | in_billed | cost |
+|---|---|---|---|---|---|---|
+| off | 24 | 23 | 0.13 | 7.8 | 94,182 | $1.16 |
+| files | 21 | 20 | 0.35 | 5.9 | 21,094 | $0.34 |
+| on | 24 | 23 | 0.17 | 8.5 | 66,672 | $1.02 |
+Paired by subset (scored only) — BEAM 16 q: off 0.00 / 16, files 0.00 / 13, on 0.00 / 16
+(turns 4.1 / 6.1 / 6.9; in_billed 9,115 / 11,682 / 40,524). Pilot 8 q: off 0.43 / 7, files
+1.00 / 7, on 0.57 / 7 (turns 15.7 / 4.9 / 12.4; in_billed 273,492 / 26,455 / 130,259).
+ON−OFF on the written store: BEAM 0.00, pilot +0.14; FILES beats ON on the pilot (1.00 vs 0.57)
+because the written memories are already the facts, rendered as files without recall cost.
+**Written vs mined, the same 16 BEAM questions and the same grader/reader model: written 0.00
+vs mined 0.40** (45 joined arm-questions). The written stores lack the facts those questions
+need, so every written arm scores zero on BEAM; the mined arms answer 40%.
+**Extractor cost**: 32 calls, 387k window chars ≈ 96.8k input tokens, ≤48k output → **$0.35
+estimated** (pi persists no usage entry for a nested extension call, so this is windows ×
+chars/4 and the extension's own output bound, not a measurement).
+**Spend**: agent cells $3.28 sources + $2.74 readers = **$6.02**; grading ≈$0.2; all attempts
+incl. three aborted starts ≈ **$13–14**, under the $25 cap. **D2 seed** (`m-02…` gen 2, seeded
+with gen 1's store + one new fact): new fact captured, OFF 0.00 / FILES 1.00 / ON 1.00 on the
+gen-1 question — accumulation cost the answer nothing on this pair.
+**Deviations**: extractor = the agent's model, not the unreachable default
+`Lemonade/Qwen4-35B-A3B-UD-Q6_K_XL-Loom`; `LOCI_MEMORY_EXTRACT_INTERVAL_S=0` (throttle vs one
+window, gate itself default); the source store starts empty so capture cannot credit unwritten
+rows; the session is 7 continuing invocations (+≤5 top-ups) — a one-prompt run holds 2 text
+messages and cannot cross the gate; 69 of 72 reader cells ran (3 FILES arms refused: no memory
+delivered for that question), cells are scored unless a *hard* violation; BEAM readers on chats
+1–2 only, the questions the mined arms measured; harness fixes this run forced: per-cell
+container reaping (same-second siblings were killed), a vanished sidecar mid-snapshot, a briefly
+missing store, cell-level resume.
