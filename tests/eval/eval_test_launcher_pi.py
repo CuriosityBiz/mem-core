@@ -2496,3 +2496,72 @@ def test_the_mcp_entry_command_is_runnable(tmp_path: Path) -> None:
         prepared.store_db
     )
     assert "invalid choice" not in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# R3 leftovers: the probe does not follow a symlink, the endpoint's mount facts
+# are computed, and the ledger shortfall is classed ``other`` on purpose
+# ---------------------------------------------------------------------------
+
+
+def test_a_symlinked_settings_probe_is_listed_without_being_followed(
+    tmp_path: Path,
+) -> None:
+    """``_settings_probes`` uses ``lexists``: a planted link is one bit, not two.
+
+    With ``exists()`` a link to an unreadable host file reads as "no probe" and
+    a link to a readable one as "probe", so the soft label becomes a host
+    file-existence oracle (review item 11).  The probe is listed either way, and
+    named as a symlink.
+    """
+    prepared = staged(tmp_path, with_store=False)
+    planted = prepared.paths.sandbox_home / ".config" / "mem-core" / "settings.yaml"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    missing = tmp_path / "no-such-host-file.yaml"
+    planted.symlink_to(missing)
+    assert launcher._settings_probes(prepared.paths) == [f"{planted} (symlink)"]
+    target = tmp_path / "host-file.yaml"
+    target.write_text("active_preset: mxbai\n", encoding="utf-8")
+    planted.unlink()
+    planted.symlink_to(target)
+    assert launcher._settings_probes(prepared.paths) == [f"{planted} (symlink)"]
+    planted.unlink()
+    planted.write_text("active_preset: mxbai\n", encoding="utf-8")
+    assert launcher._settings_probes(prepared.paths) == [str(planted)]
+
+
+def test_the_endpoint_describe_computes_its_mount_facts(tmp_path: Path) -> None:
+    """``child_home_in_agent_mount`` and the settings path are computed.
+
+    The record used to spell ``False`` and repeat the constant that built the
+    path (review item 12).  Both are resolved against the mounts the launch
+    really gives the sandbox and against the child's own environment.
+    """
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    db = tmp_path / "run-store" / "mem-core.db"
+    db.parent.mkdir()
+    db.write_bytes(b"")
+    outside = launcher.StoreEndpoint.stage(
+        db, loci_command="/bin/true", agent_mounts=(run_dir,)
+    )
+    facts = outside.describe()
+    assert facts["child_home_in_agent_mount"] is False
+    assert facts["store_in_agent_mount"] is False
+    env = launcher.endpoint_env(outside.home, db)
+    assert facts["child_settings_search_path"][0] == (
+        f"{env['XDG_CONFIG_HOME']}/mem-core/settings.yaml"
+    )
+    assert facts["child_settings_file"] == facts["child_settings_search_path"][0]
+    inside = launcher.StoreEndpoint.stage(
+        db, loci_command="/bin/true", agent_mounts=(tmp_path,), root=tmp_path
+    )
+    assert inside.describe()["child_home_in_agent_mount"] is True
+
+
+def test_the_ledger_shortfall_is_class_other_and_never_hard() -> None:
+    """``endpoint_ledger_unavailable`` labels a cell; it excludes none (item 10)."""
+    assert violation_class("endpoint_ledger_unavailable") == VIOLATION_CLASS_OTHER
+    assert "endpoint_ledger_unavailable" in launcher.OTHER_VIOLATION_CODES
+    assert "endpoint_ledger_unavailable" not in HARD_VIOLATION_CODES
+    assert "endpoint_ledger_unavailable" not in SOFT_VIOLATION_CODES

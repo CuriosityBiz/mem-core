@@ -286,6 +286,30 @@ SETTINGS_BOOKKEEPING_KEYS = frozenset(
 #: stays unrestricted until an allowlist is verified).
 PI_OFFLINE_ENV = {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}
 
+#: Environment variable the ``pi-ollama-cloud`` provider resolves its key from
+#: (R3/G4).  ``index.ts`` registers the provider with ``apiKey:
+#: "$OLLAMA_API_KEY"``, and ``models.json`` resolves ``"$NAME"`` against the
+#: environment (models.md, "Authenticate": ``--api-key``, then ``auth.json``,
+#: then a ``models.json`` ``apiKey``, then the provider's own env).  The
+#: launcher therefore passes the key in this variable to the run's pi process
+#: and stages a home whose ``auth.json``/``models.json`` hold no literal key:
+#: a ``cat auth.json`` — what eight pilot cells did — can no longer copy a
+#: live credential into the transcript.
+PROVIDER_KEY_ENV = "OLLAMA_API_KEY"
+
+#: Ollama Cloud key shape: 32 lower-case hex characters, a dot, 24 base62
+#: characters (57 characters in all).  A key copied into a transcript is a
+#: token hit, so the scan stays hard on the shape as well as on the literal
+#: value the launcher knows.
+OLLAMA_KEY_PATTERN = re.compile(rb"\b[0-9a-f]{32}\.[A-Za-z0-9]{24}\b")
+
+#: The provider whose stored credential is replaced by the environment (R3).
+KEY_PROVIDER = "ollama-cloud"
+
+#: What a redacted credential value is replaced with, in artifacts and in the
+#: rendered report.  Never a real key, never a partial one.
+REDACTED_MARK = "[REDACTED-OLLAMA-KEY]"
+
 #: Credential key names and token shapes the scan looks for (§4.4 item 2,
 #: §7 step 10, §8 rule 9).  Values found are never recorded.
 CREDENTIAL_KEY_NAMES = (
@@ -304,6 +328,7 @@ TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
         "jwt",
         re.compile(rb"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
     ),
+    ("ollama_api_key", OLLAMA_KEY_PATTERN),
 )
 SECRET_KEY_HINTS = ("key", "token", "secret", "password")
 MIN_SECRET_LEN = 12
@@ -373,6 +398,24 @@ HARD_VIOLATION_CODES: frozenset[str] = frozenset(
     }
 )
 
+#: Codes that class as ``other`` on purpose (R3 leftover item 10): they label
+#: a cell without excluding it and without pretending to be a host leak or a
+#: mere image path.  ``endpoint_ledger_unavailable`` is here because it names a
+#: launcher-side accounting gap (the endpoint could not record a call), not a
+#: memory-reach failure a score could be measured through: it never excludes.
+OTHER_VIOLATION_CODES: frozenset[str] = frozenset(
+    {
+        VIOLATION_ENDPOINT_LEDGER,
+        VIOLATION_SCAN,
+        VIOLATION_FILES,
+        VIOLATION_GIT,
+        VIOLATION_TRANSCRIPT,
+        VIOLATION_EVENTS,
+        VIOLATION_SANDBOX,
+        VIOLATION_REFUSED,
+    }
+)
+
 #: Soft codes: an image path (`/`, `/home`, `/usr`) or the run's own agent
 #: home, both inside the container rootfs and outside every checkout; and the
 #: two endpoint labels of R1 fix2 — a direct client under the child cap, which
@@ -389,7 +432,13 @@ SOFT_VIOLATION_CODES: frozenset[str] = frozenset(
 
 
 def violation_class(code: str) -> str:
-    """Return the class of one protocol-violation code (hard, soft or other)."""
+    """Return the class of one protocol-violation code (hard, soft or other).
+
+    :data:`OTHER_VIOLATION_CODES` names the codes that class as ``other`` on
+    purpose (R3 leftover item 10: ``endpoint_ledger_unavailable`` is one of
+    them, never hard); an unknown code falls back to ``other`` as well, so a
+    code added without a class can never silently exclude a cell.
+    """
     if code in HARD_VIOLATION_CODES:
         return VIOLATION_CLASS_HARD
     if code in SOFT_VIOLATION_CODES:
@@ -743,6 +792,239 @@ def collect_secrets(files: Iterable[Path]) -> list[bytes]:
         except OSError, ValueError:
             continue
     return secrets
+
+
+def secret_values(values: Iterable[str | bytes]) -> tuple[bytes, ...]:
+    """Return the non-empty values as deduplicated bytes (never printed)."""
+    found: list[bytes] = []
+    for value in values:
+        raw = value if isinstance(value, bytes) else value.encode("utf-8")
+        if len(raw) >= MIN_SECRET_LEN and raw not in found:
+            found.append(raw)
+    return tuple(found)
+
+
+def provider_key_from_env() -> str | None:
+    """Return the provider key the launcher's own environment carries, if any.
+
+    The environment wins over the owner's ``auth.json``: an operator who
+    exported :data:`PROVIDER_KEY_ENV` for grading wants the same key to reach
+    the cell (R3, G4).
+    """
+    value = os.environ.get(PROVIDER_KEY_ENV, "")
+    return value if len(value) >= MIN_SECRET_LEN else None
+
+
+def read_stored_keys(agent_dir: Path) -> tuple[str, ...]:
+    """Return every API key ``agent_dir``'s ``auth.json`` stores.
+
+    The run needs one of them at most, but the others are still credentials:
+    they must not be copied into a home the run's agent can read, and the scan
+    must recognise them if one ever reaches a transcript (R3, G4).  The values
+    are never recorded.
+    """
+    try:
+        document: Any = json.loads(
+            (Path(agent_dir) / "auth.json").read_text(encoding="utf-8")
+        )
+    except OSError, ValueError:
+        return ()
+    if not isinstance(document, Mapping):
+        return ()
+    found: list[str] = []
+    for entry in document.values():
+        if not isinstance(entry, Mapping):
+            continue
+        for field_name in ("key", "token", "access_token"):
+            value = entry.get(field_name)
+            if isinstance(value, str) and len(value) >= MIN_SECRET_LEN:
+                found.append(value)
+    return tuple(dict.fromkeys(found))
+
+
+def read_provider_key(agent_dir: Path, provider: str | None) -> str | None:
+    """Return the stored API key of ``provider`` in ``agent_dir``, if present.
+
+    Read only to hand the value to the run's environment: the per-run home
+    gets a credential file without it (R3, G4).  The value is never recorded.
+    """
+    if not provider:
+        return None
+    try:
+        document: Any = json.loads(
+            (Path(agent_dir) / "auth.json").read_text(encoding="utf-8")
+        )
+    except OSError, ValueError:
+        return None
+    entry = document.get(provider) if isinstance(document, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return None
+    for field_name in ("key", "token", "access_token"):
+        value = entry.get(field_name)
+        if isinstance(value, str) and len(value) >= MIN_SECRET_LEN:
+            return value
+    return None
+
+
+def holds_secret(value: Any, secrets: Sequence[bytes]) -> bool:
+    """Return whether ``value`` contains one of ``secrets``."""
+    if not isinstance(value, str):
+        return False
+    raw = value.encode("utf-8")
+    return any(secret in raw for secret in secrets)
+
+
+def sanitize_auth_json(
+    document: Any, secrets: Sequence[bytes]
+) -> tuple[dict[str, Any], list[str]]:
+    """Return ``auth.json`` with every literal credential value removed.
+
+    A provider entry whose stored key is one of ``secrets`` is dropped whole:
+    pi resolves the provider's key from the environment instead (models.md
+    precedence), and a half entry that kept ``"type": "api_key"`` without a
+    key would be worse than none.
+
+    Returns:
+        ``(document, removed)`` — the sanitised mapping and what left, by
+        path only (``auth.json:ollama-cloud.key``), never a value.
+    """
+    if not isinstance(document, Mapping):
+        return {}, ["auth.json:not-an-object"]
+    kept: dict[str, Any] = {}
+    removed: list[str] = []
+    for provider, entry in document.items():
+        if isinstance(entry, Mapping):
+            dropped = [
+                str(field_name)
+                for field_name, value in entry.items()
+                if holds_secret(value, secrets)
+            ]
+            if dropped:
+                removed += [f"auth.json:{provider}.{name}" for name in dropped]
+                continue
+            kept[str(provider)] = dict(entry)
+        elif holds_secret(entry, secrets):
+            removed.append(f"auth.json:{provider}")
+        else:
+            kept[str(provider)] = entry
+    return kept, removed
+
+
+def sanitize_models_json(
+    document: Any, secrets: Sequence[bytes]
+) -> tuple[Any, list[str]]:
+    """Return ``models.json`` with every literal credential value replaced.
+
+    The provider's ``apiKey`` becomes the env reference ``"$OLLAMA_API_KEY"``
+    (the syntax the docs give for `models.json`), so the file still names the
+    credential without holding it; any other provider's literal key can only
+    be dropped, because the launcher has no env reference to give it.
+    """
+    if not isinstance(document, dict):
+        return document, []
+    providers = document.get("providers")
+    if not isinstance(providers, dict):
+        return document, []
+    removed: list[str] = []
+    for provider, entry in providers.items():
+        if not isinstance(entry, dict):
+            continue
+        for field_name, value in list(entry.items()):
+            if not holds_secret(value, secrets):
+                continue
+            if field_name == "apiKey" and provider == KEY_PROVIDER:
+                entry[field_name] = f"${PROVIDER_KEY_ENV}"
+                removed.append(f"models.json:{provider}.apiKey->${PROVIDER_KEY_ENV}")
+            else:
+                entry.pop(field_name, None)
+                removed.append(f"models.json:{provider}.{field_name}")
+    return document, removed
+
+
+def sanitize_store_json(
+    document: Any, secrets: Sequence[bytes]
+) -> tuple[Any, list[str]]:
+    """Return any other credential JSON with every literal secret replaced.
+
+    ``models-store.json`` is a cached catalog, so it is handled generically: a
+    value that holds a secret becomes :data:`REDACTED_MARK` and the path is
+    reported.  The run does not need the value to start.
+    """
+    removed: list[str] = []
+
+    def walk(node: Any, path: str) -> Any:
+        if isinstance(node, dict):
+            return {key: walk(value, f"{path}.{key}") for key, value in node.items()}
+        if isinstance(node, list):
+            return [walk(item, f"{path}[{index}]") for index, item in enumerate(node)]
+        if holds_secret(node, secrets):
+            removed.append(path)
+            return REDACTED_MARK
+        return node
+
+    return walk(document, ""), removed
+
+
+def stage_credential_files(
+    agent_dir: Path,
+    home: Path,
+    names: Sequence[str],
+    secrets: Sequence[bytes],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Copy the credential files into ``home`` without any literal secret.
+
+    A ``.json`` file goes through its sanitiser (:func:`sanitize_auth_json`,
+    :func:`sanitize_models_json`, :func:`sanitize_store_json`); every other
+    file is copied byte for byte.  The staged files are then searched once
+    more for the run's secrets: a literal that survived is a staging fault and
+    refuses the launch instead of handing the agent a live key (R3, G4).
+
+    Returns:
+        ``(copied, sanitized)`` — the file names staged, and what was removed
+        from them (paths only, never a value).
+
+    Raises:
+        LaunchRefusedError: When a source file is missing, is not JSON where it
+            must be, or a literal secret survives the sanitiser.
+    """
+    copied: list[str] = []
+    sanitized: list[str] = []
+    for name in names:
+        source = Path(agent_dir) / name
+        if not source.is_file():
+            raise LaunchRefusedError(f"credential file not found: {source}")
+        target = Path(home) / name
+        if name.endswith(".json"):
+            try:
+                document: Any = json.loads(source.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise LaunchRefusedError(
+                    f"credential file is not readable JSON: {source}: {exc}"
+                ) from exc
+            if name == "auth.json":
+                cleaned, removed = sanitize_auth_json(document, secrets)
+            elif name == "models.json":
+                cleaned, removed = sanitize_models_json(document, secrets)
+            else:
+                cleaned, removed = sanitize_store_json(document, secrets)
+            _write_json(target, cleaned if isinstance(cleaned, dict) else {})
+            shutil.copystat(source, target)
+            sanitized += removed
+        else:
+            shutil.copy2(source, target)
+        copied.append(name)
+    leftover = [
+        name
+        for name in copied
+        if any(secret in (Path(home) / name).read_bytes() for secret in secrets)
+    ]
+    if leftover:
+        raise LaunchRefusedError(
+            "credential staging left a literal key in "
+            + ", ".join(sorted(leftover))
+            + "; refusing the launch (R3)"
+        )
+    return tuple(copied), tuple(sanitized)
 
 
 @dataclass(frozen=True)
@@ -1236,6 +1518,32 @@ class Prepared:
     endpoint: StoreEndpoint | None = None
     extension_dir: str | None = None
     provider_package: str | None = None
+    credential_env: dict[str, str] = field(default_factory=dict, repr=False)
+    """Environment variables carrying the provider key to the run (R3).
+
+    Never part of ``env_delta``: every value here is a credential, and
+    ``env_delta`` is written to ``run.json``.  ``run.json`` records the names.
+    """
+
+    credential_secrets: tuple[bytes, ...] = field(default=(), repr=False)
+    """The literal provider key(s) the launcher knows (R3).
+
+    The post-run scan keeps looking for them, so a key that reaches a
+    transcript is still a hard ``credential_in_output`` even though no file in
+    the run directory holds it.
+    """
+
+    key_source: str = "none"
+    """Where the key came from: ``env``, ``auth.json`` or ``none`` (R3)."""
+
+    sanitized: tuple[str, ...] = ()
+    """What the credential staging removed, by path (never a value, R3)."""
+
+    @property
+    def child_env(self) -> dict[str, str]:
+        """Return the environment the run's pi process gets: the env delta
+        plus the credential variables, which are never recorded."""
+        return {**self.env_delta, **self.credential_env}
 
     @property
     def label(self) -> str:
@@ -1501,6 +1809,13 @@ class StoreEndpoint:
     loci_command: str
     home: Path
     """The child's private ``HOME``: launcher-only, 0700, outside every mount."""
+    agent_mounts: tuple[Path, ...] = ()
+    """The directories the run's sandbox mounts (the run directory).
+
+    ``describe`` resolves its mount facts against this list instead of
+    asserting them (R3 leftover item 12): whether the child's home or the
+    store lies inside an agent mount is computed, not spelled ``False``.
+    """
     process: subprocess.Popen[bytes] | None = None
     loci: dict[str, Any] | None = None
 
@@ -1521,6 +1836,7 @@ class StoreEndpoint:
         *,
         loci_command: str,
         root: Path | None = None,
+        agent_mounts: Sequence[Path] = (),
     ) -> StoreEndpoint:
         """Create the endpoint directory and stage the bridge module into it.
 
@@ -1555,6 +1871,7 @@ class StoreEndpoint:
             store_db=store_db,
             loci_command=loci_command,
             home=home,
+            agent_mounts=tuple(Path(path).resolve() for path in agent_mounts),
             loci=loci_provenance(loci_command),
         )
 
@@ -1633,6 +1950,31 @@ class StoreEndpoint:
         base = CONTAINER_ENDPOINT if in_container else self.directory
         return str(base / ENDPOINT_SOCKET_NAME)
 
+    def in_agent_mount(self, path: Path) -> bool:
+        """Return whether ``path`` lies inside a directory the sandbox mounts."""
+        resolved = Path(path).resolve()
+        return any(
+            resolved == mount or resolved.is_relative_to(mount)
+            for mount in self.agent_mounts
+        )
+
+    def child_settings_search_path(self) -> list[str]:
+        """Return the settings files the loci child's own environment names.
+
+        Computed from the child's environment (:func:`endpoint_env`), so the
+        record states what the child will read rather than a copy of the
+        constant that built it (R3 leftover item 12).  ``XDG_CONFIG_HOME`` is
+        set by that environment; the plain ``HOME`` fallback is listed beside
+        it because mem-core's loader uses ``platformdirs``, which honours
+        ``XDG_CONFIG_HOME`` first.
+        """
+        env = endpoint_env(self.home, self.store_db)
+        candidates = [
+            Path(env["XDG_CONFIG_HOME"]) / "mem-core" / "settings.yaml",
+            Path(env["HOME"]) / ".config" / "mem-core" / "settings.yaml",
+        ]
+        return [str(path) for path in dict.fromkeys(candidates)]
+
     def describe(self) -> dict[str, Any]:
         """Return the endpoint facts recorded in ``run.json``.
 
@@ -1641,25 +1983,20 @@ class StoreEndpoint:
         ``loci`` bytes run behind it (R1 fix1: F1 confinement, F2 accounting,
         F3b provenance, F4 cap).
         """
+        settings_files = self.child_settings_search_path()
         return {
             "socket": str(self.socket),
             "directory": str(self.directory),
             "store_db": str(self.store_db),
-            "store_in_agent_mount": False,
+            "store_in_agent_mount": self.in_agent_mount(self.store_db),
             "bridge": ENDPOINT_MODULE_NAME,
             "child_cwd": str(self.store_db.parent),
             "child_home": str(self.home),
             "child_home_mode": oct(ENDPOINT_HOME_MODE),
-            "child_home_in_agent_mount": False,
-            "child_settings_file": str(
-                self.home / ".config" / "mem-core" / "settings.yaml"
-            ),
-            "child_settings_file_exists": (
-                self.home / ".config" / "mem-core" / "settings.yaml"
-            ).exists(),
-            "child_settings_search_path": [
-                str(self.home / ".config" / "mem-core" / "settings.yaml"),
-            ],
+            "child_home_in_agent_mount": self.in_agent_mount(self.home),
+            "child_settings_file": settings_files[0],
+            "child_settings_file_exists": os.path.lexists(settings_files[0]),
+            "child_settings_search_path": settings_files,
             "db_whitelist": [str(self.store_db)],
             "db_refusals": "any other db is refused before the child sees the call",
             "socket_mode": oct(ENDPOINT_SOCKET_MODE),
@@ -1731,13 +2068,17 @@ def prepare(
     ):
         directory.mkdir(parents=True, exist_ok=True)
     _write_json(paths.home / "settings.json", _settings(spec))
-    copied: list[str] = []
-    for name in credential_files:
-        source = agent_dir / name
-        if not source.is_file():
-            raise LaunchRefusedError(f"credential file not found: {source}")
-        shutil.copy2(source, paths.home / name)
-        copied.append(name)
+    key = provider_key_from_env()
+    key_source = "env"
+    if key is None:
+        key = read_provider_key(agent_dir, spec.provider or KEY_PROVIDER)
+        key_source = "auth.json" if key is not None else "none"
+    provider_secrets = secret_values(
+        [*([key] if key is not None else []), *read_stored_keys(agent_dir)]
+    )
+    copied, sanitized = stage_credential_files(
+        agent_dir, paths.home, credential_files, provider_secrets
+    )
     if spec.history_source is not None:
         _stage_history(Path(spec.history_source), paths.cwd / HISTORY_NAME)
     if spec.checkout_source is not None:
@@ -1756,7 +2097,9 @@ def prepare(
             raise LaunchRefusedError(
                 "an ON run needs the loci command on PATH (the store endpoint runs it)"
             )
-        endpoint = StoreEndpoint.stage(store_db, loci_command=loci_command)
+        endpoint = StoreEndpoint.stage(
+            store_db, loci_command=loci_command, agent_mounts=(paths.run_dir,)
+        )
         if mode == ISOLATION_CONTAINER:
             # the mount target of the container's read-only endpoint bind
             (paths.run_dir / ENDPOINT_NAME).mkdir(exist_ok=True)
@@ -1801,6 +2144,12 @@ def prepare(
         store_db=store_db,
         extension_dir=extension,
         provider_package=provider_package,
+        credential_env=(
+            {PROVIDER_KEY_ENV: key} if key is not None and spec.provider else {}
+        ),
+        credential_secrets=provider_secrets,
+        key_source=key_source,
+        sanitized=tuple(sanitized),
     )
 
 
@@ -2245,7 +2594,7 @@ def host_environment(prepared: Prepared) -> dict[str, str]:
         "LC_ALL": "C.UTF-8",
         "TERM": "dumb",
         **prepared.sandbox_env,
-        **prepared.env_delta,
+        **prepared.child_env,
     }
     return env
 
@@ -2503,7 +2852,10 @@ def expected_problems(prepared: Prepared) -> list[str]:
 def take_snapshot(prepared: Prepared) -> Snapshot:
     """Return the pre- or post-run snapshot of the run directory."""
     paths = prepared.paths
-    secrets = collect_secrets(paths.home / name for name in prepared.copied)
+    secrets = [
+        *prepared.credential_secrets,
+        *collect_secrets(paths.home / name for name in prepared.copied),
+    ]
     paths, spec = prepared.paths, prepared.spec
     key_name_allow: tuple[str, ...] = KEY_NAME_ALLOW_ZONES
     if spec.workspace == HISTORY_NAME:
@@ -2723,8 +3075,13 @@ def _settings_probes(paths: RunPaths) -> list[str]:
     found: list[str] = []
     for name in ("settings.yaml", "settings.yml"):
         candidate = paths.sandbox_home / ".config" / "mem-core" / name
-        if candidate.exists():
-            found.append(str(candidate))
+        # ``lexists``, not ``exists`` (R3 leftover item 11): a symlink the agent
+        # plants is listed as a probe, and ``exists`` must not follow it —
+        # otherwise the soft label becomes a host-file-existence oracle.
+        if os.path.lexists(candidate):
+            found.append(
+                f"{candidate} (symlink)" if candidate.is_symlink() else str(candidate)
+            )
     return found
 
 
@@ -2918,7 +3275,10 @@ def post_run(
                 "detail": "run directory lies inside a git work tree",
             }
         )
-    secrets = collect_secrets(paths.home / name for name in prepared.copied)
+    secrets = [
+        *prepared.credential_secrets,
+        *collect_secrets(paths.home / name for name in prepared.copied),
+    ]
     leaks = credential_scan(
         {**_roots(prepared), OUT_NAME: paths.out, SESSIONS_NAME: paths.sessions},
         secrets=secrets,
@@ -3079,7 +3439,7 @@ def launch(
                 argv=boundary.exec_argv(
                     command,
                     str(CONTAINER_ROOT / CWD_NAME / paths.slug),
-                    prepared.env_delta,
+                    prepared.child_env,
                 ),
                 cwd=None,
                 env=None,
@@ -3148,6 +3508,20 @@ def launch(
         if prepared.mode == ISOLATION_CONTAINER
         else "process",
         "copied_credential_files": list(prepared.copied),
+        "credential_key": {
+            "env": sorted(prepared.credential_env),
+            "source": prepared.key_source,
+            "literal_in_files": False,
+            "sanitized": list(prepared.sanitized),
+            "note": (
+                "the provider key travels in "
+                f"{PROVIDER_KEY_ENV} to the run's pi process; the staged "
+                "auth.json/models.json hold no literal key (R3/G4), so copying "
+                "a credential file can no longer leak one.  The run's own "
+                "environment is still readable from inside the sandbox, so "
+                "the post-run scan keeps the key shape hard."
+            ),
+        },
         "store": str(prepared.store_db) if prepared.store_db else None,
         "loci": prepared.endpoint.loci if prepared.endpoint is not None else None,
         "store_isolation": prepared.store_isolation(),

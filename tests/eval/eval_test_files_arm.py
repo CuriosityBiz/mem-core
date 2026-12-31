@@ -571,3 +571,47 @@ def test_generate_records_the_embedder_identity(ambient_mxbai: None) -> None:
     assert record["embedder"]["preset"] == "lemonade-embed"
     assert record["embedder"]["model_id"] == "Qwen3-Embedding-0.6B-GGUF"
     assert record["embedder"]["engine"] == "openai"
+
+
+def test_the_files_recall_hits_use_the_pinned_embedder(
+    ambient_mxbai: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``recall_hits`` builds the pinned preset, never the ambient provider.
+
+    The reviewer's N2 mutation (``pinned_preset(preset)`` replaced by the
+    ambient ``build_provider("config")``) left every other test green, because
+    they check the pin's *name* and the cell record, not the provider the recall
+    actually embeds with.  This test captures the preset the factory is called
+    with: with the ambient preset set to ``mxbai``, the captured preset must
+    still be ``lemonade-embed`` (R3 leftover item 1).
+    """
+    import asyncio
+    import tempfile
+
+    from mem_core.embedding.fake_provider import FakeEmbedder
+
+    captured: list[object] = []
+    real = FakeEmbedder(dim=1024)
+
+    def fake_factory(preset: object) -> FakeEmbedder:
+        captured.append(preset)
+        return real
+
+    monkeypatch.setattr(
+        "mem_core.embedding.factory.build_embedding_provider", fake_factory
+    )
+    from mem_core.wiring import build_store
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "store" / "mem-core.db"
+        db.parent.mkdir(parents=True)
+        # mem_core's own migrations build the store the search reads; it holds
+        # no memory, so the query exercises embedding and returns no hit.
+        build_store(db, 1024)
+        hits = asyncio.run(files_arm.recall_hits(db, PROMPT, project=SLUG))
+    assert captured, "recall_hits built no embedding provider"
+    preset = captured[0]
+    assert getattr(preset, "model_id", None) == "Qwen3-Embedding-0.6B-GGUF"
+    assert getattr(preset, "engine", None) == "openai"
+    assert getattr(preset, "base_url", None) == files_arm.LEMONADE_HOST_URL
+    assert hits == ()
