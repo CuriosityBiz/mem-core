@@ -1798,6 +1798,19 @@ def run_reader(
     return cell
 
 
+def scorable(cell: ReaderCell) -> bool:
+    """Return whether a cell can be scored at all (§2, §4.4).
+
+    The launcher marks every cell with any violation as ``valid=False``,
+    ``soft`` codes included, and a soft code (the agent listing ``/`` or its own
+    home) says nothing about the arm's answer.  The repo's own reporting rule is
+    the one this follows: a cell is excluded only by a *hard* violation
+    (store access or write, workspace change, a credential in the output).
+    """
+    codes = {str(violation.get("code")) for violation in cell.violations}
+    return not (codes & set(launcher.HARD_VIOLATION_CODES))
+
+
 def readers_read_only(cell: ReaderCell) -> bool:
     """Return whether an ON reader cell's store was frozen when it ran."""
     return cell.condition != "on" or cell.store_mode == store_sandbox.READ_ONLY_MODE
@@ -1817,7 +1830,10 @@ def grade_beam(
     def work(index: int) -> None:
         """Grade one cell."""
         cell = cells[index]
-        if not cell.valid or not cell.answer.strip():
+        if not scorable(cell):
+            scored[index] = cell
+            return
+        if not cell.answer.strip():
             cell.score = 0.0
             cell.abstained = False
             cell.hallucinated = False
@@ -2013,6 +2029,7 @@ def arm_totals(rows: Sequence[ReaderCell]) -> dict[str, dict[str, float | None]]
         ]
         totals[condition] = {
             "cells": float(len(arm)),
+            "scored": float(len([row for row in arm if row.score is not None])),
             "accuracy": (sum(scores) / len(scores)) if scores else None,
             "turns": (sum(turns) / len(turns)) if turns else None,
             "in_billed": (sum(billed) / len(billed)) if billed else None,
@@ -2024,14 +2041,15 @@ def render_arm_table(rows: Sequence[ReaderCell]) -> str:
     """Return the arm totals table (accuracy / turns / billed input)."""
     totals = arm_totals(rows)
     lines = [
-        "| arm | cells | accuracy | mean turns | mean in_billed |",
-        "|---|---|---|---|---|",
+        "| arm | cells | scored | accuracy | mean turns | mean in_billed |",
+        "|---|---|---|---|---|---|",
     ]
     for condition in READER_CONDITIONS:
         arm = totals[condition]
         lines.append(
-            f"| {condition} | {int(arm['cells'] or 0)} | {_format(arm['accuracy'])} | "
-            f"{_format(arm['turns'])} | {_format(arm['in_billed'], 0)} |"
+            f"| {condition} | {int(arm['cells'] or 0)} | {int(arm['scored'] or 0)} | "
+            f"{_format(arm['accuracy'])} | {_format(arm['turns'])} | "
+            f"{_format(arm['in_billed'], 0)} |"
         )
     return "\n".join(lines)
 
@@ -2430,7 +2448,9 @@ def grade_pilot(
 
         async def one(cell: ReaderCell) -> None:
             """Grade one cell."""
-            if not cell.valid or not cell.answer.strip():
+            if not scorable(cell):
+                return
+            if not cell.answer.strip():
                 cell.score = 0.0
                 cell.abstained = False
                 cell.hallucinated = False

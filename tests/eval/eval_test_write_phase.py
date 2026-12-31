@@ -1050,6 +1050,17 @@ class FakeGrader:
         return GradeVerdict(score=0.5, abstained=False, hallucinated=False)
 
 
+def test_scorable_excludes_only_hard_violations() -> None:
+    """A soft scan hit says nothing about the arm; a hard one excludes the cell."""
+    soft = reader_cell()
+    soft.violations = ({"code": "path_outside_sandbox", "class": "soft"},)
+    assert wp.scorable(soft) is True
+    hard = reader_cell()
+    hard.violations = ({"code": "store_written"},)
+    assert wp.scorable(hard) is False
+    assert wp.scorable(reader_cell()) is True
+
+
 def test_grade_beam_scores_answers_and_stars_empty_ones() -> None:
     """The BEAM grader asks with the bare question and zeroes a silent cell."""
     case = wp.beam_case(
@@ -1066,11 +1077,18 @@ def test_grade_beam_scores_answers_and_stars_empty_ones() -> None:
         condition="off",
         answer="",
     )
+    hard = reader_cell(
+        case_id=case.case_id,
+        question_id=case.questions[0].question_id,
+        condition="files",
+    )
+    hard.violations = ({"code": "credential_in_output"},)
     judge = FakeJudge()
-    wp.grade_beam([cell, empty], judge=judge, workers=2)
+    wp.grade_beam([cell, empty, hard], judge=judge, workers=2)
     assert cell.score == 1.0
     assert cell.rubric_hit == 1
     assert empty.score == 0.0
+    assert hard.score is None
     assert judge.calls[0]["question"] == case.questions[0].text
     assert len(judge.calls) == 1
 
@@ -1099,7 +1117,7 @@ def test_arm_and_reader_tables_report_the_three_arms() -> None:
     assert totals["on"]["turns"] == 2.0
     assert totals["off"]["in_billed"] == 900.0
     arm_table = wp.render_arm_table(rows)
-    assert "| on | 1 | 1.00 | 2.00 | 800 |" in arm_table
+    assert "| on | 1 | 1 | 1.00 | 2.00 | 800 |" in arm_table
     reader_table = wp.render_reader_table(rows, [case])
     assert f"| {case.case_id} | 0.00 | 0.50 | 1.00 | 1.00 |" in reader_table
     assert wp.read_readers(rows)["m-01"]["files"] == 0.5
@@ -1153,7 +1171,7 @@ def test_report_renders_the_capture_and_arm_rows() -> None:
     }
     report = wp.render_report(payload)
     assert "capture: 1/1" in report
-    assert "| arm | cells | accuracy |" in report
+    assert "| arm | cells | scored | accuracy |" in report
     assert "deviations:" in report
     assert len(report.splitlines()) <= 40
 
