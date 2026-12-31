@@ -785,6 +785,11 @@ def file_manifest(roots: Mapping[str, Path]) -> dict[str, dict[str, Any]]:
 
     Symlinks are recorded by target, never followed.  Keys are
     ``<root name>/<relative path>``, sorted.
+
+    A path that disappears between the listing and the read is recorded as
+    ``gone``: the store's own sidecars are removed by the loci server as it
+    closes (``-wal``/``-shm``), and a snapshot that raised on that race aborted
+    a whole live batch (W1: the twelfth source invocation of one case).
     """
     manifest: dict[str, dict[str, Any]] = {}
     for name, root in sorted(roots.items()):
@@ -792,15 +797,18 @@ def file_manifest(roots: Mapping[str, Path]) -> dict[str, dict[str, Any]]:
             continue
         for path in sorted(root.rglob("*")):
             rel = f"{name}/{path.relative_to(root).as_posix()}"
-            if path.is_symlink():
-                manifest[rel] = {"link": os.readlink(path)}
-            elif path.is_file():
-                info = path.stat()
-                manifest[rel] = {
-                    "size": info.st_size,
-                    "mode": oct(stat.S_IMODE(info.st_mode)),
-                    "sha256": _sha256_file(path),
-                }
+            try:
+                if path.is_symlink():
+                    manifest[rel] = {"link": os.readlink(path)}
+                elif path.is_file():
+                    info = path.stat()
+                    manifest[rel] = {
+                        "size": info.st_size,
+                        "mode": oct(stat.S_IMODE(info.st_mode)),
+                        "sha256": _sha256_file(path),
+                    }
+            except FileNotFoundError:
+                manifest[rel] = {"gone": True}
     return manifest
 
 

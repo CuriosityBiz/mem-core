@@ -749,6 +749,31 @@ def test_file_manifest_and_diff(tmp_path: Path) -> None:
     assert zones["cwd"]["changed"] == ["cwd/sub/b.txt"]
 
 
+def test_file_manifest_records_a_path_that_vanishes_as_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar removed between listing and hashing is recorded, never raised.
+
+    The store's ``-wal``/``-shm`` disappear as the loci server closes, and a
+    snapshot that raised on that race aborted a whole live batch.
+    """
+    root = tmp_path / "store"
+    root.mkdir()
+    (root / "mem-core.db").write_text("db", encoding="utf-8")
+    (root / "mem-core.db-wal").write_text("wal", encoding="utf-8")
+    real_sha = launcher._sha256_file
+
+    def flaky(path: Path) -> str:
+        if path.name.endswith("-wal"):
+            raise FileNotFoundError(path)
+        return real_sha(path)
+
+    monkeypatch.setattr(launcher, "_sha256_file", flaky)
+    manifest = file_manifest({"store": root})
+    assert manifest["store/mem-core.db-wal"] == {"gone": True}
+    assert len(manifest["store/mem-core.db"]["sha256"]) == 64
+
+
 def test_collect_secrets_reads_hinted_keys_only(tmp_path: Path) -> None:
     home = agent_dir(tmp_path)
     secrets = collect_secrets(
