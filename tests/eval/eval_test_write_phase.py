@@ -1272,6 +1272,28 @@ def test_budget_guard_stops_the_phase_that_would_cross_the_cap() -> None:
     assert wp._budget_guard(30.0, 25.0) is False
 
 
+def test_second_generation_adds_one_fact_to_the_same_project() -> None:
+    """A compounding pair keeps the slug, splits the case and adds the fact."""
+    first = pilot_case()
+    second = wp.second_generation(first, extra_fact="The API budget is 800 a day.")
+    assert second.case_id == f"{first.case_id}-g2"
+    assert second.slug == first.slug
+    assert second.task_id == first.task_id
+    assert len(second.gold_facts) == len(first.gold_facts) + 1
+    assert second.gold_facts[-1].fact_id == f"{first.case_id}:new"
+    assert {"budget", "800"} <= set(second.gold_facts[-1].tokens)
+    assert "The API budget is 800 a day." in second.material
+    assert second.questions == first.questions
+    with pytest.raises(wp.WritePhaseError, match="no first-generation store"):
+        wp.run_compound(
+            first,
+            batch=wp.Batch(root=Path("/tmp/nowhere"), model="m"),
+            runner=lambda spec, store: (_ for _ in ()).throw(AssertionError("run")),
+            extra_fact="x",
+            isolation="unenforced",
+        )
+
+
 def test_batch_directories_and_store_path() -> None:
     """The batch lays sources, written stores and readers out predictably."""
     batch = wp.Batch(root=Path("/tmp/b"), model="ollama-cloud/glm-5.4", workers=4)

@@ -2199,6 +2199,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help="read finished cells back from the batch instead of running them",
     )
     run.add_argument("--no-grade", action="store_true")
+
+    compound = sub.add_parser(
+        "compound", help="run the second generation of one compounding pair"
+    )
+    compound.add_argument("--batch-dir", type=Path, required=True)
+    compound.add_argument("--model", required=True)
+    compound.add_argument("--case", required=True)
+    compound.add_argument("--extra-fact", required=True)
+    compound.add_argument("--tasks-file", type=Path, required=True)
+    compound.add_argument("--tasks-sha256", default="pinned")
+    compound.add_argument("--thinking", default=launcher.DEFAULT_THINKING)
+    compound.add_argument("--agent-dir", type=Path)
+    compound.add_argument("--extension-dir")
+    compound.add_argument("--isolation", default="auto")
     return parser
 
 
@@ -2422,6 +2436,90 @@ def _budget_guard(spent: float | None, cap: float) -> bool:
     return (spent or 0.0) < cap
 
 
+# ---------------------------------------------------------------------------
+# D2 seed: one compounding pair
+# ---------------------------------------------------------------------------
+
+
+def second_generation(case: WriteCase, *, extra_fact: str) -> WriteCase:
+    """Return the second source session of a compounding pair (memo D2).
+
+    Same project slug — the product's notion of accumulation is one project's
+    store growing — a distinct case id so its cells never share a directory,
+    and one new fact on top of the first session's material.  The seed store is
+    the first generation's written store, so the second session extracts into a
+    store that already holds what the first one saved.
+    """
+    material = "\n".join([case.material, f"New decision for the team: {extra_fact}"])
+    return replace(
+        case,
+        case_id=f"{case.case_id}-g2",
+        material=material,
+        source_prompts=source_prompts(f"eval-{case.task_id}", material),
+        gold_facts=(
+            *case.gold_facts,
+            GoldFact(
+                fact_id=f"{case.case_id}:new",
+                statement=extra_fact,
+                tokens=distinctive_tokens(extra_fact),
+                question_id=case.questions[0].question_id if case.questions else None,
+            ),
+        ),
+        questions=case.questions,
+    )
+
+
+def run_compound(
+    case: WriteCase,
+    *,
+    batch: Batch,
+    runner: CellRunner,
+    extra_fact: str,
+    thinking: str = launcher.DEFAULT_THINKING,
+    isolation: str = "auto",
+) -> dict[str, Any]:
+    """Run the second generation and its reader cells, and return the pair.
+
+    Generation 1's store is the seed; nothing else about the cell changes, so
+    the difference between the two generations is what accumulated.
+    """
+    first_store = batch.written_dir(case) / STORE_DB_NAME
+    if not first_store.is_file():
+        raise WritePhaseError(f"{case.case_id}: no first-generation store to grow")
+    second = second_generation(case, extra_fact=extra_fact)
+    source = run_source(
+        second,
+        batch=batch,
+        seed_store=first_store,
+        runner=runner,
+        thinking=thinking,
+        isolation=isolation,
+    )
+    cells = (
+        [
+            run_reader(
+                second,
+                second.questions[0],
+                condition,
+                batch=batch,
+                runner=runner,
+                thinking=thinking,
+                isolation=isolation,
+            )
+            for condition in READER_CONDITIONS
+        ]
+        if second.questions
+        else []
+    )
+    return {
+        "case": case.case_id,
+        "generation": 2,
+        "extra_fact": extra_fact,
+        "source": source.to_dict(),
+        "readers": [cell.to_dict() for cell in cells],
+    }
+
+
 def deviations_payload() -> list[str]:
     """Return the write phase's stated deviations from the design."""
     return [
@@ -2471,12 +2569,60 @@ def grade_pilot(
     return list(cells)
 
 
+def _compound(args: argparse.Namespace) -> int:
+    """Run the compound command: one second generation plus its readers."""
+    from eval.usefulness.run import TASKS_SHA256, load_tasks_file
+
+    pin = args.tasks_sha256
+    expected = TASKS_SHA256 if pin == "pinned" else (None if pin == "none" else pin)
+    tasks_file = load_tasks_file(args.tasks_file, expected_sha256=expected)
+    case = next(
+        (item for item in pilot_cases(tasks_file) if item.case_id == args.case), None
+    )
+    if case is None:
+        raise WritePhaseError(f"no pilot case {args.case!r} in {args.tasks_file}")
+    register_cases([case])
+    batch = Batch(root=args.batch_dir, model=args.model, workers=1)
+    runner = default_runner(agent_dir=args.agent_dir, extension_dir=args.extension_dir)
+    payload = run_compound(
+        case,
+        batch=batch,
+        runner=runner,
+        extra_fact=args.extra_fact,
+        thinking=args.thinking,
+        isolation=args.isolation,
+    )
+    graded = [
+        cell
+        for cell in (
+            read_reader_cell(
+                batch,
+                second_generation(case, extra_fact=args.extra_fact),
+                case.questions[0],
+                condition,
+            )
+            for condition in READER_CONDITIONS
+        )
+        if cell is not None
+    ]
+    if graded and case.questions:
+        from eval.usefulness.grader import OllamaCloudGrader
+
+        grade_pilot(graded, grader=OllamaCloudGrader(), workers=batch.workers)
+        payload["readers"] = [cell.to_dict() for cell in graded]
+    _write_json(batch.root / "compound.json", payload)
+    print(json.dumps(payload["source"]["capture"], indent=2, sort_keys=True))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the module's CLI."""
     args = _build_parser().parse_args(argv)
     try:
         if args.command == "plan":
             return _plan(args)
+        if args.command == "compound":
+            return _compound(args)
         payload = run_batch(args)
     except WritePhaseError as error:
         print(f"error: {error}", file=sys.stderr)
