@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from eval.usefulness import files_arm as files_arm_module
 from eval.usefulness import store_sandbox
 from eval.usefulness import write_phase as wp
 from eval.usefulness.launchers import pi as launcher
@@ -1369,3 +1370,124 @@ def test_cli_reports_a_write_phase_error(
     assert wp.main(["plan", "--pilot-limit", "1"]) == 2
     assert "no cases" in capsys.readouterr().err
     assert wp.main(["plan", "--beam-dir", str(tmp_path), "--beam-chats", "x"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Resume, the staged FILES arm and the batch guard
+# ---------------------------------------------------------------------------
+
+
+def test_read_source_rebuilds_the_record_from_the_batch(tmp_path: Path) -> None:
+    """A finished source is rebuilt from its frozen store, session and run.json."""
+    case = pilot_case()
+    batch = wp.Batch(root=tmp_path / "batch", model="ollama-cloud/glm-5.4", workers=1)
+    assert wp.read_source(batch, case) is None
+
+    frozen_dir = batch.written_dir(case)
+    db = seed_store(
+        frozen_dir / "mem-core.db", (f"[decision] {case.gold_facts[0].statement}",)
+    )
+    wp.freeze_store(db)
+
+    run_dir = batch.source_run_dir(case, 1)
+    session = run_dir / launcher.SESSIONS_NAME / "s.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(
+            {
+                "type": "message",
+                "message": {
+                    "role": "user" if index % 2 == 0 else "assistant",
+                    "content": [{"type": "text", "text": f"line {index}"}],
+                },
+            }
+        )
+        for index in range(wp.SOURCE_MESSAGE_TARGET)
+    ]
+    lines.append(json.dumps({"type": "usage", "usage": {"input": 400, "output": 40}}))
+    session.write_text("\n".join(lines) + "\n")
+    (run_dir / "out").mkdir(parents=True, exist_ok=True)
+    (run_dir / "out" / "run.json").write_text(
+        json.dumps(
+            {
+                "valid": True,
+                "violations": [],
+                "post_run": {"record": {"turns": 12, "usage": {"in_billed": 500}}},
+                "launch": {"launch_wall_clock_s": 1.0},
+                "isolation": {"label": "container"},
+            }
+        )
+    )
+
+    rebuilt = wp.read_source(batch, case)
+    assert rebuilt is not None
+    assert rebuilt.gate_passed is True
+    assert rebuilt.text_messages == wp.SOURCE_MESSAGE_TARGET
+    assert len(rebuilt.diff.added) == 1
+    assert rebuilt.capture.passed is True
+    assert rebuilt.frozen.mode == store_sandbox.READ_ONLY_MODE
+    assert rebuilt.metrics["turns"] == 12
+
+
+def test_stage_files_arm_renders_the_written_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The FILES arm reads a writable copy of the frozen store, not the frozen one."""
+    case = pilot_case()
+    batch = wp.Batch(root=tmp_path / "batch", model="m", workers=1)
+    db = seed_store(batch.written_dir(case) / wp.STORE_DB_NAME, ("[decision] x",))
+    wp.freeze_store(db)
+    seen: dict[str, Any] = {}
+
+    async def fake_generate(**kwargs: Any) -> Mapping[str, Any]:
+        """Record the store the arm was given and write a history file."""
+        seen.update(kwargs)
+        history = Path(kwargs["cwd"]) / launcher.HISTORY_NAME
+        history.mkdir(parents=True, exist_ok=True)
+        (history / "2026-12-31-x.md").write_text("x")
+        return {"parity": {"ok": True}}
+
+    monkeypatch.setattr(files_arm_module, "generate", fake_generate)
+    history, record = wp.stage_files_arm(case, case.questions[0], batch=batch)
+    assert history.is_dir()
+    assert record["parity"]["ok"] is True
+    assert wp.store_mode(seen["store_db"]) == 0o644
+    assert wp.store_mode(db) == store_sandbox.READ_ONLY_MODE
+
+
+def test_beam_cases_narrow_the_reader_cells_by_chat(tmp_path: Path) -> None:
+    """A source chat whose questions are not read keeps its capture facts."""
+    from eval.bridge import corpus as bridge_corpus
+
+    calls: dict[str, Any] = {}
+
+    def fake_load_panel(path: Path) -> Any:
+        """Return a one-question panel without touching the slice."""
+        calls["path"] = path
+        return type(
+            "Panel",
+            (),
+            {
+                "questions": (
+                    beam_question(question_id="beam:01:temporal_reasoning:00"),
+                )
+            },
+        )()
+
+    beam_dir = tmp_path / "beam"
+    chat_path = beam_dir / "chats" / "100K" / "1" / "chat.json"
+    chat_path.parent.mkdir(parents=True)
+    chat_path.write_text(json.dumps(list(beam_chat()["turns"])))
+    import eval.bridge.corpus as corpus_module
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(corpus_module, "load_panel", fake_load_panel)
+        cases = wp.beam_cases(beam_dir, chats=(1,), reader_chats=())
+    assert calls["path"] == bridge_corpus.DEFAULT_PANEL_PATH
+    assert len(cases) == 1
+    assert cases[0].gold_facts
+    assert cases[0].questions == ()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(corpus_module, "load_panel", fake_load_panel)
+        with pytest.raises(wp.WritePhaseError, match="missing BEAM chat file"):
+            wp.beam_cases(beam_dir, chats=(9,))
