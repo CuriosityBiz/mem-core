@@ -84,7 +84,6 @@ TIMEOUT_S: Final = DEFAULT_TIMEOUT_S
 
 #: Budget: total and the per-arm share the 2x stop rule uses.
 DEFAULT_BUDGET_USD: Final = 12.0
-ARM_SHARE: Final = 3.0
 COST_STOP_FACTOR: Final = 2.0
 
 #: Cells of one batch in flight at once (§7 step 6: one container per cell).
@@ -225,9 +224,16 @@ class BatchConfig:
 
     @property
     def arm_budget(self) -> float:
-        """Return one arm's share of the budget (the 2x stop rule's base)."""
-        share = self.budget_usd / len(self.conditions)
-        return min(share, ARM_SHARE)
+        """Return one arm's share of the budget (the 2x stop rule's base).
+
+        The share is ``budget_usd / len(conditions)``.  The pilot pinned it at a
+        flat $3 because its own budget was $12, and that ceiling then capped
+        every later batch's arm at $6 too: a $40 panel would have stopped OFF
+        after 52 of 160 cells and reported a third of the panel.  A cell is
+        already capped by §7 (20 completions, 600 s), so the arm share, not a
+        constant, is the budget's own shape.
+        """
+        return self.budget_usd / len(self.conditions)
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:

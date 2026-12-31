@@ -889,6 +889,22 @@ def test_a_batch_refuses_an_impossible_pool_width(
         driver.run_batch(_stub_batch(panel, tmp_path, concurrency=0))
 
 
+def test_the_arm_share_scales_with_the_batch_budget(
+    panel: corpus.Panel, tmp_path: Path
+) -> None:
+    """A $40 panel's arm share is a third of $40, not the pilot's flat $3.
+
+    The flat ceiling stopped any arm at $6 whatever the budget was, which on a
+    160-question panel would have ended OFF after 52 of its 160 cells.
+    """
+    wide = _stub_batch(panel, tmp_path, budget_usd=40.0)
+    assert wide.arm_budget == pytest.approx(40.0 / 3)
+    assert wide.arm_budget * driver.COST_STOP_FACTOR > 6.0
+    assert _stub_batch(panel, tmp_path, budget_usd=12.0).arm_budget == (
+        pytest.approx(4.0)
+    )
+
+
 def test_grade_batch_grades_every_answer_blind(
     panel: corpus.Panel, tmp_path: Path
 ) -> None:
