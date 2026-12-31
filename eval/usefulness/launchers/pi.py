@@ -7,20 +7,33 @@ path L1, §6 seams S1-S3/S5, §7 steps 2-6, §10 row B4; appendix
 real transcript and one ``run.json``:
 
 * :func:`prepare` stages the run directory of §4.2 outside every checkout:
-  the working directory ``cwd/<slug>/`` (empty for M and P tasks), the
-  per-run agent home ``home/`` (``settings.json`` with the run's model and
-  ``extensions: []``; the three copied files ``auth.json``, ``models.json``
-  and ``models-store.json``; the provider package; ``mcp.json`` with exactly
-  one ``loci`` server for ON only), the per-run ``sandbox-home/``, the run's
-  own store copy through B1's backup API (:mod:`eval.usefulness.
-  store_sandbox`), the loci hook state directory, the session directory and
-  ``out/``.
-* :func:`launch` starts the sandbox — preferred: one run container from
-  ``eval-container.sh run RUN_DIR`` (B0), fallback ``bwrap``, else nothing
-  (labeled unenforced) — takes the pre-launch manifest, the credential scan
-  and the expected-file check, runs the §4.3 command, and performs the
-  post-run invariance checks of §4.4 with B1's fingerprint guard and B3's
-  transcript parser.
+  the working directory ``cwd/<slug>/`` (empty for M and P tasks, the pinned
+  read-only checkout for C), the per-run agent home ``home/``
+  (``settings.json`` with the run's model and ``extensions: []``; the three
+  copied files ``auth.json``, ``models.json`` and ``models-store.json``; the
+  provider package; ``mcp.json`` with exactly one ``loci`` server for ON
+  only), the per-run ``sandbox-home/``, the loci hook state directory, the
+  session directory and ``out/``.
+
+Store isolation (strategy review 2026-12-31, G1).  The run's store copy made
+through B1's backup API (:mod:`eval.usefulness.store_sandbox`) sits **beside**
+the run directory (``<run>-store``), never inside it, because the run
+directory is the container's one writable mount and the pilot's agents opened
+``/run/store/mem-core.db`` with ``sqlite3`` over ``bash``.  The loci MCP
+server — and with it the briefing hook's private client — reaches the store
+through a launcher-side endpoint (``python -m eval.usefulness.loci_endpoint
+serve``) that speaks the server's stdio on a Unix socket; the sandbox starts a
+stdio bridge in place of ``loci`` and can only ever hold that socket, never a
+path into the store.  OFF and FILES cells stage no store at all.
+* :func:`launch` starts the store endpoint, then the sandbox — preferred:
+  one run container from ``eval-container.sh run RUN_DIR`` (B0), fallback
+  ``bwrap``, else nothing (labeled unenforced) — takes the pre-launch
+  manifest, the credential scan and the expected-file check, runs the §4.3
+  command, and performs the post-run invariance checks of §4.4 with B1's
+  fingerprint guard and B3's transcript parser.  The container gets one
+  extra read-only bind (the endpoint's directory: bridge script and socket,
+  no database) and, for an ON cell, a probe that proves it can reach the
+  endpoint; without that probe the endpoint's seam would fail silently.
 * :func:`run_cell` is both steps; :func:`run_probe` is the one-way
   isolation probe of §4.4 item 4 and records its evidence in
   ``out/probe.txt``.
@@ -59,6 +72,7 @@ runs one cell or the probe for evidence::
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import json
 import logging
@@ -69,6 +83,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -78,6 +93,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
+from eval.usefulness.loci_endpoint import connect as loci_endpoint_connect
 from eval.usefulness.store_sandbox import (
     Fingerprint,
     copy_live,
@@ -130,12 +146,28 @@ CWD_NAME = "cwd"
 HOME_NAME = "home"
 SANDBOX_HOME_NAME = "sandbox-home"
 STORE_NAME = "store"
+#: File name of a run store inside its directory (the loci tool's default db).
+STORE_DB_NAME = "mem-core.db"
 STATE_NAME = "state/pi-hooks"
 STATE_ZONE = "state"
 SESSIONS_NAME = "sessions"
 OUT_NAME = "out"
 HISTORY_NAME = "history"
 CHECKOUT_NAME = "checkout"
+#: Run-relative mount target of the store endpoint (G1): a read-only bind of a
+#: directory holding the bridge script and the socket, never the store.
+ENDPOINT_NAME = "loci"
+#: Bridge script and socket inside that directory.
+ENDPOINT_MODULE_NAME = "loci_endpoint.py"
+ENDPOINT_SOCKET_NAME = "loci.sock"
+#: Seconds to wait for the store endpoint to accept its first connection.
+ENDPOINT_READY_S = 20.0
+
+
+class EndpointError(RuntimeError):
+    """The store endpoint (G1) could not be started or reached."""
+
+
 EMPTY_HOME_DIRS = ("skills", "extensions", "prompts", "agents")
 #: Files the loci server may create beside the store copy: SQLite sidecars
 #: and mem_core's migration lock.  Writes are judged by B1's fingerprint
@@ -146,11 +178,19 @@ XDG_DIRS = (".config", ".local/share", ".cache", ".local/state")
 #: Mode of the FILES arm's history files: readable, never rewritten.
 HISTORY_FILE_MODE = 0o444
 
+#: Mode of the C arm's pinned checkout: readable, never rewritten (G2).
+CHECKOUT_FILE_MODE = 0o444
+
 #: Where the run directory is mounted inside the container (B0 recipe).
 CONTAINER_ROOT = PurePosixPath("/run")
 
+#: Where the store endpoint's directory (bridge script and socket, never the
+#: store) is mounted inside the container (G1).
+CONTAINER_ENDPOINT = PurePosixPath("/run") / ENDPOINT_NAME
+
 #: Image facts of the B0 recipe (Containerfile ENV and seed).
 CONTAINER_LOCUS = "/usr/local/bin/loci"
+CONTAINER_PYTHON = "/usr/local/bin/python3"
 CONTAINER_EXTENSION_DIR = "/opt/src/loci/extensions/orca-loci-memory"
 PROVIDER_PACKAGE = "npm/node_modules/pi-ollama-cloud"
 
@@ -318,6 +358,10 @@ _RECIPE_DIR = Path(__file__).resolve().parents[1] / "container"
 _RECIPE_SCRIPT = _RECIPE_DIR / "eval-container.sh"
 _IMAGE_PREFIX = "eval-usefulness:"
 
+#: The bridge/endpoint module the launcher stages into the run (G1): the same
+#: bytes on the host and inside the sandbox, so the seam has one source.
+_ENDPOINT_MODULE_SOURCE = Path(__file__).resolve().parent.parent / ENDPOINT_MODULE_NAME
+
 # A path token starts after a boundary character; `*` is excluded so a shell
 # glob such as `*/node_modules/*` is not read as the path `/node_modules/`.
 _PATH_TOKEN = re.compile(r"(?<![\w.\-/$*])(?:~|\.{1,2})?/[\w.\-/@+%+]*")
@@ -438,6 +482,13 @@ class RunSpec:
     project_deny: tuple[str, ...] = DEFAULT_PROJECT_DENY
     """``LOCI_MEMORY_PROJECT_DENY`` slugs for ON."""
 
+    checkout_source: str | None = None
+    """Exported checkout whose files become ``cwd/<slug>/checkout/`` (C, §5.2).
+
+    The export is made outside the run directory (``git archive <pin>`` in
+    :mod:`eval.usefulness.run`) because the run directory must be fresh when
+    it is staged; the launcher copies it in read-only, without ``.git``."""
+
     max_completions: int = DEFAULT_MAX_COMPLETIONS
     """Completion cap (§7 step 6)."""
 
@@ -458,6 +509,10 @@ class RunSpec:
             raise ValueError("the history workspace belongs to the files condition")
         if self.history_source is not None and self.workspace != HISTORY_NAME:
             raise ValueError("a history source belongs to the history workspace")
+        if self.checkout_source is not None and self.workspace != CHECKOUT_NAME:
+            raise ValueError("a checkout source belongs to the checkout workspace")
+        if self.workspace == CHECKOUT_NAME and self.checkout_source is None:
+            raise ValueError("the checkout workspace needs a checkout source")
         if not self.prompt.strip():
             raise ValueError("the task prompt is empty")
 
@@ -508,8 +563,17 @@ class RunPaths:
 
     @property
     def store_dir(self) -> Path:
-        """Return the directory of the run's store copy."""
-        return self.run_dir / STORE_NAME
+        """Return the directory of the run's store copy.
+
+        G1: the store sits *beside* the run directory (``<run>-store``), never
+        inside it.  The run directory is what the sandbox mounts, so a store
+        under it would be reachable from the agent's own tools — that is
+        exactly the leak the pilot showed (15 cells opened
+        ``/run/store/mem-core.db`` over ``bash``).  Beside the run directory
+        no mount reaches it: the only way in is the launcher-side store
+        endpoint's socket.
+        """
+        return self.run_dir.with_name(f"{self.run_dir.name}-{STORE_NAME}")
 
     @property
     def state_dir(self) -> Path:
@@ -1011,9 +1075,11 @@ def env_delta(spec: RunSpec, mode: str, paths: RunPaths) -> dict[str, str]:
 
     OFF adds no ``LOCI_MEMORY_*`` variable.  ``on-brief`` adds the
     extension's knobs — hooks ``brief``, extractor ``none`` (extraction
-    disabled twice), the run's store, state directory and ``mcp.json``, the
-    project deny list — and ``on-recall`` sets the hooks to ``off``.  Paths
-    are the container's inside the container, the run's real paths
+    disabled twice), the store's *bare* file name (G1: the store is not in the
+    sandbox, so the name is resolved by the launcher-side endpoint, whose
+    child runs in the store directory), the state directory and ``mcp.json``,
+    the project deny list — and ``on-recall`` sets the hooks to ``off``.
+    Paths are the container's inside the container, the run's real paths
     otherwise.
     """
     delta = dict(PI_OFFLINE_ENV)
@@ -1027,7 +1093,7 @@ def env_delta(spec: RunSpec, mode: str, paths: RunPaths) -> dict[str, str]:
             {
                 "LOCI_MEMORY_EXTRACTOR": "none",
                 "LOCI_MEMORY_CLOUD_BRIEF": "1",
-                "LOCI_MEMORY_DB": at(paths.store_dir / "mem-core.db"),
+                "LOCI_MEMORY_DB": STORE_DB_NAME,
                 "LOCI_MEMORY_DIR": at(paths.state_dir),
                 "LOCI_MEMORY_MCP_JSON": at(paths.home / "mcp.json"),
                 "LOCI_MEMORY_PROJECT_DENY": ",".join(spec.project_deny),
@@ -1036,24 +1102,27 @@ def env_delta(spec: RunSpec, mode: str, paths: RunPaths) -> dict[str, str]:
     return delta
 
 
-def mcp_config(mode: str, paths: RunPaths, loci_command: str | None) -> dict[str, Any]:
-    """Return ``mcp.json`` of an ON run: exactly one server, ``loci`` (§4.2)."""
-    server_env: dict[str, str] = {"DYNACONF_ACTIVE_PRESET": EMBED_PRESET}
-    if mode == ISOLATION_CONTAINER:
-        command, cwd = CONTAINER_LOCUS, paths.in_container(paths.store_dir)
-        server_env[LEMONADE_BASE_URL_ENV] = LEMONADE_CONTAINER_URL
-    else:
-        if not loci_command:
-            raise LaunchRefusedError(
-                "an ON run outside the container needs the loci command on PATH"
-            )
-        command, cwd = loci_command, str(paths.store_dir)
+def mcp_config(mode: str, paths: RunPaths, endpoint: StoreEndpoint) -> dict[str, Any]:
+    """Return ``mcp.json`` of an ON run: one ``loci`` server, reached by the
+    stdio bridge (G1).
+
+    The entry names the bridge, not ``loci``: the bridge proxies stdio to the
+    launcher-side endpoint over a socket, so both pi's own MCP client and the
+    briefing extension's private client reach recall without any process in
+    the sandbox holding a path into the store.
+    """
+    in_container = mode == ISOLATION_CONTAINER
+    command = CONTAINER_PYTHON if in_container else sys.executable
+    cwd = str(CONTAINER_ROOT) if in_container else str(paths.run_dir)
     return {
         "mcpServers": {
             "loci": {
                 "command": command,
-                "args": [],
-                "env": server_env,
+                "args": [
+                    endpoint.module_path(in_container),
+                    endpoint.socket_path(in_container),
+                ],
+                "env": {"DYNACONF_ACTIVE_PRESET": EMBED_PRESET},
                 "cwd": cwd,
             }
         }
@@ -1079,6 +1148,7 @@ class Prepared:
     sandbox_env: dict[str, str] = field(default_factory=dict)
     copied: tuple[str, ...] = ()
     store_db: Path | None = None
+    endpoint: StoreEndpoint | None = None
     extension_dir: str | None = None
     provider_package: str | None = None
 
@@ -1086,6 +1156,46 @@ class Prepared:
     def label(self) -> str:
         """Return the isolation label of the run."""
         return LABELS[self.mode]
+
+    def store_isolation(self) -> dict[str, Any]:
+        """Return the G1 facts: where the store is, and why the agent has no
+        path to it.
+
+        The store never sits in any tree the sandbox mounts.  In the container
+        the run directory is the one writable mount and ``/run/store`` is
+        shadowed by an empty tmpfs; under ``bwrap`` only
+        :func:`run_subdirs` are bound, so ``<run>/store`` has no path in the
+        agent's mount namespace at all.  The only way in is the endpoint's
+        socket, which speaks the loci MCP tools and nothing else.
+        """
+        container = self.mode == ISOLATION_CONTAINER
+        if self.store_db is None:
+            return {
+                "store_staged": False,
+                "agent_path": None,
+                "agent_mount": "none",
+                "runs_store_present": False,
+                "endpoint": None,
+                "why_unreachable": "no store is staged, so no store path exists",
+            }
+        return {
+            "store_staged": True,
+            "store_host_path": str(self.store_db),
+            "agent_path": None,
+            "agent_mount": "none",
+            "runs_store_present": (self.paths.run_dir / STORE_NAME).exists(),
+            "endpoint": self.endpoint.describe() if self.endpoint else None,
+            "why_unreachable": (
+                "the store sits beside the run directory, and the container's "
+                "only mounts are the run directory and the endpoint's directory "
+                "(bridge script and socket, no database); the store is reached "
+                "through the launcher-side endpoint's socket alone"
+                if container
+                else "the sandbox binds the run's subtrees at their real paths; "
+                "the store sits beside the run directory, so no path into it "
+                "exists inside the sandbox"
+            ),
+        }
 
 
 def _stage_history(source: Path, target: Path) -> None:
@@ -1106,6 +1216,187 @@ def _stage_history(source: Path, target: Path) -> None:
         copied = target / path.name
         shutil.copyfile(path, copied)
         copied.chmod(HISTORY_FILE_MODE)
+
+
+def _stage_checkout(source: Path, target: Path) -> None:
+    """Copy a pinned checkout into ``cwd/<slug>/checkout/`` read-only (G2).
+
+    C tasks answer from a pinned commit of the public checkout, so the run's
+    workspace holds that export and nothing else: every file is made
+    read-only (a run that rewrites its own workspace is a protocol violation)
+    and no ``.git`` directory travels, so the export cannot be walked back to
+    the repository's history.
+    """
+    if not source.is_dir():
+        raise LaunchRefusedError(f"checkout source is not a directory: {source}")
+    if (source / ".git").exists():
+        raise LaunchRefusedError(f"checkout source carries .git: {source}")
+    if not any(source.iterdir()):
+        raise LaunchRefusedError(f"checkout source is empty: {source}")
+    target.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source.rglob("*")):
+        if path.name == ".git":
+            raise LaunchRefusedError(f"checkout source carries .git: {path}")
+        destination = target / path.relative_to(source)
+        if path.is_dir():
+            destination.mkdir(parents=True, exist_ok=True)
+            continue
+        shutil.copyfile(path, destination)
+        destination.chmod(CHECKOUT_FILE_MODE)
+
+
+def run_subdirs(paths: RunPaths) -> tuple[Path, ...]:
+    """Return the run-directory subtrees the agent is given, store excluded.
+
+    G1: the run store is not one of them.  Inside the container the run
+    directory is mounted at ``/run`` and ``/run/store`` is shadowed by an
+    empty tmpfs; the ``bwrap`` fallback binds exactly these subtrees at their
+    real paths, so ``<run>/store`` never appears in the agent's mount tree.
+    """
+    return (
+        paths.cwd,
+        paths.home,
+        paths.sandbox_home,
+        paths.state_dir,
+        paths.sessions,
+        paths.out,
+    )
+
+
+@dataclass
+class StoreEndpoint:
+    """The run store's MCP endpoint, reached by a stdio bridge (G1).
+
+    The endpoint is a launcher-side process: it owns the run's store copy and
+    speaks the loci MCP server's stdio on a Unix socket, one ``loci`` child
+    per connection, with the store directory as that child's working
+    directory.  The sandbox starts :mod:`.loci_endpoint`'s bridge in place of
+    ``loci`` and talks to the socket, so no process inside the sandbox ever
+    holds a path into the store.
+    """
+
+    directory: Path
+    socket: Path
+    store_db: Path
+    loci_command: str
+    process: subprocess.Popen[bytes] | None = None
+
+    @classmethod
+    def stage(
+        cls,
+        store_db: Path,
+        *,
+        loci_command: str,
+        root: Path | None = None,
+    ) -> StoreEndpoint:
+        """Create the endpoint directory and stage the bridge module into it.
+
+        The directory is a fresh temporary one outside the run directory and
+        outside every checkout: the socket's own path must stay short, and the
+        agent's read-only bind of it exposes the bridge and the socket alone.
+        """
+        directory = Path(
+            tempfile.mkdtemp(prefix="eval-loci-", dir=None if root is None else root)
+        )
+        bridge = directory / ENDPOINT_MODULE_NAME
+        shutil.copyfile(Path(_ENDPOINT_MODULE_SOURCE), bridge)
+        bridge.chmod(0o555)
+        # a staged endpoint that is never launched still leaves no directory
+        atexit.register(shutil.rmtree, directory, True)
+        return cls(
+            directory=directory,
+            socket=directory / ENDPOINT_SOCKET_NAME,
+            store_db=store_db,
+            loci_command=loci_command,
+        )
+
+    def start(self, *, home: Path) -> None:
+        """Spawn the endpoint and wait until its socket accepts a connection.
+
+        The child gets the run's sandbox ``HOME``/``XDG_*`` (so it reads no
+        owner settings file) and the embedder preset, and runs the ``loci``
+        command the launcher resolved on the host.
+
+        Raises:
+            EndpointError: When the endpoint does not come up or does not
+                accept a connection inside :data:`ENDPOINT_READY_S`.
+        """
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "DYNACONF_ACTIVE_PRESET": EMBED_PRESET,
+            LEMONADE_BASE_URL_ENV: LEMONADE_HOST_URL,
+        }
+        for name in tuple(env):
+            if name.startswith("LOCI_MEMORY_"):
+                del env[name]
+        self.process = subprocess.Popen(
+            [
+                sys.executable,
+                str(self.directory / ENDPOINT_MODULE_NAME),
+                "serve",
+                "--socket",
+                str(self.socket),
+                "--cwd",
+                str(self.store_db.parent),
+                "--",
+                self.loci_command,
+            ],
+            cwd=str(self.directory),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + ENDPOINT_READY_S
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise EndpointError(
+                    f"store endpoint exited with {self.process.returncode}"
+                )
+            try:
+                sock = loci_endpoint_connect(self.socket, timeout_s=0.0)
+            except OSError, TimeoutError:
+                time.sleep(0.05)
+                continue
+            sock.close()
+            return
+        self.stop()
+        raise EndpointError(f"store endpoint did not accept at {self.socket}")
+
+    def stop(self) -> None:
+        """Terminate the endpoint and remove its directory."""
+        process = self.process
+        self.process = None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:  # pragma: no cover - a hung child
+                process.kill()
+                process.wait()
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def module_path(self, in_container: bool) -> str:
+        """Return the bridge script path as the agent's sandbox sees it."""
+        base = CONTAINER_ENDPOINT if in_container else self.directory
+        return str(base / ENDPOINT_MODULE_NAME)
+
+    def socket_path(self, in_container: bool) -> str:
+        """Return the socket path as the agent's sandbox sees it."""
+        base = CONTAINER_ENDPOINT if in_container else self.directory
+        return str(base / ENDPOINT_SOCKET_NAME)
+
+    def describe(self) -> dict[str, Any]:
+        """Return the endpoint facts recorded in ``run.json``."""
+        return {
+            "socket": str(self.socket),
+            "directory": str(self.directory),
+            "store_db": str(self.store_db),
+            "store_in_agent_mount": False,
+            "bridge": ENDPOINT_MODULE_NAME,
+            "child_cwd": str(self.store_db.parent),
+        }
 
 
 def prepare(
@@ -1152,6 +1443,11 @@ def prepare(
         )
     if run_dir.exists() and any(run_dir.iterdir()):
         raise LaunchRefusedError(f"run directory is not fresh: {run_dir}")
+    if (run_dir / STORE_NAME).exists():
+        raise LaunchRefusedError(
+            f"the run directory holds a {STORE_NAME} directory; the store sits "
+            "beside it, outside every mount the sandbox gets (G1)"
+        )
     paths = RunPaths(run_dir=run_dir, slug=spec.slug)
     for directory in (
         paths.cwd,
@@ -1172,12 +1468,27 @@ def prepare(
         copied.append(name)
     if spec.history_source is not None:
         _stage_history(Path(spec.history_source), paths.cwd / HISTORY_NAME)
+    if spec.checkout_source is not None:
+        _stage_checkout(Path(spec.checkout_source), paths.cwd / CHECKOUT_NAME)
     store_db: Path | None = None
+    endpoint: StoreEndpoint | None = None
     if store_source is not None:
         store_db = copy_live(store_source, paths.store_dir)
         make_read_only(store_db)
     if not spec.memory_off:
-        _write_json(paths.home / "mcp.json", mcp_config(mode, paths, loci_command))
+        if store_db is None:
+            raise LaunchRefusedError(
+                "an ON run needs its store: pass store_source (G1)"
+            )
+        if not loci_command:
+            raise LaunchRefusedError(
+                "an ON run needs the loci command on PATH (the store endpoint runs it)"
+            )
+        endpoint = StoreEndpoint.stage(store_db, loci_command=loci_command)
+        if mode == ISOLATION_CONTAINER:
+            # the mount target of the container's read-only endpoint bind
+            (paths.run_dir / ENDPOINT_NAME).mkdir(exist_ok=True)
+        _write_json(paths.home / "mcp.json", mcp_config(mode, paths, endpoint))
     extension: str | None = None
     if mode == ISOLATION_CONTAINER:
         provider_package = paths.in_container(paths.home / PROVIDER_PACKAGE)
@@ -1212,6 +1523,7 @@ def prepare(
         mode=mode,
         paths=paths,
         env_delta=env_delta(spec, mode, paths),
+        endpoint=endpoint,
         sandbox_env=sandbox_env(mode, paths),
         copied=tuple(copied),
         store_db=store_db,
@@ -1332,6 +1644,7 @@ class ContainerSandbox:
                 str(_RECIPE_SCRIPT),
                 "run",
                 str(self.prepared.paths.run_dir),
+                *self._store_args(),
                 *_flat_env(self.prepared.env_delta, "-e"),
             ],
             capture_output=True,
@@ -1348,8 +1661,23 @@ class ContainerSandbox:
             proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
         )
 
+    def _store_args(self) -> list[str]:
+        """Return the podman arguments the store endpoint needs (G1).
+
+        The run directory holds no store, so nothing has to be shadowed: the
+        one extra mount is the endpoint's directory (the bridge script and the
+        socket, never a database), read-only, outside ``/run/home`` and
+        ``/run/cwd``.  ``describe`` records both facts in the mount table.
+        """
+        args: list[str] = []
+        endpoint = self.prepared.endpoint
+        if endpoint is not None:
+            args += ["-v", f"{endpoint.directory}:{CONTAINER_ENDPOINT}:ro"]
+        return args
+
     def wait_ready(self) -> None:
-        """Wait until the entrypoint seeded the provider package into the home."""
+        """Wait until the entrypoint seeded the provider package into the home,
+        then prove the store endpoint is reachable from inside (G1)."""
         target = str(CONTAINER_ROOT / HOME_NAME / PROVIDER_PACKAGE / "package.json")
         deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
@@ -1357,9 +1685,32 @@ class ContainerSandbox:
                 _podman("exec", self.name, "test", "-f", target, check=False).returncode
                 == 0
             ):
-                return
+                break
             time.sleep(0.5)
-        raise SandboxError(f"container {self.name} did not seed {target} within 60s")
+        else:
+            raise SandboxError(
+                f"container {self.name} did not seed {target} within 60s"
+            )
+        endpoint = self.prepared.endpoint
+        if endpoint is None:
+            return
+        probe = (
+            "import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1])"
+        )
+        proc = _podman(
+            "exec",
+            self.name,
+            CONTAINER_PYTHON,
+            "-c",
+            probe,
+            endpoint.socket_path(True),
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise SandboxError(
+                "the run cannot reach the store endpoint at "
+                f"{endpoint.socket_path(True)} (G1 seam): {proc.stderr.strip()[:200]}"
+            )
 
     def exec_argv(
         self, argv: Sequence[str], cwd: str, env: Mapping[str, str]
@@ -1401,6 +1752,7 @@ class ContainerSandbox:
                     for mount in mounts
                     if isinstance(mount, dict)
                 ]
+        facts["store_isolation"] = self.prepared.store_isolation()
         return facts
 
 
@@ -1470,8 +1822,15 @@ class BwrapSandbox:
         return [*args, flag, str(source), str(source)]
 
     def _run_binds(self) -> list[str]:
-        run_dir = self.prepared.paths.run_dir.resolve()
-        args = self._bind_at_real_path(run_dir, "rw")
+        """Bind the run's subtrees (never the store, G1), the endpoint and the
+        read-only runtimes at their real paths."""
+        args: list[str] = []
+        for directory in run_subdirs(self.prepared.paths):
+            if directory.exists():
+                args += self._bind_at_real_path(directory.resolve(), "rw")
+        endpoint = self.prepared.endpoint
+        if endpoint is not None:
+            args += self._bind_at_real_path(endpoint.directory.resolve(), "ro")
         for source in self.runtime_dirs:
             if source.exists():
                 args += self._bind_at_real_path(source, "ro")
@@ -1503,14 +1862,20 @@ class BwrapSandbox:
         """Nothing persists between execs."""
 
     def describe(self) -> dict[str, Any]:
-        """Return the bound paths: the run directory and the runtimes."""
+        """Return the bound paths: the run's subtrees, the endpoint and the
+        runtimes; never the store (G1)."""
         return {
             "mode": self.mode,
             "label": LABELS[self.mode],
             "bound_paths": [str(path) for path in self.runtime_dirs if path.exists()],
-            "run_dir_rw": str(self.prepared.paths.run_dir.resolve()),
+            "bound_run_subdirs": [
+                str(path.resolve())
+                for path in run_subdirs(self.prepared.paths)
+                if path.exists()
+            ],
             "etc_read_only": [str(path) for path in self.etc_binds],
             "egress": EGRESS_LABEL,
+            "store_isolation": self.prepared.store_isolation(),
         }
 
 
@@ -1539,8 +1904,13 @@ class HostSandbox:
         """Nothing to stop."""
 
     def describe(self) -> dict[str, Any]:
-        """Return the label only."""
-        return {"mode": self.mode, "label": LABELS[self.mode], "egress": EGRESS_LABEL}
+        """Return the label only (and the store's unenforced status)."""
+        return {
+            "mode": self.mode,
+            "label": LABELS[self.mode],
+            "egress": EGRESS_LABEL,
+            "store_isolation": self.prepared.store_isolation(),
+        }
 
 
 def runtime_dirs_for(prepared: Prepared) -> list[Path]:
@@ -2133,6 +2503,8 @@ def launch(
     boundary = sandbox if sandbox is not None else open_sandbox(prepared)
     launched_at = datetime.now(UTC)
     try:
+        if prepared.endpoint is not None:
+            prepared.endpoint.start(home=paths.sandbox_home)
         boundary.start()
         boundary.wait_ready()
         facts = boundary.describe()
@@ -2181,7 +2553,7 @@ def launch(
             )
         host_command = request.argv
         outcome = executor(request)
-    except LaunchRefusedError as exc:
+    except (LaunchRefusedError, EndpointError) as exc:
         violations.append({"code": VIOLATION_REFUSED, "detail": str(exc)[:300]})
     except LauncherError as exc:
         violations.append({"code": VIOLATION_SANDBOX, "detail": str(exc)[:300]})
@@ -2194,6 +2566,8 @@ def launch(
             boundary.stop()
         except LauncherError as exc:
             _LOG.warning("sandbox stop failed: %s", exc)
+        if prepared.endpoint is not None:
+            prepared.endpoint.stop()
     ended_at = datetime.now(UTC)
     if pre is not None and outcome is not None:
         if outcome.timed_out:
@@ -2226,6 +2600,7 @@ def launch(
         else "process",
         "copied_credential_files": list(prepared.copied),
         "store": str(prepared.store_db) if prepared.store_db else None,
+        "store_isolation": prepared.store_isolation(),
         "embedder": (
             None
             if spec.memory_off
