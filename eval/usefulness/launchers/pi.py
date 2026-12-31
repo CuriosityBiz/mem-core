@@ -148,7 +148,18 @@ SCHEMA = "eval-usefulness/run/1"
 CONDITIONS = ("off", "files", "on")
 
 #: Arms of the ON condition (§1).
-ARMS = ("on-brief", "on-recall")
+ARMS = ("on-brief", "on-recall", "on-write")
+"""ON arms: the extension briefing, no extension, and the write phase's
+source session (briefing plus model-backed extraction, plan §5.8).  The third
+arm is the only one whose store is writable and the only one that allows
+``loci_save``; every other cell keeps the read-only store and the two-tool
+memory allowlist (W1)."""
+
+MEMORY_WRITE_TOOLS = ("mcp__loci__loci_save",)
+"""The tool the write arm adds (§5.8 step 1: the save tool exists only there)."""
+
+WRITE_HOOKS = "all"
+"""``LOCI_MEMORY_HOOKS`` of a write cell: briefing and extraction (seam S5)."""
 
 #: Credential files and the provider's persisted catalog copied into every
 #: per-run home (§4.2 "Credential access", appendix container.md §5.1).
@@ -591,7 +602,29 @@ class RunSpec:
     """One thinking level per model (§7 step 1)."""
 
     arm: str = ARMS[0]
-    """``on-brief`` (extension briefing) or ``on-recall`` (no extension)."""
+    """``on-brief`` (extension briefing), ``on-recall`` (no extension) or
+    ``on-write`` (briefing + extraction over a writable store, W1)."""
+
+    extractor: str = "none"
+    """``LOCI_MEMORY_EXTRACTOR`` of the cell: ``none`` disables model-backed
+    extraction, ``provider/model`` names the nested extractor call (§5.8 step 1)."""
+
+    write_store: bool = False
+    """Whether this cell may write its store (the source session of §5.8).
+
+    A write cell is the one cell of the experiment whose store is not frozen
+    at ``0444``: the extension's extractor and an explicit ``loci_save`` append
+    memories to it, and the driver's capture check reads what landed.  The
+    post-run invariance check keeps the fingerprint but drops its violation,
+    so the change is recorded, never silently allowed.
+    """
+
+    write_env: tuple[tuple[str, str], ...] = ()
+    """Extra ``LOCI_MEMORY_*`` values of a write cell, sorted by key.
+
+    The extraction knobs of seam S5 (the message gate, the interval, the
+    extractor's input bound) travel here so a write cell pins them explicitly
+    instead of inheriting whatever the image happens to set."""
 
     workspace: str = "empty"
     """What ``cwd/<slug>/`` holds: ``empty`` (M, P), ``history`` (FILES) or
@@ -628,6 +661,14 @@ class RunSpec:
             raise ValueError(f"unknown condition {self.condition!r}")
         if self.arm not in ARMS:
             raise ValueError(f"unknown arm {self.arm!r}")
+        if self.write_store and self.arm != "on-write":
+            raise ValueError("a writable store belongs to the on-write arm")
+        if self.arm == "on-write" and not self.write_store:
+            raise ValueError("the on-write arm must pass write_store=True")
+        if self.write_store and self.condition != "on":
+            raise ValueError("the write arm is an on cell")
+        if self.write_env and not self.write_store:
+            raise ValueError("write_env belongs to a write cell")
         if self.workspace not in ("empty", HISTORY_NAME, CHECKOUT_NAME):
             raise ValueError(f"unknown workspace {self.workspace!r}")
         if self.condition != "files" and self.workspace == HISTORY_NAME:
@@ -1475,6 +1516,22 @@ def env_delta(spec: RunSpec, mode: str, paths: RunPaths) -> dict[str, str]:
         return delta
     in_container = mode == ISOLATION_CONTAINER
     at = paths.in_container if in_container else str
+    if spec.write_store:
+        # §5.8 step 1: the source session runs hooks ``all`` — briefing and
+        # extraction — with a model-backed extractor, over a writable store.
+        delta["LOCI_MEMORY_HOOKS"] = WRITE_HOOKS
+        delta.update(
+            {
+                "LOCI_MEMORY_EXTRACTOR": spec.extractor,
+                "LOCI_MEMORY_CLOUD_BRIEF": "1",
+                "LOCI_MEMORY_DB": STORE_DB_NAME,
+                "LOCI_MEMORY_DIR": at(paths.state_dir),
+                "LOCI_MEMORY_MCP_JSON": at(paths.home / "mcp.json"),
+                "LOCI_MEMORY_PROJECT_DENY": ",".join(spec.project_deny),
+            }
+        )
+        delta.update(dict(spec.write_env))
+        return delta
     delta["LOCI_MEMORY_HOOKS"] = "brief" if spec.arm == "on-brief" else "off"
     if spec.arm == "on-brief":
         delta.update(
@@ -2130,7 +2187,8 @@ def prepare(
     endpoint: StoreEndpoint | None = None
     if store_source is not None:
         store_db = copy_live(store_source, paths.store_dir)
-        make_read_only(store_db)
+        if not spec.write_store:
+            make_read_only(store_db)
     if not spec.memory_off:
         if store_db is None:
             raise LaunchRefusedError(
@@ -2152,7 +2210,7 @@ def prepare(
         provider_package = paths.in_container(paths.home / PROVIDER_PACKAGE)
         extension = (
             CONTAINER_EXTENSION_DIR
-            if spec.arm == "on-brief" and not spec.memory_off
+            if (spec.arm == "on-brief" or spec.write_store) and not spec.memory_off
             else None
         )
     else:
@@ -2170,7 +2228,7 @@ def prepare(
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(seed, target, symlinks=True)
         provider_package = str(target)
-        if spec.arm == "on-brief" and not spec.memory_off:
+        if spec.arm == "on-brief" or spec.write_store:
             extension = extension_dir or os.environ.get("LOCI_EXTENSION_DIR") or None
             if not extension:
                 raise LaunchRefusedError(
@@ -2203,6 +2261,8 @@ def pi_command(prepared: Prepared) -> list[str]:
         else str(paths.sessions)
     )
     tools = OFF_TOOLS if spec.memory_off else (*OFF_TOOLS, *MEMORY_TOOLS)
+    if spec.write_store:
+        tools = (*tools, *MEMORY_WRITE_TOOLS)
     command = [
         "pi",
         "--mode",
@@ -3373,12 +3433,18 @@ def post_run(
             }
         )
     if facts["store_written"]:
-        violations.append(
-            {
-                "code": VIOLATION_STORE_WRITE,
-                "detail": "store fingerprint changed or missing",
-            }
-        )
+        if prepared.spec.write_store:
+            # W1: the source session is the one cell whose store may grow.
+            # The fingerprint change stays in the record — the driver's
+            # capture check diffs it — and only its violation is lifted.
+            facts["store_written_expected"] = True
+        else:
+            violations.append(
+                {
+                    "code": VIOLATION_STORE_WRITE,
+                    "detail": "store fingerprint changed or missing",
+                }
+            )
     if after.expected_problems:
         violations.append(
             {"code": VIOLATION_FILES, "detail": "; ".join(after.expected_problems)}
