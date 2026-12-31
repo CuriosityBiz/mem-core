@@ -321,6 +321,13 @@ class Delta:
     subtrahend_median: float | None
     subtrahend_mean: float | None
     stat: BootstrapStat
+    coverage: str = "-"
+    """PAIRED COVERAGE ``both/scheduled`` beside this delta (R4, issue #30).
+
+    The tasks both arms keep unflagged, out of the tasks the schedule holds for
+    this subset; a delta on two of twenty-four tasks cannot read as a batch
+    result, so every delta cell carries the ratio of the comparison.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -721,6 +728,35 @@ def _arm_values(batch: Batch, subset: str, arm: str, metric: Metric) -> list[flo
     return values
 
 
+def coverage_counts(
+    batch: Batch, subset: str, minuend: str, subtrahend: str
+) -> tuple[int, int]:
+    """Return ``(both unflagged, scheduled)`` for one comparison of a subset.
+
+    The key is the task (one report carries one model), the schedule is every
+    task with a cell in either arm, and a task counts as unflagged only when
+    that arm's cell carries no hard code — so a task one arm alone keeps raises
+    that arm's number without touching ``both``.
+    """
+    index = batch.by_task(subset)
+    tasks = batch.tasks(subset)
+    scheduled = 0
+    both = 0
+    for task_id in tasks:
+        row = index.get(task_id, {})
+        high = row.get(minuend)
+        low = row.get(subtrahend)
+        if high is None and low is None:
+            continue
+        scheduled += 1
+        if high is None or low is None:
+            continue
+        if high.excluded or low.excluded:
+            continue
+        both += 1
+    return both, scheduled
+
+
 def deltas(
     batch: Batch,
     subset: str,
@@ -768,6 +804,7 @@ def deltas(
                 low.append(low_value)
             if not pairs:
                 continue
+            both, scheduled = coverage_counts(batch, subset, minuend, subtrahend)
             stat = paired_bootstrap(
                 pairs, samples=batch.samples, seed=batch.bootstrap_seed
             )
@@ -782,6 +819,7 @@ def deltas(
                     subtrahend_median=_median(low),
                     subtrahend_mean=_mean(low),
                     stat=stat,
+                    coverage=f"{both}/{scheduled}",
                 )
             )
     return tuple(result)
@@ -1070,6 +1108,11 @@ def render_summary(batch: Batch, subset: str) -> str:
     delta_headers = ["metric"]
     delta_headers.extend(_comparison_label(high, low) for high, low in comparisons)
     delta_rows: list[list[str]] = []
+    coverage_row: list[str] = ["paired coverage both/scheduled"]
+    for comparison in comparisons:
+        first = next(iter(by_comparison.get(comparison, {}).values()), None)
+        coverage_row.append("-" if first is None else first.coverage)
+    delta_rows.append(coverage_row)
     for metric in METRICS:
         cells: list[str] = [metric.label]
         for comparison in comparisons:

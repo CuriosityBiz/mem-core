@@ -66,6 +66,7 @@ from eval.usefulness.run import (
     load_tasks_file,
     main,
     paired_rows,
+    parse_conditions_by_subset,
     plan_cells,
     prepare_batch_store,
     prune_store,
@@ -1197,6 +1198,64 @@ class TestPilotCore:
             "on",
             "on",
         ]
+
+
+def test_the_condition_plan_parses_a_partial_rerun() -> None:
+    """A partial rerun names its arms per subset (R3/R4); bad input is refused."""
+    assert parse_conditions_by_subset("m=on,c=off+on") == {
+        "m": ("on",),
+        "c": ("off", "on"),
+    }
+    assert parse_conditions_by_subset(" m = files ") == {"m": ("files",)}
+    with pytest.raises(BatchError, match="no '='"):
+        parse_conditions_by_subset("m")
+    with pytest.raises(BatchError, match="unknown condition"):
+        parse_conditions_by_subset("m=both")
+    with pytest.raises(BatchError, match="empty"):
+        parse_conditions_by_subset(" , ")
+
+
+def test_a_partial_rerun_plans_only_the_named_arms(
+    tmp_path: Path,
+    source_store: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--conditions-by-subset m=on,c=off`` runs three cells, not five."""
+    seen: list[dict[str, Any]] = []
+    fake = _fake_runner(seen=seen)
+    layout = BatchLayout.at(tmp_path / "batch")
+    monkeypatch.setattr(run_module, "c_store_absence", store_absence_of())
+    monkeypatch.setattr(
+        run_module,
+        "make_files_arm",
+        lambda preset=None: (
+            lambda task, prompt, staging, store: ({"ok": True, "ids": []}, staging)
+        ),
+    )
+    run_suite(
+        tasks_file=_mixed_corpus(tmp_path),
+        layout=layout,
+        model="ollama-cloud/glm-5.4",
+        runner=fake,
+        store_source=source_store,
+        suite="pilot-core",
+        subsets=("m", "c"),
+        limit=None,
+        conditions=("on",),
+        conditions_by_subset={"m": ("on",), "c": ("off",)},
+        files_arm=lambda task, prompt, staging, store: (
+            {"ok": True, "ids": []},
+            staging,
+        ),
+        checkout_repo=checkout_repo(tmp_path),
+        checkout_rev="HEAD",
+        resume=False,
+    )
+    assert [entry["condition"] for entry in seen] == ["on", "off"]
+    manifest = json.loads((tmp_path / "batch" / "manifest.json").read_text())
+    section = manifest["suites"]["pilot-core"]
+    assert section["conditions_by_subset"] == {"m": ["on"], "c": ["off"]}
+    assert section["subsets"] == ["m", "c"]
 
 
 def _mixed_corpus(tmp_path: Path) -> TasksFile:

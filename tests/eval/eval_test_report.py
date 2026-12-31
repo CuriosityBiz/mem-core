@@ -65,6 +65,7 @@ from eval.usefulness.report import (
     mcnemar_for,
     memory_reach,
     paired_bootstrap,
+    paired_coverage,
     paired_stats,
     price_row,
     read_run_memory,
@@ -647,6 +648,85 @@ def _cells_from(
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+
+
+def test_the_paired_coverage_counts_only_tasks_both_arms_keep() -> None:
+    """OFF clean only on task 1, ON clean only on task 2: paired coverage 0/2.
+
+    The per-arm numbers each read 1/2 — one arm alone covers a task the other
+    does not — while the set a paired delta can rest on is empty.  The key is
+    ``(model, task)`` and it is formed before the exclusion runs, so a cell of
+    another model never pairs in and a task whose only cell carries a hard code
+    still counts as scheduled.
+    """
+    cells = (
+        _one("t1", "off", violations=()),
+        _one("t1", "on", violations=("credential_in_output",)),
+        _one("t2", "off", violations=("store_access",)),
+        _one("t2", "on", violations=()),
+    )
+    coverage = paired_coverage(cells)
+    assert coverage.base_unflagged == 1
+    assert coverage.arm_unflagged == 1
+    assert coverage.both == 0 and coverage.scheduled == 2
+    assert coverage.render == "0/2"
+    assert coverage.to_dict()["ratio"] == "0/2"
+    # no delta exists at all when no task is kept by both arms
+    assert paired_stats(cells, samples=200, seed=1) == ()
+    # with a third task both arms keep, the delta carries the column
+    pairable = (*cells, _one("t3", "off"), _one("t3", "on"))
+    stats = paired_stats(pairable, samples=200, seed=1)
+    assert stats and all(stat.coverage is not None for stat in stats)
+    assert stats[0].coverage is not None and stats[0].coverage.render == "1/3"
+    assert stats[0].to_dict()["paired_coverage"]["both"] == 1
+    # as-scored keeps both arms, so the same tasks do pair there
+    loose = paired_coverage(cells, hard_exclusion=False)
+    assert loose.both == 2 and loose.scheduled == 2
+    # matching on the model: another reader's cell of the same task never pairs
+    mixed = (
+        _one("t1", "off", violations=(), model="glm-5.4"),
+        _one("t1", "on", violations=(), model="gemma4:31b"),
+    )
+    cross = paired_coverage(mixed)
+    assert cross.scheduled == 2 and cross.both == 0
+
+
+def _one(
+    task_id: str,
+    condition: str,
+    *,
+    violations: tuple[str, ...] = (),
+    model: str = "glm-5.4",
+) -> CellFacts:
+    """Return one cell with the given violations and model."""
+    return CellFacts(
+        task_id=task_id,
+        subset="m",
+        condition=condition,
+        order_index=0,
+        valid=True,
+        isolation="in-container-headless",
+        turns=None,
+        tool_calls=None,
+        in_uncached=None,
+        cached_in=None,
+        in_billed=None,
+        out=None,
+        wall_clock_s=None,
+        cached_in_fraction=None,
+        score=1.0 if condition == "on" else 0.0,
+        abstained=False,
+        hallucinated=False,
+        id_hit=False,
+        briefed_count=0,
+        recall_calls=0,
+        gold_delivered=None,
+        marks=(),
+        violations=violations,
+        store_written=False,
+        memory_recorded=False,
+        model=model,
+    )
 
 
 def test_typed_field_helpers_accept_or_refuse_the_right_shapes() -> None:

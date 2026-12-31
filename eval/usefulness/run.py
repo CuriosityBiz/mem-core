@@ -88,6 +88,7 @@ from typing import Any
 
 from eval.usefulness import store_sandbox
 from eval.usefulness.launchers.pi import (
+    CONDITIONS,
     DEFAULT_THINKING,
     RunSpec,
     default_batch_dir,
@@ -1836,6 +1837,36 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def parse_conditions_by_subset(text: str) -> dict[str, tuple[str, ...]]:
+    """Return ``{"m": ("on",), "c": ("off", "on")}`` from ``m=on,c=off,on``.
+
+    A partial rerun (R3/R4) runs one arm of a subset on a fresh batch while the
+    other cells are reused from an earlier batch, so the plan needs an explicit
+    condition list per subset instead of the suite's fixed one.
+
+    Raises:
+        BatchError: When a pair is malformed or names an unknown condition.
+    """
+    plan: dict[str, tuple[str, ...]] = {}
+    for chunk in text.split(","):
+        piece = chunk.strip()
+        if not piece:
+            continue
+        if "=" not in piece:
+            raise BatchError(f"condition plan piece has no '=': {piece!r}")
+        subset, _, raw = piece.partition("=")
+        conditions = tuple(name.strip() for name in raw.split("+") if name.strip())
+        if not subset.strip() or not conditions:
+            raise BatchError(f"condition plan piece is empty: {piece!r}")
+        unknown = [name for name in conditions if name not in CONDITIONS]
+        if unknown:
+            raise BatchError(f"unknown condition(s) {unknown} in {piece!r}")
+        plan[subset.strip()] = conditions
+    if not plan:
+        raise BatchError("the condition plan is empty")
+    return plan
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build the parser of the two B5 commands."""
     parser = argparse.ArgumentParser(
@@ -1869,6 +1900,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--embed-preset",
         help="batch-level embedding-preset pin for the FILES arm and the C "
         "store-absence check (default: lemonade-embed, the ON arm's pin)",
+    )
+    suite_cmd.add_argument(
+        "--conditions-by-subset",
+        help=(
+            "partial rerun plan, e.g. 'm=on,c=off+on': the conditions to run per "
+            "subset instead of the suite's fixed list (the other cells are "
+            "reused from the batch the manifest already records)"
+        ),
     )
     suite_cmd.add_argument("--artifacts-dir", type=Path, help="report directory")
     suite_cmd.add_argument("--json", action="store_true", help="print the summary JSON")
@@ -1967,13 +2006,28 @@ def _run_suite(args: argparse.Namespace) -> int:
     layout = _batch_layout(args)
     artifacts_dir = args.artifacts_dir or DEFAULT_ARTIFACTS_DIR
     source = args.source_store or default_source_store()
+    override: dict[str, tuple[str, ...]] | None = None
+    if args.conditions_by_subset:
+        if not args.pilot_core:
+            print(
+                "error: --conditions-by-subset applies to --pilot-core only",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            override = parse_conditions_by_subset(args.conditions_by_subset)
+        except BatchError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     options: dict[str, Any] = (
         {
             "suite": PILOT_SUITE,
-            "subsets": PILOT_SUBSETS,
+            "subsets": tuple(override) if override else PILOT_SUBSETS,
             "limit": None,
-            "conditions": PILOT_CONDITIONS["m"],
-            "conditions_by_subset": PILOT_CONDITIONS,
+            "conditions": (override or PILOT_CONDITIONS).get(
+                "m", PILOT_CONDITIONS["m"]
+            ),
+            "conditions_by_subset": override or PILOT_CONDITIONS,
             "files_arm": make_files_arm(args.embed_preset),
         }
         if args.pilot_core

@@ -559,6 +559,13 @@ class CellFacts:
     violations: tuple[str, ...]
     store_written: bool
     memory_recorded: bool
+    model: str = ""
+    """The cell's model id.
+
+    A pair is matched on model *and* task before any exclusion runs (R3/R4
+    paired coverage): two readers' batches must never be paired with each
+    other, so the pair key carries the model the cell ran under.
+    """
 
     @property
     def hard_violations(self) -> tuple[str, ...]:
@@ -677,6 +684,87 @@ def _pair_tasks(
 
 
 @dataclass(frozen=True, slots=True)
+class Coverage:
+    """PAIRED COVERAGE of one comparison: how many tasks both arms keep.
+
+    ``scheduled`` counts the tasks a cell exists for at all (either arm) after
+    matching on **model and task**, before any exclusion; ``base_unflagged`` and
+    ``arm_unflagged`` count the tasks each arm alone has a cell for that carries
+    no hard code; ``both`` counts the tasks both arms keep, which is exactly the
+    set a paired delta can rest on.  ``both / scheduled`` is the column the report
+    prints beside every paired delta, so a comparison that rests on three of
+    twenty-four tasks cannot read as a whole-batch result.
+    """
+
+    base: str
+    arm: str
+    scheduled: int
+    base_unflagged: int
+    arm_unflagged: int
+    both: int
+
+    @property
+    def render(self) -> str:
+        """Return ``both/scheduled`` for a table cell."""
+        return f"{self.both}/{self.scheduled}"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the coverage as a JSON mapping."""
+        return {
+            "base": self.base,
+            "arm": self.arm,
+            "scheduled": self.scheduled,
+            "base_unflagged": self.base_unflagged,
+            "arm_unflagged": self.arm_unflagged,
+            "both": self.both,
+            "ratio": self.render,
+        }
+
+
+def paired_coverage(
+    cells: Sequence[CellFacts],
+    *,
+    comparator: str = COMPARATOR_OFF,
+    arm: str = COMPARATOR_ON,
+    hard_exclusion: bool = True,
+) -> Coverage:
+    """Return the paired coverage of one comparison (R4, issue #30).
+
+    ``hard_exclusion=False`` keeps every cell, so the as-scored coverage can be
+    printed beside the new one.
+
+    The key is ``(model, task_id)`` and it is formed *before* the hard exclusion
+    runs: a cell of another model never pairs with this arm's, and a task whose
+    only cell carries a hard code is still ``scheduled`` — it simply is not
+    unflagged in that arm, and not in both.  A task one arm alone covers is
+    counted in that arm and not in ``both``, so the two per-arm numbers can each
+    read 1/2 while the paired coverage is 0/2.
+    """
+    scheduled: set[tuple[str, str]] = set()
+    base_clean: set[tuple[str, str]] = set()
+    arm_clean: set[tuple[str, str]] = set()
+    for cell in cells:
+        key = (cell.model, cell.task_id)
+        if cell.condition not in (comparator, arm):
+            continue
+        scheduled.add(key)
+        if hard_exclusion and cell.excluded:
+            continue
+        if cell.condition == comparator:
+            base_clean.add(key)
+        else:
+            arm_clean.add(key)
+    return Coverage(
+        base=comparator,
+        arm=arm,
+        scheduled=len(scheduled),
+        base_unflagged=len(base_clean),
+        arm_unflagged=len(arm_clean),
+        both=len(base_clean & arm_clean),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class PairedStat:
     """One metric's paired ON - OFF summary (§7 step 9)."""
 
@@ -687,6 +775,12 @@ class PairedStat:
     off_mean: float | None
     on_mean: float | None
     bootstrap: BootstrapStat
+    coverage: Coverage | None = None
+    """PAIRED COVERAGE: the tasks both arms keep, out of those scheduled.
+
+    Printed in its own column beside every paired delta, so a delta that rests
+    on a handful of unflagged tasks cannot read as a batch result (R4).
+    """
 
     def to_dict(self) -> dict[str, Any]:
         """Return the statistic as a JSON mapping."""
@@ -697,6 +791,9 @@ class PairedStat:
             "on_median": self.on_median,
             "off_mean": self.off_mean,
             "on_mean": self.on_mean,
+            "paired_coverage": None
+            if self.coverage is None
+            else self.coverage.to_dict(),
             **self.bootstrap.to_dict(),
         }
 
@@ -717,6 +814,7 @@ def paired_stats(
     a cell with a hard violation code is in no pair at all, so it can move
     neither the medians, nor the means, nor the bootstrap interval.
     """
+    coverage = paired_coverage(cells, comparator=comparator, arm=arm)
     stats: list[PairedStat] = []
     for metric, label in PAIRED_METRICS:
         offs: list[float] = []
@@ -745,6 +843,7 @@ def paired_stats(
                 off_mean=statistics.fmean(offs),
                 on_mean=statistics.fmean(ons),
                 bootstrap=paired_bootstrap(differences, samples=samples, seed=seed),
+                coverage=coverage,
             )
         )
     return tuple(stats)
@@ -1146,6 +1245,10 @@ class Comparison:
     accuracy_as_scored: PairedStat | None
     mcnemar: McNemar
     mcnemar_as_scored: McNemar
+    coverage: Coverage | None = None
+    """PAIRED COVERAGE under the hard exclusion (R4)."""
+    coverage_as_scored: Coverage | None = None
+    """PAIRED COVERAGE with every cell kept, for comparison."""
 
     @property
     def excluded_pairs(self) -> int:
@@ -1168,6 +1271,14 @@ class Comparison:
             ),
             "mcnemar": self.mcnemar.to_dict(),
             "mcnemar_as_scored": self.mcnemar_as_scored.to_dict(),
+            "paired_coverage": None
+            if self.coverage is None
+            else self.coverage.to_dict(),
+            "paired_coverage_as_scored": (
+                None
+                if self.coverage_as_scored is None
+                else self.coverage_as_scored.to_dict()
+            ),
         }
 
 
@@ -1233,6 +1344,10 @@ def compare(
         ),
         mcnemar=mcnemar_for(cells, comparator=base, arm=arm, hard_exclusion=True),
         mcnemar_as_scored=mcnemar_for(
+            cells, comparator=base, arm=arm, hard_exclusion=False
+        ),
+        coverage=paired_coverage(cells, comparator=base, arm=arm),
+        coverage_as_scored=paired_coverage(
             cells, comparator=base, arm=arm, hard_exclusion=False
         ),
     )
@@ -1858,6 +1973,7 @@ def _cell_facts(
     *,
     read_runs: bool,
     notes: list[str],
+    model: str = "",
 ) -> CellFacts:
     """Join one summary cell with its grade and, when readable, its run record."""
     metrics = row.metrics
@@ -1907,6 +2023,7 @@ def _cell_facts(
         violations=row.violations,
         store_written=bool(_mapping(row.store).get("written")),
         memory_recorded=memory_recorded,
+        model=model,
     )
 
 
@@ -1984,6 +2101,7 @@ def load_batch(
                 tasks.get(row.task_id),
                 read_runs=read_runs,
                 notes=notes,
+                model=model,
             )
         )
     orphaned = sorted(set(indexed) - seen)
@@ -2235,6 +2353,7 @@ def render_comparison_table(report: BatchReport) -> str:
     """Render accuracy and McNemar as-scored beside the hard-exclusion read."""
     headers = [
         "comparison",
+        "paired coverage both/scheduled",
         "pairs as-scored -> new",
         "accuracy as-scored [95% CI]",
         "accuracy hard-exclusion [95% CI]",
@@ -2249,6 +2368,7 @@ def render_comparison_table(report: BatchReport) -> str:
         rows.append(
             [
                 f"{row.label} ({row.subset.upper()})",
+                "-" if row.coverage is None else row.coverage.render,
                 f"{row.pairs_as_scored} -> {row.pairs}",
                 _band(row.accuracy_as_scored),
                 _band(row.accuracy),
@@ -2375,6 +2495,7 @@ def render_paired_summary(
     """Render the median/mean table with the paired bootstrap intervals."""
     headers = [
         "metric",
+        "paired coverage both/scheduled",
         "pairs",
         "OFF median",
         "ON median",
@@ -2389,6 +2510,7 @@ def render_paired_summary(
         rows.append(
             [
                 stat.label,
+                "-" if stat.coverage is None else stat.coverage.render,
                 str(band.pairs),
                 _number(stat.off_median, digits),
                 _number(stat.on_median, digits),
