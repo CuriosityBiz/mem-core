@@ -2716,3 +2716,76 @@ def test_container_sandbox_stop_reaps_its_own_prefix_only(
         "eval-20261231T000000Z-0badc0df",
     ]
     assert "eval-20261231T111111Z-0ffffffff" not in removals
+
+
+def test_key_name_allow_matches_the_credential_scan_path(tmp_path: Path) -> None:
+    """A FILES history may discuss a config key, and the prefix must match.
+
+    ``credential_scan`` names a path relative to its root, so a staged
+    ``history/chat.json`` is reported as ``cwd/history/chat.json``.  The R5
+    allowance names exactly that; a key *value* in the same file still fails.
+    """
+    beam_dir = tmp_path / "beam"
+    (beam_dir / "probing_questions").mkdir(parents=True)
+    (beam_dir / "chat.json").write_text(
+        '{"content": "set api_key in the env"}\n', encoding="utf-8"
+    )
+    (beam_dir / "probing_questions" / "probing_questions.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    owner = agent_dir(tmp_path)
+    files = launcher.RunSpec(
+        model="ollama-cloud/glm-5.4",
+        task_id="bridge-history",
+        condition="files",
+        prompt="Answer:\n",
+        run_dir=tmp_path / "run-files",
+        workspace="history",
+        history_source=str(beam_dir),
+    )
+    prepared = launcher.prepare(files, agent_dir=owner)
+    allow = launcher._key_name_allow(prepared)
+    assert "cwd/history/" in allow
+
+    permitted = credential_scan(
+        {"cwd": prepared.paths.cwd}, secrets=(), key_name_allow=allow
+    )
+    assert permitted.hits == ()
+
+    planted = b"sk-" + b"a" * 40
+    planted_file = prepared.paths.cwd / launcher.HISTORY_NAME / "chat.json"
+    planted_file.chmod(0o644)  # the staged history is 0444 by design
+    planted_file.write_bytes(b"api_key = '" + planted + b"'\n")
+    refused = credential_scan(
+        {"cwd": prepared.paths.cwd}, secrets=[planted], key_name_allow=allow
+    )
+    assert refused.hits
+    # a nested raw-export file is staged too, not silently dropped
+    assert (
+        prepared.paths.cwd
+        / launcher.HISTORY_NAME
+        / "probing_questions"
+        / "probing_questions.json"
+    ).is_file()
+
+
+def test_key_name_allow_applies_only_to_the_files_workspace(tmp_path: Path) -> None:
+    """The allowance is the FILES arm's, never another workspace's."""
+    beam_dir = tmp_path / "beam"
+    (beam_dir / "probing_questions").mkdir(parents=True)
+    (beam_dir / "chat.json").write_text("[]\n", encoding="utf-8")
+    (beam_dir / "probing_questions" / "probing_questions.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    owner = agent_dir(tmp_path)
+    off = launcher.RunSpec(
+        model="ollama-cloud/glm-5.4",
+        task_id="bridge-history",
+        condition="off",
+        prompt="Answer:\n",
+        run_dir=tmp_path / "run-off",
+    )
+    assert (
+        launcher._key_name_allow(launcher.prepare(off, agent_dir=owner))
+        == launcher.KEY_NAME_ALLOW_ZONES
+    )

@@ -39,6 +39,7 @@ import random
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Final, Protocol
 
 import httpx
@@ -57,7 +58,11 @@ JUDGE_TEMPERATURE: Final = 0.0
 #: Hosted OpenAI-compatible endpoint and the environment variable holding the key.
 DEFAULT_BASE_URL: Final = "https://ollama.com/v1"
 DEFAULT_API_KEY_ENV: Final = "OLLAMA_API_KEY"
-DEFAULT_TIMEOUT_S: Final = 180.0
+DEFAULT_TIMEOUT_S: Final = 300.0
+
+#: Attempts per grading call before the grader refuses (a long BEAM prompt can
+#: overrun one read; a retry is cheaper than losing a batch).
+DEFAULT_ATTEMPTS: Final = 3
 
 #: Agreement: at least 10 % of the graded answers, never fewer than two.
 AGREEMENT_FRACTION: Final = 0.10
@@ -139,7 +144,10 @@ _ABSTAINED_RE = re.compile(r"^\s*ABSTAINED:\s*(YES|NO|TRUE|FALSE)\s*$", re.IGNOR
 _HALLUCINATED_RE = re.compile(
     r"^\s*HALLUCINATED:\s*(YES|NO|TRUE|FALSE)\s*$", re.IGNORECASE
 )
-_RUBRIC_RE = re.compile(r"^\s*RUBRIC_HIT:\s*([0-9]+)\s*$", re.IGNORECASE)
+_RUBRIC_RE = re.compile(
+    r"^\s*RUBRIC_HIT:\s*([0-9]+)(?:\s*(?:out of|of|/)\s*[0-9]+)?\s*$",
+    re.IGNORECASE,
+)
 
 
 class JudgeError(Exception):
@@ -306,6 +314,7 @@ class OllamaJudge:
     base_url: str = DEFAULT_BASE_URL
     api_key_env: str = DEFAULT_API_KEY_ENV
     timeout_s: float = DEFAULT_TIMEOUT_S
+    attempts: int = DEFAULT_ATTEMPTS
     usage: Usage = field(default_factory=Usage)
     transport: httpx.BaseTransport | None = None
 
@@ -335,14 +344,26 @@ class OllamaJudge:
             "stream": False,
             "messages": [{"role": "user", "content": prompt}],
         }
-        with httpx.Client(
-            base_url=self.base_url, timeout=self.timeout_s, transport=self.transport
-        ) as client:
-            response = client.post(
-                "/chat/completions",
-                json=body,
-                headers={"Authorization": f"Bearer {key}"},
-            )
+        response: httpx.Response | None = None
+        last_error: Exception | None = None
+        for _ in range(max(1, self.attempts)):
+            try:
+                with httpx.Client(
+                    base_url=self.base_url,
+                    timeout=self.timeout_s,
+                    transport=self.transport,
+                ) as client:
+                    response = client.post(
+                        "/chat/completions",
+                        json=body,
+                        headers={"Authorization": f"Bearer {key}"},
+                    )
+                break
+            except httpx.HTTPError as error:
+                last_error = error
+                response = None
+        if response is None:
+            raise JudgeError(f"grader transport failed: {last_error}")
         if response.status_code != 200:
             raise JudgeError(
                 f"grader returned {response.status_code}: {response.text[:200]}"
@@ -450,6 +471,7 @@ def grade_batch(
     *,
     panel: Mapping[str, Any],
     judge: Judge,
+    progress: Path | None = None,
 ) -> list[GradeRow]:
     """Grade every answer blind, one judge call per answer.
 
@@ -457,11 +479,33 @@ def grade_batch(
         answers: The answers to grade, in schedule order.
         panel: ``question_id -> BridgeQuestion`` lookup (as a mapping).
         judge: The grader to use.
+        progress: Optional JSONL file of finished rows.  Existing rows are
+            reused and every new row is appended, so a timeout on answer 40
+            does not spend the first 39 calls again.
 
     Returns:
         One :class:`GradeRow` per answer.  A cell with no final answer is a
         mechanical 0 (:data:`NO_ANSWER`) with no model call.
     """
+    done: dict[tuple[str, str], GradeRow] = {}
+    if progress is not None and progress.is_file():
+        for line in progress.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            row = GradeRow(
+                task_id=str(record["task_id"]),
+                condition=str(record["condition"]),
+                score=float(record["score"]),
+                abstained=bool(record["abstained"]),
+                hallucinated=bool(record["hallucinated"]),
+                rubric_hit=int(record["rubric_hit"]),
+                rubric_total=int(record["rubric_total"]),
+                id_hit=bool(record["id_hit"]),
+                model=str(record["model"]),
+                answer_chars=int(record["answer_chars"]),
+            )
+            done[(row.task_id, row.condition)] = row
     rows: list[GradeRow] = []
     for answer in answers:
         question = panel[answer.question_id]
@@ -483,26 +527,32 @@ def grade_batch(
                 )
             )
             continue
+        cached = done.get((answer.task_id, answer.condition))
+        if cached is not None:
+            rows.append(cached)
+            continue
         verdict = judge.judge(
             question=question.question,
             ideal=question.ideal,
             rubric=question.rubric,
             candidate=text,
         )
-        rows.append(
-            GradeRow(
-                task_id=answer.task_id,
-                condition=answer.condition,
-                score=verdict.score,
-                abstained=verdict.abstained,
-                hallucinated=verdict.hallucinated,
-                rubric_hit=verdict.rubric_hit,
-                rubric_total=verdict.rubric_total,
-                id_hit=id_hit(text, tokens),
-                model=verdict.model,
-                answer_chars=len(text),
-            )
+        row = GradeRow(
+            task_id=answer.task_id,
+            condition=answer.condition,
+            score=verdict.score,
+            abstained=verdict.abstained,
+            hallucinated=verdict.hallucinated,
+            rubric_hit=verdict.rubric_hit,
+            rubric_total=verdict.rubric_total,
+            id_hit=id_hit(text, tokens),
+            model=verdict.model,
+            answer_chars=len(text),
         )
+        rows.append(row)
+        if progress is not None:
+            with progress.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row.to_dict()) + "\n")
     return rows
 
 

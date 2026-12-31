@@ -262,7 +262,9 @@ def run_one(
     store: Path | None = None
     files: dict[str, Any] = {}
     arm: dict[str, Any] = {}
-    store_dir = plan.run_dir.with_name(plan.run_dir.name + "-store")
+    # The launcher stages its own copy at ``<run>-store``; the arm store must
+    # live beside that, never on it.
+    store_dir = plan.run_dir.with_name(plan.run_dir.name + "-arm-store")
     files_dir = plan.run_dir.with_name(plan.run_dir.name + "-files")
     _fresh(store_dir)
     _fresh(files_dir)
@@ -369,7 +371,9 @@ def run_batch(config: BatchConfig) -> dict[str, Any]:
     }
     answers: dict[str, str] = dict(existing.get("answers", {}))
     spend: dict[str, float] = {
-        str(key): float(value) for key, value in existing.get("spend", {}).items()
+        str(key): float(value)
+        for key, value in existing.get("spend_usd_by_arm", {}).items()
+        if isinstance(value, (int, float))
     }
     stopped: set[str] = set(existing.get("cost_stopped", []))
     plans = plan_cells(
@@ -421,6 +425,7 @@ def _summary(
     return {
         "schema": SUMMARY_SCHEMA,
         "batch": config.batch_dir.name,
+        "batch_dir": str(config.batch_dir),
         "model": config.model,
         "thinking": config.thinking,
         "seed": config.seed,
@@ -445,6 +450,7 @@ def grade_batch(
     judge: bridge_judge.Judge,
     agreement_model: bridge_judge.Judge | None = None,
     seed: int = bridge_judge.DEFAULT_AGREEMENT_SEED,
+    progress_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Grade a batch's answers blind, then re-grade a seeded sub-sample.
 
@@ -454,6 +460,8 @@ def grade_batch(
         judge: The primary grader (glm-5.4, temperature 0).
         agreement_model: The second grader (gemma4:31b); ``None`` skips it.
         seed: Agreement sample seed.
+        progress_dir: Where the resume files live (default: the summary's own
+            directory, so a graded batch keeps its progress beside it).
 
     Returns:
         The grades document: rows, agreement and the graders' own cost.
@@ -473,7 +481,9 @@ def grade_batch(
                 candidate=answers.get(key),
             )
         )
-    rows = bridge_judge.grade_batch(cells, panel=by_id, judge=judge)
+    root = progress_dir or Path(str(summary.get("batch_dir", ".")))
+    progress = root / "grades-progress.jsonl"
+    rows = bridge_judge.grade_batch(cells, panel=by_id, judge=judge, progress=progress)
     agreement: dict[str, Any] = {"answers": 0, "agree": 0, "rate": None}
     if agreement_model is not None:
         keys = bridge_judge.agreement_sample(
@@ -490,7 +500,10 @@ def grade_batch(
             if f"{row.task_id}|{row.condition}" in keys
         }
         second_rows = bridge_judge.grade_batch(
-            list(picked.values()), panel=by_id, judge=agreement_model
+            list(picked.values()),
+            panel=by_id,
+            judge=agreement_model,
+            progress=progress.with_name("grades-agreement-progress.jsonl"),
         )
         primary = {
             (row.task_id, row.condition): bridge_judge.Verdict(
@@ -613,7 +626,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         else bridge_judge.OllamaJudge(model=bridge_judge.AGREEMENT_MODEL)
     )
     grades = grade_batch(
-        loaded, panel_path=Path(args.panel), judge=judge, agreement_model=agreement
+        loaded,
+        panel_path=Path(args.panel),
+        judge=judge,
+        agreement_model=agreement,
+        progress_dir=summary_path.parent,
     )
     out = Path(args.out) if args.out else summary_path.parent / GRADES_NAME
     _write_json(out, grades)

@@ -410,6 +410,14 @@ def test_judge_refuses_a_contradictory_verdict() -> None:
         ).score
         == 0.5
     )
+    # the model may write the count as "0 out of 1"; the parser reads it
+    assert (
+        judge.parse_verdict(
+            "SCORE: 0\nABSTAINED: yes\nHALLUCINATED: no\nRUBRIC_HIT: 0 out of 1\n",
+            rubric_total=1,
+        ).score
+        == 0.0
+    )
     for bad in (
         "SCORE: 1\nABSTAINED: yes\nHALLUCINATED: no\nRUBRIC_HIT: 1\n",
         "SCORE: 1\nABSTAINED: no\nHALLUCINATED: yes\nRUBRIC_HIT: 1\n",
@@ -781,7 +789,9 @@ def test_grade_batch_grades_every_answer_blind(
         panel_path=panel_path,
         judge=primary,
         agreement_model=second,
+        progress_dir=tmp_path,
     )
+    assert (tmp_path / "grades-progress.jsonl").is_file()
     assert len(grades["rows"]) == 6
     assert len(primary.calls) == 6
     assert grades["agreement"]["model"] == "fake/grader"
@@ -872,3 +882,27 @@ def test_driver_cli_grades_a_summary(
     )
     assert (tmp_path / driver.GRADES_NAME).is_file()
     assert "agreement" in capsys.readouterr().out
+
+
+def test_grade_batch_resumes_from_its_progress_file(
+    panel: corpus.Panel, tmp_path: Path
+) -> None:
+    """A timed-out grading run does not pay for the rows it already has."""
+    by_id = {question.question_id: question for question in panel.questions}
+    answers = [
+        judge.AnswerCell(question.question_id, "on", question.question_id, "Answer: x")
+        for question in panel.questions[:3]
+    ]
+    progress = tmp_path / "grades-progress.jsonl"
+    first = judge.grade_batch(
+        answers, panel=by_id, judge=FakeJudge(), progress=progress
+    )
+    assert len(first) == 3
+    assert len(progress.read_text(encoding="utf-8").splitlines()) == 3
+
+    second_judge = FakeJudge()
+    second = judge.grade_batch(
+        answers, panel=by_id, judge=second_judge, progress=progress
+    )
+    assert second_judge.calls == []
+    assert [row.score for row in second] == [row.score for row in first]
