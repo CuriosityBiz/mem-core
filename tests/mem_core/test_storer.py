@@ -1412,3 +1412,67 @@ class TestStorerForget:
 
         storer = Storer([], _BareStore(), fake_embedder, project=_PROJECT)  # type: ignore[arg-type]
         asyncio.run(storer.forget("anything"))  # must not raise
+
+
+def test_storer_created_at_override_survives_without_a_vector_index(
+    tmp_path: Path,
+) -> None:
+    """An importer's timeline wins over the append-time clock (R6 seam).
+
+    A dated source (a chat export) passes its own timestamp, so the stored
+    timeline is the corpus's and not the import's.  The test wires no vector
+    adapter on purpose: the override lives on the relational write, so it
+    must hold on the engine-less path too, and a replay keeps the stored row
+    untouched exactly like ``topic``.
+    """
+    db_path = str(tmp_path / "created.db")
+    store = RelationalStore(db_path)
+    asyncio.run(
+        store.upsert_topic(
+            "chat-01", "beam", name="chat-01", category=None, subcategory=None
+        )
+    )
+    records = [
+        VerbatimRecord(
+            id="r0",
+            content="The first sprint ends on March 29.",
+            provenance=Provenance(
+                source_uri="file:///export/chat.json",
+                span="message/0",
+                observed_at="2024-03-15T00:00:00Z",
+            ),
+            role="user",
+        ),
+        VerbatimRecord(
+            id="r1",
+            content="Noted: March 29.",
+            provenance=Provenance(
+                source_uri="file:///export/chat.json",
+                span="message/1",
+                observed_at="2024-03-15T00:00:00Z",
+            ),
+            role="assistant",
+        ),
+    ]
+    storer = Storer(
+        records,
+        store,
+        FakeEmbedder(dim=_DIM),
+        project="beam",
+        topic="chat-01",
+        created_at="2024-03-15T00:00:00Z",
+    )
+    ids = asyncio.run(storer.ingest())
+    assert len(ids) == 1
+    found = asyncio.run(store.find_memory(ids[0]))
+    assert found is not None
+    assert found.created_at == "2024-03-15T00:00:00Z"
+    assert found.topic_id == "chat-01"
+
+    replay = Storer(
+        records, store, FakeEmbedder(dim=_DIM), project="beam", topic="chat-01"
+    )
+    assert asyncio.run(replay.ingest()) == ids
+    again = asyncio.run(store.find_memory(ids[0]))
+    assert again is not None
+    assert again.created_at == "2024-03-15T00:00:00Z"
