@@ -2246,7 +2246,7 @@ def prepare(
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(seed, target, symlinks=True)
         provider_package = str(target)
-        if spec.arm == "on-brief" or spec.write_store:
+        if (spec.arm == "on-brief" or spec.write_store) and not spec.memory_off:
             extension = extension_dir or os.environ.get("LOCI_EXTENSION_DIR") or None
             if not extension:
                 raise LaunchRefusedError(
@@ -2390,9 +2390,16 @@ class ContainerSandbox:
         self.container_id: str | None = None
 
     def _prefix(self) -> str:
-        """Return this cell's container name prefix (``eval-<ts>``)."""
-        head, _sep, _tail = self.name.rpartition("-")
-        return head or self.name
+        """Return this cell's own container name, the sweep's only scope.
+
+        The name carries the launch timestamp *and* a random suffix.  Sweeping
+        by the timestamp alone looked unique and is not: two cells launched in
+        the same second share ``eval-<ts>``, so one cell's teardown reaped its
+        sibling mid-run (W1 live: exit 137 and "no such container" in four
+        concurrent sources).  The name is this cell's; a container the recipe
+        derived from it keeps the name as its prefix.
+        """
+        return self.name
 
     def _reap(self) -> None:
         """Remove containers this cell started, so none outlives the cell (R5).

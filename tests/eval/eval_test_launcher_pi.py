@@ -2686,8 +2686,10 @@ def test_container_sandbox_stop_reaps_its_own_prefix_only(
 
     ``stop`` runs in the cell's ``finally`` and is also registered with
     ``atexit``, so a driver killed outright still reaps its container.  The
-    sweep deletes only names under this launch's own prefix
-    (``eval-<timestamp>``), so a concurrent suite's container is never removed.
+    sweep deletes only this launch's own name and names derived from it, never a
+    container that merely shares the timestamp prefix: at 4-way concurrency two
+    cells start in the same second, and a timestamp-wide sweep killed a sibling
+    mid-run (W1 live: exit 137, "no such container").
     """
     prepared = staged(tmp_path)
     box = ContainerSandbox(prepared, "eval-20261231T000000Z-0badc0de", image="img")
@@ -2713,8 +2715,8 @@ def test_container_sandbox_stop_reaps_its_own_prefix_only(
     assert removals == [
         "eval-20261231T000000Z-0badc0de",
         "eval-20261231T000000Z-0badc0de",
-        "eval-20261231T000000Z-0badc0df",
     ]
+    assert "eval-20261231T000000Z-0badc0df" not in removals
     assert "eval-20261231T111111Z-0ffffffff" not in removals
 
 
