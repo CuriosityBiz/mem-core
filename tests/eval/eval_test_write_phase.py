@@ -770,6 +770,58 @@ def test_reader_retries_an_invalid_cell_once(tmp_path: Path) -> None:
     assert cell.to_dict()["attempts"] == 2
 
 
+def test_reader_resumes_a_finished_attempt_and_skips_a_staged_one(
+    tmp_path: Path,
+) -> None:
+    """A finished attempt is read back; a staging that never ran is skipped."""
+    db = seed_store(tmp_path / "written" / "case" / "mem-core.db", ("[decision] x",))
+    wp.freeze_store(db)
+    case = pilot_case()
+    batch = wp.Batch(root=tmp_path / "batch", model="m", workers=1)
+    staged_dir = batch.reader_dir(case, case.questions[0], "off", 1)
+    (staged_dir / "home").mkdir(parents=True)
+    launched: list[Path] = []
+
+    def runner(spec: launcher.RunSpec, store: Path | None) -> CellOutcome:
+        """Record the directory the launch used."""
+        launched.append(spec.run_dir)
+        return fake_outcome(spec.run_dir)
+
+    cell = wp.run_reader(
+        case,
+        case.questions[0],
+        "off",
+        batch=batch,
+        runner=runner,
+        isolation="unenforced",
+    )
+    assert [path.name for path in launched] == ["2"]
+    assert cell.attempts == 2
+    assert cell.valid is True
+
+    # now a finished run.json in attempt 2 is read back rather than relaunched
+    payload = {
+        "valid": True,
+        "violations": [],
+        "post_run": {"record": {"turns": 7, "usage": {"in_billed": 9}}},
+        "launch": {},
+        "isolation": {},
+    }
+    cell.run_dir.joinpath("out").mkdir(parents=True, exist_ok=True)
+    cell.run_dir.joinpath("out", "run.json").write_text(json.dumps(payload))
+    again = wp.run_reader(
+        case,
+        case.questions[0],
+        "off",
+        batch=batch,
+        runner=runner,
+        isolation="unenforced",
+    )
+    assert again.run_dir == cell.run_dir
+    assert again.metrics["turns"] == 7
+    assert len(launched) == 1
+
+
 def test_run_source_diffs_scores_and_freezes(tmp_path: Path) -> None:
     """A source run ends with a diff, a capture report and a frozen store."""
     case = pilot_case()

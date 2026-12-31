@@ -1498,6 +1498,106 @@ def run_source(
     )
 
 
+def read_source(batch: Batch, case: WriteCase) -> SourceResult | None:
+    """Rebuild one source session's record from what the batch left on disk.
+
+    Resume reads the frozen written store (its rows are exactly what the
+    session wrote, because the seed store was empty), the last invocation's
+    session file and its ``run.json``; it launches nothing, so a batch that
+    died in a later phase can still be reported.
+    """
+    frozen_db = batch.written_dir(case) / STORE_DB_NAME
+    if not frozen_db.is_file():
+        return None
+    run_dirs = [
+        batch.source_run_dir(case, index)
+        for index in range(1, 64)
+        if batch.source_run_dir(case, index).is_dir()
+    ]
+    if not run_dirs:
+        return None
+    last = run_dirs[-1]
+    run_json_path = last / "out" / "run.json"
+    run_json: Mapping[str, Any] = {}
+    if run_json_path.is_file():
+        payload = json.loads(run_json_path.read_text(encoding="utf-8"))
+        run_json = payload if isinstance(payload, Mapping) else {}
+    session: Path | None = None
+    for run_dir in (*reversed(run_dirs),):
+        candidate = session_file(run_dir)
+        if candidate is not None:
+            session = candidate
+            break
+    rows = tuple(read_store(frozen_db).values())
+    text_messages = session_text_messages(session) if session is not None else 0
+    fingerprint = store_sandbox.fingerprint(frozen_db)
+    frozen = FrozenStore(
+        path=frozen_db, fingerprint=fingerprint, mode=store_mode(frozen_db)
+    )
+    violations = run_json.get("violations")
+    return SourceResult(
+        case=case,
+        model=batch.model,
+        run_dir=last,
+        valid=bool(run_json.get("valid", True)),
+        violations=tuple(
+            item for item in violations or () if isinstance(item, Mapping)
+        ),
+        text_messages=text_messages,
+        gate_passed=text_messages >= EXTRACT_MIN_MSGS,
+        extractions=extraction_entries(session) if session is not None else (),
+        extractor_usage=(
+            extractor_usage(session)
+            if session is not None
+            else {
+                "calls": 0,
+                "window_chars": 0,
+                "in_tokens_est": 0,
+                "out_tokens_bound": 0,
+            }
+        ),
+        diff=StoreDiff(started_rows=0, added=rows, changed=(), removed=()),
+        capture=score_capture(case, rows),
+        frozen=frozen,
+        metrics=cell_metrics(run_json),
+    )
+
+
+def read_reader_cell(
+    batch: Batch,
+    case: WriteCase,
+    question: ReaderQuestion,
+    condition: str,
+    attempt: int = 1,
+) -> ReaderCell | None:
+    """Rebuild one reader cell from ``attempt``'s ``run.json``, when it has one."""
+    run_dir = batch.reader_dir(case, question, condition, attempt)
+    path = run_dir / "out" / "run.json"
+    if not path.is_file():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    run_json: Mapping[str, Any] = payload if isinstance(payload, Mapping) else {}
+    metrics = cell_metrics(run_json)
+    run_store = store_path_for_run(run_dir)
+    violations = run_json.get("violations")
+    return ReaderCell(
+        case_id=case.case_id,
+        question_id=question.question_id,
+        condition=condition,
+        run_dir=run_dir,
+        valid=bool(run_json.get("valid")),
+        violations=tuple(
+            item for item in violations or () if isinstance(item, Mapping)
+        ),
+        metrics=metrics,
+        answer=str(metrics.get("final_text") or ""),
+        store_mode=(
+            store_mode(run_store) if condition == "on" and run_store.is_file() else None
+        ),
+        attempts=attempt,
+    )
+
+
 def cell_metrics(run_json: Mapping[str, Any]) -> dict[str, Any]:
     """Return the raw numbers of one cell from its ``run.json`` (§2)."""
     post = run_json.get("post_run")
@@ -1630,6 +1730,10 @@ def run_reader(
 ) -> ReaderCell:
     """Run one reader cell against the case's frozen written store.
 
+    The cell is looked up before it is launched: an attempt directory that
+    already holds a ``run.json`` is read back, and one that exists without a
+    finished run (a launch that died mid-flight leaves its staging) is skipped,
+    so the phase is resumable and a retry never reuses a non-fresh directory.
     A cell that ends invalid — a credential pasted into its transcript, a
     sandbox scan hit — is run again in a fresh directory, at most ``attempts``
     times, and the first valid attempt is the one recorded: a protocol
@@ -1642,13 +1746,23 @@ def run_reader(
     frozen = batch.written_dir(case) / STORE_DB_NAME
     store = frozen if condition == "on" else None
     cell: ReaderCell | None = None
-    for attempt in range(1, max(1, attempts) + 1):
+    for attempt in range(1, max(1, attempts) + attempts):
+        run_dir = batch.reader_dir(case, question, condition, attempt)
+        restored = read_reader_cell(batch, case, question, condition, attempt)
+        if restored is not None:
+            cell = restored
+            if restored.valid:
+                break
+            continue
+        if run_dir.exists():
+            # staged by an attempt that never wrote its run.json: skip it
+            continue
         spec = reader_spec(
             model=batch.model,
             condition=condition,
             question=question,
             case=case,
-            run_dir=batch.reader_dir(case, question, condition, attempt),
+            run_dir=run_dir,
             history_source=history,
             thinking=thinking,
             max_completions=max_completions,
@@ -1677,7 +1791,10 @@ def run_reader(
         )
         if outcome.valid:
             break
-    assert cell is not None
+    if cell is None:
+        raise WritePhaseError(
+            f"{case.case_id}/{question.question_id}/{condition}: no attempt ran"
+        )
     return cell
 
 
@@ -2058,6 +2175,11 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--conditions", default="off,files,on")
     run.add_argument("--mined-summary", type=Path)
     run.add_argument("--budget-usd", type=float, default=25.0)
+    run.add_argument(
+        "--resume",
+        action="store_true",
+        help="read finished cells back from the batch instead of running them",
+    )
     run.add_argument("--no-grade", action="store_true")
     return parser
 
@@ -2127,6 +2249,16 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         takes the rest of the batch with it: a twenty-minute run whose last
         cell hits a transient must still report the cells that finished.
         """
+        if args.resume:
+            restored = read_source(batch, case)
+            if restored is not None:
+                print(
+                    f"source {case.case_id}: resumed rows "
+                    f"{len(restored.diff.added)} capture "
+                    f"{len(restored.capture.present)}/{restored.capture.facts_total}",
+                    flush=True,
+                )
+                return restored
         try:
             result = run_source(
                 case,
@@ -2174,6 +2306,15 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         job: tuple[WriteCase, ReaderQuestion, str],
     ) -> ReaderCell | None:
         """Run one reader cell and report it as it lands."""
+        if args.resume:
+            restored = read_reader_cell(batch, job[0], job[1], job[2])
+            if restored is not None:
+                print(
+                    f"reader {restored.case_id}/{restored.question_id}/"
+                    f"{restored.condition}: resumed valid {restored.valid}",
+                    flush=True,
+                )
+                return restored
         try:
             cell = run_reader(
                 job[0],
