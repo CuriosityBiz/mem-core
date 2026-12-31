@@ -36,6 +36,8 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +172,56 @@ def _seed_store(db_path: Path) -> None:
         store.close()
 
 
+def checkout_repo(tmp_path: Path) -> Path:
+    """A throwaway repository with two commits (the C arm exports the second)."""
+    repo = tmp_path / "checkout-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "eval@example.invalid"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "eval"], check=True)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "fixture"\nversion = "0.1.9"\n', encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "one"], check=True)
+    (repo / "README.md").write_text("pinned checkout\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "two"], check=True)
+    return repo
+
+
+def store_absence_of(
+    *,
+    mentions_gold: bool = False,
+    seen: list[tuple[str, str]] | None = None,
+) -> run_module.StoreAbsenceCheck:
+    """Return a §5.2 store-absence check with fixed hits (no embedder)."""
+
+    def check(
+        store: Path,
+        task: Task,
+        prompt: str,
+        *,
+        project: str,
+    ) -> Mapping[str, Any]:
+        if seen is not None:
+            seen.append((task.task_id, project))
+        return {
+            "query": f"{project} {prompt[:40]}",
+            "hit_ids": ["mem-1"],
+            "briefed_ids": ["mem-1"],
+            "brief_chars": 120,
+            "store_mentions_gold": mentions_gold,
+            "store_mentions_gold_in_brief": mentions_gold,
+            "checked": "fixture",
+        }
+
+    return check
+
+
 @pytest.fixture
 def source_store(tmp_path: Path) -> Path:
     """A throwaway source store: two public projects, one private."""
@@ -288,6 +340,7 @@ def _fake_runner(
                     "isolation": spec.isolation,
                     "workspace": spec.workspace,
                     "history_source": spec.history_source,
+                    "checkout_source": spec.checkout_source,
                 }
             )
         return CellOutcome(
@@ -1044,10 +1097,14 @@ class TestPilotCore:
             runner=_fake_runner(seen=seen),
             store_source=source_store,
             subsets=("m", "c"),
+            suite=run_module.PILOT_SUITE,
             limit=None,
             conditions=run_module.PILOT_CONDITIONS["m"],
             conditions_by_subset=run_module.PILOT_CONDITIONS,
             files_arm=files_arm,
+            checkout_repo=checkout_repo(tmp_path),
+            checkout_rev="HEAD",
+            store_absence=store_absence_of(),
         )
 
         files_cells = [cell for cell in result.cells if cell.condition == "files"]
@@ -1105,6 +1162,8 @@ class TestPilotCore:
                 )
             ),
         )
+        repo = checkout_repo(tmp_path)
+        monkeypatch.setattr(run_module, "c_store_absence", store_absence_of())
         corpus = self._mixed_corpus(tmp_path)
         code = main(
             [
@@ -1119,6 +1178,10 @@ class TestPilotCore:
                 str(source_store),
                 "--artifacts-dir",
                 str(tmp_path / "artifacts"),
+                "--checkout-repo",
+                str(repo),
+                "--checkout-rev",
+                "HEAD",
                 "--pilot-core",
             ]
         )
@@ -1132,6 +1195,156 @@ class TestPilotCore:
             "on",
             "on",
         ]
+
+
+def _mixed_corpus(tmp_path: Path) -> TasksFile:
+    """A corpus with one M and one C task (the reduced core's shape)."""
+    path = tmp_path / "mixed.json"
+    digest = _write_tasks(path, records=[_task_record(1, "m"), _task_record(2, "c")])
+    return load_tasks_file(path, expected_sha256=digest)
+
+
+class TestCheckoutStaging:
+    """G2: the C cells run against the pinned checkout, and only C does."""
+
+    _mixed_corpus = staticmethod(_mixed_corpus)
+
+    def test_c_cells_stage_the_pinned_checkout(
+        self, tmp_path: Path, source_store: Path
+    ) -> None:
+        """Every C cell gets ``workspace="checkout"``: read-only, no ``.git``."""
+        corpus = self._mixed_corpus(tmp_path)
+        repo = checkout_repo(tmp_path)
+        seen: list[dict[str, Any]] = []
+        checked: list[tuple[str, str]] = []
+        result = run_suite(
+            tasks_file=corpus,
+            layout=BatchLayout.at(tmp_path / "batch"),
+            model="ollama-cloud/glm-5.4",
+            runner=_fake_runner(seen=seen),
+            store_source=source_store,
+            subsets=("m", "c"),
+            suite=run_module.PILOT_SUITE,
+            limit=None,
+            conditions=run_module.PILOT_CONDITIONS["m"],
+            conditions_by_subset=run_module.PILOT_CONDITIONS,
+            files_arm=lambda task, prompt, staging, store: ({"ok": True}, staging),
+            checkout_repo=repo,
+            checkout_rev="HEAD",
+            store_absence=store_absence_of(seen=checked),
+        )
+
+        c_cells = [entry for entry in seen if entry["task_id"] == "c-02-fixture"]
+        assert len(c_cells) == 2  # OFF and ON only: C has no FILES arm
+        for entry in c_cells:
+            assert entry["workspace"] == "checkout"
+            source = Path(str(entry["checkout_source"]))
+            assert source.is_absolute() and source.is_dir()
+            assert not (source / ".git").exists()
+            staged = source.rglob("*")
+            assert [path for path in staged if path.is_file()]
+            for path in source.rglob("*"):
+                if path.is_file():
+                    assert path.stat().st_mode & 0o777 == 0o444
+            assert (source / "pyproject.toml").is_file()
+        # the M cells keep the empty workspace and carry no checkout
+        for entry in seen:
+            if entry["task_id"] == "m-01-fixture":
+                assert entry["workspace"] in ("empty", "history")
+                assert entry["checkout_source"] is None
+        # the export and the §5.2 store-absence record travel with the batch
+        manifest = json.loads(
+            (tmp_path / "batch" / "manifest.json").read_text(encoding="utf-8")
+        )
+        section = manifest["suites"]["pilot-core"]
+        assert section["checkouts"]["c-02-fixture"]["read_only"] is True
+        assert section["checkouts"]["c-02-fixture"]["git"] is False
+        assert section["store_absence"]["c-02-fixture"]["checked"] == "fixture"
+        assert checked == [
+            ("c-02-fixture", "eval-c-02-fixture"),
+        ]
+        # the OFF / FILES cells are the ones that read the checkout, not the store
+        assert {cell.condition for cell in result.cells} == {
+            "off",
+            "on",
+            "files",
+        }
+
+    def test_c_cell_with_gold_in_the_store_is_refused(
+        self, tmp_path: Path, source_store: Path
+    ) -> None:
+        """§5.2: a C task whose gold the brief could deliver is not run."""
+        corpus = self._mixed_corpus(tmp_path)
+        with pytest.raises(BatchError, match="carries the gold"):
+            run_suite(
+                tasks_file=corpus,
+                layout=BatchLayout.at(tmp_path / "batch"),
+                model="ollama-cloud/glm-5.4",
+                runner=_fake_runner(),
+                store_source=source_store,
+                subsets=("c",),
+                limit=None,
+                conditions=run_module.PILOT_CONDITIONS["c"],
+                conditions_by_subset=run_module.PILOT_CONDITIONS,
+                checkout_repo=checkout_repo(tmp_path),
+                checkout_rev="HEAD",
+                store_absence=store_absence_of(mentions_gold=True),
+            )
+
+    def test_off_and_files_cells_mount_no_store(
+        self, tmp_path: Path, source_store: Path
+    ) -> None:
+        """G1: only the ON cells carry a store, and its mount is the shadow.
+
+        The suite hands the launcher a store for the ON cells alone; an OFF or
+        FILES cell is prepared with no store directory at all, so the container
+        gets no store mount and the ``bwrap`` sandbox has no path into one.
+        """
+        corpus = self._mixed_corpus(tmp_path)
+        seen: list[dict[str, Any]] = []
+        run_suite(
+            tasks_file=corpus,
+            layout=BatchLayout.at(tmp_path / "batch"),
+            model="ollama-cloud/glm-5.4",
+            runner=_fake_runner(seen=seen),
+            store_source=source_store,
+            subsets=("m",),
+            limit=None,
+            conditions=run_module.PILOT_CONDITIONS["m"],
+            conditions_by_subset=run_module.PILOT_CONDITIONS,
+            files_arm=lambda task, prompt, staging, store: ({"ok": True}, staging),
+        )
+        stores = {entry["condition"]: entry["store"] for entry in seen}
+        assert stores["off"] is None and stores["files"] is None
+        assert stores["on"] is not None
+
+        # the launcher agrees: an OFF or FILES spec stages no store and asks
+        # the container for no mount at all.
+        from eval.usefulness.launchers.pi import ContainerSandbox, prepare
+
+        agent = tmp_path / "agent"
+        agent.mkdir()
+        for name in ("auth.json", "models.json", "models-store.json"):
+            (agent / name).write_text("{}", encoding="utf-8")
+        history = tmp_path / "history"
+        history.mkdir()
+        (history / "mem-1.txt").write_text("memory_id: mem-1\n", encoding="utf-8")
+        for condition, workspace in (("off", "empty"), ("files", "history")):
+            spec = RunSpec(
+                model="ollama-cloud/glm-5.4",
+                task_id="m-01-fixture",
+                condition=condition,
+                prompt="q",
+                run_dir=tmp_path / "runs" / condition,
+                workspace=workspace,
+                history_source=str(history) if condition == "files" else None,
+                isolation="container",
+            )
+            prepared = prepare(spec, agent_dir=agent)
+            assert prepared.store_db is None
+            assert prepared.endpoint is None
+            assert not prepared.paths.store_dir.exists()
+            assert ContainerSandbox(prepared, "box", image="img")._store_args() == []
 
 
 class TestPairedRows:

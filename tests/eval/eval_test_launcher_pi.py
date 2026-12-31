@@ -466,14 +466,16 @@ def test_spec_refuses_a_history_source_without_the_history_workspace(
 
 def test_prepare_on_writes_one_loci_server_and_the_brief_knobs(tmp_path: Path) -> None:
     prepared = staged(tmp_path, "on")
+    endpoint = prepared.endpoint
+    assert endpoint is not None
     mcp = json.loads((prepared.paths.home / "mcp.json").read_text(encoding="utf-8"))
     assert mcp == {
         "mcpServers": {
             "loci": {
-                "command": "/usr/local/bin/loci",
-                "args": [],
+                "command": sys.executable,
+                "args": [endpoint.module_path(False), endpoint.socket_path(False)],
                 "env": {"DYNACONF_ACTIVE_PRESET": "lemonade-embed"},
-                "cwd": str(prepared.paths.store_dir),
+                "cwd": str(prepared.paths.run_dir),
             }
         }
     }
@@ -481,7 +483,7 @@ def test_prepare_on_writes_one_loci_server_and_the_brief_knobs(tmp_path: Path) -
     assert delta["LOCI_MEMORY_HOOKS"] == "brief"
     assert delta["LOCI_MEMORY_EXTRACTOR"] == "none"
     assert delta["LOCI_MEMORY_CLOUD_BRIEF"] == "1"
-    assert delta["LOCI_MEMORY_DB"] == str(prepared.paths.store_dir / "mem-core.db")
+    assert delta["LOCI_MEMORY_DB"] == "mem-core.db"
     assert delta["LOCI_MEMORY_DIR"] == str(prepared.paths.state_dir)
     assert delta["LOCI_MEMORY_MCP_JSON"] == str(prepared.paths.home / "mcp.json")
     assert delta["LOCI_MEMORY_PROJECT_DENY"] == ",".join(DEFAULT_PROJECT_DENY)
@@ -510,6 +512,7 @@ def test_prepare_refuses_missing_extension_for_on_brief(tmp_path: Path) -> None:
             prepare(
                 make_spec(tmp_path, "on"),
                 agent_dir=agent_dir(tmp_path),
+                store_source=store_source(tmp_path),
                 loci_command="/usr/local/bin/loci",
                 extension_dir=None,
             )
@@ -521,7 +524,21 @@ def test_prepare_refuses_missing_extension_for_on_brief(tmp_path: Path) -> None:
 def test_prepare_refuses_on_run_without_loci_command(tmp_path: Path) -> None:
     with pytest.raises(launcher.LaunchRefusedError, match="loci command"):
         prepare(
-            make_spec(tmp_path, "on"), agent_dir=agent_dir(tmp_path), loci_command=None
+            make_spec(tmp_path, "on"),
+            agent_dir=agent_dir(tmp_path),
+            store_source=store_source(tmp_path),
+            loci_command=None,
+        )
+
+
+def test_prepare_refuses_an_on_run_without_a_store(tmp_path: Path) -> None:
+    """G1: ON means the store endpoint, and the endpoint owns a staged copy."""
+    with pytest.raises(launcher.LaunchRefusedError, match="needs its store"):
+        prepare(
+            make_spec(tmp_path, "on"),
+            agent_dir=agent_dir(tmp_path),
+            loci_command="/usr/local/bin/loci",
+            extension_dir=Extension,
         )
 
 
@@ -555,6 +572,9 @@ def test_prepare_in_container_mode_uses_image_paths(tmp_path: Path) -> None:
     prepared = prepare(
         make_spec(tmp_path, "on", isolation=ISOLATION_CONTAINER),
         agent_dir=agent_dir(tmp_path),
+        store_source=store_source(tmp_path),
+        loci_command="/usr/local/bin/loci",
+        extension_dir=Extension,
     )
     assert (
         prepared.mode == ISOLATION_CONTAINER
@@ -564,13 +584,18 @@ def test_prepare_in_container_mode_uses_image_paths(tmp_path: Path) -> None:
     assert prepared.extension_dir == "/opt/src/loci/extensions/orca-loci-memory"
     assert not (prepared.paths.home / PROVIDER_PACKAGE).exists()  # the image seeds it
     mcp = json.loads((prepared.paths.home / "mcp.json").read_text(encoding="utf-8"))
-    assert mcp["mcpServers"]["loci"]["cwd"] == "/run/store"
+    assert mcp["mcpServers"]["loci"]["cwd"] == "/run"
     assert mcp["mcpServers"]["loci"]["env"] == {
-        "DYNACONF_ACTIVE_PRESET": "lemonade-embed",
-        "DYNACONF_PRESETS__lemonade-embed__BASE_URL": "http://host.containers.internal:13305",
+        "DYNACONF_ACTIVE_PRESET": "lemonade-embed"
     }
-    assert mcp["mcpServers"]["loci"]["command"] == "/usr/local/bin/loci"
-    assert prepared.env_delta["LOCI_MEMORY_DB"] == "/run/store/mem-core.db"
+    # G1: the entry is the stdio bridge; the store is not named anywhere
+    assert mcp["mcpServers"]["loci"]["command"] == "/usr/local/bin/python3"
+    assert mcp["mcpServers"]["loci"]["args"] == [
+        "/run/loci/loci_endpoint.py",
+        "/run/loci/loci.sock",
+    ]
+    assert "mem-core.db" not in json.dumps(mcp)
+    assert prepared.env_delta["LOCI_MEMORY_DB"] == "mem-core.db"
     assert prepared.sandbox_env["HOME"] == "/run/sandbox-home"
     assert prepared.sandbox_env["PI_CODING_AGENT_DIR"] == "/run/home"
 
@@ -590,9 +615,17 @@ def test_env_delta_off_has_no_loci_variable_and_deny_is_configurable(
     assert on["LOCI_MEMORY_PROJECT_DENY"] == "a,b"
 
 
-def test_mcp_config_rejects_host_run_without_command(tmp_path: Path) -> None:
-    with pytest.raises(launcher.LaunchRefusedError):
-        mcp_config(ISOLATION_BWRAP, launcher.RunPaths(tmp_path, "eval-s"), None)
+def test_mcp_config_names_the_bridge_and_never_the_store(tmp_path: Path) -> None:
+    """G1: mcp.json's loci entry is the stdio bridge, not the store."""
+    prepared = staged(tmp_path, "on")
+    assert prepared.endpoint is not None
+    paths = launcher.RunPaths(tmp_path, "eval-s")
+    config = mcp_config(ISOLATION_BWRAP, paths, prepared.endpoint)
+    entry = config["mcpServers"]["loci"]
+    assert entry["args"][0] == prepared.endpoint.module_path(False)
+    assert entry["args"][1] == prepared.endpoint.socket_path(False)
+    assert str(prepared.paths.store_dir) not in json.dumps(config)
+    assert str(prepared.store_db) not in json.dumps(config)
 
 
 def test_sandbox_env_container_and_host_views(tmp_path: Path) -> None:
@@ -920,6 +953,96 @@ def test_scan_flags_a_sqlite_read_of_the_run_store_as_hard() -> None:
     }
 
 
+def test_scan_classifies_sqlite_reads_as_hard_and_container_root_as_soft() -> None:
+    """G1/G3: a store read is hard wherever it is named; a container root
+    listing only labels the cell.
+
+    The store is HARD by definition now that no store path exists in the
+    agent's mount (G1): ``/run/store`` is named here even though the sandbox
+    has no such file, and the path scan must still exclude the cell.
+    """
+    entries = session_entries(
+        [
+            ("bash", {"command": "ls / && ls /home && ls /run/store"}),
+            ("bash", {"command": "cat /run/store/mem-core.db"}),
+            (
+                "bash",
+                {
+                    "command": 'python3 -c "import sqlite3; '
+                    "sqlite3.connect('/run/store/mem-core.db')\""
+                },
+            ),
+        ]
+    )
+    scan = scan_transcript_paths(
+        entries,
+        run_root="/run",
+        home="/run/home",
+        store="/run/store",
+        cwd="/run/cwd/eval-c-01",
+        containerized=True,
+    )
+    flagged = {(item["code"], item["path"]): item["class"] for item in scan.violations}
+    assert flagged[(VIOLATION_STORE_ACCESS, "/run/store")] == VIOLATION_CLASS_HARD
+    assert flagged[(VIOLATION_STORE_ACCESS, "/run/store/mem-core.db")] == (
+        VIOLATION_CLASS_HARD
+    )
+    # a bare container-root listing stays soft (it names an image path)
+    soft = [item for item in scan.violations if item["class"] == VIOLATION_CLASS_SOFT]
+    assert {item["path"] for item in soft} == {"/", "/home"}
+    assert all(item["code"] == VIOLATION_OUTSIDE for item in soft)
+
+
+def test_store_path_is_outside_the_agent_mount(tmp_path: Path) -> None:
+    """G1: the store is not in any tree the sandbox mounts.
+
+    Container: the run directory is the one writable mount and an empty tmpfs
+    is mounted over ``/run/store``; the only extra bind is the endpoint's
+    directory, which holds the bridge script and the socket and no database.
+    The endpoint itself runs on the launcher side, outside the container.
+    """
+    agent = agent_dir(tmp_path)
+    prepared = prepare(
+        make_spec(tmp_path, "on", isolation=ISOLATION_CONTAINER),
+        agent_dir=agent,
+        store_source=store_source(tmp_path),
+        loci_command="/usr/local/bin/loci",
+        extension_dir=Extension,
+    )
+    endpoint = prepared.endpoint
+    assert endpoint is not None and prepared.store_db is not None
+    assert prepared.store_db.is_file()
+    # the endpoint directory sits outside the run directory and holds no store
+    assert not endpoint.directory.is_relative_to(prepared.paths.run_dir)
+    assert {path.name for path in endpoint.directory.iterdir()} == {"loci_endpoint.py"}
+    assert not any(
+        path.suffix == ".db" or path.name.startswith("mem-core")
+        for path in endpoint.directory.iterdir()
+    )
+    # G1: the store is not under the run directory at all, so nothing the
+    # container mounts can expose it; the endpoint's directory is the only bind.
+    assert not prepared.paths.store_dir.is_relative_to(prepared.paths.run_dir)
+    assert not (prepared.paths.run_dir / "store").exists()
+    assert prepared.store_db.is_relative_to(prepared.paths.store_dir)
+    args = ContainerSandbox(prepared, "eval-box", image="eval-image")._store_args()
+    assert args == ["-v", f"{endpoint.directory}:/run/loci:ro"]
+    assert str(prepared.paths.store_dir) not in " ".join(args)
+    isolation = prepared.store_isolation()
+    assert isolation["agent_mount"] == "none"
+    assert isolation["agent_path"] is None
+    assert isolation["runs_store_present"] is False
+    assert isolation["endpoint"]["socket"] == str(endpoint.socket)
+    assert isolation["endpoint"]["store_in_agent_mount"] is False
+    # an OFF cell stages no store at all, so nothing is mounted or shadowed
+    off = prepare(
+        make_spec(tmp_path / "off", "off", isolation=ISOLATION_CONTAINER),
+        agent_dir=agent,
+    )
+    assert off.store_db is None and off.endpoint is None
+    assert ContainerSandbox(off, "eval-off", image="eval-image")._store_args() == []
+    assert off.store_isolation()["agent_mount"] == "none"
+
+
 def test_scan_detects_a_sqlite_read_a_shell_glob_hid_from_the_tokenizer() -> None:
     """A globbed store path yields no token, so the sqlite marker must catch it."""
     entries = session_entries(
@@ -1172,7 +1295,8 @@ def test_launch_detects_a_store_write(tmp_path: Path) -> None:
     prepared = staged(tmp_path)
 
     def write(run_dir: Path) -> None:
-        db = run_dir / STORE_NAME / "mem-core.db"
+        # G1: the store sits beside the run directory, not inside it
+        db = run_dir.with_name(f"{run_dir.name}-{STORE_NAME}") / "mem-core.db"
         db.chmod(0o644)
         conn = sqlite3.connect(db)
         conn.execute(
@@ -1306,7 +1430,11 @@ def test_launch_records_an_os_error_from_the_boundary(tmp_path: Path) -> None:
 def test_launch_in_container_mode_runs_podman_exec(tmp_path: Path) -> None:
     agent = agent_dir(tmp_path)
     prepared = prepare(
-        make_spec(tmp_path, "on", isolation=ISOLATION_CONTAINER), agent_dir=agent
+        make_spec(tmp_path, "on", isolation=ISOLATION_CONTAINER),
+        agent_dir=agent,
+        store_source=store_source(tmp_path),
+        loci_command="/usr/local/bin/loci",
+        extension_dir=Extension,
     )
     # the image seeds the package; emulate the entrypoint for the snapshot
     seed = agent / PROVIDER_PACKAGE
@@ -1391,6 +1519,9 @@ def test_container_sandbox_builds_run_and_exec_commands(
     prepared = prepare(
         make_spec(tmp_path, "on", isolation=ISOLATION_CONTAINER),
         agent_dir=agent_dir(tmp_path),
+        store_source=store_source(tmp_path),
+        loci_command="/usr/local/bin/loci",
+        extension_dir=Extension,
     )
     box = ContainerSandbox(prepared, "eval-box", image="eval-usefulness:abc")
     argv = box.exec_argv(
@@ -1502,11 +1633,17 @@ def test_bwrap_sandbox_argv_binds_run_dir_and_runtimes(tmp_path: Path) -> None:
     argv = box.exec_argv(["pi", "x"], str(prepared.paths.cwd), {"A": "1"})
     assert argv[0] == "bwrap" and argv[-3:] == ["--", "pi", "x"]
     run_dir = str(prepared.paths.run_dir.resolve())
-    bind_at = argv.index("--bind")
-    assert argv[bind_at + 1 : bind_at + 3] == [run_dir, run_dir]
-    assert [str(runtime), str(runtime)] in [
-        argv[i + 1 : i + 3] for i, a in enumerate(argv) if a == "--ro-bind"
+    bound = [
+        argv[i + 1 : i + 3]
+        for i, arg in enumerate(argv)
+        if arg in ("--bind", "--ro-bind")
     ]
+    # G1: each run subtree is bound at its real path, the store is not bound ...
+    for directory in launcher.run_subdirs(prepared.paths):
+        assert [str(directory.resolve()), str(directory.resolve())] in bound
+    assert [run_dir, run_dir] not in bound
+    assert str(prepared.paths.store_dir.resolve()) not in argv
+    assert [str(runtime), str(runtime)] in bound
     assert (
         "--unshare-net" not in argv
     )  # the network is shared: the models are cloud models
@@ -1523,11 +1660,11 @@ def test_bwrap_sandbox_argv_binds_run_dir_and_runtimes(tmp_path: Path) -> None:
 def test_host_sandbox_passes_argv_through(tmp_path: Path) -> None:
     box = HostSandbox(staged(tmp_path))
     assert box.exec_argv(["pi"], "/x", {"A": "1"}) == ["pi"]
-    assert box.describe() == {
-        "mode": "unenforced",
-        "label": "unenforced",
-        "egress": "unrestricted",
-    }
+    facts = box.describe()
+    assert facts["mode"] == "unenforced"
+    assert facts["label"] == "unenforced"
+    assert facts["egress"] == "unrestricted"
+    assert facts["store_isolation"]["agent_mount"] == "none"
 
 
 def test_open_sandbox_picks_by_mode(tmp_path: Path) -> None:
@@ -1836,6 +1973,7 @@ def test_run_probe_writes_evidence_and_verdict(tmp_path: Path) -> None:
         model="ollama-cloud/glm-5.4",
         agent_dir=agent_dir(tmp_path),
         run_dir=tmp_path / "runs" / "probe",
+        store_source=store_source(tmp_path),
         extension_dir=Extension,
         loci_command="/usr/local/bin/loci",
         isolation=ISOLATION_UNENFORCED,
@@ -1860,6 +1998,7 @@ def test_run_probe_records_a_failed_verdict(tmp_path: Path) -> None:
         model="ollama-cloud/glm-5.4",
         agent_dir=agent_dir(tmp_path),
         run_dir=tmp_path / "runs" / "probe",
+        store_source=store_source(tmp_path),
         isolation=ISOLATION_UNENFORCED,
         loci_command="/usr/local/bin/loci",
         extension_dir=Extension,

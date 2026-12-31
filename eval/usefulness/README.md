@@ -84,6 +84,25 @@ same item line, excerpt present in the body) before the cell launches. The
 run itself reads files only: no `mcp.json`, no hooks, no store copy. A parity
 failure refuses the cell rather than measuring a different comparator.
 
+### Store isolation and the C checkout (G1, G2)
+
+The run's store copy lives **beside** the run directory (`<run>-store`), not
+inside it: the run directory is the container's one writable mount, and the
+pilot's agents opened `/run/store/mem-core.db` with `sqlite3` over `bash`. The
+loci MCP server runs on the launcher side (`python -m eval.usefulness.loci_endpoint
+serve`, one `loci` child per connection, working directory = the store) and
+speaks its stdio on a Unix socket; the sandbox's `mcp.json` starts a stdio
+bridge (`/run/loci/loci_endpoint.py`) instead of `loci`, so no process inside
+the sandbox holds a path into the store. OFF and FILES cells stage no store at
+all, and the path scan still treats any `/run/store` access as a hard
+`store_access` exclusion. `--store-source` alone does not stage anything.
+
+C tasks are not empty: each C cell gets `git archive --checkout-rev` (default
+the §5.2 pin `8bfe6f6`, `--checkout-repo` to name the clone) exported read-only
+into `cwd/<slug>/checkout/` with no `.git`, and the task is refused when the
+briefing query's delivered items carry the id token or the gold answer
+(`store_absence` in the manifest). M tasks keep the empty workspace.
+
 ## 3. Grade the suite (blind, one batch, after the run)
 
 ```sh

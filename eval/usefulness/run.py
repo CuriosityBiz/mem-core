@@ -43,6 +43,13 @@ the paired table and the per-cell JSON — are emitted under the git-ignored
 ``eval/data/usefulness/smoke-batch/``.  The launcher refuses a run directory
 inside a work tree, which is why the artifacts are a report and not the runs.
 
+The C subset is staged, not guessed (G2): every C cell runs with
+``workspace="checkout"``, ``git archive <pin>`` of the public checkout
+(``8bfe6f6``, §5.2) exported read-only into ``cwd/<slug>/checkout/`` with no
+``.git``, and the task is refused when the §5.2 store-absence check finds the
+id token or the gold answer in what the *briefing* query would deliver
+(:func:`c_store_absence`).  M tasks keep the empty workspace.
+
 Two deviations from §4.2 are recorded in the batch manifest and must travel
 with every number produced here:
 
@@ -64,12 +71,15 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
+import tarfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -117,6 +127,17 @@ PILOT_CONDITIONS: dict[str, tuple[str, ...]] = {
     "m": ("off", "files", "on"),
     "c": ("off", "on"),
 }
+
+#: §5.2: the C subset's facts are pinned to this commit of the public
+#: checkout, and every C run is staged from `git archive <this>`.  It matches
+#: ``qa_build.PINNED_CHECKOUT_REV`` and the corpus's own ``checkout_rev``.
+CHECKOUT_REV = "8bfe6f6"
+
+#: The C subset: its run workspace is the pinned checkout, never empty (G2).
+CHECKOUT_SUBSET = "c"
+
+#: Environment variable that names the checkout `git archive` reads from.
+CHECKOUT_REPO_ENV = "EVAL_CHECKOUT_REPO"
 
 #: §7 step 6 caps, identical for every cell of a batch.
 CAP_MAX_COMPLETIONS = 20
@@ -372,6 +393,15 @@ class BatchLayout:
         """Return the FILES arm's staging directory, beside the run directory."""
         return self.root / "files" / model.replace("/", "_") / task_id / condition
 
+    def checkout_dir(self, model: str, task_id: str) -> Path:
+        """Return the C arm's staging directory, beside the run directory.
+
+        The export is made outside the run directory because the launcher
+        refuses a run directory that is not fresh; the launcher copies it into
+        ``cwd/<slug>/checkout/`` read-only (G2).
+        """
+        return self.root / "checkout" / model.replace("/", "_") / task_id
+
     def next_run_dir(self, model: str, task_id: str, condition: str) -> Path:
         """Return the first free run directory of one cell (resume-safe)."""
         index = 1
@@ -620,6 +650,159 @@ def prepare_batch_store(
 
 
 # ---------------------------------------------------------------------------
+# The C subset: the pinned checkout and the §5.2 store-absence check (G2)
+# ---------------------------------------------------------------------------
+
+
+def checkout_repo_default() -> Path:
+    """Return the checkout ``git archive`` reads the C facts from.
+
+    ``$EVAL_CHECKOUT_REPO`` when set (a batch may point at any clone that
+    carries the pinned commit), else this repository — the pinned commit
+    ``8bfe6f6`` is in its history.
+    """
+    named = os.environ.get(CHECKOUT_REPO_ENV)
+    return Path(named).expanduser() if named else _REPO_ROOT
+
+
+def stage_checkout(
+    repo: str | Path, rev: str, target: Path, *, mode: int = 0o444
+) -> dict[str, Any]:
+    """Export ``git archive <rev>`` of ``repo`` into ``target`` read-only (G2).
+
+    The export is what a C run reads: no ``.git`` directory travels, so the
+    agent cannot walk the checkout back to the repository's history, and every
+    file is written read-only so the post-run workspace check stays meaningful.
+
+    Args:
+        repo: Repository that carries the pinned commit.
+        rev: Commit to export (the §5.2 pin, ``8bfe6f6``).
+        target: Directory that receives the export (removed if it exists).
+        mode: File mode applied to every exported file.
+
+    Returns:
+        The export record kept in the batch manifest.
+
+    Raises:
+        BatchError: When the commit is missing, ``git archive`` fails, or the
+            archive carries a ``.git`` entry.
+    """
+    source = Path(repo).expanduser()
+    full = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if full.returncode != 0:
+        raise BatchError(
+            f"checkout {source} does not carry {rev}: {full.stderr.strip()[:200]}"
+        )
+    commit = full.stdout.strip()
+    archive = subprocess.run(
+        ["git", "-C", str(source), "archive", "--format=tar", commit],
+        capture_output=True,
+        check=False,
+    )
+    if archive.returncode != 0:
+        raise BatchError(
+            f"git archive {rev} failed: "
+            f"{archive.stderr.decode('utf-8', 'replace').strip()[:200]}"
+        )
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    files = 0
+    size = 0
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tar:
+        members = tar.getmembers()
+        for member in members:
+            if member.name == ".git" or member.name.startswith(".git/"):
+                raise BatchError(f"the archive of {rev} carries .git")
+        tar.extractall(target, members=members, filter="data")
+        for member in members:
+            if member.isfile():
+                files += 1
+                size += member.size
+    for path in sorted(target.rglob("*"), reverse=True):
+        path.chmod(mode if path.is_file() else 0o555)
+    if (target / ".git").exists():  # pragma: no cover - refuse the impossible
+        raise BatchError(f"the export of {rev} carries .git")
+    return {
+        "rev": commit,
+        "requested": rev,
+        "path": str(target),
+        "files": files,
+        "bytes": size,
+        "read_only": True,
+        "git": False,
+    }
+
+
+def c_store_absence(
+    store_db: str | Path,
+    task: Task,
+    prompt: str,
+    *,
+    project: str,
+    recall: Callable[[str, str], Sequence[Any]] | None = None,
+) -> dict[str, Any]:
+    """Run the §5.2 store-absence check under the brief's own query (G2).
+
+    The check the corpus generator made against the raw question is not the
+    check that matters for a run: the ON arm delivers what the *briefing*
+    query (the eval slug plus the prompt head) returns after the brief's own
+    filter.  So the same retrieval the extension performs is replayed here and
+    the delivered items are searched for the id token and the gold answer.
+
+    Args:
+        store_db: The batch's minimal store (never a run's copy).
+        task: The C task; its id token and gold answer are the probes.
+        prompt: The §5.5 prompt of the run.
+        project: The run's eval slug, which prefixes the briefing query.
+        recall: Hit source ``(db, query) -> hits``; defaults to the FILES arm's
+            ``recall_hits`` (the same code path the MCP tool uses).
+
+    Returns:
+        The check record kept in the batch manifest, including
+        ``store_mentions_gold``: True means the C task must be refused.
+    """
+    from eval.usefulness import files_arm
+    from eval.usefulness.qa_build import store_mentions
+
+    query = files_arm.brief_query(prompt, project)
+    if recall is None:
+        hits = tuple(
+            asyncio.run(
+                files_arm.recall_hits(
+                    store_db, query, k=files_arm.BRIEF_RECALL_K, project=""
+                )
+            )
+        )
+    else:
+        hits = tuple(recall(str(store_db), query))
+    hits_cast = list(hits)
+    brief = files_arm.compose_brief(hits_cast, prompt) or ""
+    items = files_arm.brief_items(hits_cast, prompt)
+    excerpts = [item.hit.excerpt for item in items]
+    hit_excerpts = [getattr(hit, "excerpt", "") for hit in hits_cast]
+    return {
+        "query": query,
+        "k": files_arm.BRIEF_RECALL_K,
+        "hit_ids": [getattr(hit, "memory_id", "") for hit in hits_cast],
+        "briefed_ids": [item.hit.memory_id for item in items],
+        "brief_chars": len(brief),
+        "store_mentions_gold": store_mentions(
+            [brief, *hit_excerpts], task.id_token, task.gold_answer
+        ),
+        "store_mentions_gold_in_brief": store_mentions(
+            [brief, *excerpts], task.id_token, task.gold_answer
+        ),
+        "checked": "brief-query",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Cells
 # ---------------------------------------------------------------------------
 
@@ -635,6 +818,14 @@ class CellOutcome:
     violations: tuple[Mapping[str, Any], ...] = ()
     marks: tuple[str, ...] = ()
 
+
+StoreAbsenceCheck = Callable[..., Mapping[str, Any]]
+"""How a C task's §5.2 store-absence check runs:
+
+    ``(store, task, prompt, project=...) -> record``; the record's
+``store_mentions_gold`` True refuses the C task.  Injectable so a batch can
+replay hits it already holds instead of embedding again.
+"""
 
 CellRunner = Callable[[RunSpec, "Path | None"], CellOutcome]
 """How the suite launches one cell: ``(spec, store) -> CellOutcome``."""
@@ -971,6 +1162,9 @@ def run_suite(
     conditions_by_subset: Mapping[str, Sequence[str]] | None = None,
     subsets: Sequence[str] | None = None,
     files_arm: FilesArm | None = None,
+    checkout_repo: Path | None = None,
+    checkout_rev: str = CHECKOUT_REV,
+    store_absence: StoreAbsenceCheck | None = None,
     thinking: str = DEFAULT_THINKING,
     max_completions: int = CAP_MAX_COMPLETIONS,
     timeout_s: float = CAP_TIMEOUT_S,
@@ -998,6 +1192,12 @@ def run_suite(
         files_arm: FILES arm generator; required as soon as a plan holds a
             ``files`` cell.  It writes the history outside the fresh run
             directory and returns ``(record, history_dir)``.
+        checkout_repo: Repository ``git archive`` exports the C cells'
+            checkout from (default: :func:`checkout_repo_default`).
+        checkout_rev: The §5.2 pin of that checkout (default
+            :data:`CHECKOUT_REV`, ``8bfe6f6``).
+        store_absence: The §5.2 store-absence check for C tasks (default
+            :func:`c_store_absence`, which recalls through the embedder).
         thinking: One thinking level per model (§7 step 1).
         max_completions: Completion cap (§7 step 6).
         timeout_s: Wall-clock cap in seconds (§7 step 6).
@@ -1105,6 +1305,49 @@ def run_suite(
             continue
         files_record: Mapping[str, Any] = {}
         history_source: Path | None = None
+        checkout_source: Path | None = None
+        if plan.task.subset == CHECKOUT_SUBSET:
+            if run_store is None:
+                raise BatchError(
+                    "a C cell needs the batch store for the §5.2 store-absence check"
+                )
+            checkouts = section.setdefault("checkouts", {})
+            absences = section.setdefault("store_absence", {})
+            if not isinstance(checkouts, dict) or not isinstance(absences, dict):
+                raise BatchError("batch manifest holds a malformed C section")
+            recorded_checkout = _as_mapping(checkouts.get(plan.task.task_id))
+            export_dir = layout.checkout_dir(model, plan.task.task_id)
+            if recorded_checkout and export_dir.is_dir():
+                # a resumed suite reuses the export it already made
+                checkout = dict(recorded_checkout)
+            else:
+                checkout = stage_checkout(
+                    checkout_repo or checkout_repo_default(),
+                    checkout_rev,
+                    export_dir,
+                )
+                checkouts[plan.task.task_id] = checkout
+            recorded_absence = _as_mapping(absences.get(plan.task.task_id))
+            if recorded_absence:
+                # the check is a property of the task, not of the cell
+                absence = dict(recorded_absence)
+            else:
+                check = store_absence or c_store_absence
+                absence = dict(
+                    check(
+                        run_store,
+                        plan.task,
+                        plan.prompt,
+                        project=slug_for(plan.task.task_id),
+                    )
+                )
+                absences[plan.task.task_id] = absence
+            if absence["store_mentions_gold"]:
+                raise BatchError(
+                    f"refusing C task {plan.task.task_id}: the store carries the "
+                    "gold answer under the brief query (§5.2)"
+                )
+            checkout_source = Path(str(checkout["path"]))
         if plan.condition == "files":
             if files_arm is None:
                 raise BatchError(
@@ -1118,6 +1361,13 @@ def run_suite(
                 layout.files_dir(model, plan.task.task_id, plan.condition),
                 run_store,
             )
+        workspace = (
+            "history"
+            if plan.condition == "files"
+            else "checkout"
+            if checkout_source is not None
+            else "empty"
+        )
         spec = RunSpec(
             model=model,
             task_id=plan.task.task_id,
@@ -1125,8 +1375,9 @@ def run_suite(
             prompt=plan.prompt,
             run_dir=plan.run_dir,
             thinking=thinking,
-            workspace="history" if plan.condition == "files" else "empty",
+            workspace=workspace,
             history_source=str(history_source) if history_source else None,
+            checkout_source=str(checkout_source) if checkout_source else None,
             max_completions=max_completions,
             timeout_s=timeout_s,
             isolation=isolation,
@@ -1511,6 +1762,16 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--extension-dir", help="orca-loci-memory extension path")
     parser.add_argument(
+        "--checkout-repo",
+        type=Path,
+        help="repository the C cells' pinned checkout is archived from",
+    )
+    parser.add_argument(
+        "--checkout-rev",
+        default=CHECKOUT_REV,
+        help=f"§5.2 pin of that checkout (default {CHECKOUT_REV})",
+    )
+    parser.add_argument(
         "--max-completions", type=int, default=CAP_MAX_COMPLETIONS, help="§7 step 6 cap"
     )
     parser.add_argument(
@@ -1582,6 +1843,26 @@ def _run_one(args: argparse.Namespace) -> int:
         prompt=tasks_file.prompt(task),
         run_dir=layout.next_run_dir(args.model, task.task_id, args.condition),
     )
+    checkout_source: Path | None = None
+    if task.subset == CHECKOUT_SUBSET:
+        checkout = stage_checkout(
+            args.checkout_repo or checkout_repo_default(),
+            args.checkout_rev,
+            layout.checkout_dir(args.model, task.task_id),
+        )
+        absence = c_store_absence(
+            minimal_db, task, plan.prompt, project=slug_for(task.task_id)
+        )
+        if absence["store_mentions_gold"]:
+            print(
+                f"error: refusing C task {task.task_id}: the store carries the gold "
+                "answer under the brief query (§5.2)",
+                file=sys.stderr,
+            )
+            return 2
+        manifest.setdefault("checkouts", {})[task.task_id] = checkout
+        manifest.setdefault("store_absence", {})[task.task_id] = absence
+        checkout_source = Path(str(checkout["path"]))
     spec = RunSpec(
         model=args.model,
         task_id=task.task_id,
@@ -1589,7 +1870,8 @@ def _run_one(args: argparse.Namespace) -> int:
         prompt=plan.prompt,
         run_dir=plan.run_dir,
         thinking=args.thinking,
-        workspace="empty",
+        workspace="checkout" if checkout_source is not None else "empty",
+        checkout_source=str(checkout_source) if checkout_source else None,
         max_completions=args.max_completions,
         timeout_s=args.timeout_s,
         isolation=args.isolation,
@@ -1650,6 +1932,8 @@ def _run_suite(args: argparse.Namespace) -> int:
         max_completions=args.max_completions,
         timeout_s=args.timeout_s,
         isolation=args.isolation,
+        checkout_repo=args.checkout_repo,
+        checkout_rev=args.checkout_rev,
         resume=not args.no_resume,
         **options,
     )
