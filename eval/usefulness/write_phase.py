@@ -2249,16 +2249,15 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         takes the rest of the batch with it: a twenty-minute run whose last
         cell hits a transient must still report the cells that finished.
         """
-        if args.resume:
-            restored = read_source(batch, case)
-            if restored is not None:
-                print(
-                    f"source {case.case_id}: resumed rows "
-                    f"{len(restored.diff.added)} capture "
-                    f"{len(restored.capture.present)}/{restored.capture.facts_total}",
-                    flush=True,
-                )
-                return restored
+        restored = read_source(batch, case)
+        if restored is not None:
+            print(
+                f"source {case.case_id}: resumed rows "
+                f"{len(restored.diff.added)} capture "
+                f"{len(restored.capture.present)}/{restored.capture.facts_total}",
+                flush=True,
+            )
+            return restored
         try:
             result = run_source(
                 case,
@@ -2306,15 +2305,6 @@ def run_batch(args: argparse.Namespace) -> dict[str, Any]:
         job: tuple[WriteCase, ReaderQuestion, str],
     ) -> ReaderCell | None:
         """Run one reader cell and report it as it lands."""
-        if args.resume:
-            restored = read_reader_cell(batch, job[0], job[1], job[2])
-            if restored is not None:
-                print(
-                    f"reader {restored.case_id}/{restored.question_id}/"
-                    f"{restored.condition}: resumed valid {restored.valid}",
-                    flush=True,
-                )
-                return restored
         try:
             cell = run_reader(
                 job[0],
