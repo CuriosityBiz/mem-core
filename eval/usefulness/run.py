@@ -94,6 +94,15 @@ from eval.usefulness.launchers.pi import (
     run_cell,
     slug_for,
 )
+from eval.usefulness.launchers.pi import (
+    EMBED_PRESET as ON_ARM_EMBED_PRESET,
+)
+
+
+def _pinned_embed_preset() -> str:
+    """Return the embedder preset the ON arm's endpoint child runs (R1 fix2, N2)."""
+    return ON_ARM_EMBED_PRESET
+
 
 #: Schema of ``tasks.json`` (B2, plan §5.5) and of this module's batch manifest.
 TASKS_SCHEMA = "usefulness-tasks-v1"
@@ -746,6 +755,7 @@ def c_store_absence(
     *,
     project: str,
     recall: Callable[[str, str], Sequence[Any]] | None = None,
+    embed_preset: str | None = None,
 ) -> dict[str, Any]:
     """Run the §5.2 store-absence check under the brief's own query (G2).
 
@@ -762,6 +772,9 @@ def c_store_absence(
         project: The run's eval slug, which prefixes the briefing query.
         recall: Hit source ``(db, query) -> hits``; defaults to the FILES arm's
             ``recall_hits`` (the same code path the MCP tool uses).
+        embed_preset: Embedding preset for that default path; ``None`` means the
+            pinned arm preset (:data:`eval.usefulness.files_arm.
+            BRIEF_EMBED_PRESET`), a batch-level pin wins when given.
 
     Returns:
         The check record kept in the batch manifest, including
@@ -771,24 +784,39 @@ def c_store_absence(
     from eval.usefulness.qa_build import store_mentions
 
     query = files_arm.brief_query(prompt, project)
+    preset = embed_preset or files_arm.BRIEF_EMBED_PRESET
     if recall is None:
         hits = tuple(
             asyncio.run(
                 files_arm.recall_hits(
-                    store_db, query, k=files_arm.BRIEF_RECALL_K, project=""
+                    store_db,
+                    query,
+                    k=files_arm.BRIEF_RECALL_K,
+                    project="",
+                    preset=preset,
                 )
             )
         )
     else:
         hits = tuple(recall(str(store_db), query))
     hits_cast = list(hits)
-    brief = files_arm.compose_brief(hits_cast, prompt) or ""
-    items = files_arm.brief_items(hits_cast, prompt)
+    # the frame the installed image extension sends: the C refusal must read
+    # the brief the ON arm would deliver, not the loci tree's newer text
+    brief = (
+        files_arm.compose_brief(
+            hits_cast, prompt, frame_close=files_arm.BRIEF_FRAME_CLOSE_INSTALLED
+        )
+        or ""
+    )
+    items = files_arm.brief_items(
+        hits_cast, prompt, frame_close=files_arm.BRIEF_FRAME_CLOSE_INSTALLED
+    )
     excerpts = [item.hit.excerpt for item in items]
     hit_excerpts = [getattr(hit, "excerpt", "") for hit in hits_cast]
     return {
         "query": query,
         "k": files_arm.BRIEF_RECALL_K,
+        "embedder": files_arm.embedder_identity(preset),
         "hit_ids": [getattr(hit, "memory_id", "") for hit in hits_cast],
         "briefed_ids": [item.hit.memory_id for item in items],
         "brief_chars": len(brief),
@@ -1170,6 +1198,7 @@ def run_suite(
     timeout_s: float = CAP_TIMEOUT_S,
     isolation: str = "auto",
     resume: bool = True,
+    embed_preset: str | None = None,
 ) -> SuiteResult:
     """Run (or resume) one suite and return its raw numbers.
 
@@ -1203,6 +1232,10 @@ def run_suite(
         timeout_s: Wall-clock cap in seconds (§7 step 6).
         isolation: Passed to the launcher (``auto`` resolves to a container).
         resume: Reuse recorded, valid cells instead of launching them again.
+        embed_preset: Batch-level embedding-preset pin for the FILES arm and
+            the C store-absence check; recorded in the manifest, and
+            ``None`` means the arm's own pin (``lemonade-embed``).  The pin is
+            what makes the two arms comparable (R1 fix2, N2).
 
     Returns:
         The :class:`SuiteResult`.
@@ -1261,6 +1294,11 @@ def run_suite(
             },
             "tasks": [task.task_id for task in tasks],
             "isolation": isolation,
+            "embedder": {
+                "preset": embed_preset or _pinned_embed_preset(),
+                "source": "batch" if embed_preset else "arm-default",
+                "on_arm_preset": _pinned_embed_preset(),
+            },
             "started_at": section.get("started_at") or now,
             "status": "running",
         }
@@ -1331,14 +1369,26 @@ def run_suite(
             if recorded_absence:
                 # the check is a property of the task, not of the cell
                 absence = dict(recorded_absence)
-            else:
-                check = store_absence or c_store_absence
+            elif store_absence is not None:
                 absence = dict(
-                    check(
+                    store_absence(
                         run_store,
                         plan.task,
                         plan.prompt,
                         project=slug_for(plan.task.task_id),
+                    )
+                )
+                absences[plan.task.task_id] = absence
+            else:
+                # the default check embeds through the FILES arm, so the batch
+                # pin reaches it too (R1 fix2, N2)
+                absence = dict(
+                    c_store_absence(
+                        run_store,
+                        plan.task,
+                        plan.prompt,
+                        project=slug_for(plan.task.task_id),
+                        embed_preset=embed_preset,
                     )
                 )
                 absences[plan.task.task_id] = absence
@@ -1437,13 +1487,19 @@ def run_suite(
     )
 
 
-def make_files_arm() -> FilesArm:
+def make_files_arm(preset: str | None = None) -> FilesArm:
     """Return the FILES arm generator the suite calls for its ``files`` cells.
 
     The generator (:mod:`eval.usefulness.files_arm`) reads the batch's minimal
     store — never a run's copy — computes the briefing the ON arm would deliver
     for the same prompt, renders one dated file per delivered memory and
     returns its parity record beside the staged history directory.
+
+    Args:
+        preset: Embedding preset of the briefing recall; ``None`` uses the
+            pinned arm preset (``lemonade-embed``, the same one the ON arm's
+            endpoint child runs).  A batch-level pin — ``--embed-preset`` —
+            wins, and is recorded in the manifest (R1 fix2, N2).
     """
 
     def arm(
@@ -1460,6 +1516,7 @@ def make_files_arm() -> FilesArm:
                 prompt=prompt,
                 project=slug_for(task.task_id),
                 cwd=staging_dir,
+                preset=preset or files_arm.BRIEF_EMBED_PRESET,
             )
         )
         return record, history
@@ -1808,6 +1865,11 @@ def _build_parser() -> argparse.ArgumentParser:
     suite_cmd.add_argument(
         "--no-resume", action="store_true", help="re-run every planned cell"
     )
+    suite_cmd.add_argument(
+        "--embed-preset",
+        help="batch-level embedding-preset pin for the FILES arm and the C "
+        "store-absence check (default: lemonade-embed, the ON arm's pin)",
+    )
     suite_cmd.add_argument("--artifacts-dir", type=Path, help="report directory")
     suite_cmd.add_argument("--json", action="store_true", help="print the summary JSON")
     return parser
@@ -1912,7 +1974,7 @@ def _run_suite(args: argparse.Namespace) -> int:
             "limit": None,
             "conditions": PILOT_CONDITIONS["m"],
             "conditions_by_subset": PILOT_CONDITIONS,
-            "files_arm": make_files_arm(),
+            "files_arm": make_files_arm(args.embed_preset),
         }
         if args.pilot_core
         else {
@@ -1935,6 +1997,7 @@ def _run_suite(args: argparse.Namespace) -> int:
         checkout_repo=args.checkout_repo,
         checkout_rev=args.checkout_rev,
         resume=not args.no_resume,
+        embed_preset=args.embed_preset,
         **options,
     )
     artifacts = write_artifacts(result, artifacts_dir)

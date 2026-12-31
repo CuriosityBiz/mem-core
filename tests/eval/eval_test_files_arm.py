@@ -32,6 +32,7 @@ Covered:
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,7 @@ from eval.usefulness import files_arm
 from eval.usefulness.files_arm import (
     BRIEF_CHARS,
     BRIEF_FRAME_CLOSE,
+    BRIEF_FRAME_CLOSE_INSTALLED,
     BRIEF_FRAME_OPEN,
     EXCERPT_MAX_CHARS,
     FilesArmError,
@@ -151,13 +153,16 @@ HITS = (
     ),
 )
 
-#: The brief the three hits above compose, pinned (§4.4 item 6).
+#: The brief the three hits above compose, pinned (§4.4 item 6).  The closing
+#: frame is the installed image extension's (400-character save rule): that is
+#: the text an ON cell is given, so it is the text the FILES arm must reproduce
+#: (R1 fix1 F3).
 GOLDEN_BRIEF = (
     BRIEF_FRAME_OPEN
     + "\n- 9cbe97e0 (loci-machine, 2026-12-28): [decision] loci machine build:"
     " local build with a mem-core dep"
     + "\n- be76881c (store-hygiene, 2026-12-28): [preference] never write test"
-    " rows into the canonical store" + "\n" + BRIEF_FRAME_CLOSE
+    " rows into the canonical store" + "\n" + BRIEF_FRAME_CLOSE_INSTALLED
 )
 
 
@@ -221,6 +226,19 @@ class TestBrief:
     def test_golden_brief_is_pinned(self) -> None:
         """The composed brief matches the literal string, byte for byte."""
         assert compose_brief(HITS, PROMPT) == GOLDEN_BRIEF
+
+    def test_the_loci_tree_frame_composes_when_asked_for_by_name(self) -> None:
+        """``BRIEF_FRAME_CLOSE`` is kept as the loci tree's text, not the default.
+
+        The eval image's extension says 400, the tree's current extension says
+        1000; only an explicit ``frame_close`` produces the tree's brief, so a
+        rebuilt image fails the golden test above instead of drifting.
+        """
+        text = compose_brief(HITS, PROMPT, frame_close=BRIEF_FRAME_CLOSE)
+        assert text is not None
+        assert text.endswith(BRIEF_FRAME_CLOSE)
+        assert text != GOLDEN_BRIEF
+        assert len(BRIEF_FRAME_CLOSE_INSTALLED) == 301  # the recorded live frame
 
     def test_item_with_one_shared_token_is_dropped(self) -> None:
         """Two shared informative tokens are required, one is not."""
@@ -442,3 +460,114 @@ class TestGenerate:
                     recall=lambda _db, _query: (),
                 )
             )
+
+
+# ---------------------------------------------------------------------------
+# The pinned embedder (R1 fix2, N2): both arms must query one index with one
+# model.  The ON arm's endpoint child pins ``lemonade-embed``; the FILES arm
+# used to resolve the ambient ``active_preset`` (shipped default ``mxbai``).
+# ---------------------------------------------------------------------------
+
+
+def _reload() -> None:
+    """Clear mem_core's cached settings so the environment takes effect."""
+    from mem_core.config import reload_settings
+
+    reload_settings()
+
+
+@pytest.fixture
+def ambient_mxbai(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Make the ambient preset the shipped ``mxbai``, as on an owner's host."""
+    monkeypatch.setenv("DYNACONF_ACTIVE_PRESET", "mxbai")
+    _reload()
+    try:
+        yield
+    finally:
+        monkeypatch.undo()
+        _reload()
+
+
+def test_the_pinned_preset_is_not_the_ambient_one(ambient_mxbai: None) -> None:
+    """``pinned_preset`` resolves by name; ``active_preset`` stays ``mxbai``."""
+    from mem_core.config import get_settings
+
+    assert get_settings().active_preset == "mxbai"
+    preset = files_arm.pinned_preset()
+    assert preset.model_id == "Qwen3-Embedding-0.6B-GGUF"
+    assert preset.engine == "openai"
+    identity = files_arm.embedder_identity()
+    assert identity["preset"] == files_arm.BRIEF_EMBED_PRESET == "lemonade-embed"
+    from eval.usefulness.launchers.pi import LEMONADE_HOST_URL
+
+    assert identity["base_url"] == LEMONADE_HOST_URL
+
+
+def test_a_batch_level_pin_wins_over_the_arm_default(ambient_mxbai: None) -> None:
+    """An explicit preset name is built, not the arm's default."""
+    assert files_arm.pinned_preset("gemma").model_id == "google/embeddinggemma-300m"
+    with pytest.raises(FilesArmError, match="no embedding preset"):
+        files_arm.pinned_preset("nope")
+
+
+def test_the_two_arms_pin_the_same_embedder(ambient_mxbai: None) -> None:
+    """The ON child's env and the FILES arm's preset name one model."""
+    from eval.usefulness.launchers import pi as launcher
+
+    env = launcher.endpoint_env(Path("/tmp/private-home"), Path("/tmp/s.db"))
+    assert env["DYNACONF_ACTIVE_PRESET"] == files_arm.BRIEF_EMBED_PRESET
+    identity = files_arm.embedder_identity(env["DYNACONF_ACTIVE_PRESET"])
+    assert env[launcher.LEMONADE_BASE_URL_ENV] == identity["base_url"]
+
+
+def test_the_batch_pin_reaches_the_arm_generator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``make_files_arm(preset)`` passes the pin to ``generate`` (pin wins)."""
+    from eval.usefulness import run as suite
+
+    recorded: list[str | None] = []
+
+    async def fake_generate(**kwargs: object) -> dict[str, object]:
+        recorded.append(str(kwargs.get("preset")))
+        return {"ok": True, "ids": []}
+
+    task = suite.Task(
+        task_id="m-01-abc12345",
+        subset="m",
+        question="q",
+        gold_answer="a",
+        id_token="abc12345",
+        source_memory_id=None,
+        recall_rank=None,
+        generator_model=None,
+    )
+    monkeypatch.setattr(files_arm, "generate", fake_generate)
+    arm = suite.make_files_arm("gemma")
+    arm(task, "prompt", Path("/tmp/staging"), Path("/tmp/store.db"))
+    suite.make_files_arm()(task, "prompt", Path("/tmp/staging"), Path("/tmp/store.db"))
+    assert recorded == ["gemma", files_arm.BRIEF_EMBED_PRESET]
+
+
+def test_generate_records_the_embedder_identity(ambient_mxbai: None) -> None:
+    """The FILES cell record names the embedder the hits came from."""
+    import asyncio
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db = _seed_store(root / "store" / "mem-core.db", [_row(GOLD_ID, GOLD_CONTENT)])
+        cwd = root / "cwd" / SLUG
+        cwd.mkdir(parents=True)
+        record = asyncio.run(
+            generate(
+                store_db=db,
+                prompt=PROMPT,
+                project=SLUG,
+                cwd=cwd,
+                recall=lambda _db, _query: (_hit(GOLD_ID, GOLD_CONTENT),),
+            )
+        )
+    assert record["embedder"]["preset"] == "lemonade-embed"
+    assert record["embedder"]["model_id"] == "Qwen3-Embedding-0.6B-GGUF"
+    assert record["embedder"]["engine"] == "openai"

@@ -206,7 +206,9 @@ def store_absence_of(
         prompt: str,
         *,
         project: str,
+        **kwargs: Any,
     ) -> Mapping[str, Any]:
+        del kwargs  # a batch-level embed pin is the real check's business
         if seen is not None:
             seen.append((task.task_id, project))
         return {
@@ -1155,7 +1157,7 @@ class TestPilotCore:
         monkeypatch.setattr(
             run_module,
             "make_files_arm",
-            lambda: (
+            lambda preset=None: (
                 lambda task, prompt, staging, store: (
                     {"ok": True, "ids": ["mem-1"]},
                     staging,
@@ -1712,3 +1714,85 @@ class TestTaskRecord:
             ).project
             is None
         )
+
+
+class TestStoreAbsenceCheck:
+    """§5.2 C refusal, driven directly (R1 fix2, N6).
+
+    The suite only ever monkeypatched this check, so the three facts that make
+    it a check were untested: the query is the brief's own (slug + prompt
+    head), the depth is the briefing's ``k = 6``, and a gold token inside a
+    delivered hit's excerpt refuses the C task.
+    """
+
+    def _task(self) -> Task:
+        return Task(
+            task_id="c-01-fixture",
+            subset="c",
+            question="What did we decide?",
+            gold_answer="use the local build",
+            id_token="9cbe97e0",
+            source_memory_id=None,
+            recall_rank=None,
+            generator_model=None,
+        )
+
+    def test_the_query_is_the_brief_query_and_the_depth_is_k6(
+        self, tmp_path: Path
+    ) -> None:
+        from eval.usefulness import files_arm
+
+        seen: list[tuple[str, int]] = []
+
+        def recall(_db: str, query: str) -> tuple[Any, ...]:
+            seen.append((query, files_arm.BRIEF_RECALL_K))
+            return (
+                files_arm.Hit(
+                    memory_id="a" * 64,
+                    topic="loci",
+                    created_at="2026-12-30",
+                    excerpt="[decision] the loci machine build is a local build",
+                ),
+            )
+
+        record = run_module.c_store_absence(
+            tmp_path / "minimal.db",
+            self._task(),
+            "Answer the question below using the fixtures.",
+            project="eval-c-01",
+            recall=recall,
+        )
+        query, k = seen[0]
+        assert query == files_arm.brief_query(
+            "Answer the question below using the fixtures.", "eval-c-01"
+        )
+        assert query.startswith("eval-c-01 ")
+        assert k == files_arm.BRIEF_RECALL_K == 6
+        assert record["query"] == query and record["k"] == 6
+        assert record["checked"] == "brief-query"
+        assert record["store_mentions_gold"] is False
+
+    def test_a_gold_token_in_a_hit_excerpt_refuses_the_task(
+        self, tmp_path: Path
+    ) -> None:
+        from eval.usefulness import files_arm
+
+        def recall(_db: str, _query: str) -> tuple[Any, ...]:
+            return (
+                files_arm.Hit(
+                    memory_id="b" * 64,
+                    topic="loci",
+                    created_at="2026-12-30",
+                    excerpt="[decision] memory id 9cbe97e0 is the local build",
+                ),
+            )
+
+        record = run_module.c_store_absence(
+            tmp_path / "minimal.db",
+            self._task(),
+            "Which build is it?",
+            project="eval-c-01",
+            recall=recall,
+        )
+        assert record["store_mentions_gold"] is True
+        assert record["store_mentions_gold_in_brief"] in (True, False)
