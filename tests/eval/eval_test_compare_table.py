@@ -805,3 +805,97 @@ def test_main_reports_a_batch_error(
     code = compare_main(["--batch-dir", str(tmp_path / "nothing")])
     assert code == 2
     assert "compare_table: no report.json" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Hard exclusion (R0, strategy review G1/G3)
+# ---------------------------------------------------------------------------
+
+
+def _excluded_report() -> dict[str, Any]:
+    """Return the standard batch with one ON cell carrying a hard code."""
+    cells = _standard_cells()
+    for cell in cells:
+        if (cell["task_id"], cell["condition"]) == ("m-01", "on"):
+            cell["violations"] = ["store_access"]
+    report = _report(cells)
+    report["comparisons"] = [
+        {
+            "label": "ON - OFF",
+            "subset": "m",
+            "pairs_as_scored": 3,
+            "pairs": 2,
+            "accuracy_as_scored": {
+                "mean": 0.3333,
+                "mean_ci": {"low": -0.3333, "high": 1.0},
+            },
+            "accuracy": {"mean": 0.0, "mean_ci": {"low": -0.5, "high": 0.5}},
+            "mcnemar_as_scored": {
+                "b_off_fail_on_pass": 1,
+                "c_off_pass_on_fail": 1,
+                "exact_p_two_sided": 1.0,
+            },
+            "mcnemar": {
+                "b_off_fail_on_pass": 1,
+                "c_off_pass_on_fail": 0,
+                "exact_p_two_sided": 1.0,
+            },
+        }
+    ]
+    report["costs_as_scored"] = [
+        {"arm": "on", "cells": 3, "cost_usd": 0.5, "excluded": 0},
+        {"arm": "off", "cells": 3, "cost_usd": 0.7, "excluded": 0},
+    ]
+    report["costs"] = [
+        {"arm": "on", "cells": 2, "cost_usd": 0.3, "excluded": 1},
+        {"arm": "off", "cells": 3, "cost_usd": 0.7, "excluded": 0},
+    ]
+    return report
+
+
+def test_hard_code_cell_leaves_the_deltas_mcnemar_and_costs(tmp_path: Path) -> None:
+    """The table's own statistics drop a hard-coded cell and count it."""
+    root = _write_batch(tmp_path / "batch", _excluded_report())
+    batch = _batch(root)
+
+    on_cell = next(
+        cell for cell in batch.cells if (cell.task_id, cell.arm) == ("m-01", "on")
+    )
+    assert on_cell.excluded is True
+    soft = next(cell for cell in batch.cells if cell.arm == "off")
+    assert soft.excluded is False  # path_outside_sandbox only labels
+    accuracy = next(
+        entry
+        for entry in deltas(batch, "m")
+        if entry.metric == "score"
+        and (entry.minuend, entry.subtrahend) == ("on", "off")
+    )
+    assert accuracy.pairs == 2
+    counts = {
+        (high, low): (test.b, test.c)
+        for high, low, test in mcnemar_by_comparison(batch, "m")
+    }
+    assert counts[("on", "off")] == (1, 1)  # m-02 up, m-03 down; m-01 excluded
+    costs = {cost.arm: cost for cost in arm_costs(batch, "m")}
+    assert (costs["on"].cells, costs["on"].excluded) == (2, 1)
+    assert (costs["off"].cells, costs["off"].excluded) == (3, 0)
+    labels = render_labels(batch)
+    assert "excluded" in labels and "store_access" in labels
+    assert "1x" in render_matrix(batch, "m")  # the excluded cell is marked
+
+
+def test_comparison_table_renders_as_scored_beside_the_exclusion(
+    tmp_path: Path,
+) -> None:
+    """Block (b2) carries both readings and the per-arm cost either way."""
+    root = _write_batch(tmp_path / "batch", _excluded_report())
+    batch = _batch(root)
+    markdown = render_comparison(batch)
+
+    assert "## (b2) As scored versus hard exclusion" in markdown
+    assert "3 -> 2" in markdown
+    assert "+0.00 [-0.50, +0.50]" in markdown
+    assert "1 / 1  p=1.0000" in markdown and "1 / 0  p=1.0000" in markdown
+    assert "cost as-scored" in markdown
+    assert "$0.5000" in markdown and "$0.3000" in markdown
+    assert "ON - OFF (M)" in markdown

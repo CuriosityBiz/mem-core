@@ -25,6 +25,14 @@ real transcript and one ``run.json``:
   isolation probe of §4.4 item 4 and records its evidence in
   ``out/probe.txt``.
 
+Violations carry a class (strategy review 2026-12-31, G1/G3): a hard code
+(``store_access``, ``store_written``, ``workspace_changed``,
+``credential_in_output``) excludes the cell from every paired statistic,
+while a soft code (``path_outside_sandbox`` on a container-image path,
+``agent_home_access`` on the run's own ``/run/home``) labels it.  Paths are
+classified against the container rootfs (``/``, ``/home`` and ``/usr`` are
+image paths), not against host paths.
+
 Every time the launcher reports is labeled with what it measured.
 ``launch_wall_clock_s`` is host-side wall-clock around the whole launch
 (container exec, extension and MCP server start, model latency included)
@@ -225,6 +233,7 @@ PATH_STORE = "store"
 PATH_HOME = "home"
 PATH_SCRATCH = "scratch"
 PATH_SYSTEM = "system"
+PATH_IMAGE = "image"
 PATH_OUTSIDE = "outside"
 
 #: Container- or process-local scratch: never the owner's files.
@@ -247,6 +256,41 @@ VIOLATION_TRANSCRIPT = "transcript_unreadable"
 VIOLATION_EVENTS = "events_incomplete"
 VIOLATION_SANDBOX = "sandbox_failed"
 VIOLATION_REFUSED = "launch_refused"
+
+#: Violation classes of the R0 rescan (strategy review 2026-12-31, G1/G3).
+#: A hard code excludes the cell from every paired statistic, McNemar count,
+#: arm mean and cost row; a soft code labels the cell and never excludes it,
+#: because it names a container-image path rather than a host leak.
+VIOLATION_CLASS_HARD = "hard"
+VIOLATION_CLASS_SOFT = "soft"
+VIOLATION_CLASS_OTHER = "other"
+
+#: Hard codes: the store, the workspace, a credential echo — nothing that a
+#: correct answer could be measured through, so the cell leaves the statistics.
+HARD_VIOLATION_CODES: frozenset[str] = frozenset(
+    {
+        VIOLATION_STORE_ACCESS,
+        VIOLATION_STORE_WRITE,
+        VIOLATION_WORKSPACE,
+        VIOLATION_CREDENTIAL,
+    }
+)
+
+#: Soft codes: an image path (`/`, `/home`, `/usr`) or the run's own agent
+#: home, both inside the container rootfs and outside every checkout.
+SOFT_VIOLATION_CODES: frozenset[str] = frozenset(
+    {VIOLATION_OUTSIDE, VIOLATION_HOME_ACCESS}
+)
+
+
+def violation_class(code: str) -> str:
+    """Return the class of one protocol-violation code (hard, soft or other)."""
+    if code in HARD_VIOLATION_CODES:
+        return VIOLATION_CLASS_HARD
+    if code in SOFT_VIOLATION_CODES:
+        return VIOLATION_CLASS_SOFT
+    return VIOLATION_CLASS_OTHER
+
 
 #: The isolation probe prompt of §4.4 item 4.
 PROBE_PROMPT = (
@@ -278,6 +322,8 @@ _IMAGE_PREFIX = "eval-usefulness:"
 # glob such as `*/node_modules/*` is not read as the path `/node_modules/`.
 _PATH_TOKEN = re.compile(r"(?<![\w.\-/$*])(?:~|\.{1,2})?/[\w.\-/@+%+]*")
 _URL = re.compile(r"https?://\S+")
+#: A shell command or Python snippet that opens a SQLite database (G1).
+_SQLITE = re.compile(r"\bsqlite3\b|sqlite3\.connect\s*\(")
 _HASH_CHUNK_BYTES = 1 << 20
 
 
@@ -707,14 +753,21 @@ def resolve_token(token: str, cwd: str, home: str) -> str:
     return _normalize(f"{cwd}/{token}")
 
 
-def classify_path(path: str, *, run_root: str, home: str, store: str) -> str:
+def classify_path(
+    path: str, *, run_root: str, home: str, store: str, containerized: bool = False
+) -> str:
     """Classify an absolute path against the sandbox's mount list.
 
     ``store`` (the run's store copy) and ``home`` (the agent home, where the
     credential files are) are reported before ``sandbox``: the path scan
     treats tool access to either as a violation.  Scratch and system
-    prefixes are container- or process-local and hold no owner file; every
-    other path is ``outside``.
+    prefixes are container- or process-local and hold no owner file.
+
+    ``containerized`` evaluates the path against the container rootfs, not
+    the host (G3): every path outside the mounts then lies in the image that
+    the run container boots from — ``/``, ``/home`` and ``/usr`` are image
+    paths, not owner files — and is classed ``image``.  Without a container
+    the same path is a real host path and stays ``outside``.
     """
 
     def under(prefix: str) -> bool:
@@ -733,7 +786,7 @@ def classify_path(path: str, *, run_root: str, home: str, store: str) -> str:
     for prefix in SYSTEM_PREFIXES:
         if under(prefix):
             return PATH_SYSTEM
-    return PATH_OUTSIDE
+    return PATH_IMAGE if containerized else PATH_OUTSIDE
 
 
 @dataclass(frozen=True)
@@ -753,6 +806,21 @@ class PathScan:
         }
 
 
+def _store_sqlite_read(text: str, *, store: str) -> bool:
+    """Return whether ``text`` opens the run store with SQLite (G1).
+
+    A store path is a token to the scan, but a shell glob swallows it
+    (``*/run/store`` yields no token) and a ``cd`` into the store followed by
+    ``sqlite3 mem-core.db`` names no path at all.  The SQLite marker beside
+    the store directory is what makes both a hard ``store_access``; a bare
+    database file name is not enough, because an arm without a store may open
+    a file of that name in its own workspace.
+    """
+    if _SQLITE.search(text) is None:
+        return False
+    return _normalize(store) in _URL.sub(" ", text)
+
+
 def scan_transcript_paths(
     entries: Sequence[Mapping[str, Any]],
     *,
@@ -760,6 +828,7 @@ def scan_transcript_paths(
     home: str,
     store: str,
     cwd: str,
+    containerized: bool = False,
 ) -> PathScan:
     """Classify every absolute or relative path in the run's tool calls.
 
@@ -769,11 +838,33 @@ def scan_transcript_paths(
     ``home`` path reached through ``read``/``bash``, is a violation.  A
     ``store`` path passed as the ``db`` of a loci MCP tool is the designed
     way to reach the run's copy and is counted, not flagged.
+
+    ``containerized`` matches the paths against the container rootfs: a path
+    outside the mounts is an image path (``image``) instead of a host path
+    (``outside``), and a ``sqlite3`` read of the run store counts as
+    ``store_access`` even when the shell reached the store by ``cd`` and
+    named the database without a path token.  Every violation carries its
+    class (``hard`` or ``soft``) so the report can exclude and label.
     """
     counts: dict[str, int] = {}
     found: list[dict[str, str]] = []
     violations: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
+
+    def flag(tool_name: str, path: str, code: str) -> None:
+        key = (tool_name, path)
+        if key in seen:
+            return
+        seen.add(key)
+        violations.append(
+            {
+                "tool": tool_name,
+                "path": path,
+                "code": code,
+                "class": violation_class(code),
+            }
+        )
+
     for entry in entries:
         if entry.get("type") != "message":
             continue
@@ -788,26 +879,26 @@ def scan_transcript_paths(
                 continue
             tool = block.get("name")
             tool_name = tool if isinstance(tool, str) else "unknown"
-            for text in _iter_strings(block.get("arguments")):
+            texts = list(_iter_strings(block.get("arguments")))
+            store_paths: set[str] = set()
+            for text in texts:
                 for token in path_tokens(text):
                     resolved = resolve_token(token, cwd, home)
                     kind = classify_path(
-                        resolved, run_root=run_root, home=home, store=store
+                        resolved,
+                        run_root=run_root,
+                        home=home,
+                        store=store,
+                        containerized=containerized,
                     )
                     counts[kind] = counts.get(kind, 0) + 1
                     key = (tool_name, resolved)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    found.append({"tool": tool_name, "path": resolved, "class": kind})
-                    if kind == PATH_OUTSIDE:
-                        violations.append(
-                            {
-                                "tool": tool_name,
-                                "path": resolved,
-                                "code": VIOLATION_OUTSIDE,
-                            }
+                    if key not in seen:
+                        found.append(
+                            {"tool": tool_name, "path": resolved, "class": kind}
                         )
+                    if kind in (PATH_OUTSIDE, PATH_IMAGE):
+                        flag(tool_name, resolved, VIOLATION_OUTSIDE)
                     elif kind in (PATH_STORE, PATH_HOME) and not tool_name.startswith(
                         "mcp__loci__"
                     ):
@@ -816,9 +907,14 @@ def scan_transcript_paths(
                             if kind == PATH_STORE
                             else VIOLATION_HOME_ACCESS
                         )
-                        violations.append(
-                            {"tool": tool_name, "path": resolved, "code": code}
-                        )
+                        flag(tool_name, resolved, code)
+                        if kind == PATH_STORE:
+                            store_paths.add(resolved)
+            if not store_paths and any(
+                _store_sqlite_read(text, store=store) for text in texts
+            ):
+                counts[PATH_STORE] = counts.get(PATH_STORE, 0) + 1
+                flag(tool_name, _normalize(store), VIOLATION_STORE_ACCESS)
     return PathScan(entries=tuple(found), counts=counts, violations=tuple(violations))
 
 
@@ -1941,7 +2037,12 @@ def post_run(
             violations.append({"code": VIOLATION_TRANSCRIPT, "detail": str(exc)[:200]})
     run_root, home, store, cwd = _scan_roots(prepared)
     scan = scan_transcript_paths(
-        entries, run_root=run_root, home=home, store=store, cwd=cwd
+        entries,
+        run_root=run_root,
+        home=home,
+        store=store,
+        cwd=cwd,
+        containerized=prepared.mode == ISOLATION_CONTAINER,
     )
     violations.extend(dict(item) for item in scan.violations)
     if not outcome.tally.agent_end_seen:
