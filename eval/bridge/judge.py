@@ -37,7 +37,9 @@ import math
 import os
 import random
 import re
+import threading
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -352,6 +354,10 @@ class OllamaJudge:
     attempts: int = DEFAULT_ATTEMPTS
     usage: Usage = field(default_factory=Usage)
     transport: httpx.BaseTransport | None = None
+    #: One grading run may call this judge from several threads at once, and
+    #: the usage counters are the run's only cost evidence: count them under a
+    #: lock so a parallel run reports the same totals a serial one would.
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
     def model_id(self) -> str:
@@ -412,9 +418,10 @@ class OllamaJudge:
         if not isinstance(message, str) or not message.strip():
             raise JudgeError("grader returned no message")
         usage = document.get("usage", {}) if isinstance(document, Mapping) else {}
-        self.usage.calls += 1
-        self.usage.prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
-        self.usage.completion_tokens += int(usage.get("completion_tokens", 0) or 0)
+        with self._lock:
+            self.usage.calls += 1
+            self.usage.prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
+            self.usage.completion_tokens += int(usage.get("completion_tokens", 0) or 0)
         return parse_verdict(message, rubric_total=len(rubric), model=self.model_id)
 
 
@@ -501,12 +508,38 @@ class AnswerCell:
 NO_ANSWER: Final = "no_final_answer"
 
 
+def _progress_rows(progress: Path | None) -> dict[tuple[str, str], GradeRow]:
+    """Read the finished rows of a progress file, keyed by (task, condition)."""
+    done: dict[tuple[str, str], GradeRow] = {}
+    if progress is None or not progress.is_file():
+        return done
+    for line in progress.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        row = GradeRow(
+            task_id=str(record["task_id"]),
+            condition=str(record["condition"]),
+            score=float(record["score"]),
+            abstained=bool(record["abstained"]),
+            hallucinated=bool(record["hallucinated"]),
+            rubric_hit=int(record["rubric_hit"]),
+            rubric_total=int(record["rubric_total"]),
+            id_hit=bool(record["id_hit"]),
+            model=str(record["model"]),
+            answer_chars=int(record["answer_chars"]),
+        )
+        done[(row.task_id, row.condition)] = row
+    return done
+
+
 def grade_batch(
     answers: Sequence[AnswerCell],
     *,
     panel: Mapping[str, Any],
     judge: Judge,
     progress: Path | None = None,
+    workers: int = 1,
 ) -> list[GradeRow]:
     """Grade every answer blind, one judge call per answer.
 
@@ -515,57 +548,61 @@ def grade_batch(
         panel: ``question_id -> BridgeQuestion`` lookup (as a mapping).
         judge: The grader to use.
         progress: Optional JSONL file of finished rows.  Existing rows are
-            reused and every new row is appended, so a timeout on answer 40
-            does not spend the first 39 calls again.
+            reused and every new row is appended as it settles, so a timeout
+            on answer 40 does not spend the first 39 calls again.
+        workers: Grading calls in flight at once (default 1).  The grader is a
+            cloud call, so a bounded pool turns a rate-bound serial pass into
+            a wide one; the rows still come back in schedule order and the
+            progress file still holds one row per (task, condition).
 
     Returns:
         One :class:`GradeRow` per answer.  A cell with no final answer is a
         mechanical 0 (:data:`NO_ANSWER`) with no model call.
+
+    Raises:
+        ValueError: ``workers`` is below 1.
     """
-    done: dict[tuple[str, str], GradeRow] = {}
-    if progress is not None and progress.is_file():
-        for line in progress.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            record = json.loads(line)
-            row = GradeRow(
-                task_id=str(record["task_id"]),
-                condition=str(record["condition"]),
-                score=float(record["score"]),
-                abstained=bool(record["abstained"]),
-                hallucinated=bool(record["hallucinated"]),
-                rubric_hit=int(record["rubric_hit"]),
-                rubric_total=int(record["rubric_total"]),
-                id_hit=bool(record["id_hit"]),
-                model=str(record["model"]),
-                answer_chars=int(record["answer_chars"]),
-            )
-            done[(row.task_id, row.condition)] = row
-    rows: list[GradeRow] = []
-    for answer in answers:
+    if workers < 1:
+        raise ValueError(f"workers must be at least 1, not {workers}")
+    done = _progress_rows(progress)
+    rows: list[GradeRow | None] = [None] * len(answers)
+    first_seen: dict[tuple[str, str], int] = {}
+    aliases: dict[int, int] = {}
+    pending: list[tuple[int, AnswerCell]] = []
+    for index, answer in enumerate(answers):
         question = panel[answer.question_id]
-        tokens = tuple(str(value) for value in question.gold_ids)
+        key = (answer.task_id, answer.condition)
         text = (answer.candidate or "").strip()
         if not text:
-            rows.append(
-                GradeRow(
-                    task_id=answer.task_id,
-                    condition=answer.condition,
-                    score=0.0,
-                    abstained=False,
-                    hallucinated=False,
-                    rubric_hit=0,
-                    rubric_total=len(question.rubric),
-                    id_hit=False,
-                    model=NO_ANSWER,
-                    answer_chars=0,
-                )
+            rows[index] = GradeRow(
+                task_id=answer.task_id,
+                condition=answer.condition,
+                score=0.0,
+                abstained=False,
+                hallucinated=False,
+                rubric_hit=0,
+                rubric_total=len(question.rubric),
+                id_hit=False,
+                model=NO_ANSWER,
+                answer_chars=0,
             )
             continue
-        cached = done.get((answer.task_id, answer.condition))
+        cached = done.get(key)
         if cached is not None:
-            rows.append(cached)
+            rows[index] = cached
             continue
+        if key in first_seen:
+            aliases[index] = first_seen[key]
+            continue
+        first_seen[key] = index
+        pending.append((index, answer))
+    write_lock = threading.Lock()
+
+    def one(entry: tuple[int, AnswerCell]) -> tuple[int, GradeRow]:
+        """Grade one pending answer and append its row under the file lock."""
+        index, answer = entry
+        question = panel[answer.question_id]
+        text = (answer.candidate or "").strip()
         verdict = judge.judge(
             question=question.question,
             ideal=question.ideal,
@@ -580,15 +617,28 @@ def grade_batch(
             hallucinated=verdict.hallucinated,
             rubric_hit=verdict.rubric_hit,
             rubric_total=verdict.rubric_total,
-            id_hit=id_hit(text, tokens),
+            id_hit=id_hit(text, tuple(str(value) for value in question.gold_ids)),
             model=verdict.model,
             answer_chars=len(text),
         )
-        rows.append(row)
         if progress is not None:
-            with progress.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row.to_dict()) + "\n")
-    return rows
+            with write_lock:
+                with progress.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(row.to_dict()) + "\n")
+        return index, row
+
+    width = max(1, min(workers, len(pending)))
+    if width == 1:
+        for entry in pending:
+            index, row = one(entry)
+            rows[index] = row
+    else:
+        with ThreadPoolExecutor(max_workers=width) as pool:
+            for index, row in pool.map(one, pending):
+                rows[index] = row
+    for index, source in aliases.items():
+        rows[index] = rows[source]
+    return [row for row in rows if row is not None]
 
 
 def load_grades(path: str) -> dict[str, Any]:

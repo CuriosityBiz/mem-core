@@ -598,6 +598,61 @@ def test_report_arms_and_pairs(panel: corpus.Panel) -> None:
     assert "Agreement: 1/2" in text
 
 
+def test_report_groups_abilities_by_cohort_and_names_the_uncovered(
+    panel: corpus.Panel,
+) -> None:
+    """Per-ability rows are grouped by cohort and the gaps are named."""
+    summary, grades = _summary_and_grades(panel)
+    built = report.build_report(summary, grades)
+    rows = {row.ability: row for row in built.abilities}
+    ability = panel.questions[0].ability
+    assert rows[ability].cells == 6
+    assert rows[ability].accuracy["on"] == 1.0
+    assert rows[ability].accuracy["off"] == 0.0
+    assert rows[ability].cohort in ("policy-matched", "keep-everything")
+    for ability in (
+        "multi_session_reasoning",
+        "preference_following",
+        "information_extraction",
+        "summarization",
+        "abstention",
+        "instruction_following",
+    ):
+        assert ability in built.uncovered
+    text = report.render(built)
+    assert "Panel covers" in text
+    assert "Not covered by this panel" in text
+
+
+def test_report_cross_batch_row_is_paired_on_shared_questions(
+    panel: corpus.Panel,
+) -> None:
+    """The two-reader row keeps one pair per shared question at the same arm."""
+    summary, grades = _summary_and_grades(panel)
+    other_summary = json.loads(json.dumps(summary))
+    other_summary["model"] = "ollama-cloud/other-reader"
+    other_grades = json.loads(json.dumps(grades))
+    for row in other_grades["rows"]:
+        row["score"] = 0.0
+    row = report.cross_batch(summary, grades, other_summary, other_grades, arm="on")
+    assert row.pairs == 2
+    assert row.scheduled == 2
+    assert row.coverage == "2/2"
+    assert row.left_accuracy == 1.0
+    assert row.right_accuracy == 0.0
+    assert row.accuracy is not None
+    assert row.accuracy.mean == pytest.approx(1.0)
+    assert (row.mcnemar.b, row.mcnemar.c) == (2, 0)
+    text = report.render_cross(row)
+    assert "ollama-cloud/other-reader" in text
+    # A question only one batch ran is not a pair.
+    other_summary["cells"] = other_summary["cells"][:3]
+    other_grades["rows"] = other_grades["rows"][:3]
+    narrow = report.cross_batch(summary, grades, other_summary, other_grades, arm="on")
+    assert narrow.pairs == 1
+    assert narrow.scheduled == 1
+
+
 def test_report_excludes_a_hard_cell_from_means_and_pairs(
     panel: corpus.Panel,
 ) -> None:
@@ -937,6 +992,55 @@ def test_grade_batch_grades_every_answer_blind(
     assert grades["deviations"]
 
 
+def test_grade_batch_keeps_mechanical_zeros_out_of_the_agreement_sample(
+    panel: corpus.Panel, tmp_path: Path
+) -> None:
+    """A row scored without a call is not a second opinion on the grader."""
+    questions = panel.questions[:10]
+    panel_path = tmp_path / "panel.json"
+    corpus.write_panel(questions, panel_path)
+    summary, _ = _summary_and_grades(panel)
+    summary["panel_sha256"] = corpus.panel_digest(questions)
+    summary["cells"] = [
+        {
+            "question_id": question.question_id,
+            "chat": question.chat,
+            "ability": question.ability,
+            "condition": condition,
+            "metrics": {"turns": 1, "in_billed": 10, "out": 5},
+            "hard": [],
+            "soft": [],
+            "violations": [],
+            "gold_delivered": False,
+            "store_audit": {},
+            "arm": {},
+            "key": f"{question.question_id}|{condition}",
+        }
+        for question in questions
+        for condition in driver.CONDITIONS
+    ]
+    # 12 answers, 18 empty cells: the 10 % sample is drawn from the 12 judged
+    # rows only, so it holds two answers, never any of the mechanical zeros.
+    summary["answers"] = {
+        f"{question.question_id}|{condition}": "Answer: something"
+        for question in questions[:4]
+        for condition in driver.CONDITIONS
+    }
+    primary = FakeJudge()
+    second = FakeJudge()
+    grades = driver.grade_batch(
+        summary,
+        panel_path=panel_path,
+        judge=primary,
+        agreement_model=second,
+        progress_dir=tmp_path,
+    )
+    assert len(primary.calls) == 12
+    assert len(second.calls) == 2
+    assert all(call["candidate"].strip() for call in second.calls)
+    assert grades["agreement"]["answers"] == 2
+
+
 def test_ollama_judge_parses_a_completion_and_counts_its_tokens() -> None:
     """The hosted grader is one POST per answer and reports its own usage."""
     payload = {
@@ -1043,3 +1147,136 @@ def test_grade_batch_resumes_from_its_progress_file(
     )
     assert second_judge.calls == []
     assert [row.score for row in second] == [row.score for row in first]
+
+
+def test_grade_batch_parallel_is_bounded_and_writes_one_row_per_pair(
+    panel: corpus.Panel, tmp_path: Path
+) -> None:
+    """The pool never exceeds ``workers`` and appends no duplicate row."""
+
+    class SlowJudge(FakeJudge):
+        """A grader that records how many calls were in flight at once."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.lock = threading.Lock()
+            self.in_flight = 0
+            self.peak = 0
+
+        def judge(
+            self,
+            *,
+            question: str,
+            ideal: str,
+            rubric: Sequence[str],
+            candidate: str,
+        ) -> judge.Verdict:
+            with self.lock:
+                self.in_flight += 1
+                self.peak = max(self.peak, self.in_flight)
+            try:
+                time.sleep(0.02)
+                return super().judge(
+                    question=question,
+                    ideal=ideal,
+                    rubric=rubric,
+                    candidate=candidate,
+                )
+            finally:
+                with self.lock:
+                    self.in_flight -= 1
+
+    by_id = {question.question_id: question for question in panel.questions}
+    answers = [
+        judge.AnswerCell(
+            question.question_id, condition, question.question_id, "Answer: x"
+        )
+        for question in panel.questions[:4]
+        for condition in driver.CONDITIONS
+    ]
+    progress = tmp_path / "grades-progress.jsonl"
+    slow = SlowJudge()
+    rows = judge.grade_batch(
+        answers, panel=by_id, judge=slow, progress=progress, workers=3
+    )
+    assert slow.peak <= 3
+    assert slow.peak > 1
+    assert [row.task_id for row in rows] == [answer.task_id for answer in answers]
+    written = [
+        json.loads(line)
+        for line in progress.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(written) == len(answers)
+    keys = [(row["task_id"], row["condition"]) for row in written]
+    assert len(set(keys)) == len(keys)
+
+
+def test_grade_batch_resumes_at_width_and_skips_existing_pairs(
+    panel: corpus.Panel, tmp_path: Path
+) -> None:
+    """A second pass at 4 workers pays only for the pairs the file lacks."""
+    by_id = {question.question_id: question for question in panel.questions}
+    answers = [
+        judge.AnswerCell(question.question_id, "on", question.question_id, "Answer: x")
+        for question in panel.questions[:3]
+    ]
+    progress = tmp_path / "grades-progress.jsonl"
+    first = judge.grade_batch(
+        answers[:1], panel=by_id, judge=FakeJudge(), progress=progress
+    )
+    second_judge = FakeJudge()
+    second = judge.grade_batch(
+        answers, panel=by_id, judge=second_judge, progress=progress, workers=4
+    )
+    assert len(second_judge.calls) == 2
+    assert [row.score for row in second] == [row.score for row in first] + [1.0, 1.0]
+    written = [
+        json.loads(line)
+        for line in progress.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    pairs = [(row["task_id"], row["condition"]) for row in written]
+    assert len(set(pairs)) == len(pairs)
+    assert len(pairs) == 3
+    with pytest.raises(ValueError, match="workers must be at least 1"):
+        judge.grade_batch(answers, panel=by_id, judge=FakeJudge(), workers=0)
+
+
+def test_driver_cli_grades_with_workers_and_an_explicit_resume_file(
+    panel: corpus.Panel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """``--workers`` and ``--resume`` reach the grader, not the default file."""
+    panel_path = tmp_path / "panel.json"
+    corpus.write_panel(panel.questions[:1], panel_path)
+    summary, _ = _summary_and_grades(panel)
+    summary["panel_sha256"] = corpus.panel_digest(panel.questions[:1])
+    summary["cells"] = summary["cells"][:3]
+    summary["answers"] = {
+        f"{panel.questions[0].question_id}|{condition}": "Answer: x"
+        for condition in driver.CONDITIONS
+    }
+    summary_path = tmp_path / "summary.json"
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    resume = tmp_path / "custom-progress.jsonl"
+    monkeypatch.setattr(judge, "OllamaJudge", lambda **_: FakeJudge())
+    assert (
+        driver.main(
+            [
+                "grade",
+                "--summary",
+                str(summary_path),
+                "--panel",
+                str(panel_path),
+                "--workers",
+                "3",
+                "--resume",
+                str(resume),
+            ]
+        )
+        == 0
+    )
+    assert len(resume.read_text(encoding="utf-8").splitlines()) == 3
+    assert not (tmp_path / "grades-progress.jsonl").exists()
+    assert (tmp_path / driver.GRADES_NAME).is_file()
+    assert "agreement" in capsys.readouterr().out

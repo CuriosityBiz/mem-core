@@ -476,10 +476,6 @@ def run_batch(config: BatchConfig) -> dict[str, Any]:
     summary["answers"] = answers
     _write_json(summary_path, summary)
     return summary
-    summary = _summary(config, panel, list(cells.values()), spend, sorted(stopped))
-    summary["answers"] = answers
-    _write_json(summary_path, summary)
-    return summary
 
 
 def _summary(
@@ -524,6 +520,8 @@ def grade_batch(
     agreement_model: bridge_judge.Judge | None = None,
     seed: int = bridge_judge.DEFAULT_AGREEMENT_SEED,
     progress_dir: Path | None = None,
+    progress_path: Path | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Grade a batch's answers blind, then re-grade a seeded sub-sample.
 
@@ -535,10 +533,17 @@ def grade_batch(
         seed: Agreement sample seed.
         progress_dir: Where the resume files live (default: the summary's own
             directory, so a graded batch keeps its progress beside it).
+        progress_path: Explicit resume file; wins over ``progress_dir``.
+        workers: Grading calls in flight at once (default 1, the serial pass).
 
     Returns:
         The grades document: rows, agreement and the graders' own cost.
+
+    Raises:
+        BridgeError: ``workers`` is below 1.
     """
+    if workers < 1:
+        raise BridgeError(f"workers must be at least 1, not {workers}")
     panel = bridge_corpus.load_panel(panel_path)
     by_id = {question.question_id: question for question in panel.questions}
     answers = summary.get("answers", {})
@@ -555,12 +560,18 @@ def grade_batch(
             )
         )
     root = progress_dir or Path(str(summary.get("batch_dir", ".")))
-    progress = root / "grades-progress.jsonl"
-    rows = bridge_judge.grade_batch(cells, panel=by_id, judge=judge, progress=progress)
+    progress = progress_path or root / "grades-progress.jsonl"
+    rows = bridge_judge.grade_batch(
+        cells, panel=by_id, judge=judge, progress=progress, workers=workers
+    )
     agreement: dict[str, Any] = {"answers": 0, "agree": 0, "rate": None}
     if agreement_model is not None:
+        # The agreement sample is the grader's reproducibility check, so a cell
+        # scored mechanically (no final answer, no model call) cannot be in it:
+        # two identical mechanical zeros would count as the graders agreeing.
+        judged = [row for row in rows if row.model != bridge_judge.NO_ANSWER]
         keys = bridge_judge.agreement_sample(
-            [row.task_id + "|" + row.condition for row in rows], seed=seed
+            [row.task_id + "|" + row.condition for row in judged], seed=seed
         )
         picked = {
             (row.task_id, row.condition): bridge_judge.AnswerCell(
@@ -569,7 +580,7 @@ def grade_batch(
                 question_id=row.task_id,
                 candidate=answers.get(f"{row.task_id}|{row.condition}"),
             )
-            for row in rows
+            for row in judged
             if f"{row.task_id}|{row.condition}" in keys
         }
         second_rows = bridge_judge.grade_batch(
@@ -577,6 +588,7 @@ def grade_batch(
             panel=by_id,
             judge=agreement_model,
             progress=progress.with_name("grades-agreement-progress.jsonl"),
+            workers=workers,
         )
         primary = {
             (row.task_id, row.condition): bridge_judge.Verdict(
@@ -682,6 +694,20 @@ def _build_parser() -> argparse.ArgumentParser:
     grade.add_argument("--panel", default=str(bridge_corpus.DEFAULT_PANEL_PATH))
     grade.add_argument("--out", default=None)
     grade.add_argument("--no-agreement", action="store_true")
+    grade.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="grading calls in flight at once (default 1: the serial pass)",
+    )
+    grade.add_argument(
+        "--resume",
+        default=None,
+        help=(
+            "JSONL of finished rows to skip and extend (default:"
+            " <summary dir>/grades-progress.jsonl)"
+        ),
+    )
     return parser
 
 
@@ -711,6 +737,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         judge=judge,
         agreement_model=agreement,
         progress_dir=summary_path.parent,
+        progress_path=None if args.resume is None else Path(args.resume),
+        workers=args.workers,
     )
     out = Path(args.out) if args.out else summary_path.parent / GRADES_NAME
     _write_json(out, grades)
