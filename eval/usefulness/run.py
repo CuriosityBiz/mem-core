@@ -1,0 +1,2151 @@
+"""Drive the usefulness evaluation: one cell (``run``) and the smoke suite.
+
+Segment B5 of the usefulness evaluation (plan
+``docs/plan/2026-12-30-loci-usefulness-eval.md`` §7 "Run protocol", §9 table
+row B5).  It wires the three seams that already exist and adds the one thing
+none of them owns — the batch:
+
+* B1 ``store_sandbox`` — the batch snapshot and every run's store copy, all
+  through the SQLite backup API, plus the fingerprint that proves a copy did
+  not change (§4.4, §8 rule 1).
+* B2 ``tasks.json`` — the owner-audited M and C corpus.  The file is read with
+  its sha256 pinned in this module (``TASKS_SHA256``) and a mismatch refuses
+  the batch: a run against a corpus nobody audited is worse than no run.
+* B3 ``transcript`` — turns, tool calls, tokens, wall clock and the final
+  answer, read from the run's session JSONL.
+* B4 ``launchers.pi`` — the per-run sandbox and the in-container headless
+  launch.  ``run_cell`` is the single seam this module calls, so the suite
+  can be tested against a fake launcher with no network and no container.
+
+Two commands, matching §7 step 4 and §9 B5::
+
+    python -m eval.usefulness.run run --model <id> --task <id> --condition on|off
+    python -m eval.usefulness.run suite --model <id> --smoke
+
+``run`` stages the batch snapshot, the minimal store copy, one run directory
+and one launcher call, then writes the cell into the batch manifest.
+
+``suite --smoke`` runs the Stage 0 smoke of §9: five M tasks from
+``tasks.json`` under both conditions (OFF, ON) = ten cells, one seeded coin
+per task deciding which arm goes first (seed recorded, §7 step 3), the §7
+step 6 caps (20 completions, 10 minutes), a resume-safe manifest, and the
+post-run fingerprint comparison of §4.4 at cell and batch level.  The output
+is **raw**: turns, K, tokens, wall clock and the final text per cell, paired
+ON - OFF per task, protocol violations counted.  Grading is B6 and the
+report tables are B7; this segment publishes numbers, never verdicts.
+
+Where the batch lives: §7 step 10 requires the batch root outside every git
+checkout (the loci extension derives a session's project by walking up to the
+git common dir, and a run directory inside a checkout could read that
+checkout).  So the run directories default to
+``$XDG_DATA_HOME/loci-eval/batches/smoke``, and the *artifacts* of the smoke —
+the paired table and the per-cell JSON — are emitted under the git-ignored
+``eval/data/usefulness/smoke-batch/``.  The launcher refuses a run directory
+inside a work tree, which is why the artifacts are a report and not the runs.
+
+The C subset is staged, not guessed (G2): every C cell runs with
+``workspace="checkout"``, ``git archive <pin>`` of the public checkout
+(``8bfe6f6``, §5.2) exported read-only into ``cwd/<slug>/checkout/`` with no
+``.git``, and the task is refused when the §5.2 store-absence check finds the
+id token or the gold answer in what the *briefing* query would deliver
+(:func:`c_store_absence`).  M tasks keep the empty workspace.
+
+Two deviations from §4.2 are recorded in the batch manifest and must travel
+with every number produced here:
+
+1. The run store is one minimal public-project store per batch rather than
+   one per task, and its ``project`` values are not rewritten to the run's
+   eval slug.  B1 shipped copy/fingerprint/freeze but no re-slug step, and
+   the re-slug has to go through ``mem_core`` (the vector index keeps its own
+   per-row scope metadata).  Pruning *is* implemented, because §8 rule 2
+   ("private memories never enter a run") is a safety rule: the owner's other
+   project slugs are deleted through ``RelationalStore.forget`` so the vector
+   and lexical entries leave with them.
+2. Cells run one at a time.  §7 sizes concurrency at 3-4 cells; the smoke is
+   ten cells and a serial run keeps the token and wall-clock rows comparable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+
+from eval.usefulness import store_sandbox
+from eval.usefulness.launchers.pi import (
+    CONDITIONS,
+    DEFAULT_THINKING,
+    RunSpec,
+    default_batch_dir,
+    run_cell,
+    slug_for,
+)
+from eval.usefulness.launchers.pi import (
+    EMBED_PRESET as ON_ARM_EMBED_PRESET,
+)
+
+
+def _pinned_embed_preset() -> str:
+    """Return the embedder preset the ON arm's endpoint child runs (R1 fix2, N2)."""
+    return ON_ARM_EMBED_PRESET
+
+
+#: Schema of ``tasks.json`` (B2, plan §5.5) and of this module's batch manifest.
+TASKS_SCHEMA = "usefulness-tasks-v1"
+BATCH_SCHEMA = "eval-usefulness/batch/1"
+
+#: sha256 of the owner-audited corpus this segment was built against.
+#:
+#: ``34`` records (24 M + 10 C) generated by B2 against the 2026-12-30 live
+#: store snapshot, owner audit approved 2026-12-31.  The loader refuses a file
+#: whose bytes hash to anything else: the pin is what makes "the smoke ran the
+#: audited corpus" a claim and not a hope.
+TASKS_SHA256 = "c57c40e73a98238467c3d1a69c67f02cecf9ef61ae7c1860ca87fc62af5f66ac"
+
+#: Every task in the audited corpus; a shorter file is refused by name.
+TASKS_COUNT = 34
+
+#: §7 step 3: the companion schedule's schedule seed.
+DEFAULT_SEED = 42813
+
+#: §9 Stage 0: one model, five M tasks, the two conditions of this segment.
+SMOKE_SUBSET = "m"
+SMOKE_TASKS = 5
+SMOKE_CONDITIONS = ("off", "on")
+
+#: §9 Stage 1 reduced core: every M task as OFF / FILES / ON, every C task as
+#: OFF / ON — C has no FILES arm, because the facts live in the pinned checkout
+#: that OFF already reads (§1 "Arms", issue #30's third condition).
+PILOT_SUITE = "pilot-core"
+PILOT_SUBSETS: tuple[str, ...] = ("m", "c")
+PILOT_CONDITIONS: dict[str, tuple[str, ...]] = {
+    "m": ("off", "files", "on"),
+    "c": ("off", "on"),
+}
+
+#: §5.2: the C subset's facts are pinned to this commit of the public
+#: checkout, and every C run is staged from `git archive <this>`.  It matches
+#: ``qa_build.PINNED_CHECKOUT_REV`` and the corpus's own ``checkout_rev``.
+CHECKOUT_REV = "8bfe6f6"
+
+#: The C subset: its run workspace is the pinned checkout, never empty (G2).
+CHECKOUT_SUBSET = "c"
+
+#: Environment variable that names the checkout `git archive` reads from.
+CHECKOUT_REPO_ENV = "EVAL_CHECKOUT_REPO"
+
+#: §7 step 6 caps, identical for every cell of a batch.
+CAP_MAX_COMPLETIONS = 20
+CAP_TIMEOUT_S = 600.0
+
+#: §4.2: the public-repository projects the M and C corpus was derived from.
+#: Everything else in the owner's store is pruned out of every run store.
+PUBLIC_PROJECTS = ("loci", "mem-core")
+
+#: Embedding dimension of the live store's vector index; read from the store
+#: itself when possible, this is the fallback (§4.2, seam S7).
+DEFAULT_STORE_DIM = 1024
+
+#: Repo-relative places of the corpus and of this segment's artifacts.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_TASKS_PATH = _REPO_ROOT / "eval" / "data" / "usefulness" / "tasks.json"
+DEFAULT_ARTIFACTS_DIR = _REPO_ROOT / "eval" / "data" / "usefulness" / "smoke-batch"
+
+#: Default batch id under ``$XDG_DATA_HOME/loci-eval/batches`` (§4.2).
+DEFAULT_BATCH_ID = "smoke"
+
+#: Suite name this segment implements.
+SMOKE_SUITE = "smoke"
+
+_DIM_PATTERN = re.compile(r"float\[(\d+)\]")
+_OUTBOX_SUFFIX = ".outbox.db"
+_VEC_TABLE = "memories_vec"
+
+
+class BatchError(Exception):
+    """Raised when a batch cannot be loaded or staged.
+
+    A wrong corpus, a missing store, a manifest from another schema: the
+    driver refuses instead of running against material nobody pinned.
+    """
+
+
+# ---------------------------------------------------------------------------
+# The corpus (B2's tasks.json)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Task:
+    """One audited task record, shaped after plan §5.5."""
+
+    task_id: str
+    subset: str
+    question: str
+    gold_answer: str
+    id_token: str
+    source_memory_id: str | None
+    recall_rank: int | None
+    generator_model: str | None
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+    audit: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def project(self) -> str | None:
+        """Return the project the task was derived from, when it names one."""
+        project = self.provenance.get("project")
+        return project if isinstance(project, str) else None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the record as the §5.5 mapping (gold kept; never printed)."""
+        return {
+            "task_id": self.task_id,
+            "subset": self.subset,
+            "question": self.question,
+            "gold_answer": self.gold_answer,
+            "id_token": self.id_token,
+            "source_memory_id": self.source_memory_id,
+            "recall_rank": self.recall_rank,
+            "generator_model": self.generator_model,
+            "provenance": dict(self.provenance),
+            "audit": dict(self.audit),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TasksFile:
+    """The audited corpus, with the hash that was verified at load."""
+
+    path: Path
+    sha256: str
+    prompt_template: str
+    tasks: tuple[Task, ...]
+
+    def by_id(self, task_id: str) -> Task:
+        """Return the task with ``task_id``.
+
+        Raises:
+            BatchError: When the corpus holds no such task.
+        """
+        for task in self.tasks:
+            if task.task_id == task_id:
+                return task
+        raise BatchError(f"task not in {self.path}: {task_id}")
+
+    def subset(self, name: str, *, limit: int | None = None) -> tuple[Task, ...]:
+        """Return the tasks of one subset in file order, optionally capped."""
+        picked = tuple(task for task in self.tasks if task.subset == name)
+        return picked if limit is None else picked[:limit]
+
+    def prompt(self, task: Task) -> str:
+        """Return the §5.5 task prompt: the run's only user message."""
+        return self.prompt_template.replace("{question}", task.question)
+
+
+def _sha256_bytes(payload: bytes) -> str:
+    """Return the lowercase hex sha256 of ``payload``."""
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    """Return ``value`` as a mapping, an empty one when it is not a mapping."""
+    return value if isinstance(value, Mapping) else {}
+
+
+def _task_from_record(record: Mapping[str, Any]) -> Task:
+    """Build a :class:`Task` from one ``tasks.json`` record."""
+    task_id = record.get("task_id")
+    subset = record.get("subset")
+    question = record.get("question")
+    gold = record.get("gold_answer")
+    for name, value in (
+        ("task_id", task_id),
+        ("subset", subset),
+        ("question", question),
+        ("gold_answer", gold),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise BatchError(f"task record lacks {name!r}: {record!r:.120}")
+    rank = record.get("recall_rank")
+    source = record.get("source_memory_id")
+    model = record.get("generator_model")
+    return Task(
+        task_id=str(task_id),
+        subset=str(subset),
+        question=str(question),
+        gold_answer=str(gold),
+        id_token=str(record.get("id_token") or ""),
+        source_memory_id=source if isinstance(source, str) else None,
+        recall_rank=rank if isinstance(rank, int) else None,
+        generator_model=model if isinstance(model, str) else None,
+        provenance=_as_mapping(record.get("provenance")),
+        audit=_as_mapping(record.get("audit")),
+    )
+
+
+def load_tasks_file(
+    path: str | Path = DEFAULT_TASKS_PATH,
+    *,
+    expected_sha256: str | None = TASKS_SHA256,
+) -> TasksFile:
+    """Read the audited corpus, verify its pin and return it.
+
+    The hash covers the file's bytes, so a reformatted or edited record fails
+    the load even when the JSON still parses (§7 step 1 "freeze ... the task
+    file version").
+
+    Args:
+        path: ``tasks.json`` to read.
+        expected_sha256: Pin to verify (``None`` disables the check; used by
+            tests that build their own corpus).
+
+    Returns:
+        The loaded corpus.
+
+    Raises:
+        BatchError: When the file is missing, its sha256 differs from the pin,
+            its schema is unknown, or its record count is not the audited one.
+    """
+    source = Path(path).expanduser()
+    try:
+        payload = source.read_bytes()
+    except OSError as exc:
+        raise BatchError(f"cannot read tasks file {source}: {exc}") from exc
+    digest = _sha256_bytes(payload)
+    if expected_sha256 is not None and digest != expected_sha256.lower():
+        raise BatchError(
+            f"tasks file sha256 {digest} does not match the audited pin "
+            f"{expected_sha256}; refusing to run"
+        )
+    try:
+        document: Any = json.loads(payload)
+    except ValueError as exc:
+        raise BatchError(f"tasks file is not JSON: {exc}") from exc
+    data = _as_mapping(document)
+    if data.get("schema") != TASKS_SCHEMA:
+        raise BatchError(f"unknown tasks schema: {data.get('schema')!r}")
+    template = data.get("prompt_template")
+    if not isinstance(template, str) or "{question}" not in template:
+        raise BatchError("tasks file carries no prompt template with {question}")
+    records = data.get("tasks")
+    if not isinstance(records, list) or not records:
+        raise BatchError("tasks file carries no tasks")
+    tasks = tuple(_task_from_record(_as_mapping(record)) for record in records)
+    audited = expected_sha256 is not None and expected_sha256.lower() == TASKS_SHA256
+    if audited and len(tasks) != TASKS_COUNT:
+        raise BatchError(
+            f"tasks file holds {len(tasks)} records, the audited corpus {TASKS_COUNT}"
+        )
+    ids = {task.task_id for task in tasks}
+    if len(ids) != len(tasks):
+        raise BatchError("tasks file repeats a task id")
+    return TasksFile(path=source, sha256=digest, prompt_template=template, tasks=tasks)
+
+
+# ---------------------------------------------------------------------------
+# Batch layout, snapshot and the minimal store
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class BatchLayout:
+    """Directories of one batch root (§4.2)."""
+
+    root: Path
+
+    @classmethod
+    def at(cls, root: str | Path) -> BatchLayout:
+        """Return the layout rooted at ``root``."""
+        return cls(root=Path(root).expanduser())
+
+    @property
+    def snapshot_dir(self) -> Path:
+        """Return the directory of the batch snapshot of the source store."""
+        return self.root / "snapshot"
+
+    @property
+    def store_dir(self) -> Path:
+        """Return the directory of the minimal public-project store."""
+        return self.root / "store"
+
+    @property
+    def runs_dir(self) -> Path:
+        """Return the directory that holds every run directory."""
+        return self.root / "runs"
+
+    @property
+    def manifest_path(self) -> Path:
+        """Return the path of the batch manifest."""
+        return self.root / "manifest.json"
+
+    def run_dir(self, model: str, task_id: str, condition: str, index: int) -> Path:
+        """Return ``runs/<model>/<task>/<condition>/<index>`` (never created)."""
+        return (
+            self.runs_dir / model.replace("/", "_") / task_id / condition / str(index)
+        )
+
+    def files_dir(self, model: str, task_id: str, condition: str) -> Path:
+        """Return the FILES arm's staging directory, beside the run directory."""
+        return self.root / "files" / model.replace("/", "_") / task_id / condition
+
+    def checkout_dir(self, model: str, task_id: str) -> Path:
+        """Return the C arm's staging directory, beside the run directory.
+
+        The export is made outside the run directory because the launcher
+        refuses a run directory that is not fresh; the launcher copies it into
+        ``cwd/<slug>/checkout/`` read-only (G2).
+        """
+        return self.root / "checkout" / model.replace("/", "_") / task_id
+
+    def next_run_dir(self, model: str, task_id: str, condition: str) -> Path:
+        """Return the first free run directory of one cell (resume-safe)."""
+        index = 1
+        while self.run_dir(model, task_id, condition, index).exists():
+            index += 1
+        return self.run_dir(model, task_id, condition, index)
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write ``payload`` as sorted, indented JSON, creating parents."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _read_json_mapping(path: Path) -> dict[str, Any] | None:
+    """Return ``path`` parsed as a JSON mapping, ``None`` when unreadable."""
+    try:
+        document: Any = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return None
+    return dict(document) if isinstance(document, Mapping) else None
+
+
+def _project_slugs(db_path: Path) -> tuple[str, ...]:
+    """Return the project slugs held by the store at ``db_path`` (§7 step 1)."""
+    uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=store_sandbox.BUSY_TIMEOUT_S)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(str(db_path), timeout=store_sandbox.BUSY_TIMEOUT_S)
+    with contextlib.closing(conn):
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT project FROM memories WHERE project IS NOT NULL"
+                " ORDER BY project"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return ()
+    return tuple(str(row[0]) for row in rows)
+
+
+def _store_dim(db_path: Path) -> int:
+    """Return the vector dimension of the store's ``memories_vec`` table."""
+    uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=store_sandbox.BUSY_TIMEOUT_S)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(str(db_path), timeout=store_sandbox.BUSY_TIMEOUT_S)
+    with contextlib.closing(conn):
+        try:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ?", (_VEC_TABLE,)
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return DEFAULT_STORE_DIM
+    if row is None or not isinstance(row[0], str):
+        return DEFAULT_STORE_DIM
+    match = _DIM_PATTERN.search(row[0])
+    return int(match.group(1)) if match else DEFAULT_STORE_DIM
+
+
+async def _forget_memories(db_path: Path, memory_ids: Sequence[str]) -> None:
+    """Delete ``memory_ids`` from the store through ``RelationalStore.forget``.
+
+    The storer's delete flow removes the outbox row, the vector entry (the
+    adapter owns its per-row scope metadata) and the relational rows, with the
+    FTS trigger following the ``memories`` delete — so the pruned store stays
+    internally consistent instead of keeping orphan hits (§4.2 "provided the
+    rewrite goes through the store's own API and not a bare SQL update").
+    """
+    if not memory_ids:
+        return
+    from mem_core.wiring import build_store  # local: keeps the module import cheap
+
+    store, vec_index, lex_index = build_store(db_path, _store_dim(db_path))
+    try:
+        for memory_id in memory_ids:
+            await store.forget(memory_id)
+    finally:
+        for index in (lex_index, vec_index):
+            close = getattr(index, "close", None)
+            if close is None:
+                continue
+            result: Any = close()
+            if asyncio.iscoroutine(result):
+                await result
+
+
+def _memory_ids_outside(db_path: Path, keep_projects: Sequence[str]) -> list[str]:
+    """Return the ids of every memory whose project is not one of ``keep``."""
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    placeholders = ",".join("?" * len(keep_projects))
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=store_sandbox.BUSY_TIMEOUT_S)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(str(db_path), timeout=store_sandbox.BUSY_TIMEOUT_S)
+    with contextlib.closing(conn):
+        try:
+            rows = conn.execute(
+                "SELECT memory_id FROM memories WHERE project IS NULL"
+                f" OR project NOT IN ({placeholders}) ORDER BY memory_id",
+                tuple(keep_projects),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    return [str(row[0]) for row in rows]
+
+
+def _prune_auxiliary(db_path: Path, keep_projects: Sequence[str]) -> None:
+    """Drop topic and occurrence rows of pruned projects (metadata only)."""
+    placeholders = ",".join("?" * len(keep_projects))
+    conn = sqlite3.connect(str(db_path), timeout=store_sandbox.BUSY_TIMEOUT_S)
+    with contextlib.closing(conn):
+        for table in ("topics", "occurrences"):
+            try:
+                conn.execute(
+                    f"DELETE FROM {table} WHERE project IS NULL"
+                    f" OR project NOT IN ({placeholders})",
+                    tuple(keep_projects),
+                )
+            except sqlite3.OperationalError:
+                continue
+        conn.commit()
+
+
+def _checkpoint(db_path: Path) -> None:
+    """Fold the store's WAL into the database file and truncate the sidecar.
+
+    :func:`eval.usefulness.store_sandbox.fingerprint` hashes the database file
+    and reads its row count through an ``immutable=1`` connection, so a write
+    still sitting in ``-wal`` would leave the fingerprint describing the old
+    content and make the later re-fingerprint look like a change.  Checkpointing
+    after the prune makes the minimal store's fingerprint mean what it says.
+    """
+    conn = sqlite3.connect(str(db_path), timeout=store_sandbox.BUSY_TIMEOUT_S)
+    with contextlib.closing(conn):
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.commit()
+
+
+def _count_memories(db_path: Path) -> int:
+    """Return the number of ``memories`` rows in ``db_path``."""
+    uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=store_sandbox.BUSY_TIMEOUT_S)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(str(db_path), timeout=store_sandbox.BUSY_TIMEOUT_S)
+    with contextlib.closing(conn):
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM memories").fetchone()
+        except sqlite3.OperationalError:
+            return 0
+    return int(row[0]) if row else 0
+
+
+def prune_store(
+    db_path: str | Path, *, keep_projects: Sequence[str] = PUBLIC_PROJECTS
+) -> dict[str, Any]:
+    """Reduce a store copy to the public-repository projects (§4.2, §8 rule 2).
+
+    Args:
+        db_path: Writable store copy to prune in place.
+        keep_projects: Project slugs the run store may keep.
+
+    Returns:
+        A record of what was removed: kept/removed counts and the projects
+        that remain.
+    """
+    path = Path(db_path).expanduser()
+    if not path.is_file():
+        raise BatchError(f"store not found: {path}")
+    before = _count_memories(path)
+    ids = _memory_ids_outside(path, keep_projects)
+    asyncio.run(_forget_memories(path, ids))
+    _prune_auxiliary(path, keep_projects)
+    _checkpoint(path)
+    outbox = path.with_name(path.name + _OUTBOX_SUFFIX)
+    with contextlib.suppress(FileNotFoundError):
+        outbox.unlink()
+    after = _count_memories(path)
+    return {
+        "keep_projects": list(keep_projects),
+        "memories_before": before,
+        "removed": len(ids),
+        "memories_after": after,
+        "projects": list(_project_slugs(path)),
+    }
+
+
+def prepare_batch_store(
+    layout: BatchLayout,
+    source_store: str | Path,
+    *,
+    keep_projects: Sequence[str] = PUBLIC_PROJECTS,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Stage the batch snapshot and the minimal run store, idempotently.
+
+    The snapshot is B1's backup-API copy of the source store (never a file
+    copy: the store runs in WAL mode).  The minimal store is a second B1 copy
+    of that snapshot with every non-public project pruned out through
+    ``mem_core``; runs copy *it*, so the pruning cost is paid once per batch.
+
+    Args:
+        layout: Batch directories.
+        source_store: The store to snapshot (the live store, per §7 step 1).
+        keep_projects: Project slugs a run store may hold.
+        refresh: Re-stage even when the manifest already records this batch.
+
+    Returns:
+        The ``store`` section of the batch manifest.
+    """
+    source = Path(source_store).expanduser()
+    if not source.is_file():
+        raise BatchError(f"source store not found: {source}")
+    layout.root.mkdir(parents=True, exist_ok=True)
+    snapshot_db = layout.snapshot_dir / source.name
+    minimal_db = layout.store_dir / source.name
+    if not refresh and snapshot_db.is_file() and minimal_db.is_file():
+        manifest = _read_json_mapping(layout.manifest_path) or {}
+        recorded = _as_mapping(manifest.get("store"))
+        if recorded.get("snapshot") and recorded.get("minimal"):
+            return dict(recorded)
+    snapshot_db = store_sandbox.copy_live(source, layout.snapshot_dir)
+    snapshot_fingerprint = store_sandbox.fingerprint(snapshot_db)
+    projects = _project_slugs(snapshot_db)
+    minimal_db = store_sandbox.copy_live(snapshot_db, layout.store_dir)
+    pruned = prune_store(minimal_db, keep_projects=keep_projects)
+    minimal_fingerprint = store_sandbox.fingerprint(minimal_db)
+    return {
+        "source": str(source),
+        "snapshot": {
+            "db": str(snapshot_db),
+            "fingerprint": snapshot_fingerprint.to_dict(),
+            "projects": list(projects),
+        },
+        "minimal": {
+            "db": str(minimal_db),
+            "fingerprint": minimal_fingerprint.to_dict(),
+            **pruned,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# The C subset: the pinned checkout and the §5.2 store-absence check (G2)
+# ---------------------------------------------------------------------------
+
+
+def checkout_repo_default() -> Path:
+    """Return the checkout ``git archive`` reads the C facts from.
+
+    ``$EVAL_CHECKOUT_REPO`` when set (a batch may point at any clone that
+    carries the pinned commit), else this repository — the pinned commit
+    ``8bfe6f6`` is in its history.
+    """
+    named = os.environ.get(CHECKOUT_REPO_ENV)
+    return Path(named).expanduser() if named else _REPO_ROOT
+
+
+def stage_checkout(
+    repo: str | Path, rev: str, target: Path, *, mode: int = 0o444
+) -> dict[str, Any]:
+    """Export ``git archive <rev>`` of ``repo`` into ``target`` read-only (G2).
+
+    The export is what a C run reads: no ``.git`` directory travels, so the
+    agent cannot walk the checkout back to the repository's history, and every
+    file is written read-only so the post-run workspace check stays meaningful.
+
+    Args:
+        repo: Repository that carries the pinned commit.
+        rev: Commit to export (the §5.2 pin, ``8bfe6f6``).
+        target: Directory that receives the export (removed if it exists).
+        mode: File mode applied to every exported file.
+
+    Returns:
+        The export record kept in the batch manifest.
+
+    Raises:
+        BatchError: When the commit is missing, ``git archive`` fails, or the
+            archive carries a ``.git`` entry.
+    """
+    source = Path(repo).expanduser()
+    full = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if full.returncode != 0:
+        raise BatchError(
+            f"checkout {source} does not carry {rev}: {full.stderr.strip()[:200]}"
+        )
+    commit = full.stdout.strip()
+    archive = subprocess.run(
+        ["git", "-C", str(source), "archive", "--format=tar", commit],
+        capture_output=True,
+        check=False,
+    )
+    if archive.returncode != 0:
+        raise BatchError(
+            f"git archive {rev} failed: "
+            f"{archive.stderr.decode('utf-8', 'replace').strip()[:200]}"
+        )
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    files = 0
+    size = 0
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tar:
+        members = tar.getmembers()
+        for member in members:
+            if member.name == ".git" or member.name.startswith(".git/"):
+                raise BatchError(f"the archive of {rev} carries .git")
+        tar.extractall(target, members=members, filter="data")
+        for member in members:
+            if member.isfile():
+                files += 1
+                size += member.size
+    for path in sorted(target.rglob("*"), reverse=True):
+        path.chmod(mode if path.is_file() else 0o555)
+    if (target / ".git").exists():  # pragma: no cover - refuse the impossible
+        raise BatchError(f"the export of {rev} carries .git")
+    return {
+        "rev": commit,
+        "requested": rev,
+        "path": str(target),
+        "files": files,
+        "bytes": size,
+        "read_only": True,
+        "git": False,
+    }
+
+
+def c_store_absence(
+    store_db: str | Path,
+    task: Task,
+    prompt: str,
+    *,
+    project: str,
+    recall: Callable[[str, str], Sequence[Any]] | None = None,
+    embed_preset: str | None = None,
+) -> dict[str, Any]:
+    """Run the §5.2 store-absence check under the brief's own query (G2).
+
+    The check the corpus generator made against the raw question is not the
+    check that matters for a run: the ON arm delivers what the *briefing*
+    query (the eval slug plus the prompt head) returns after the brief's own
+    filter.  So the same retrieval the extension performs is replayed here and
+    the delivered items are searched for the id token and the gold answer.
+
+    Args:
+        store_db: The batch's minimal store (never a run's copy).
+        task: The C task; its id token and gold answer are the probes.
+        prompt: The §5.5 prompt of the run.
+        project: The run's eval slug, which prefixes the briefing query.
+        recall: Hit source ``(db, query) -> hits``; defaults to the FILES arm's
+            ``recall_hits`` (the same code path the MCP tool uses).
+        embed_preset: Embedding preset for that default path; ``None`` means the
+            pinned arm preset (:data:`eval.usefulness.files_arm.
+            BRIEF_EMBED_PRESET`), a batch-level pin wins when given.
+
+    Returns:
+        The check record kept in the batch manifest, including
+        ``store_mentions_gold``: True means the C task must be refused.
+    """
+    from eval.usefulness import files_arm
+    from eval.usefulness.qa_build import store_mentions
+
+    query = files_arm.brief_query(prompt, project)
+    preset = embed_preset or files_arm.BRIEF_EMBED_PRESET
+    if recall is None:
+        hits = tuple(
+            asyncio.run(
+                files_arm.recall_hits(
+                    store_db,
+                    query,
+                    k=files_arm.BRIEF_RECALL_K,
+                    project="",
+                    preset=preset,
+                )
+            )
+        )
+    else:
+        hits = tuple(recall(str(store_db), query))
+    hits_cast = list(hits)
+    # the frame the installed image extension sends: the C refusal must read
+    # the brief the ON arm would deliver, not the loci tree's newer text
+    brief = (
+        files_arm.compose_brief(
+            hits_cast, prompt, frame_close=files_arm.BRIEF_FRAME_CLOSE_INSTALLED
+        )
+        or ""
+    )
+    items = files_arm.brief_items(
+        hits_cast, prompt, frame_close=files_arm.BRIEF_FRAME_CLOSE_INSTALLED
+    )
+    excerpts = [item.hit.excerpt for item in items]
+    hit_excerpts = [getattr(hit, "excerpt", "") for hit in hits_cast]
+    return {
+        "query": query,
+        "k": files_arm.BRIEF_RECALL_K,
+        "embedder": files_arm.embedder_identity(preset),
+        "hit_ids": [getattr(hit, "memory_id", "") for hit in hits_cast],
+        "briefed_ids": [item.hit.memory_id for item in items],
+        "brief_chars": len(brief),
+        "store_mentions_gold": store_mentions(
+            [brief, *hit_excerpts], task.id_token, task.gold_answer
+        ),
+        "store_mentions_gold_in_brief": store_mentions(
+            [brief, *excerpts], task.id_token, task.gold_answer
+        ),
+        "checked": "brief-query",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cells
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CellOutcome:
+    """What one launcher call produced, independent of how it was launched."""
+
+    run_dir: Path
+    run_json_path: Path
+    run_json: Mapping[str, Any]
+    valid: bool
+    violations: tuple[Mapping[str, Any], ...] = ()
+    marks: tuple[str, ...] = ()
+
+
+StoreAbsenceCheck = Callable[..., Mapping[str, Any]]
+"""How a C task's §5.2 store-absence check runs:
+
+    ``(store, task, prompt, project=...) -> record``; the record's
+``store_mentions_gold`` True refuses the C task.  Injectable so a batch can
+replay hits it already holds instead of embedding again.
+"""
+
+CellRunner = Callable[[RunSpec, "Path | None"], CellOutcome]
+"""How the suite launches one cell: ``(spec, store) -> CellOutcome``."""
+
+FilesArm = Callable[[Task, str, Path, Path], "tuple[Mapping[str, Any], Path]"]
+"""Generate the FILES arm of one cell.
+
+    ``(task, prompt, staging_dir, store) -> (record, history_dir)``: the record
+is the §4.4 item 6 parity document kept in the cell, the directory is what the
+launcher stages as ``cwd/<slug>/history/``.  It writes outside the run
+directory because the launcher refuses a run directory that is not fresh.
+"""
+
+
+def launch_cell(
+    spec: RunSpec,
+    store_source: Path | None,
+    *,
+    agent_dir: Path,
+    loci_command: str | None,
+    extension_dir: str | None = None,
+    isolation: str | None = None,
+) -> CellOutcome:
+    """Launch one cell through B4 and normalise the result."""
+    result = run_cell(
+        spec,
+        agent_dir=agent_dir,
+        store_source=store_source,
+        loci_command=loci_command,
+        extension_dir=extension_dir,
+        isolation=isolation,
+    )
+    return CellOutcome(
+        run_dir=result.run_dir,
+        run_json_path=result.run_json_path,
+        run_json=result.run_json,
+        valid=result.valid,
+        violations=tuple(result.violations),
+        marks=tuple(result.marks),
+    )
+
+
+def seeded_order(
+    seed: int, task_id: str, conditions: Sequence[str] = SMOKE_CONDITIONS
+) -> tuple[str, ...]:
+    """Return the run order of one task's conditions under ``seed`` (§7 step 3).
+
+    One coin per task decides which arm goes first, derived from a sha256 of
+    ``seed|task_id`` so the order is reproducible on any Python build and the
+    seed alone reproduces a batch's schedule.
+    """
+    digest = hashlib.sha256(f"{seed}|{task_id}".encode()).digest()
+    return tuple(conditions) if digest[0] & 1 else tuple(reversed(conditions))
+
+
+@dataclass(frozen=True, slots=True)
+class CellPlan:
+    """One cell of a suite, before it is launched."""
+
+    task: Task
+    condition: str
+    order_index: int
+    prompt: str
+    run_dir: Path
+
+
+def plan_cells(
+    tasks_file: TasksFile,
+    *,
+    layout: BatchLayout,
+    model: str,
+    seed: int,
+    tasks: Sequence[Task],
+    conditions: Sequence[str] = SMOKE_CONDITIONS,
+    conditions_by_subset: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[CellPlan, ...]:
+    """Return the seeded cell plan of a suite (§7 step 3).
+
+    ``conditions_by_subset`` gives each subset its own arm list — the reduced
+    core runs M as OFF / FILES / ON and C as OFF / ON — while the seed still
+    decides each task's order on its own.
+    """
+    plans: list[CellPlan] = []
+    for task in tasks:
+        prompt = tasks_file.prompt(task)
+        arms = (
+            tuple(conditions_by_subset.get(task.subset, conditions))
+            if conditions_by_subset is not None
+            else tuple(conditions)
+        )
+        for order_index, condition in enumerate(seeded_order(seed, task.task_id, arms)):
+            plans.append(
+                CellPlan(
+                    task=task,
+                    condition=condition,
+                    order_index=order_index,
+                    prompt=prompt,
+                    run_dir=layout.next_run_dir(model, task.task_id, condition),
+                )
+            )
+    return tuple(plans)
+
+
+def cell_metrics(run_json: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the raw numbers of one cell from its ``run.json`` (§2, §7 step 9).
+
+    No grading happens here: turns, tool calls, the four token counters, wall
+    clock and the final text are the instruments B6 will score.
+    """
+    post = _as_mapping(run_json.get("post_run"))
+    record = _as_mapping(post.get("record"))
+    usage = _as_mapping(record.get("usage"))
+    launch = _as_mapping(run_json.get("launch"))
+    isolation = _as_mapping(run_json.get("isolation"))
+    briefed = record.get("briefed_ids")
+    return {
+        "turns": record.get("turns"),
+        "tool_calls": record.get("tool_calls"),
+        "grep_calls": record.get("grep_calls"),
+        "grep_binaries": record.get("grep_binaries"),
+        "in_uncached": usage.get("in_uncached"),
+        "cached_in": usage.get("cached_in"),
+        "cache_write": usage.get("cache_write"),
+        "in_billed": usage.get("in_billed"),
+        "out": usage.get("out"),
+        "cache_reported": record.get("cache_reported"),
+        "wall_clock_s": record.get("wall_clock_s"),
+        "wall_clock_source": record.get("wall_clock_source"),
+        "launch_wall_clock_s": launch.get("launch_wall_clock_s"),
+        "final_text": record.get("final_text"),
+        "briefed_ids": len(briefed) if isinstance(briefed, list) else 0,
+        "isolation": isolation.get("label"),
+        "image": isolation.get("image"),
+        "stop_reasons": dict(_as_mapping(record.get("stop_reasons"))),
+    }
+
+
+def store_audit(run_json: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare one cell's pre- and post-run store fingerprints (§4.4 item 3)."""
+    pre = _as_mapping(_as_mapping(run_json.get("pre_launch")).get("store_fingerprint"))
+    invariance = _as_mapping(_as_mapping(run_json.get("post_run")).get("invariance"))
+    post = _as_mapping(invariance.get("store_fingerprint"))
+    if not pre and not post:
+        return {"staged": False, "written": False}
+    return {
+        "staged": bool(pre),
+        "written": store_sandbox.store_write_detected(pre or None, post or None),
+        "before": dict(pre),
+        "after": dict(post),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Suite
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CellRow:
+    """One finished cell as the report reads it."""
+
+    task_id: str
+    subset: str
+    condition: str
+    order_index: int
+    run_dir: str
+    run_json: str
+    valid: bool
+    reused: bool
+    metrics: Mapping[str, Any]
+    marks: tuple[str, ...]
+    violations: tuple[str, ...]
+    store: Mapping[str, Any]
+    prompt_sha256: str
+    files: Mapping[str, Any] = field(default_factory=dict)
+    """The FILES arm's record (§4.4 item 6): ids, brief text and parity."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the cell as the manifest stores it."""
+        return {
+            "task_id": self.task_id,
+            "subset": self.subset,
+            "condition": self.condition,
+            "order_index": self.order_index,
+            "run_dir": self.run_dir,
+            "run_json": self.run_json,
+            "valid": self.valid,
+            "reused": self.reused,
+            "metrics": dict(self.metrics),
+            "marks": list(self.marks),
+            "violations": list(self.violations),
+            "store": dict(self.store),
+            "prompt_sha256": self.prompt_sha256,
+            "files": dict(self.files),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> CellRow:
+        """Rebuild a row from a manifest entry."""
+        return cls(
+            task_id=str(payload.get("task_id")),
+            subset=str(payload.get("subset")),
+            condition=str(payload.get("condition")),
+            order_index=int(payload.get("order_index") or 0),
+            run_dir=str(payload.get("run_dir")),
+            run_json=str(payload.get("run_json")),
+            valid=bool(payload.get("valid")),
+            reused=bool(payload.get("reused")),
+            metrics=dict(_as_mapping(payload.get("metrics"))),
+            marks=tuple(str(mark) for mark in payload.get("marks") or ()),
+            violations=tuple(str(code) for code in payload.get("violations") or ()),
+            store=dict(_as_mapping(payload.get("store"))),
+            prompt_sha256=str(payload.get("prompt_sha256") or ""),
+            files=dict(_as_mapping(payload.get("files"))),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SuiteResult:
+    """The raw result of one suite run."""
+
+    suite: str
+    model: str
+    seed: int
+    cells: tuple[CellRow, ...]
+    manifest_path: Path
+    table: str
+    paired_table: str
+    violations: int
+    cells_new: int
+    cells_reused: int
+    store_record: Mapping[str, Any]
+    artifacts: Mapping[str, str] = field(default_factory=dict)
+    subset: str = "m"
+    subsets: tuple[str, ...] = ()
+
+    def summary(self) -> dict[str, Any]:
+        """Return the JSON summary written beside the run directories."""
+        return {
+            "schema": BATCH_SCHEMA,
+            "suite": self.suite,
+            "model": self.model,
+            "seed": self.seed,
+            "subset": self.subset,
+            "subsets": list(self.subsets),
+            "grading": "none (B5 emits raw numbers; B6 grades)",
+            "cells": [row.to_dict() for row in self.cells],
+            "violations": self.violations,
+            "cells_new": self.cells_new,
+            "cells_reused": self.cells_reused,
+            "store": dict(self.store_record),
+            "manifest": str(self.manifest_path),
+            "artifacts": dict(self.artifacts),
+        }
+
+
+def _manifest_suite(manifest: dict[str, Any], suite: str) -> dict[str, Any]:
+    """Return (and create) the ``suites.<suite>`` section of a manifest."""
+    suites = manifest.setdefault("suites", {})
+    if not isinstance(suites, dict):
+        raise BatchError("batch manifest holds a malformed suites section")
+    section = suites.setdefault(suite, {})
+    if not isinstance(section, dict):
+        raise BatchError(f"batch manifest holds a malformed {suite} section")
+    return section
+
+
+def _reusable_cell(
+    section: Mapping[str, Any], task_id: str, condition: str
+) -> CellRow | None:
+    """Return the recorded cell to reuse, ``None`` when it must run again.
+
+    A cell is complete when its transcript parsed — a recorded ``turns``
+    value.  Protocol violations do not make a cell incomplete: they are part
+    of the result and re-running would spend the run again for the same
+    finding.  A cell that never produced a transcript (a refused launch, a
+    dead container) is retried in a fresh run directory.
+    """
+    cells = section.get("cells")
+    if not isinstance(cells, list):
+        return None
+    for payload in cells:
+        entry = CellRow.from_dict(_as_mapping(payload))
+        if entry.task_id != task_id or entry.condition != condition:
+            continue
+        if entry.metrics.get("turns") is not None and Path(entry.run_json).is_file():
+            return entry
+    return None
+
+
+def _cell_violation_codes(outcome: CellOutcome) -> tuple[str, ...]:
+    """Return the violation codes of one outcome, plus a store-write mark."""
+    codes = [
+        str(violation.get("code") or "unknown")
+        for violation in outcome.violations
+        if isinstance(violation, Mapping)
+    ]
+    if store_audit(outcome.run_json).get("written"):
+        codes.append("store_written")
+    return tuple(dict.fromkeys(codes))
+
+
+def _row_from_outcome(
+    plan: CellPlan, outcome: CellOutcome, *, prompt_sha256: str
+) -> CellRow:
+    """Build the report row of one launched cell."""
+    return CellRow(
+        task_id=plan.task.task_id,
+        subset=plan.task.subset,
+        condition=plan.condition,
+        order_index=plan.order_index,
+        run_dir=str(outcome.run_dir),
+        run_json=str(outcome.run_json_path),
+        valid=outcome.valid,
+        reused=False,
+        metrics=cell_metrics(outcome.run_json),
+        marks=tuple(outcome.marks),
+        violations=_cell_violation_codes(outcome),
+        store=store_audit(outcome.run_json),
+        prompt_sha256=prompt_sha256,
+    )
+
+
+def run_suite(
+    *,
+    tasks_file: TasksFile,
+    layout: BatchLayout,
+    model: str,
+    runner: CellRunner,
+    store_source: Path | None,
+    suite: str = SMOKE_SUITE,
+    seed: int = DEFAULT_SEED,
+    subset: str = SMOKE_SUBSET,
+    limit: int | None = SMOKE_TASKS,
+    conditions: Sequence[str] = SMOKE_CONDITIONS,
+    conditions_by_subset: Mapping[str, Sequence[str]] | None = None,
+    subsets: Sequence[str] | None = None,
+    files_arm: FilesArm | None = None,
+    checkout_repo: Path | None = None,
+    checkout_rev: str = CHECKOUT_REV,
+    store_absence: StoreAbsenceCheck | None = None,
+    thinking: str = DEFAULT_THINKING,
+    max_completions: int = CAP_MAX_COMPLETIONS,
+    timeout_s: float = CAP_TIMEOUT_S,
+    isolation: str = "auto",
+    resume: bool = True,
+    embed_preset: str | None = None,
+) -> SuiteResult:
+    """Run (or resume) one suite and return its raw numbers.
+
+    Args:
+        tasks_file: The audited corpus.
+        layout: Batch directories; the manifest is written after every cell so
+            an interrupted suite resumes where it stopped (§7 step 4).
+        model: ``provider/model`` of the agent, identical for every cell.
+        runner: How a cell is launched (the real launcher, or a fake in tests).
+        store_source: Minimal store a memory condition copies, ``None`` for a
+            batch that needs no store.
+        suite: Suite name (``smoke`` in this segment).
+        seed: Schedule seed; recorded, and alone reproduces the order.
+        subset: Task subset to draw from (ignored when ``subsets`` is given).
+        limit: How many tasks of each subset to run.
+        conditions: Conditions per task, ordered by the seeded coin.
+        conditions_by_subset: Per-subset arm lists (the reduced core's M and C
+            differ); ``conditions`` is the fallback for a subset it omits.
+        subsets: Draw several subsets into one suite (``("m", "c")``).
+        files_arm: FILES arm generator; required as soon as a plan holds a
+            ``files`` cell.  It writes the history outside the fresh run
+            directory and returns ``(record, history_dir)``.
+        checkout_repo: Repository ``git archive`` exports the C cells'
+            checkout from (default: :func:`checkout_repo_default`).
+        checkout_rev: The §5.2 pin of that checkout (default
+            :data:`CHECKOUT_REV`, ``8bfe6f6``).
+        store_absence: The §5.2 store-absence check for C tasks (default
+            :func:`c_store_absence`, which recalls through the embedder).
+        thinking: One thinking level per model (§7 step 1).
+        max_completions: Completion cap (§7 step 6).
+        timeout_s: Wall-clock cap in seconds (§7 step 6).
+        isolation: Passed to the launcher (``auto`` resolves to a container).
+        resume: Reuse recorded, valid cells instead of launching them again.
+        embed_preset: Batch-level embedding-preset pin for the FILES arm and
+            the C store-absence check; recorded in the manifest, and
+            ``None`` means the arm's own pin (``lemonade-embed``).  The pin is
+            what makes the two arms comparable (R1 fix2, N2).
+
+    Returns:
+        The :class:`SuiteResult`.
+    """
+    if subsets is None:
+        tasks = tasks_file.subset(subset, limit=limit)
+        if not tasks:
+            raise BatchError(f"no {subset} tasks in {tasks_file.path}")
+    else:
+        picked: list[Task] = []
+        for name in subsets:
+            group = tasks_file.subset(name, limit=limit)
+            if not group:
+                raise BatchError(f"no {name} tasks in {tasks_file.path}")
+            picked.extend(group)
+        tasks = tuple(picked)
+    layout.root.mkdir(parents=True, exist_ok=True)
+    manifest = _read_json_mapping(layout.manifest_path) or {"schema": BATCH_SCHEMA}
+    if manifest.get("schema") != BATCH_SCHEMA:
+        raise BatchError(
+            f"batch manifest schema {manifest.get('schema')!r} is not {BATCH_SCHEMA}"
+        )
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    manifest.setdefault("batch", {"batch_id": layout.root.name, "created_at": now})
+    manifest["tasks"] = {
+        "path": str(tasks_file.path),
+        "sha256": tasks_file.sha256,
+        "count": len(tasks_file.tasks),
+    }
+    run_store: Path | None = None
+    if store_source is not None:
+        store_record = prepare_batch_store(layout, store_source)
+        manifest["store"] = store_record
+        minimal_db = _as_mapping(store_record.get("minimal")).get("db")
+        run_store = Path(str(minimal_db)) if minimal_db else None
+    else:
+        store_record = dict(_as_mapping(manifest.get("store")))
+    section = _manifest_suite(manifest, suite)
+    section.update(
+        {
+            "model": model,
+            "thinking": thinking,
+            "seed": seed,
+            "subset": subset,
+            "subsets": list(subsets) if subsets is not None else [subset],
+            "limit": limit,
+            "conditions": list(conditions),
+            "conditions_by_subset": (
+                {name: list(arms) for name, arms in conditions_by_subset.items()}
+                if conditions_by_subset is not None
+                else None
+            ),
+            "caps": {
+                "max_completions": max_completions,
+                "timeout_s": timeout_s,
+            },
+            "tasks": [task.task_id for task in tasks],
+            "isolation": isolation,
+            "embedder": {
+                "preset": embed_preset or _pinned_embed_preset(),
+                "source": "batch" if embed_preset else "arm-default",
+                "on_arm_preset": _pinned_embed_preset(),
+            },
+            "started_at": section.get("started_at") or now,
+            "status": "running",
+        }
+    )
+    section.setdefault("cells", [])
+    cells: list[CellRow] = []
+    cells_new = 0
+    cells_reused = 0
+    for plan in plan_cells(
+        tasks_file,
+        layout=layout,
+        model=model,
+        seed=seed,
+        tasks=tasks,
+        conditions=conditions,
+        conditions_by_subset=conditions_by_subset,
+    ):
+        existing = (
+            _reusable_cell(section, plan.task.task_id, plan.condition)
+            if resume
+            else None
+        )
+        if existing is not None:
+            existing = CellRow(
+                task_id=existing.task_id,
+                subset=existing.subset,
+                condition=existing.condition,
+                order_index=plan.order_index,
+                run_dir=existing.run_dir,
+                run_json=existing.run_json,
+                valid=existing.valid,
+                reused=True,
+                metrics=existing.metrics,
+                marks=existing.marks,
+                violations=existing.violations,
+                store=existing.store,
+                prompt_sha256=existing.prompt_sha256,
+                files=existing.files,
+            )
+            cells.append(existing)
+            cells_reused += 1
+            continue
+        files_record: Mapping[str, Any] = {}
+        history_source: Path | None = None
+        checkout_source: Path | None = None
+        if plan.task.subset == CHECKOUT_SUBSET:
+            if run_store is None:
+                raise BatchError(
+                    "a C cell needs the batch store for the §5.2 store-absence check"
+                )
+            checkouts = section.setdefault("checkouts", {})
+            absences = section.setdefault("store_absence", {})
+            if not isinstance(checkouts, dict) or not isinstance(absences, dict):
+                raise BatchError("batch manifest holds a malformed C section")
+            recorded_checkout = _as_mapping(checkouts.get(plan.task.task_id))
+            export_dir = layout.checkout_dir(model, plan.task.task_id)
+            if recorded_checkout and export_dir.is_dir():
+                # a resumed suite reuses the export it already made
+                checkout = dict(recorded_checkout)
+            else:
+                checkout = stage_checkout(
+                    checkout_repo or checkout_repo_default(),
+                    checkout_rev,
+                    export_dir,
+                )
+                checkouts[plan.task.task_id] = checkout
+            recorded_absence = _as_mapping(absences.get(plan.task.task_id))
+            if recorded_absence:
+                # the check is a property of the task, not of the cell
+                absence = dict(recorded_absence)
+            elif store_absence is not None:
+                absence = dict(
+                    store_absence(
+                        run_store,
+                        plan.task,
+                        plan.prompt,
+                        project=slug_for(plan.task.task_id),
+                    )
+                )
+                absences[plan.task.task_id] = absence
+            else:
+                # the default check embeds through the FILES arm, so the batch
+                # pin reaches it too (R1 fix2, N2)
+                absence = dict(
+                    c_store_absence(
+                        run_store,
+                        plan.task,
+                        plan.prompt,
+                        project=slug_for(plan.task.task_id),
+                        embed_preset=embed_preset,
+                    )
+                )
+                absences[plan.task.task_id] = absence
+            if absence["store_mentions_gold"]:
+                raise BatchError(
+                    f"refusing C task {plan.task.task_id}: the store carries the "
+                    "gold answer under the brief query (§5.2)"
+                )
+            checkout_source = Path(str(checkout["path"]))
+        if plan.condition == "files":
+            if files_arm is None:
+                raise BatchError(
+                    "a files cell needs the FILES arm generator (--pilot-core)"
+                )
+            if run_store is None:
+                raise BatchError("a files cell needs the batch store to render from")
+            files_record, history_source = files_arm(
+                plan.task,
+                plan.prompt,
+                layout.files_dir(model, plan.task.task_id, plan.condition),
+                run_store,
+            )
+        workspace = (
+            "history"
+            if plan.condition == "files"
+            else "checkout"
+            if checkout_source is not None
+            else "empty"
+        )
+        spec = RunSpec(
+            model=model,
+            task_id=plan.task.task_id,
+            condition=plan.condition,
+            prompt=plan.prompt,
+            run_dir=plan.run_dir,
+            thinking=thinking,
+            workspace=workspace,
+            history_source=str(history_source) if history_source else None,
+            checkout_source=str(checkout_source) if checkout_source else None,
+            max_completions=max_completions,
+            timeout_s=timeout_s,
+            isolation=isolation,
+        )
+        store = run_store if plan.condition == "on" else None
+        outcome = runner(spec, store)
+        row = _row_from_outcome(
+            plan, outcome, prompt_sha256=_sha256_bytes(plan.prompt.encode())
+        )
+        if files_record:
+            row = CellRow(
+                task_id=row.task_id,
+                subset=row.subset,
+                condition=row.condition,
+                order_index=row.order_index,
+                run_dir=row.run_dir,
+                run_json=row.run_json,
+                valid=row.valid,
+                reused=row.reused,
+                metrics=row.metrics,
+                marks=row.marks,
+                violations=row.violations,
+                store=row.store,
+                prompt_sha256=row.prompt_sha256,
+                files=dict(files_record),
+            )
+        cells.append(row)
+        cells_new += 1
+        recorded = section.get("cells")
+        if not isinstance(recorded, list):
+            recorded = []
+            section["cells"] = recorded
+        recorded.append(row.to_dict())
+        section["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+        manifest["store"] = dict(_as_mapping(manifest.get("store")))
+        _write_json(layout.manifest_path, manifest)
+    section["status"] = "done"
+    section["ended_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    section["fingerprints"] = _suite_fingerprints(layout, store_source)
+    section["violations"] = sum(len(row.violations) for row in cells)
+    _write_json(layout.manifest_path, manifest)
+    ordered = tuple(sorted(cells, key=lambda row: (row.task_id, row.order_index)))
+    return SuiteResult(
+        suite=suite,
+        model=model,
+        seed=seed,
+        cells=ordered,
+        subset="+".join(subsets) if subsets is not None else subset,
+        subsets=tuple(subsets) if subsets is not None else (subset,),
+        manifest_path=layout.manifest_path,
+        table=render_cell_table(ordered),
+        paired_table=render_paired_table(ordered),
+        violations=section["violations"],
+        cells_new=cells_new,
+        cells_reused=cells_reused,
+        store_record=_as_mapping(manifest.get("store")),
+    )
+
+
+def make_files_arm(preset: str | None = None) -> FilesArm:
+    """Return the FILES arm generator the suite calls for its ``files`` cells.
+
+    The generator (:mod:`eval.usefulness.files_arm`) reads the batch's minimal
+    store — never a run's copy — computes the briefing the ON arm would deliver
+    for the same prompt, renders one dated file per delivered memory and
+    returns its parity record beside the staged history directory.
+
+    Args:
+        preset: Embedding preset of the briefing recall; ``None`` uses the
+            pinned arm preset (``lemonade-embed``, the same one the ON arm's
+            endpoint child runs).  A batch-level pin — ``--embed-preset`` —
+            wins, and is recorded in the manifest (R1 fix2, N2).
+    """
+
+    def arm(
+        task: Task, prompt: str, staging_dir: Path, store: Path
+    ) -> tuple[Mapping[str, Any], Path]:
+        from eval.usefulness import files_arm
+
+        history = staging_dir / "history"
+        if history.exists():
+            shutil.rmtree(history)
+        record = asyncio.run(
+            files_arm.generate(
+                store_db=store,
+                prompt=prompt,
+                project=slug_for(task.task_id),
+                cwd=staging_dir,
+                preset=preset or files_arm.BRIEF_EMBED_PRESET,
+            )
+        )
+        return record, history
+
+    return arm
+
+
+def _suite_fingerprints(
+    layout: BatchLayout, store_source: Path | None
+) -> dict[str, Any]:
+    """Re-fingerprint the batch stores after the suite (§4.4 batch hygiene)."""
+    manifest = _read_json_mapping(layout.manifest_path) or {}
+    recorded = _as_mapping(manifest.get("store"))
+    snapshot = _as_mapping(recorded.get("snapshot"))
+    minimal = _as_mapping(recorded.get("minimal"))
+    out: dict[str, Any] = {}
+    for name, entry in (("snapshot", snapshot), ("minimal", minimal)):
+        db = entry.get("db")
+        if not isinstance(db, str):
+            continue
+        path = Path(db)
+        if not path.is_file():
+            out[name] = {"db": db, "present": False}
+            continue
+        current = store_sandbox.fingerprint(path).to_dict()
+        before = _as_mapping(entry.get("fingerprint"))
+        out[name] = {
+            "db": db,
+            "fingerprint": current,
+            "unchanged": not store_sandbox.store_write_detected(before, current),
+        }
+    if store_source is not None and Path(store_source).is_file():
+        out["source"] = {
+            "path": str(store_source),
+            "fingerprint": store_sandbox.fingerprint(store_source).to_dict(),
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rendering (raw numbers only — B6 grades, B7 formats the report)
+# ---------------------------------------------------------------------------
+
+
+def _cell_or_dash(value: Any) -> str:
+    """Return ``value`` for a table cell, ``-`` when it is missing."""
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.1f}"
+    return str(value)
+
+
+def _text_cell(value: Any, width: int) -> str:
+    """Return the final text cut to ``width`` characters, on one line."""
+    if not isinstance(value, str):
+        return "-"
+    flat = " ".join(value.split())
+    return flat if len(flat) <= width else flat[: width - 1] + "…"
+
+
+def render_cell_table(rows: Sequence[CellRow]) -> str:
+    """Render the per-cell table: every raw instrument of one run (§2)."""
+    header = (
+        f"{'task':<16} {'cond':<4} {'ord':>3} {'turns':>5} {'K':>3} "
+        f"{'in_unc':>8} {'cached':>8} {'in_bill':>8} {'out':>6} "
+        f"{'wall_s':>7} {'label':<21} {'final':<40}"
+    )
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        metrics = row.metrics
+        lines.append(
+            f"{row.task_id:<16} {row.condition:<4} {row.order_index:>3} "
+            f"{_cell_or_dash(metrics.get('turns')):>5} "
+            f"{_cell_or_dash(metrics.get('tool_calls')):>3} "
+            f"{_cell_or_dash(metrics.get('in_uncached')):>8} "
+            f"{_cell_or_dash(metrics.get('cached_in')):>8} "
+            f"{_cell_or_dash(metrics.get('in_billed')):>8} "
+            f"{_cell_or_dash(metrics.get('out')):>6} "
+            f"{_cell_or_dash(metrics.get('wall_clock_s')):>7} "
+            f"{_cell_or_dash(metrics.get('isolation')):<21} "
+            f"{_text_cell(metrics.get('final_text'), 40):<40}"
+        )
+    return "\n".join(lines)
+
+
+def _pair(off: Any, on: Any) -> str:
+    """Return the ``off->on`` cell of a paired table."""
+    return f"{_cell_or_dash(off)}->{_cell_or_dash(on)}"
+
+
+def _pair_delta(off: Any, on: Any) -> str:
+    """Return ``on - off`` for two numeric instruments, ``-`` when unknown."""
+    if isinstance(off, int | float) and isinstance(on, int | float):
+        delta = on - off
+        return f"{delta:.1f}" if isinstance(delta, float) else str(delta)
+    return "-"
+
+
+def paired_rows(
+    rows: Sequence[CellRow],
+) -> list[tuple[str, CellRow | None, CellRow | None]]:
+    """Group cells into per-task ``(task, off, on)`` pairs, in task order."""
+    tasks = sorted({row.task_id for row in rows})
+    paired: list[tuple[str, CellRow | None, CellRow | None]] = []
+    for task_id in tasks:
+        cells = [row for row in rows if row.task_id == task_id]
+        off = next((row for row in cells if row.condition == "off"), None)
+        on = next((row for row in cells if row.condition == "on"), None)
+        paired.append((task_id, off, on))
+    return paired
+
+
+def render_paired_table(rows: Sequence[CellRow]) -> str:
+    """Render the paired ON - OFF table of §7 step 9 (raw, ungraded)."""
+    header = (
+        f"{'task':<16} {'turns off->on':>14} {'K off->on':>10} "
+        f"{'in_billed off->on':>19} {'d_in_bill':>9} "
+        f"{'out off->on':>12} {'d_out':>6} {'wall_s off->on':>15}"
+    )
+    lines = [header, "-" * len(header)]
+    for task_id, off, on in paired_rows(rows):
+        off_m = off.metrics if off else {}
+        on_m = on.metrics if on else {}
+        turns = _pair(off_m.get("turns"), on_m.get("turns"))
+        calls = _pair(off_m.get("tool_calls"), on_m.get("tool_calls"))
+        billed = _pair(off_m.get("in_billed"), on_m.get("in_billed"))
+        out = _pair(off_m.get("out"), on_m.get("out"))
+        wall = _pair(off_m.get("wall_clock_s"), on_m.get("wall_clock_s"))
+        lines.append(
+            f"{task_id:<16} {turns:>14} {calls:>10} {billed:>19} "
+            f"{_pair_delta(off_m.get('in_billed'), on_m.get('in_billed')):>9} "
+            f"{out:>12} {_pair_delta(off_m.get('out'), on_m.get('out')):>6} "
+            f"{wall:>15}"
+        )
+    return "\n".join(lines)
+
+
+def render_notes(result: SuiteResult) -> str:
+    """Return the batch-level notes printed under the tables."""
+    marks = [
+        (row.task_id, row.condition, mark) for row in result.cells for mark in row.marks
+    ]
+    violations = [
+        (row.task_id, row.condition, code)
+        for row in result.cells
+        for code in row.violations
+    ]
+    store = _as_mapping(result.store_record)
+    minimal = _as_mapping(store.get("minimal"))
+    lines = [
+        f"suite {result.suite} · model {result.model} · seed {result.seed}",
+        f"cells {len(result.cells)} (new {result.cells_new}, "
+        f"reused {result.cells_reused})",
+        f"manifest {result.manifest_path}",
+        f"run store {minimal.get('db')} kept_projects={minimal.get('keep_projects')} "
+        f"removed={minimal.get('removed')} kept={minimal.get('memories_after')}",
+        f"protocol violations {result.violations}",
+    ]
+    lines.extend(
+        f"violation {task} {condition} {code}" for task, condition, code in violations
+    )
+    lines.extend(f"mark {task} {condition} {mark}" for task, condition, mark in marks)
+    return "\n".join(lines)
+
+
+def write_artifacts(result: SuiteResult, artifacts_dir: str | Path) -> dict[str, str]:
+    """Write the suite summary and report under ``artifacts_dir``.
+
+    The artifacts are a *report* of the batch, not the batch: §7 step 10 keeps
+    the run directories outside every checkout, and the launcher refuses a run
+    directory inside a work tree, so the numbers are copied here (git-ignored)
+    while the runs stay in ``$XDG_DATA_HOME/loci-eval/batches``.
+    """
+    root = Path(artifacts_dir).expanduser()
+    root.mkdir(parents=True, exist_ok=True)
+    summary_path = root / f"{result.suite}-summary.json"
+    report_path = root / f"{result.suite}-report.md"
+    _write_json(summary_path, result.summary())
+    report = "\n".join(
+        [
+            f"# {result.suite} — raw numbers (B5, no grading)",
+            "",
+            f"model `{result.model}` · seed `{result.seed}` · "
+            f"{len(result.cells)} cells · violations {result.violations}",
+            "",
+            "## Cells",
+            "",
+            "```",
+            result.table,
+            "```",
+            "",
+            "## Paired ON - OFF",
+            "",
+            "```",
+            result.paired_table,
+            "```",
+            "",
+            "## Batch",
+            "",
+            "```",
+            render_notes(result),
+            "```",
+            "",
+        ]
+    )
+    report_path.write_text(report, encoding="utf-8")
+    return {"summary": str(summary_path), "report": str(report_path)}
+
+
+# ---------------------------------------------------------------------------
+# Defaults and CLI
+# ---------------------------------------------------------------------------
+
+
+def default_source_store() -> Path:
+    """Return the store to snapshot: env override, else the one store on disk.
+
+    Two stores can exist on this host — the loci CLI's XDG default and the
+    workspace store the design pins (§5: ``/home/trooteye/workspace/loci/``) —
+    and they are not the same database.  Rather than snapshot whichever one
+    sorts first (a stale XDG copy once produced a 24-row "live store"), the
+    driver refuses the ambiguity and makes the caller name the store, so every
+    batch manifest records the file it actually read (§7 step 1).
+
+    Raises:
+        BatchError: When no store is found, or when more than one is and no
+            ``LOCI_EVAL_SOURCE_STORE`` / ``LOCI_DB`` names the one to use.
+    """
+    env_override = os.environ.get("LOCI_EVAL_SOURCE_STORE") or os.environ.get("LOCI_DB")
+    if env_override:
+        return Path(env_override)
+    candidates = (
+        Path.home() / ".local" / "share" / "loci" / "mem-core.db",
+        Path.home() / "workspace" / "loci" / "mem-core.db",
+    )
+    found = [path for path in candidates if path.is_file()]
+    if len(found) > 1:
+        raise BatchError(
+            "more than one source store found; pass --source-store "
+            "(candidates: " + ", ".join(str(path) for path in found) + ")"
+        )
+    if found:
+        return found[0]
+    raise BatchError(
+        "no source store found; pass --source-store "
+        "(searched: " + ", ".join(str(path) for path in candidates) + ")"
+    )
+
+
+def default_agent_dir() -> Path:
+    """Return the agent directory the credential files are copied from."""
+    return Path(
+        os.environ.get("PI_CODING_AGENT_DIR", str(Path.home() / ".pi" / "agent"))
+    )
+
+
+def _runner_for(args: argparse.Namespace) -> CellRunner:
+    """Return the launcher adapter for the parsed options."""
+    loci_command = shutil.which("loci")
+
+    def runner(spec: RunSpec, store_source: Path | None) -> CellOutcome:
+        return launch_cell(
+            spec,
+            store_source,
+            agent_dir=args.agent_dir,
+            loci_command=loci_command,
+            extension_dir=args.extension_dir,
+            isolation=None if args.isolation == "auto" else args.isolation,
+        )
+
+    return runner
+
+
+def _batch_layout(args: argparse.Namespace) -> BatchLayout:
+    """Return the batch layout of the parsed options."""
+    root: Path | None = args.batch_dir
+    if root is None:
+        root = default_batch_dir(args.batch_id)
+    return BatchLayout.at(root)
+
+
+def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    """Add the options both commands share."""
+    parser.add_argument("--model", required=True, help="provider/model id")
+    parser.add_argument("--tasks-file", type=Path, default=DEFAULT_TASKS_PATH)
+    parser.add_argument(
+        "--source-store",
+        type=Path,
+        help="store snapshotted into the batch (default: the live loci store)",
+    )
+    parser.add_argument("--batch-dir", type=Path, help="batch root (outside git)")
+    parser.add_argument("--batch-id", default=DEFAULT_BATCH_ID)
+    parser.add_argument("--agent-dir", type=Path, default=default_agent_dir())
+    parser.add_argument("--thinking", default=DEFAULT_THINKING)
+    parser.add_argument(
+        "--isolation",
+        choices=("auto", "container", "bwrap", "unenforced"),
+        default="auto",
+    )
+    parser.add_argument("--extension-dir", help="orca-loci-memory extension path")
+    parser.add_argument(
+        "--checkout-repo",
+        type=Path,
+        help="repository the C cells' pinned checkout is archived from",
+    )
+    parser.add_argument(
+        "--checkout-rev",
+        default=CHECKOUT_REV,
+        help=f"§5.2 pin of that checkout (default {CHECKOUT_REV})",
+    )
+    parser.add_argument(
+        "--max-completions", type=int, default=CAP_MAX_COMPLETIONS, help="§7 step 6 cap"
+    )
+    parser.add_argument(
+        "--timeout-s", type=float, default=CAP_TIMEOUT_S, help="§7 step 6 cap"
+    )
+
+
+def parse_conditions_by_subset(text: str) -> dict[str, tuple[str, ...]]:
+    """Return ``{"m": ("on",), "c": ("off", "on")}`` from ``m=on,c=off,on``.
+
+    A partial rerun (R3/R4) runs one arm of a subset on a fresh batch while the
+    other cells are reused from an earlier batch, so the plan needs an explicit
+    condition list per subset instead of the suite's fixed one.
+
+    Raises:
+        BatchError: When a pair is malformed or names an unknown condition.
+    """
+    plan: dict[str, tuple[str, ...]] = {}
+    for chunk in text.split(","):
+        piece = chunk.strip()
+        if not piece:
+            continue
+        if "=" not in piece:
+            raise BatchError(f"condition plan piece has no '=': {piece!r}")
+        subset, _, raw = piece.partition("=")
+        conditions = tuple(name.strip() for name in raw.split("+") if name.strip())
+        if not subset.strip() or not conditions:
+            raise BatchError(f"condition plan piece is empty: {piece!r}")
+        unknown = [name for name in conditions if name not in CONDITIONS]
+        if unknown:
+            raise BatchError(f"unknown condition(s) {unknown} in {piece!r}")
+        plan[subset.strip()] = conditions
+    if not plan:
+        raise BatchError("the condition plan is empty")
+    return plan
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the parser of the two B5 commands."""
+    parser = argparse.ArgumentParser(
+        prog="python -m eval.usefulness.run",
+        description="Run one usefulness cell or the Stage 0 smoke suite (B5).",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    run_cmd = commands.add_parser("run", help="stage and run one cell")
+    _add_common_args(run_cmd)
+    run_cmd.add_argument("--task", required=True, help="task id from tasks.json")
+    run_cmd.add_argument("--condition", choices=SMOKE_CONDITIONS, default="off")
+
+    suite_cmd = commands.add_parser("suite", help="run (or resume) a suite")
+    _add_common_args(suite_cmd)
+    suite_cmd.add_argument(
+        "--smoke", action="store_true", help="§9 Stage 0: 5 M tasks x {off,on}"
+    )
+    suite_cmd.add_argument(
+        "--pilot-core",
+        action="store_true",
+        help="§9 Stage 1 reduced core: 24 M x {off,files,on} + 10 C x {off,on}",
+    )
+    suite_cmd.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    suite_cmd.add_argument("--limit", type=int, default=SMOKE_TASKS)
+    suite_cmd.add_argument("--subset", default=SMOKE_SUBSET)
+    suite_cmd.add_argument(
+        "--no-resume", action="store_true", help="re-run every planned cell"
+    )
+    suite_cmd.add_argument(
+        "--embed-preset",
+        help="batch-level embedding-preset pin for the FILES arm and the C "
+        "store-absence check (default: lemonade-embed, the ON arm's pin)",
+    )
+    suite_cmd.add_argument(
+        "--conditions-by-subset",
+        help=(
+            "partial rerun plan, e.g. 'm=on,c=off+on': the conditions to run per "
+            "subset instead of the suite's fixed list (the other cells are "
+            "reused from the batch the manifest already records)"
+        ),
+    )
+    suite_cmd.add_argument(
+        "--scaled-files-tier",
+        type=int,
+        choices=(465, 10_000, 100_000),
+        help=(
+            "R5: the FILES arm is the whole tier corpus (store rows rendered as "
+            "files, flat at 465, sharded above), and the tier's caps are the "
+            "§2 ladder (20/30/40 completions, 10/15/20 min)"
+        ),
+    )
+    suite_cmd.add_argument("--artifacts-dir", type=Path, help="report directory")
+    suite_cmd.add_argument("--json", action="store_true", help="print the summary JSON")
+    return parser
+
+
+def _run_one(args: argparse.Namespace) -> int:
+    """Run one cell of the ``run`` command."""
+    tasks_file = load_tasks_file(args.tasks_file)
+    task = tasks_file.by_id(args.task)
+    layout = _batch_layout(args)
+    source = args.source_store or default_source_store()
+    layout.root.mkdir(parents=True, exist_ok=True)
+    manifest = _read_json_mapping(layout.manifest_path) or {"schema": BATCH_SCHEMA}
+    store_record = prepare_batch_store(layout, source)
+    minimal_db = Path(str(_as_mapping(store_record.get("minimal")).get("db")))
+    manifest["store"] = store_record
+    manifest["tasks"] = {
+        "path": str(tasks_file.path),
+        "sha256": tasks_file.sha256,
+        "count": len(tasks_file.tasks),
+    }
+    manifest.setdefault(
+        "batch",
+        {
+            "batch_id": layout.root.name,
+            "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        },
+    )
+    plan = CellPlan(
+        task=task,
+        condition=args.condition,
+        order_index=0,
+        prompt=tasks_file.prompt(task),
+        run_dir=layout.next_run_dir(args.model, task.task_id, args.condition),
+    )
+    checkout_source: Path | None = None
+    if task.subset == CHECKOUT_SUBSET:
+        checkout = stage_checkout(
+            args.checkout_repo or checkout_repo_default(),
+            args.checkout_rev,
+            layout.checkout_dir(args.model, task.task_id),
+        )
+        absence = c_store_absence(
+            minimal_db, task, plan.prompt, project=slug_for(task.task_id)
+        )
+        if absence["store_mentions_gold"]:
+            print(
+                f"error: refusing C task {task.task_id}: the store carries the gold "
+                "answer under the brief query (§5.2)",
+                file=sys.stderr,
+            )
+            return 2
+        manifest.setdefault("checkouts", {})[task.task_id] = checkout
+        manifest.setdefault("store_absence", {})[task.task_id] = absence
+        checkout_source = Path(str(checkout["path"]))
+    spec = RunSpec(
+        model=args.model,
+        task_id=task.task_id,
+        condition=plan.condition,
+        prompt=plan.prompt,
+        run_dir=plan.run_dir,
+        thinking=args.thinking,
+        workspace="checkout" if checkout_source is not None else "empty",
+        checkout_source=str(checkout_source) if checkout_source else None,
+        max_completions=args.max_completions,
+        timeout_s=args.timeout_s,
+        isolation=args.isolation,
+    )
+    outcome = _runner_for(args)(spec, minimal_db if plan.condition != "off" else None)
+    row = _row_from_outcome(
+        plan, outcome, prompt_sha256=_sha256_bytes(plan.prompt.encode())
+    )
+    section = _manifest_suite(manifest, "adhoc")
+    recorded = section.get("cells")
+    if not isinstance(recorded, list):
+        recorded = []
+        section["cells"] = recorded
+    recorded.append(row.to_dict())
+    section["model"] = args.model
+    section["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    _write_json(layout.manifest_path, manifest)
+    print(json.dumps(row.to_dict(), indent=2, sort_keys=True))
+    return 0 if row.valid else 3
+
+
+def _suite_files_arm(args: argparse.Namespace) -> FilesArm:
+    """Return the FILES arm generator a pilot suite runs with.
+
+    The reduced core uses the briefing-based arm (:func:`make_files_arm`); the
+    R5 scaled ladder uses :func:`eval.usefulness.scaled_files.make_scaled_arm`,
+    whose tree is the whole tier corpus rather than loci's own selection.
+    """
+    tier = getattr(args, "scaled_files_tier", None)
+    if tier is None:
+        return make_files_arm(args.embed_preset)
+    from eval.usefulness import scaled_files
+
+    return cast("FilesArm", scaled_files.make_scaled_arm(int(tier)))
+
+
+def _run_suite(args: argparse.Namespace) -> int:
+    """Run the ``suite`` command: the Stage 0 smoke or the reduced core."""
+    if not (args.smoke or args.pilot_core):
+        print(
+            "error: pass --smoke (Stage 0) or --pilot-core (Stage 1 reduced core)",
+            file=sys.stderr,
+        )
+        return 2
+    tasks_file = load_tasks_file(args.tasks_file)
+    layout = _batch_layout(args)
+    artifacts_dir = args.artifacts_dir or DEFAULT_ARTIFACTS_DIR
+    _apply_tier_caps(args)
+    source = args.source_store or default_source_store()
+    override: dict[str, tuple[str, ...]] | None = None
+    if args.conditions_by_subset:
+        if not args.pilot_core:
+            print(
+                "error: --conditions-by-subset applies to --pilot-core only",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            override = parse_conditions_by_subset(args.conditions_by_subset)
+        except BatchError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    options: dict[str, Any] = (
+        {
+            "suite": PILOT_SUITE,
+            "subsets": tuple(override) if override else PILOT_SUBSETS,
+            "limit": None,
+            "conditions": (override or PILOT_CONDITIONS).get(
+                "m", PILOT_CONDITIONS["m"]
+            ),
+            "conditions_by_subset": override or PILOT_CONDITIONS,
+            "files_arm": _suite_files_arm(args),
+        }
+        if args.pilot_core
+        else {
+            "suite": SMOKE_SUITE,
+            "subset": args.subset,
+            "limit": args.limit,
+        }
+    )
+    result = run_suite(
+        tasks_file=tasks_file,
+        layout=layout,
+        model=args.model,
+        runner=_runner_for(args),
+        store_source=source,
+        seed=args.seed,
+        thinking=args.thinking,
+        max_completions=args.max_completions,
+        timeout_s=args.timeout_s,
+        isolation=args.isolation,
+        checkout_repo=args.checkout_repo,
+        checkout_rev=args.checkout_rev,
+        resume=not args.no_resume,
+        embed_preset=args.embed_preset,
+        **options,
+    )
+    artifacts = write_artifacts(result, artifacts_dir)
+    result = SuiteResult(
+        suite=result.suite,
+        model=result.model,
+        seed=result.seed,
+        cells=result.cells,
+        manifest_path=result.manifest_path,
+        subset=result.subset,
+        subsets=result.subsets,
+        table=result.table,
+        paired_table=result.paired_table,
+        violations=result.violations,
+        cells_new=result.cells_new,
+        cells_reused=result.cells_reused,
+        store_record=result.store_record,
+        artifacts=artifacts,
+    )
+    if args.json:
+        print(json.dumps(result.summary(), indent=2, sort_keys=True))
+    else:
+        print(result.table)
+        print()
+        print(result.paired_table)
+        print()
+        print(render_notes(result))
+    return 0 if result.violations == 0 else 3
+
+
+def _apply_tier_caps(args: argparse.Namespace) -> None:
+    """Take the caps from the §2 ladder when a scaled tier is named.
+
+    A tier's caps are recorded in its manifest (``scaled_files.CAPS``); an
+    explicit ``--max-completions`` / ``--timeout-s`` still wins, so a re-run can
+    tighten a cap without rebuilding the ladder.
+    """
+    tier = getattr(args, "scaled_files_tier", None)
+    if tier is None:
+        return
+    from eval.usefulness import scaled_files
+
+    caps = scaled_files.CAPS[int(tier)]
+    if args.max_completions == CAP_MAX_COMPLETIONS:
+        args.max_completions = caps.max_completions
+    if args.timeout_s == CAP_TIMEOUT_S:
+        args.timeout_s = caps.timeout_s
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run one cell or a suite.
+
+    Returns:
+        0 on success, 3 when a cell or the suite reported violations, 2 on a
+        usage or staging error.
+    """
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "run":
+            return _run_one(args)
+        return _run_suite(args)
+    except BatchError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

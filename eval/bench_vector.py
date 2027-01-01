@@ -74,8 +74,12 @@ DIM = 384
 
 # -- Thresholds: pinned before the first measured run ----------------------
 
-DEFAULT_ROOM_SIZES: tuple[int, ...] = (100, 500, 2000, 5000)
-"""Room-size ladder (small to personal-scale room subsets)."""
+DEFAULT_ROOM_SIZES: tuple[int, ...] = (100, 500, 2000, 5000, 10_000, 100_000)
+"""Room-size ladder (small to personal-scale, plus the scale-stage tiers).
+
+10k and 100k are the two tier sizes of plan §9; their rows are the same
+fixture bench continued past the personal scale, not a tier gate.
+"""
 
 DEFAULT_QUERIES_PER_ROOM: int = 5
 """Number of timed queries per benchmarked room."""
@@ -94,9 +98,30 @@ RANK_AGREEMENT_THRESHOLD: float = 1.0
 """Minimum fraction of queries with identical vec0/exact-scan top-k."""
 
 P95_LATENCY_BUDGET_MS: dict[str, dict[int, float]] = {
-    "exact_scan": {100: 60.0, 500: 150.0, 2000: 450.0, 5000: 1200.0},
-    "vec0": {100: 20.0, 500: 40.0, 2000: 120.0, 5000: 300.0},
-    "lexical": {100: 20.0, 500: 40.0, 2000: 120.0, 5000: 300.0},
+    "exact_scan": {
+        100: 60.0,
+        500: 150.0,
+        2000: 450.0,
+        5000: 1200.0,
+        10_000: 2400.0,
+        100_000: 24_000.0,
+    },
+    "vec0": {
+        100: 20.0,
+        500: 40.0,
+        2000: 120.0,
+        5000: 300.0,
+        10_000: 600.0,
+        100_000: 6000.0,
+    },
+    "lexical": {
+        100: 20.0,
+        500: 40.0,
+        2000: 120.0,
+        5000: 300.0,
+        10_000: 600.0,
+        100_000: 6000.0,
+    },
     # Lance columns (plan 2026-12-19 L4), pinned from the gate-3 probe
     # (RESULTS.md:411-421): lancedb flat ran 26.0 ms/q at 20k rows (1024d
     # random vectors) vs sqlite-vec 14.8 ms/q — ~1.75x the vec0 cost — so
@@ -105,8 +130,25 @@ P95_LATENCY_BUDGET_MS: dict[str, dict[int, float]] = {
     # threshold the index stays unbuilt and falls back to flat; above it
     # the ANN leg is quality-gated — its recall is reported, never gated
     # (plan §3.3), so only the latency budget applies.
-    "lance_flat": {100: 40.0, 500: 80.0, 2000: 240.0, 5000: 600.0},
-    "lance_ivf_pq": {100: 40.0, 500: 80.0, 2000: 240.0, 5000: 600.0},
+    # The 10k/100k entries are the §9 scale tiers (S3/S4-lite): a linear
+    # continuation of the 5k row, so the ladder is complete — NOT a latency
+    # rule pre-registered for the tiers (scout item 11).
+    "lance_flat": {
+        100: 40.0,
+        500: 80.0,
+        2000: 240.0,
+        5000: 600.0,
+        10_000: 1200.0,
+        100_000: 12_000.0,
+    },
+    "lance_ivf_pq": {
+        100: 40.0,
+        500: 80.0,
+        2000: 240.0,
+        5000: 600.0,
+        10_000: 1200.0,
+        100_000: 12_000.0,
+    },
 }
 """Per-room-size p95 latency budget (ms) per backend.
 

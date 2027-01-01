@@ -88,7 +88,7 @@ from typing import TYPE_CHECKING
 
 from mem_core.chunking import DEFAULT_CHUNK_CAP, chunk_records, effective_chunk_cap
 from mem_core.taxonomy import assign_topic, ensure_topic
-from mem_core.types import Memory, VerbatimRecord
+from mem_core.types import Memory, VerbatimRecord, _utc_now_iso
 
 
 class StorerError(Exception):
@@ -171,6 +171,7 @@ class Storer:
     _project: str
     _topic: str | None
     _vector_index: VectorIndex | None
+    _created_at: str | None
 
     def __init__(
         self,
@@ -181,6 +182,7 @@ class Storer:
         project: str = "default",
         vector_index: VectorIndex | None = None,
         topic: str | None = None,
+        created_at: str | None = None,
     ) -> None:
         """Create a Storer instance.
 
@@ -201,6 +203,13 @@ class Storer:
                 topic is a first-save naming decision by the caller —
                 replays return the existing id and never move a memory
                 to another topic.
+            created_at: Explicit ISO-8601 creation timestamp for every
+                memory this call writes.  ``None`` (the default) keeps
+                the append-time clock.  An importer of dated material
+                (a chat export with its own timeline) passes the
+                source's timestamp so the stored timeline is the
+                corpus's, not the import's.  A replay keeps the stored
+                row untouched, exactly like ``topic``.
 
         Note:
             :class:`~mem_core.storage.relational_store.
@@ -216,6 +225,7 @@ class Storer:
         self._project = project
         self._topic = topic
         self._vector_index = vector_index
+        self._created_at = created_at
 
     # -- Public API --------------------------------------------------------
 
@@ -553,6 +563,7 @@ class Storer:
             observed_at=observed_at,
             category=first_record.category,
             subcategory=first_record.subcategory,
+            created_at=self._created_at or _utc_now_iso(),
         )
 
         # --- Append to store (idempotent) -------------------------------
